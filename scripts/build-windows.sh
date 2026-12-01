@@ -2,8 +2,8 @@
 # Build an unpublished Windows x86-64 test zip from this checkout (Linux + Nix).
 #
 # What this rebuilds: the Rust extension (prim_native.dll) and the game PCK.
-# What it reuses: the patched Godot engine, libmpv, Steam Audio, libmpv-zero,
-# ONNX Runtime and the other DLLs from an already-built Windows bundle (--base),
+# What it reuses: the patched Godot engine, libmpv, Steam Audio, libmpv-zero
+# and the other DLLs from an already-built Windows bundle (--base),
 # e.g. tools/package-windows.py output or an older Prim Windows release. Engine and
 # extension sources are pinned by build-support/ and dependencies/; check
 # `git diff <base-commit> HEAD -- build-support dependencies` is empty before
@@ -66,7 +66,8 @@ dll=$work/rust-build/x86_64-pc-windows-gnu/release/prim_native.dll
 stage=$out/$name
 rm -rf -- "$stage"
 cp -r "$base" "$stage"
-rm -f "$stage"/*.pck "$stage"/prim_native.dll
+# Older bases ship ONNX Runtime; lip sync now runs inside prim_native.dll.
+rm -f "$stage"/*.pck "$stage"/prim_native.dll "$stage"/onnxruntime.dll "$stage"/licenses/visemes/onnxruntime-*
 cp "$dll" "$stage/prim_native.dll"
 x86_64-w64-mingw32-strip --strip-debug "$stage/prim_native.dll"
 cp "$work/opus/mingw64/bin/libopus-0.dll" "$stage/"

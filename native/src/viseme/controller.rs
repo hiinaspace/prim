@@ -3,13 +3,12 @@ use super::{
     model::{Model, State},
 };
 use godot::{
-    classes::{INode, Node, Os, ProjectSettings},
+    classes::{INode, Node},
     prelude::*,
 };
 use godot_network_audio::{AudioStreamNetwork, NetworkAudioSender, PcmTap};
 use std::{
     collections::HashMap,
-    path::PathBuf,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc, Arc, Mutex,
@@ -158,7 +157,6 @@ impl INode for PrimVisemes {
         }
     }
     fn ready(&mut self) {
-        let path = runtime_path();
         let (tx, rx) = mpsc::channel();
         self.tx = Some(tx);
         let stop = self.stop.clone();
@@ -167,7 +165,7 @@ impl INode for PrimVisemes {
             .name("prim-visemes".into())
             .spawn(move || {
                 let result = (|| -> anyhow::Result<()> {
-                    let mut model = Model::load(&path)?;
+                    let mut model = Model::load()?;
                     *status.lock().unwrap() = "ready".into();
                     let mut contexts = HashMap::<String, Context>::new();
                     while !stop.load(Ordering::Acquire) {
@@ -315,30 +313,4 @@ impl PrimVisemes {
             s.tap.push(samples.as_slice(), rate as u32);
         }
     }
-}
-fn runtime_path() -> PathBuf {
-    if let Some(p) = std::env::var_os("PRIM_ONNXRUNTIME_LIBRARY") {
-        return p.into();
-    }
-    let (platform, name) = if cfg!(target_os = "windows") {
-        ("windows", "onnxruntime.dll")
-    } else {
-        ("linux", "libonnxruntime.so")
-    };
-    let resource = PathBuf::from(
-        ProjectSettings::singleton()
-            .globalize_path(&format!("res://bin/{platform}/{name}"))
-            .to_string(),
-    );
-    if resource.is_file() {
-        return resource;
-    }
-    let executable = PathBuf::from(Os::singleton().get_executable_path().to_string());
-    let root = executable.parent().unwrap_or(std::path::Path::new("."));
-    for path in [root.join(name), root.join("lib").join(name)] {
-        if path.is_file() {
-            return path;
-        }
-    }
-    resource
 }

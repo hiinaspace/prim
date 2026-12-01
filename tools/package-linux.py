@@ -19,9 +19,10 @@ seeds={Path(args.godot).resolve():out/'prim.bin',Path(args.mpv).resolve():out/'b
 helper = root/'project/bin/linux/prim-openvr-helper'
 if not helper.is_file(): raise RuntimeError('Run tools/build-openvr-helper.sh first')
 seeds[helper] = out/'tools/prim-openvr-helper'
-runtime = root / 'project/bin/linux/libonnxruntime.so'
-if not runtime.is_file(): raise RuntimeError('Run tools/fetch-viseme-runtime.py --platform linux first')
-for path in (root/'project/bin/linux').glob('*.so'):seeds[path]=out/'bin/linux'/path.name
+for path in (root/'project/bin/linux').glob('*.so'):
+    # Lip sync runs in-process (tract); skip a runtime left over from older checkouts.
+    if path.name.startswith('libonnxruntime'): continue
+    seeds[path]=out/'bin/linux'/path.name
 for path in (root/'project/addons/godot-steam-audio/bin').glob('*.so'):
     if path.name != 'libphonon.so' and '.linux.template_debug.x86_64.so' not in path.name: continue
     seeds[path]=out/'addons/godot-steam-audio/bin'/path.name
@@ -124,6 +125,3 @@ viseme_notices.mkdir(parents=True, exist_ok=True)
 for source in (root / 'native/viseme-model').iterdir():
     if source.name in ['LICENSE', 'NOTICE.md', 'THIRD_PARTY_NOTICES.md', 'config.json']:
         shutil.copy2(source, viseme_notices / source.name)
-for source in (root / '.local/viseme-runtime/linux').iterdir():
-    if source.name in ['LICENSE', 'ThirdPartyNotices.txt']:
-        shutil.copy2(source, viseme_notices / ('onnxruntime-' + source.name))

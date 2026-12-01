@@ -16,8 +16,9 @@ requires neither face-tracking hardware nor a voice/pose protocol change.
 - `native/src/viseme/`: paired Rust mel frontend, rational-clock 48-tap resampler,
   streaming ONNX inference and one CPU worker serving at most six independent
   speaker contexts. The model/config/licenses are pinned under
-  `native/viseme-model/`; ONNX Runtime 1.26.0 CPU binaries are hash-pinned by
-  `tools/fetch-viseme-runtime.py` for Linux and Windows x86-64.
+  `native/viseme-model/`. Inference runs in-process on tract 0.23 (pure Rust),
+  so no ONNX Runtime library ships; a unit test pins tract's logits to an ONNX
+  Runtime reference within 1e-4 (measured about 5e-6).
 - GNA's `gdext/src/pcm_tap.rs` adds opt-in fixed-block, nonblocking audio taps.
   Local input is the gained capture PCM; remote input is PCM actually consumed
   after NetEq, before spatialization/receive gain. No new wire messages or second
@@ -27,8 +28,8 @@ requires neither face-tracking hardware nor a voice/pose protocol change.
   buffering delay. The worker discards blocks older than 100 ms and resets on
   generation/sample gaps or rate changes. Results expire at 150 ms. Mute resets
   the local generation immediately; leave/removal drops speaker state.
-- One ORT session shares model weights; each speaker owns its caches and frontend.
-  ORT intermediate/output allocations remain on the worker in this version;
+- One optimized tract plan shares model weights; each speaker owns its caches and
+  frontend. tract intermediate/output allocations remain on the worker in this version;
   preallocated ping-pong inference buffers are a possible optimization, not an
   achieved guarantee. `get_stats()` exposes hops, dropped samples, result age,
   sample position and maximum processing time per block.
@@ -324,6 +325,12 @@ useful voice-driven animation on today's avatars. Unknown/fallback box avatars
 retain the speaking indicator and safely omit mouth animation.
 
 ### Native runtime and packaging
+
+Superseded: the shipped extension now runs the graph with tract instead of ONNX
+Runtime, which removes the separate DLL (and its MSVC runtime dependency on
+Windows) and the packaging steps below. On the 300-frame parity fixture tract
+takes about 0.65 ms per hop on one x86-64 core, comparable to single-threaded
+CPU ORT. The original ORT plan is kept for history.
 
 Implement inference in `native/src/viseme/` behind a small internal interface.
 Use an exactly pinned Rust `ort` version with the CPU execution provider and

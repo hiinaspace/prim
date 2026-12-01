@@ -2,35 +2,35 @@ use prim_native::viseme::{
     frontend::Frontend,
     model::{Model, NAMES},
 };
-use std::{io::Write, path::Path, time::Instant};
+use std::{io::Write, time::Instant};
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     anyhow::ensure!(
-        args.len() >= 5,
-        "usage: viseme_probe runtime pcm-f32le sample-rate streams [csv]"
+        args.len() >= 4,
+        "usage: viseme_probe pcm-f32le sample-rate streams [csv] [mel-f32le]"
     );
-    let mut model = Model::load(Path::new(&args[1]))?;
-    let bytes = std::fs::read(&args[2])?;
+    let mut model = Model::load()?;
+    let bytes = std::fs::read(&args[1])?;
     let pcm: Vec<f32> = bytes
         .chunks_exact(4)
         .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
         .collect();
-    let rate: u32 = args[3].parse()?;
-    let count: usize = args[4].parse()?;
+    let rate: u32 = args[2].parse()?;
+    let count: usize = args[3].parse()?;
     let mut states = (0..count)
         .map(|_| model.state())
         .collect::<anyhow::Result<Vec<_>>>()?;
     let mut frontends: Vec<_> = (0..count).map(|_| Frontend::new(rate)).collect();
-    let mut csv = if args.len() > 5 {
-        Some(std::fs::File::create(&args[5])?)
+    let mut csv = if args.len() > 4 {
+        Some(std::fs::File::create(&args[4])?)
     } else {
         None
     };
     if let Some(f) = csv.as_mut() {
         writeln!(f, "time,{}", NAMES.join(","))?;
     }
-    let mut mel_dump = if args.len() > 6 {
-        Some(std::fs::File::create(&args[6])?)
+    let mut mel_dump = if args.len() > 5 {
+        Some(std::fs::File::create(&args[5])?)
     } else {
         None
     };
