@@ -9,6 +9,23 @@
   prim-try REF --fetch                 fetch only
   prim-try --list                      what is cached
 
+Two clients on one machine (side by side, switch windows to switch person):
+  prim-try REF --pair                  profiles a and b: a hosts (or resumes) a room, b joins it
+                                       by itself, both windows open. Run it again later and both
+                                       come back into the same room with no invite.
+  prim-try REF --pair --xr             a in the headset, b on the desktop
+  prim-try REF --pair --check          the same, headless: exits 0 when each client sees the
+                                       other member and its pose
+  prim-try REF --pair --fresh          forget the pair's room and identities first
+  prim-try --pair --stop               stop both profiles' sessions
+  prim-try REF --profile NAME          one client as profile NAME (its own identity, rooms,
+                                       sockets and audio settings), e.g. to join a remote room
+
+A profile lives in ~/.local/state/prim-try/profiles/NAME and its sockets in
+$XDG_RUNTIME_DIR/prim-try/NAME. The display name is HOST-NAME. In --pair only a's voice runs
+(--voice a|b|both|none), so one microphone is not heard twice; closing a pair window
+keeps its session, and the next --pair reattaches.
+
 REF is a branch, tag or sha of the public repository (default: main). `c2-pose-avatars`
 also finds `claude/c2-pose-avatars`. `--mirror` looks in the private CI mirror instead
 (also tries `ci/REF`), for commits that are not public yet.
@@ -199,9 +216,57 @@ def mesa() -> str | None:
     return None
 
 
-def other_sessions(build: Path) -> list[tuple[int, str]]:
-    """`prim session` processes of this user on the default socket that are not from this build.
-    Sessions started with --socket are test fixtures the client would not attach to."""
+PROFILES = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "prim-try/profiles"
+
+
+def runtime_dir() -> Path:
+    d = os.environ.get("XDG_RUNTIME_DIR")
+    return Path(d) if d else Path(f"/tmp/prim-{os.getuid()}")
+
+
+def default_socket() -> Path:
+    return runtime_dir() / "prim/room.sock"
+
+
+def profile_socket(name: str) -> Path:
+    return runtime_dir() / "prim-try" / name / "room.sock"
+
+
+def profile_env(env: dict, name: str) -> dict:
+    """Everything Prim keeps per person, moved under the profile. Only Prim's own paths move:
+    XDG_RUNTIME_DIR, XDG_CONFIG_HOME and XDG_DATA_HOME stay, because the display, PipeWire
+    and Vulkan are found through them. rt.sock, session.sock and voice.levels follow
+    PRIM_SOCKET; identities, rooms and session logs follow XDG_STATE_HOME."""
+    home = PROFILES / name
+    (home / "state").mkdir(parents=True, exist_ok=True)
+    sock = profile_socket(name)
+    sock.parent.mkdir(parents=True, exist_ok=True)
+    os.chmod(sock.parent, 0o700)
+    e = dict(env)
+    e["PRIM_SOCKET"] = str(sock)
+    e["XDG_STATE_HOME"] = str(home / "state")
+    e["PRIM_AUDIO_SETTINGS"] = str(home / "audio.json")
+    e["PRIM_EVENT_LOG"] = str(home / "events.jsonl")
+    e.setdefault("PRIM_NAME", f"{os.uname().nodename}-{name}")
+    if env.get("PRIM_NAME"):
+        e["PRIM_NAME"] = f"{env['PRIM_NAME']}-{name}"
+    return e
+
+
+def _socket_of(argv: list[bytes], environ: dict[bytes, bytes]) -> Path:
+    for i, a in enumerate(argv):
+        if a.startswith(b"--socket="):
+            return Path(os.fsdecode(a[len(b"--socket="):]))
+        if a == b"--socket" and i + 1 < len(argv):
+            return Path(os.fsdecode(argv[i + 1]))
+    if environ.get(b"PRIM_SOCKET"):
+        return Path(os.fsdecode(environ[b"PRIM_SOCKET"]))
+    rt = environ.get(b"XDG_RUNTIME_DIR")
+    return (Path(os.fsdecode(rt)) if rt else Path(f"/tmp/prim-{os.getuid()}")) / "prim/room.sock"
+
+
+def all_sessions() -> list[tuple[int, str, Path]]:
+    """(pid, exe, room socket) of this user's `prim session` processes."""
     found = []
     for proc in Path("/proc").iterdir():
         if not proc.name.isdigit():
@@ -210,33 +275,42 @@ def other_sessions(build: Path) -> list[tuple[int, str]]:
             if proc.stat().st_uid != os.getuid():
                 continue
             argv = (proc / "cmdline").read_bytes().split(b"\0")
+            if len(argv) < 2 or argv[1] != b"session":
+                continue
             exe = os.readlink(proc / "exe")
+            environ = dict(kv.split(b"=", 1) for kv in (proc / "environ").read_bytes().split(b"\0") if b"=" in kv)
         except OSError:
             continue
         if exe.endswith(" (deleted)"):
             exe = exe[: -len(" (deleted)")]
-        if (len(argv) > 1 and argv[1] == b"session" and b"--socket" not in argv
-                and Path(exe).name.startswith("prim")):
-            if not exe.startswith(str(build) + "/"):
-                found.append((int(proc.name), exe))
+        if Path(exe).name.startswith("prim"):
+            found.append((int(proc.name), exe, _socket_of(argv, environ)))
     return found
 
 
-def stop_stale_sessions(build: Path) -> None:
-    for pid, exe in other_sessions(build):
+def other_sessions(build: Path, socket: Path) -> list[tuple[int, str]]:
+    """Sessions on `socket` that are not from this build: the client would attach to them."""
+    return [(pid, exe) for pid, exe, s in all_sessions()
+            if s == socket and not exe.startswith(str(build) + "/")]
+
+
+def stop_stale_sessions(build: Path, socket: Path | None = None) -> None:
+    for pid, exe in other_sessions(build, socket or default_socket()):
         if exe.startswith(str(BUILDS) + "/"):
             say(f"stopping the session left by another tried build (pid {pid}, {Path(exe).parents[2].name})")
-            subprocess.run([exe, "ctl", "session", "quit"], capture_output=True, timeout=20)
+            subprocess.run([exe, "ctl", "--socket", str(socket or default_socket()), "session", "quit"],
+                           capture_output=True, timeout=20)
             for _ in range(50):
                 if not Path(f"/proc/{pid}").exists():
                     break
                 time.sleep(0.1)
             else:
-                say(f"it did not exit; the client may attach to it. Stop it with: {exe} ctl session quit")
+                say(f"it did not exit; the client may attach to it. Stop it with: "
+                    f"{exe} ctl --socket {socket or default_socket()} session quit")
         else:
             say(f"a Prim session from elsewhere is already running (pid {pid}, {exe}).\n"
                 f"  The client will attach to THAT session, not this build's. To test this build alone, stop it first:\n"
-                f"  {exe} ctl session quit")
+                f"  {exe} ctl --socket {socket or default_socket()} session quit")
 
 
 def env_for(build: Path) -> dict:
@@ -296,10 +370,206 @@ def check(build: Path) -> int:
     return 0 if ok else 1
 
 
+# ---- profiles and --pair ---------------------------------------------------------------
+
+PAIR = ("a", "b")
+
+
+def ctl(env: dict, *args: str, timeout: float = 30) -> subprocess.CompletedProcess:
+    return subprocess.run([env["PRIM_BIN"], "ctl", "--socket", env["PRIM_SOCKET"], *args],
+                          env=env, text=True, capture_output=True, timeout=timeout)
+
+
+def ctl_json(env: dict, *args: str) -> dict | None:
+    p = ctl(env, *args)
+    if p.returncode != 0:
+        return None
+    try:
+        return json.loads(p.stdout)
+    except ValueError:
+        return None
+
+
+def room_status(env: dict) -> dict | None:
+    """The daemon's status, or None when no room is up on this profile."""
+    return ctl_json(env, "status", "--json")
+
+
+def saved_rooms(name: str) -> set[str]:
+    d = PROFILES / name / "state/prim/rooms"
+    return {r.name for r in d.iterdir() if (r / "room.bin").exists()} if d.exists() else set()
+
+
+def stop_profile(name: str) -> None:
+    sock = profile_socket(name)
+    for pid, exe, s in all_sessions():
+        if s == sock:
+            say(f"stopping {name}'s session (pid {pid})")
+            subprocess.run([exe, "ctl", "--socket", str(sock), "session", "quit"], capture_output=True, timeout=20)
+
+
+def start_room(env: dict, name: str, how: list[str]) -> None:
+    st = ctl_json(env, "session", *how)
+    if st is None or st.get("error"):
+        die(f"{name}: `prim ctl session {how[0]}` failed: {st and st.get('error') or 'no reply'}\n"
+            f"  log: {PROFILES / name / 'state/prim/session'}")
+
+
+def wait_room(env: dict, name: str, secs: float = 20) -> dict:
+    end = time.time() + secs
+    while time.time() < end:
+        st = room_status(env)
+        if st and st.get("room") and st.get("lifecycle") == "open":
+            return st
+        time.sleep(0.3)
+    die(f"{name}: no open room after {secs:.0f} s; log: {PROFILES / name / 'state/prim/session'}")
+
+
+def pair_up(build: Path, env: dict, voice: str, fresh: bool) -> dict[str, dict]:
+    """Bring both profiles into one room; returns their envs. Reuses whatever is already up."""
+    envs = {n: profile_env(env, n) for n in PAIR}
+    for n in PAIR:
+        stop_stale_sessions(build, profile_socket(n))
+    if fresh:
+        for n in PAIR:
+            stop_profile(n)
+            shutil.rmtree(PROFILES / n / "state/prim/rooms", ignore_errors=True)
+        (PROFILES / "pair.json").unlink(missing_ok=True)
+    pair_file = PROFILES / "pair.json"
+    want = json.loads(pair_file.read_text()).get("room") if pair_file.exists() else None
+    for n in PAIR:
+        if ctl_json(envs[n], "session", "ensure") is None:
+            die(f"{n}: could not start `prim session`; log: {PROFILES / n / 'state/prim/session'}")
+        on = voice in (n, "both")
+        ctl(envs[n], "session", "voice", "on" if on else "off")
+
+    a, b = envs[PAIR[0]], envs[PAIR[1]]
+    st = room_status(a)
+    if st and st.get("room") and (want is None or st["room"] == want):
+        pass  # already in the room
+    elif want and want in saved_rooms(PAIR[0]):
+        if st and st.get("room"):
+            ctl(a, "session", "leave")
+        say(f"{PAIR[0]}: resuming room {want[:12]}")
+        start_room(a, PAIR[0], ["resume", want])
+    else:
+        if st and st.get("room"):
+            ctl(a, "session", "leave")
+        say(f"{PAIR[0]}: hosting a new room")
+        start_room(a, PAIR[0], ["create", "pair"])
+    room = wait_room(a, PAIR[0])["room"]
+    if room != want:
+        pair_file.write_text(json.dumps({"room": room}))
+
+    st = room_status(b)
+    if st and st.get("room") == room:
+        pass
+    else:
+        if st and st.get("room"):
+            ctl(b, "session", "leave")
+        if room in saved_rooms(PAIR[1]):
+            say(f"{PAIR[1]}: resuming room {room[:12]}")
+            start_room(b, PAIR[1], ["resume", room])
+        else:
+            shutil.rmtree(PROFILES / PAIR[1] / "state/prim/rooms" / room, ignore_errors=True)
+            tok = ctl(a, "invite").stdout.strip()
+            if not tok.startswith("prim1"):
+                die(f"{PAIR[0]}: could not make an invite")
+            say(f"{PAIR[1]}: joining with {PAIR[0]}'s invite")
+            start_room(b, PAIR[1], ["join", tok])
+    wait_room(b, PAIR[1])
+
+    # Both ends see the other connected (a direct path over the local machine).
+    end = time.time() + 20
+    while time.time() < end:
+        sa, sb = room_status(a), room_status(b)
+        def sees(s: dict | None) -> bool:
+            return bool(s) and sum(1 for m in s["members"] if m["connected"]) >= 1
+        if sees(sa) and sees(sb):
+            paths = sorted({r.get("path", "?") for r in sa.get("routes", [])})
+            say(f"pair is up in room {room[:12]}: {len(sa['members'])} members, path {', '.join(paths) or '?'}")
+            return envs
+        time.sleep(0.3)
+    die("the two profiles are in the room but do not see each other connected after 20 s; logs in "
+        f"{PROFILES}/{{a,b}}/state/prim/session")
+
+
+def launch_client(build: Path, env: dict, xr: bool, rest: list[str]) -> subprocess.Popen:
+    runner = build / "tools/run-client"
+    if runner.exists():
+        cmd = [str(runner), *(["--xr"] if xr else []), "--", *rest]
+    else:
+        cmd = [env["PRIM_GODOT"], "--path", "client", "--", *([] if xr else ["--desktop"]), *rest]
+    return subprocess.Popen(cmd, cwd=build, env=env)
+
+
+def pair(build: Path, env: dict, a) -> int:
+    envs = pair_up(build, env, a.voice, a.fresh)
+    stage(build, env)
+    if not env.get("DISPLAY") and not env.get("WAYLAND_DISPLAY") and Path("/tmp/.X11-unix/X0").exists():
+        for e in envs.values():
+            e["DISPLAY"] = ":0"
+    for e in envs.values():
+        e["PRIM_CLOSE_KEEPS_SESSION"] = "1"  # closing a window must not leave the room
+    if a.check:
+        return pair_check(build, envs)
+    procs = []
+    for i, n in enumerate(PAIR):
+        say(f"opening {n} ({envs[n]['PRIM_NAME']}){' in the headset' if a.xr and i == 0 else ''}")
+        procs.append(launch_client(build, envs[n], a.xr and i == 0, a.rest))
+    say("close a window and its session stays; `prim-try --pair` reopens it. "
+        "`prim-try --pair --stop` ends both.")
+    try:
+        for p in procs:
+            p.wait()
+    except KeyboardInterrupt:
+        for p in procs:
+            p.terminate()
+    return 0
+
+
+def pair_check(build: Path, envs: dict[str, dict]) -> int:
+    """Headless: each client attaches to its own profile's session and must see the other."""
+    out = PROFILES / "check"
+    shutil.rmtree(out, ignore_errors=True)
+    out.mkdir(parents=True)
+    procs = {}
+    for n in PAIR:
+        cmd = [envs[n]["PRIM_GODOT"], "--headless", "--path", "client", "--",
+               "--desktop", "--verify", "--hold", "4", "--report", str(out / f"{n}.json")]
+        procs[n] = subprocess.Popen(cmd, cwd=build, env=envs[n], stdout=open(out / f"{n}.log", "w"),
+                                    stderr=subprocess.STDOUT)
+    ok = True
+    for n, p in procs.items():
+        try:
+            p.wait(timeout=90)
+        except subprocess.TimeoutExpired:
+            p.kill()
+        try:
+            rep = json.loads((out / f"{n}.json").read_text())
+        except (OSError, ValueError):
+            print(f"  FAIL {n}: no report (log {out / f'{n}.log'})")
+            ok = False
+            continue
+        for c in rep["checks"]:
+            # The verify oracles were written for a moving bot; a desktop client stands still.
+            if "moves" in c["name"]:
+                continue
+            print(f"  {'ok  ' if c['pass'] else 'FAIL'} {n}: {c['name']}")
+            ok = ok and c["pass"]
+    for n in PAIR:
+        st = room_status(envs[n])
+        alive = bool(st and st.get("lifecycle") == "open")
+        print(f"  {'ok  ' if alive else 'FAIL'} {n}: session still in the room after its client quit")
+        ok = ok and alive
+    print("  not checked: a real window, input, voice, a headset")
+    return 0 if ok else 1
+
+
 def prune(keep: int, current: Path | None) -> None:
     builds = sorted((b for b in BUILDS.iterdir() if (b / ".complete").exists()),
                     key=lambda b: b.stat().st_mtime, reverse=True)
-    running = {exe for _, exe in other_sessions(Path("/nonexistent"))}
+    running = {exe for _, exe, _ in all_sessions()}
     for b in builds[keep:]:
         if b == current or any(e.startswith(str(b) + "/") for e in running):
             continue
@@ -338,9 +608,26 @@ def main() -> int:
     ap.add_argument("--list", action="store_true")
     ap.add_argument("--mirror", action="store_true")
     ap.add_argument("--keep", type=int, default=5)
+    ap.add_argument("--pair", action="store_true")
+    ap.add_argument("--profile")
+    ap.add_argument("--fresh", action="store_true")
+    ap.add_argument("--stop", action="store_true")
+    ap.add_argument("--voice", choices=["a", "b", "both", "none"], default="a")
     a = ap.parse_args(argv)
+    a.rest = rest
     if a.list:
         return listing()
+    if a.stop:
+        names = list(PAIR) if a.pair else [a.profile] if a.profile else []
+        if not names:
+            die("--stop goes with --pair or --profile NAME")
+        for n in names:
+            stop_profile(n)
+        return 0
+    if a.profile and a.pair:
+        die("--profile and --pair do not go together")
+    if a.profile and not a.profile.replace("-", "").replace("_", "").isalnum():
+        die("a profile name is letters, digits, - and _")
     for tool in ("gh", "nix-store"):
         if not shutil.which(tool):
             die(f"`{tool}` is not on PATH")
@@ -351,10 +638,17 @@ def main() -> int:
     say(f"{matched} = {sha[:12]} in {build}")
     if a.fetch:
         return 0
-    if a.check:
+    if a.check and not a.pair:
         return check(build)
 
     env = env_for(build)
+    if a.pair:
+        return pair(build, env, a)
+    socket = None
+    if a.profile:
+        env = profile_env(env, a.profile)
+        socket = Path(env["PRIM_SOCKET"])
+        say(f"profile {a.profile}: {PROFILES / a.profile}, name {env['PRIM_NAME']}")
     if a.tool:
         tool = build / "tools" / a.tool
         if not os.access(tool, os.X_OK):
@@ -362,7 +656,7 @@ def main() -> int:
         stage(build, env)
         os.chdir(build)
         os.execve(tool, [str(tool), *rest], env)
-    stop_stale_sessions(build)
+    stop_stale_sessions(build, socket)
     stage(build, env)
     os.chdir(build)
     runner = build / "tools/run-client"
