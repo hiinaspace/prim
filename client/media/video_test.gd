@@ -2,7 +2,7 @@ extends Node
 ## Test driver for the screen video (--video-test DIR). A harness appends one command per line
 ## to DIR/cmd.txt; this node runs them through the same calls the menu buttons use, points the
 ## camera at the screen, and records what the screen shows:
-##   load SRC | play | pause | toggle | seekto T | seekby DT | cap MS|off | quit
+##   load SRC | play | pause | toggle | seekto T | seekby DT | cap MS|off | menu on|off | shot NAME | quit
 ##   DIR/cap-<unix_ms>.png   crop of the rendered screen at that wall-clock moment
 ##   DIR/state.jsonl         position / paused / state / view every 100 ms
 ## Decoding the crops (tools/blockclock_decode.py) is the oracle; nothing here judges.
@@ -66,6 +66,8 @@ func _run(line: String) -> void:
 		"seekto": video.seek_to(float(arg))
 		"seekby": video.seek_by(float(arg))
 		"cap": _cap_ms = 0 if arg == "off" else int(arg)
+		"menu": _clean(arg != "off")
+		"shot": _shot.call_deferred(arg)
 		"quit": get_tree().quit()
 
 
@@ -83,6 +85,21 @@ func _aim() -> void:
 	var d := w * 1.1
 	main.camera.global_position = c + n * d
 	main.camera.look_at(c)
+
+
+## "menu off": nothing but the screen in the capture (menu, roster text, peers' avatars hidden).
+func _clean(show: bool) -> void:
+	main.menu.visible = show
+	main.avatars.visible = show
+	if main.view != null and main.view.get("board") != null:
+		main.view.board.visible = show
+	if main.view != null and main.view.get("hud") != null:
+		main.view.hud.visible = show
+
+
+func _shot(name: String) -> void:
+	await RenderingServer.frame_post_draw
+	get_viewport().get_texture().get_image().save_png(dir.path_join("shot-%s.png" % name))
 
 
 func _capture() -> void:

@@ -348,6 +348,10 @@ def sc_drift(rig, srv, a, audio=False):
     ok = rig.wait_for("playing", lambda: all(not rig.last(w).get("paused", True) and rig.last(w).get("pos", 0) > 3 for w in "ab"), 30)
     res["playing"] = ok
     for w in "ab":
+        rig.cmd(w, "menu off")
+    time.sleep(1.0)
+    for w in "ab":
+        rig.cmd(w, "shot drift")
         rig.cmd(w, "cap 150")
     secs = 28
     time.sleep(secs)

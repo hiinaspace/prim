@@ -97,6 +97,9 @@ def main() -> None:
                 if not (dest / base).exists():
                     raise SystemExit(f"{name} needs {needed}, which was not staged")
                 subprocess.run(["patchelf", "--replace-needed", needed, base, str(p)], check=True)
+            elif needed == "libvulkan.so":
+                # ffmpeg asks for the dev symlink name; the loader the engine already holds is libvulkan.so.1
+                subprocess.run(["patchelf", "--replace-needed", needed, "libvulkan.so.1", str(p)], check=True)
         subprocess.run(["patchelf", "--set-rpath", "$ORIGIN", str(p)], check=True)
     (dest.parent / "libmpv_zero.gdextension").write_text(GDEXT)
     total = sum((dest / n).stat().st_size for n in written)
