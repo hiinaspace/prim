@@ -43,7 +43,8 @@ def deps_of(path: Path) -> list[Path]:
     missing = [m for m in missing if not SKIP.match(m)]
     if missing:
         raise SystemExit(f"{path.name}: unresolved {missing}\n{out}")
-    return [Path(p) for p in re.findall(r"=>\s+(/\S+)", out) if Path(p).exists()]
+    found = re.findall(r"=>\s+(/\S+)", out) + re.findall(r"^\s*(/\S+)\s+\(0x", out, re.M)  # absolute needs have no "=>"
+    return [Path(p) for p in found if Path(p).exists()]
 
 
 def main() -> None:
