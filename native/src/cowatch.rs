@@ -91,9 +91,12 @@ impl PrimCowatch {
     fn pump(&mut self) {
         if let Some(pre) = &self.pre {
             let mut up = false;
+            // Stop at Connected: everything after it (the replayed state of our subscriptions)
+            // belongs to the host loop below and must not be thrown away here.
             while let Some(e) = pre.client.try_recv() {
                 if matches!(e, ClientEvent::Connected) {
                     up = true;
+                    break;
                 }
             }
             if up {

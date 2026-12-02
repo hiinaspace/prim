@@ -436,8 +436,11 @@ def sc_late(rig, srv, a):
     rig.daemon_b()
     t_join = time.time()
     rig.client("b", fault=("offset:1.0" if a.fault == "offset" else ""))
-    rig.cmd("b", "cap 150")
-    rig.cmd("a", "cap 150")
+    for w in "ab":
+        rig.cmd(w, "menu off")
+    time.sleep(0.5)
+    for w in "ab":
+        rig.cmd(w, "cap 150")
 
     def b_live():
         r = rig.last("b")
