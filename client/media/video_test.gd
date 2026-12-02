@@ -16,6 +16,9 @@ var _cap_busy := false
 var _next_cap := 0.0
 var _state_t := 0.0
 var _file: FileAccess
+var _vr_log: FileAccess
+var crop # addons/xrprobe/eye_crop.gd, attached when the session is OpenXR
+var xrprobe: XRProbe
 
 
 func run(m, v, d: String) -> void:
@@ -24,7 +27,9 @@ func run(m, v, d: String) -> void:
 	dir = d
 	DirAccess.make_dir_recursive_absolute(dir)
 	_file = FileAccess.open(dir.path_join("state.jsonl"), FileAccess.WRITE)
-	print("video-test: dir=%s available=%s" % [dir, video.available])
+	print("video-test: dir=%s available=%s xr=%s" % [dir, video.available, main.xr_active])
+	if main.xr_active:
+		_vr_setup.call_deferred()
 
 
 func _process(dt: float) -> void:
@@ -68,7 +73,14 @@ func _run(line: String) -> void:
 		"cap": _cap_ms = 0 if arg == "off" else int(arg)
 		"menu": _clean(arg != "off")
 		"shot": _shot.call_deferred(arg)
-		"quit": get_tree().quit()
+		"screen": _screen_visible(arg != "off")
+		"vrrun":
+			var a := arg.split(" ", false)
+			_vr_run.call_deferred(int(a[0]), int(a[1]))
+		"quit":
+			if xrprobe:
+				xrprobe.event("end", {"failures": xrprobe.failures})
+			get_tree().quit()
 
 
 ## Camera straight in front of the screen so it fills about 60% of the window width.
@@ -82,7 +94,14 @@ func _aim() -> void:
 	var w: float = mi.mesh.get_aabb().size.x * mi.global_transform.basis.get_scale().x
 	if w < 0.01:
 		w = mi.mesh.get_aabb().size.y * mi.global_transform.basis.get_scale().y * 1.78
-	var d := w * 1.1
+	var d := w * (float(OS.get_environment("PRIM_VR_DIST")) if main.xr_active and OS.get_environment("PRIM_VR_DIST") != "" else 1.1)
+	if main.xr_active:
+		# The headset pose is not ours to set: move the origin so the tracked head ends up in front of the screen.
+		var pos := c + n * d
+		var want := Transform3D(Basis.looking_at(c - pos, Vector3.UP), pos)
+		var origin: Node3D = main.xr_camera.get_parent()
+		origin.global_transform = want * main.xr_camera.transform.affine_inverse()
+		return
 	main.camera.global_position = c + n * d
 	main.camera.look_at(c)
 
@@ -114,3 +133,63 @@ func _capture() -> void:
 		img.get_region(Rect2i(r)).save_png(dir.path_join("cap-%d.png" % int(t * 1000.0)))
 	_next_cap = Time.get_ticks_msec() + _cap_ms
 	_cap_busy = false
+
+
+func _screen_visible(on: bool) -> void:
+	var s := get_tree().get_first_node_in_group("prim_screen")
+	if s != null:
+		(s as Node3D).visible = on
+
+
+## VR: per-eye crops of the eye buffers (what the headset gets), at native resolution.
+func _vr_setup() -> void:
+	xrprobe = XRProbe.new()
+	main.add_child(xrprobe)
+	xrprobe.attach(main.xr_camera)
+	crop = preload("res://addons/xrprobe/eye_crop.gd").new()
+	var cam: Camera3D = main.xr_camera
+	var fx := cam.compositor.compositor_effects
+	fx.append(crop)
+	cam.compositor.compositor_effects = fx
+	await xrprobe.boot_check()
+	_vr_log = FileAccess.open(dir.path_join("vrcaps.jsonl"), FileAccess.WRITE)
+	_vr_log.store_line(JSON.stringify({"kind": "ready", "t": Time.get_unix_time_from_system()}))
+	_vr_log.flush()
+	print("video-test: vr ready")
+
+
+func _save_floats(arr: PackedFloat32Array, w: int, h: int, path: String) -> void:
+	var img := Image.create_from_data(w, h, false, Image.FORMAT_RGBAF, arr.to_byte_array())
+	img.convert(Image.FORMAT_RGBA8)
+	img.save_png(path)
+
+
+func _vr_run(count: int, ms: int) -> void:
+	while crop == null or _vr_log == null:
+		await get_tree().process_frame
+	var rs := (OS.get_environment("PRIM_VR_RECT") if OS.get_environment("PRIM_VR_RECT") != "" else "0.1,0.2,0.8,0.6").split(",")
+	var rect := Rect2(float(rs[0]), float(rs[1]), float(rs[2]), float(rs[3]))
+	for i in count:
+		crop.request(rect, "v%d" % i)
+		var cap := {}
+		for _n in 90:
+			await get_tree().process_frame
+			cap = crop.take()
+			if not cap.is_empty():
+				break
+		if cap.is_empty():
+			_vr_log.store_line(JSON.stringify({"kind": "cap", "i": i, "error": "no capture"}))
+			_vr_log.flush()
+			continue
+		var files := []
+		for e in cap.eyes.size():
+			var f := "vr-%03d-%s.png" % [i, ["L", "R"][e]]
+			_save_floats(cap.eyes[e], cap.dim.x, cap.dim.y, dir.path_join(f))
+			files.append(f)
+		_vr_log.store_line(JSON.stringify({"kind": "cap", "i": i, "t": Time.get_unix_time_from_system(), "files": files,
+			"buf": [cap.size.x, cap.size.y], "dim": [cap.dim.x, cap.dim.y], "pos": video.position_s(), "paused": video.is_paused(),
+			"render_frame": cap.frame, "error": cap.error}))
+		_vr_log.flush()
+		await get_tree().create_timer(ms / 1000.0).timeout
+	_vr_log.store_line(JSON.stringify({"kind": "done", "t": Time.get_unix_time_from_system()}))
+	_vr_log.flush()
