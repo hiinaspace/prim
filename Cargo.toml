@@ -8,8 +8,8 @@ exclude = ["dependencies"]
 resolver = "2"
 
 [workspace.dependencies]
-iroh = "1.4.1"
-iroh-base = "1.4.1"
+iroh = "1.5.0"
+iroh-base = "1.5.0"
 
 [patch.crates-io]
 # One vendored libopus (1.5.2, static) for desktop and aarch64.
