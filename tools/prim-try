@@ -509,8 +509,9 @@ def pair(build: Path, env: dict, a) -> int:
     if not env.get("DISPLAY") and not env.get("WAYLAND_DISPLAY") and Path("/tmp/.X11-unix/X0").exists():
         for e in envs.values():
             e["DISPLAY"] = ":0"
-    for e in envs.values():
+    for i, e in enumerate(envs.values()):
         e["PRIM_CLOSE_KEEPS_SESSION"] = "1"  # closing a window must not leave the room
+        e.setdefault("PRIM_SPAWN_X", ("-0.9", "0.9")[i % 2])  # start side by side, not inside each other
     if a.check:
         return pair_check(build, envs)
     procs = []
@@ -534,9 +535,13 @@ def pair_check(build: Path, envs: dict[str, dict]) -> int:
     shutil.rmtree(out, ignore_errors=True)
     out.mkdir(parents=True)
     procs = {}
+    # Commits with desktop movement: a walks (strafes) the whole time, and b must see it move.
+    walks = (build / "client/desktop_move.gd").exists()
     for n in PAIR:
         cmd = [envs[n]["PRIM_GODOT"], "--headless", "--path", "client", "--",
-               "--desktop", "--verify", "--hold", "4", "--report", str(out / f"{n}.json")]
+               "--desktop", "--verify", "--hold", "6", "--report", str(out / f"{n}.json")]
+        if walks and n == PAIR[0]:
+            cmd += ["--walk", "60"]
         procs[n] = subprocess.Popen(cmd, cwd=build, env=envs[n], stdout=open(out / f"{n}.log", "w"),
                                     stderr=subprocess.STDOUT)
     ok = True
@@ -552,10 +557,18 @@ def pair_check(build: Path, envs: dict[str, dict]) -> int:
             ok = False
             continue
         for c in rep["checks"]:
-            # The verify oracles were written for a moving bot; a desktop client stands still.
-            if "moves" in c["name"]:
+            # The verify oracles were written for a moving bot. Only a walks (when the
+            # commit can); a still client is not a failure.
+            name = c["name"]
+            # A walking peer trails its newest pose by design (interpolation, up to 0.35 s),
+            # so the 10 cm "follows" bound is for still peers only.
+            if walks and n == PAIR[1] and "follows pose" in name:
                 continue
-            print(f"  {'ok  ' if c['pass'] else 'FAIL'} {n}: {c['name']}")
+            if "moves" in name:
+                if not (walks and n == PAIR[1]):
+                    continue
+                name = f"sees {PAIR[0]} walking (last 3 s)"
+            print(f"  {'ok  ' if c['pass'] else 'FAIL'} {n}: {name}")
             ok = ok and c["pass"]
     for n in PAIR:
         st = room_status(envs[n])
