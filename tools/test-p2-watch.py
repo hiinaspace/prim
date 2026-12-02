@@ -1,0 +1,559 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.10"
+# dependencies = ["numpy", "opencv-python-headless"]
+# ///
+"""P2 oracles: two Godot room clients (each on its own `prim room` daemon, loopback, no relay) play the
+X0 block-clock video on the theater screen through prim-cowatch.
+
+  tools/test-p2-watch.py SCENARIO [--fault NAME] [--bundle DIR] [--out DIR] [--display sway|current]
+
+SCENARIO
+  drift      A loads and plays; the frame number read from each rendered screen must agree (< 0.1 s).
+  propagate  load / play / pause / seek from either client reach the other within 1 s.
+  late       B joins the room mid-play and lands on A's moment.
+  eof        a range server resets the connection mid-stream: the clients reload at position and
+             never show Finished early.
+  av         drift, plus the audio tick recorded at each client's private null sink (reported only).
+FAULT (red-before-green: the matching scenario must exit non-zero)
+  offset     drift/late: B plays 0.5 s (late: 1.0 s) ahead with the correction off
+  droppause  propagate: both clients drop the pause request before it is sent
+  truncate   eof: early-EOF handling off (every end of stream counts as finished)
+
+The tree it runs in (a checkout or an unpacked prim-try bundle) needs target/debug/prim and
+libprim_native.so, client/bin/linux with libmpv-zero staged (tools/stage-video.py) and an engine
+($PRIM_GODOT, or prim-try.json's). It opens real windows only inside private headless sway instances.
+Outputs: OUT/result.json, OUT/{a,b}/state.jsonl, the decoded rows, and the verdict line on stdout.
+"""
+import argparse, glob, http.server, importlib.util, json, os, re, shutil, signal, socket, socketserver, struct, subprocess, sys, threading, time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+TOOLS = ROOT / "tools"
+
+
+def load_mod(name):
+    s = importlib.util.spec_from_file_location(name, TOOLS / f"{name}.py")
+    m = importlib.util.module_from_spec(s)
+    s.loader.exec_module(m)
+    return m
+
+
+# ---- range server with a reset fault ---------------------------------------------------------
+
+class Server:
+    """Serves FILE with Range support. reset_frac: the first `resets` responses whose byte range
+    crosses that fraction of the file are cut there with a TCP reset (what a flaky CDN does)."""
+
+    def __init__(self, path: Path, reset_frac=None, resets=1):
+        self.path, self.size = path, path.stat().st_size
+        self.cut = int(self.size * reset_frac) if reset_frac else None
+        self.resets_left, self.reset_count, self.requests = resets, 0, []
+        srv = self
+
+        class H(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *a):
+                pass
+
+            def do_HEAD(self):
+                self._serve(head=True)
+
+            def do_GET(self):
+                self._serve()
+
+            def _serve(self, head=False):
+                lo, hi = 0, srv.size - 1
+                m = re.match(r"bytes=(\d*)-(\d*)", self.headers.get("Range", ""))
+                part = False
+                if m:
+                    part = True
+                    if m.group(1) == "":
+                        lo = max(0, srv.size - int(m.group(2)))
+                    else:
+                        lo = int(m.group(1))
+                        if m.group(2):
+                            hi = min(hi, int(m.group(2)))
+                srv.requests.append((lo, hi))
+                self.send_response(206 if part else 200)
+                self.send_header("Content-Type", "video/mp4")
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Content-Length", str(hi - lo + 1))
+                if part:
+                    self.send_header("Content-Range", f"bytes {lo}-{hi}/{srv.size}")
+                self.end_headers()
+                if head:
+                    return
+                with open(srv.path, "rb") as f:
+                    f.seek(lo)
+                    pos = lo
+                    try:
+                        while pos <= hi:
+                            if srv.cut and srv.resets_left > 0 and lo < srv.cut <= hi and pos >= srv.cut:
+                                srv.resets_left -= 1
+                                srv.reset_count += 1
+                                self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                                self.connection.close()
+                                self.close_connection = True
+                                return
+                            n = min(65536, hi - pos + 1, (srv.cut - pos) if (srv.cut and lo < srv.cut and pos < srv.cut) else 1 << 30)
+                            self.wfile.write(f.read(n))
+                            pos += n
+                    except (BrokenPipeError, ConnectionResetError):
+                        pass
+
+        class S(socketserver.ThreadingMixIn, http.server.HTTPServer):
+            daemon_threads = True
+
+        self.httpd = S(("127.0.0.1", 0), H)
+        self.port = self.httpd.server_address[1]
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+
+    def url(self, tag=""):
+        return f"http://127.0.0.1:{self.port}/bc.mp4" + (f"?v={tag}" if tag else "")
+
+
+# ---- processes --------------------------------------------------------------------------------
+
+class Rig:
+    def __init__(self, a):
+        self.a = a
+        self.out = Path(a.out).resolve()
+        shutil.rmtree(self.out, ignore_errors=True)
+        self.out.mkdir(parents=True)
+        (self.out / "CACHEDIR.TAG").write_text("Signature: 8a477f597d28d172789f06886806bc55\n")
+        self.procs: list[subprocess.Popen] = []
+        self.bundle = Path(a.bundle).resolve()
+        self.prim = self.bundle / "target/debug/prim"
+        self.godot = self._godot()
+        self.sinks: dict[str, str] = {}
+        self.rt = Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp")) / f"p2w-{os.getpid()}"
+        self.rt.mkdir(parents=True)
+        self.rt.chmod(0o700)
+
+    def _godot(self):
+        c = os.environ.get("PRIM_GODOT")
+        if c and Path(c).exists():
+            return c
+        m = self.bundle / "prim-try.json"
+        if m.exists():
+            c = Path(json.loads(m.read_text())["engine"]) / "bin/godot"
+            if c.exists():
+                return str(c)
+        for c in (self.bundle / ".local/godot/bin/godot", Path.home() / "code/prim-gw/.local/godot/bin/godot", shutil.which("godot")):
+            if c and Path(c).exists():
+                return str(c)
+        sys.exit("no Godot engine: set PRIM_GODOT")
+
+    def spawn(self, name, argv, env=None, log=None):
+        lf = open(self.out / (log or f"{name}.log"), "w")
+        p = subprocess.Popen([str(x) for x in argv], env=env or os.environ.copy(), stdout=lf, stderr=subprocess.STDOUT,
+                             stdin=subprocess.DEVNULL, start_new_session=True, cwd=self.bundle)
+        p.pname = name
+        self.procs.append(p)
+        return p
+
+    def wait_line(self, p, log, pat, timeout=30):
+        end = time.time() + timeout
+        rx = re.compile(pat, re.M)
+        while time.time() < end:
+            txt = (self.out / log).read_text(errors="replace")
+            m = rx.search(txt)
+            if m:
+                return txt
+            if p.poll() is not None:
+                sys.exit(f"{p.pname} exited early rc={p.returncode}; see {self.out / log}")
+            time.sleep(0.05)
+        sys.exit(f"{p.pname}: timed out waiting for {pat!r}; see {self.out / log}")
+
+    def daemon_a(self):
+        d = self.rt / "a"
+        d.mkdir()
+        p = self.spawn("daemon-a", [self.prim, "room", "found", "--meta", "p2", "--socket", d / "room.sock", "--rt-socket", d / "rt.sock",
+                                    "--state-dir", d / "state", "--relay", "none", "--bind", "127.0.0.1:0"])
+        txt = self.wait_line(p, "daemon-a.log", r"^ready$")
+        self.key_a = re.search(r"^member (\w+)$", txt, re.M).group(1)
+        self.listen_a = re.search(r"^listen (\S+)$", txt, re.M).group(1)
+        self.sock = {"a": d / "room.sock"}
+
+    def daemon_b(self):
+        d = self.rt / "b"
+        d.mkdir()
+        r = subprocess.run([self.prim, "ctl", "--socket", self.sock["a"], "invite", "--expiry", "1h"], capture_output=True, text=True)
+        tok = r.stdout.strip().split()[-1]
+        p = self.spawn("daemon-b", [self.prim, "room", "join", tok, "--socket", d / "room.sock", "--rt-socket", d / "rt.sock",
+                                    "--state-dir", d / "state", "--relay", "none", "--bind", "127.0.0.1:0",
+                                    "--peer-addr", f"{self.key_a}={self.listen_a}"])
+        self.wait_line(p, "daemon-b.log", r"^ready$")
+        self.sock["b"] = d / "room.sock"
+
+    def display(self, who):
+        if self.a.display == "current":
+            return dict(os.environ)
+        d = self.rt / f"sway-{who}"
+        d.mkdir()
+        d.chmod(0o700)
+        (d / "cfg").write_text("default_border none\nfocus_follows_mouse no\n")
+        env = {k: v for k, v in os.environ.items() if k not in ("WAYLAND_DISPLAY", "DISPLAY", "SWAYSOCK")}
+        env.update(XDG_RUNTIME_DIR=str(d), WLR_BACKENDS="headless", WLR_LIBINPUT_NO_DEVICES="1", WLR_RENDERER="pixman",
+                   WLR_HEADLESS_OUTPUTS="1")
+        p = self.spawn(f"sway-{who}", ["sway", "-c", d / "cfg"], env=env)
+        for _ in range(100):
+            socks = glob.glob(str(d / "wayland-*[0-9]"))
+            if socks:
+                break
+            time.sleep(0.1)
+        else:
+            sys.exit(f"sway-{who}: no wayland socket; see {self.out / f'sway-{who}.log'}")
+        env["WAYLAND_DISPLAY"] = Path(socks[0]).name
+        return env
+
+    def sink(self, who):
+        name = f"p2null-{os.getpid()}-{who}"
+        mod = subprocess.check_output(["pactl", "load-module", "module-null-sink", f"sink_name={name}",
+                                       f"sink_properties=device.description={name}"], text=True).strip()
+        self.sinks[who] = (name, mod)
+        return name
+
+    def client(self, who, fault="", audio=False):
+        d = self.out / who
+        d.mkdir(exist_ok=True)
+        env = self.display(who)
+        env.update(PRIM_BIN=str(self.prim), PRIM_VIDEO_FAULT=fault, XDG_DATA_HOME=str(self.rt / f"{who}-data"),
+                   XDG_STATE_HOME=str(self.rt / f"{who}-state"))
+        env.pop("PRIM_SOCKET", None)
+        env.pop("PRIM_EVENT_LOG", None)
+        if audio:
+            env["PULSE_SINK"] = self.sink(who)
+            env.setdefault("PULSE_SERVER", f"unix:/run/user/{os.getuid()}/pulse/native")
+        drv = ["--audio-driver", "PulseAudio"] if audio else ["--audio-driver", "Dummy"]
+        argv = [self.godot, "--display-driver", "wayland", *drv, "--path", self.bundle / "client", "--xr-mode", "off",
+                "--max-fps", "60", "--resolution", "1280x720", "--", "--desktop", "--name", who.upper(),
+                "--socket", self.sock[who], "--video-test", d]
+        return self.spawn(f"godot-{who}", argv, env=env)
+
+    def cmd(self, who, line):
+        with open(self.out / who / "cmd.txt", "a") as f:
+            f.write(line + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+        return time.time()
+
+    def rows(self, who):
+        out = []
+        try:
+            for line in open(self.out / who / "state.jsonl"):
+                try:
+                    out.append(json.loads(line))
+                except json.JSONDecodeError:
+                    pass
+        except FileNotFoundError:
+            pass
+        return out
+
+    def last(self, who):
+        r = self.rows(who)
+        return r[-1] if r else {}
+
+    def wait_for(self, what, pred, timeout):
+        end = time.time() + timeout
+        while time.time() < end:
+            if pred():
+                return True
+            for p in self.procs:
+                if p.poll() is not None and p.pname.startswith("godot"):
+                    sys.exit(f"{p.pname} died rc={p.returncode}: {(self.out / (p.pname + '.log')).read_text()[-1500:]}")
+            time.sleep(0.1)
+        print(f"timeout waiting for {what}")
+        return False
+
+    def stop(self):
+        for who in ("a", "b"):
+            if (self.out / who).exists():
+                try:
+                    self.cmd(who, "quit")
+                except OSError:
+                    pass
+        time.sleep(1.5)
+        for p in reversed(self.procs):
+            if p.poll() is None:
+                try:
+                    os.killpg(p.pid, signal.SIGTERM)
+                except OSError:
+                    pass
+        for p in self.procs:
+            try:
+                p.wait(timeout=8)
+            except subprocess.TimeoutExpired:
+                os.killpg(p.pid, signal.SIGKILL)
+        for name, mod in self.sinks.values():
+            subprocess.run(["pactl", "unload-module", mod], capture_output=True)
+        shutil.rmtree(self.rt, ignore_errors=True)
+
+
+# ---- analysis ---------------------------------------------------------------------------------
+
+def decode_caps(rig, who):
+    bd = load_mod("blockclock_decode")
+    import cv2
+    rows = []
+    for f in sorted((rig.out / who).glob("cap-*.png")):
+        t = int(f.stem.split("-")[1]) / 1000.0
+        im = cv2.imread(str(f), cv2.IMREAD_COLOR)
+        if im is None:
+            continue
+        r = bd.decode_image(cv2.cvtColor(im, cv2.COLOR_BGR2RGB))
+        rows.append({"eye": "D", "kind": "play", "t_unix": t, "ok": bool(r["ok"]), "frame": r.get("frame") if r["ok"] else None,
+                     "w": im.shape[1], "why": r.get("why", "")})
+    json.dump(rows, open(rig.out / who / "decoded.json", "w"))
+    return rows
+
+
+def pic(rows, fps=30, t_from=None):
+    t = load_mod("x0_timing")
+    rs = [r for r in rows if t_from is None or r["t_unix"] >= t_from]
+    if sum(1 for r in rs if r["ok"]) < 10:
+        return None
+    return t.pic_zero(rs, fps, "D")
+
+
+def interp_pos(rows, t):
+    """Position A reported at unix t (linear between its 100 ms rows)."""
+    prev = None
+    for r in rows:
+        if r["t"] >= t:
+            if prev is None:
+                return r["pos"]
+            w = (t - prev["t"]) / max(1e-6, r["t"] - prev["t"])
+            return prev["pos"] + (r["pos"] - prev["pos"]) * w
+        prev = r
+    return rows[-1]["pos"] if rows else None
+
+
+# ---- scenarios ----------------------------------------------------------------------------------
+
+def both_playing(rig, url, timeout=40):
+    t_cmd = rig.cmd("a", f"load {url}")
+    ok = rig.wait_for("both loaded", lambda: all(rig.last(w).get("state") == "ready" and rig.last(w).get("src") == url for w in "ab"), timeout)
+    return ok, t_cmd
+
+
+def sc_drift(rig, srv, a, audio=False):
+    res = {}
+    url = srv.url()
+    ok, _ = both_playing(rig, url)
+    res["loaded"] = ok
+    t_play = rig.cmd("a", "play")
+    ok = rig.wait_for("playing", lambda: all(not rig.last(w).get("paused", True) and rig.last(w).get("pos", 0) > 3 for w in "ab"), 30)
+    res["playing"] = ok
+    for w in "ab":
+        rig.cmd(w, "cap 150")
+    secs = 28
+    time.sleep(secs)
+    for w in "ab":
+        rig.cmd(w, "cap off")
+    time.sleep(1.5)
+    pa, pb = (pic(decode_caps(rig, w), t_from=t_play + 4) for w in "ab")
+    res["a"], res["b"] = pa, pb
+    if pa and pb:
+        d = pb["t0_mean"] - pa["t0_mean"]
+        res["delta_s"] = d
+        res["sem_s"] = (pa["t0_sem"] ** 2 + pb["t0_sem"] ** 2) ** 0.5
+        res["pass"] = bool(ok and abs(d) < 0.1)
+    else:
+        res["pass"] = False
+        res["why"] = "too few decoded captures (screen not visible or <60 px wide)"
+    if audio:
+        res.update(audio_report(rig, pa, pb))
+    return res
+
+
+def audio_report(rig, pa, pb):
+    out = {}
+    ta = load_mod("x0_timing")
+    for w, p in (("a", pa), ("b", pb)):
+        try:
+            z = ta.aud_zero(rig.out / w)
+            out[f"audio_{w}"] = {k: z[k] for k in ("zero5", "n", "err_s", "audio_fit_resid_ms", "kinds")}
+            if p:
+                out[f"audio_minus_picture_{w}_ms"] = (z["zero5"] - p["t0_mean"]) * 1e3
+            out[f"_z{w}"] = z["zero5"]
+        except Exception as e:
+            out[f"audio_{w}"] = repr(e)
+    if "_za" in out and "_zb" in out:
+        out["audio_delta_b_minus_a_ms"] = (out["_zb"] - out["_za"]) * 1e3
+    out.pop("_za", None)
+    out.pop("_zb", None)
+    return out
+
+
+def sc_propagate(rig, srv, a):
+    url = srv.url()
+    url2 = srv.url("2")
+    steps, res = [], {}
+    ok, _ = both_playing(rig, url)
+    res["loaded"] = ok
+
+    def step(name, who, line, other, pred):
+        t0 = rig.cmd(who, line)
+        lat = None
+        end = time.time() + 4
+        while time.time() < end:
+            for r in rig.rows(other)[-60:]:
+                if r["t"] >= t0 and pred(r, r["t"] - t0):
+                    lat = r["t"] - t0
+                    break
+            if lat is not None:
+                break
+            time.sleep(0.05)
+        steps.append({"step": name, "latency_s": lat, "pass": lat is not None and lat < 1.0})
+        time.sleep(1.0)
+
+    step("A play -> B playing", "a", "play", "b", lambda r, dt: not r["paused"])
+    step("B pause -> A paused", "b", "pause", "a", lambda r, dt: r["paused"])
+    step("B play -> A playing", "b", "play", "a", lambda r, dt: not r["paused"])
+    step("A seek 30 -> B near 30", "a", "seekto 30", "b", lambda r, dt: 29.5 <= r["pos"] <= 30 + dt + 1.5)
+    step("B seek 12 -> A near 12", "b", "seekto 12", "a", lambda r, dt: 11.5 <= r["pos"] <= 12 + dt + 1.5)
+    step("A pause -> B paused", "a", "pause", "b", lambda r, dt: r["paused"])
+    step("B load other URL -> A has it", "b", f"load {url2}", "a", lambda r, dt: r["src"] == url2)
+    res["steps"] = steps
+    res["pass"] = bool(ok and all(s["pass"] for s in steps))
+    return res
+
+
+def sc_late(rig, srv, a):
+    url = srv.url()
+    rig.cmd("a", f"load {url}")
+    rig.wait_for("a loaded", lambda: rig.last("a").get("state") == "ready", 40)
+    rig.cmd("a", "play")
+    rig.wait_for("a playing", lambda: not rig.last("a").get("paused", True) and rig.last("a").get("pos", 0) > 8, 40)
+    time.sleep(6)
+    rig.daemon_b()
+    t_join = time.time()
+    rig.client("b", fault=("offset:1.0" if a.fault == "offset" else ""))
+    rig.cmd("b", "cap 150")
+    rig.cmd("a", "cap 150")
+
+    def b_live():
+        r = rig.last("b")
+        return r.get("src") == url and r.get("state") == "ready" and not r.get("paused", True)
+
+    ok = rig.wait_for("b live", b_live, 60)
+    t_live = time.time()
+    time.sleep(12)
+    for w in "ab":
+        rig.cmd(w, "cap off")
+    time.sleep(1.5)
+    ra = rig.rows("a")
+    after = [r for r in rig.rows("b") if r["t"] >= t_live and r.get("state") == "ready" and not r.get("paused", True)]
+    diffs = [r["pos"] - interp_pos(ra, r["t"]) for r in after if interp_pos(ra, r["t"]) is not None]
+    first_in = next((r["t"] for r, d in zip(after, diffs) if abs(d) < 0.75), None)
+    pa, pb = (pic(decode_caps(rig, w), t_from=t_live + 3) for w in "ab")
+    res = {"b_live_after_join_s": t_live - t_join, "state_diff_max_s": max(map(abs, diffs)) if diffs else None,
+           "state_diff_median_s": sorted(map(abs, diffs))[len(diffs) // 2] if diffs else None,
+           "in_window_after_live_s": (first_in - t_live) if first_in else None, "pixel_a": pa, "pixel_b": pb}
+    if pa and pb:
+        res["pixel_delta_s"] = pb["t0_mean"] - pa["t0_mean"]
+    res["pass"] = bool(ok and diffs and first_in is not None and max(map(abs, diffs[len(diffs) // 3:])) < 0.75
+                       and ("pixel_delta_s" in res and abs(res["pixel_delta_s"]) < 0.75))
+    return res
+
+
+def sc_eof(rig, srv, a):
+    url = srv.url()
+    ok, _ = both_playing(rig, url)
+    rig.cmd("a", "play")
+    t0 = time.time()
+    time.sleep(48)
+    early = []
+    max_pos = {"a": 0, "b": 0}
+    reloads = 0
+    for w in "ab":
+        for r in rig.rows(w):
+            max_pos[w] = max(max_pos[w], r["pos"])
+            v = r.get("view") or {}
+            reloads = max(reloads, int(v.get("reload_attempts", 0)))
+            dur = 60.0
+            if (v.get("finished") or r.get("state") == "ended" and v.get("finished")) and r["pos"] < dur - 5:
+                early.append({"who": w, "t": r["t"] - t0, "pos": r["pos"]})
+    res = {"resets_served": srv.reset_count, "requests": len(srv.requests), "max_reload_attempts": reloads, "max_pos": max_pos,
+           "shown_finished_early": early[:3]}
+    res["pass"] = bool(ok and srv.reset_count >= 1 and not early and all(p > 0.52 * 60 for p in max_pos.values()))
+    return res
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("scenario", choices=["drift", "propagate", "late", "eof", "av"])
+    ap.add_argument("--fault", choices=["offset", "droppause", "truncate"])
+    ap.add_argument("--bundle", default=str(ROOT))
+    ap.add_argument("--out", default=None)
+    ap.add_argument("--display", choices=["sway", "current"], default="sway")
+    ap.add_argument("--video", help="block-clock mp4 (default: generated into OUT/../bc30.mp4)")
+    ap.add_argument("--seconds", type=int, default=60)
+    a = ap.parse_args()
+    a.out = a.out or f"/tmp/p2w-{a.scenario}{'-' + a.fault if a.fault else ''}"
+    rig = Rig(a)
+    video = Path(a.video) if a.video else Path(f"/tmp/p2-video-cache/bc30-{a.seconds}.mp4")
+    if not video.exists():
+        video.parent.mkdir(parents=True, exist_ok=True)
+        (video.parent / "CACHEDIR.TAG").write_text("Signature: 8a477f597d28d172789f06886806bc55\n")
+        subprocess.run([sys.executable, str(TOOLS / "blockclock.py"), str(video), "--seconds", str(a.seconds)], check=True)
+    srv = Server(video, reset_frac=0.5 if a.scenario == "eof" else None, resets=1)
+    rc = 1
+    rec = []
+    try:
+        rig.daemon_a()
+        if a.scenario != "late":
+            rig.daemon_b()
+        fault_a = ""
+        fault_b = ""
+        if a.fault == "offset" and a.scenario in ("drift", "av"):
+            fault_b = "offset:0.5"
+        if a.fault == "droppause":
+            fault_a = fault_b = "ignore_pause"
+        if a.fault == "truncate":
+            fault_a = fault_b = "truncate_off"
+        audio = a.scenario == "av"
+        rig.client("a", fault=fault_a, audio=audio)
+        if a.scenario != "late":
+            rig.client("b", fault=fault_b, audio=audio)
+        want = ("a",) if a.scenario == "late" else ("a", "b")
+        if not rig.wait_for("clients up", lambda: all(rig.last(w).get("view", {}).get("clock_ready") is not None for w in want), 90):
+            sys.exit("clients did not come up; see " + str(rig.out))
+        if audio:
+            for w in "ab":
+                name = rig.sinks[w][0]
+                rec.append(subprocess.Popen(["uv", "run", str(TOOLS / "blockclock_audio.py"), "record", name, str(rig.out / w / "audio")],
+                                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+            time.sleep(2)
+        res = {"drift": sc_drift, "av": lambda r, s, x: sc_drift(r, s, x, audio=True), "propagate": sc_propagate,
+               "late": sc_late, "eof": sc_eof}[a.scenario](rig, srv, a)
+        for r in rec:
+            r.send_signal(signal.SIGTERM)
+        for r in rec:
+            try:
+                r.wait(timeout=20)
+            except subprocess.TimeoutExpired:
+                r.kill()
+        if audio:
+            res.update(audio_report(rig, res.get("a"), res.get("b")))
+        res["scenario"], res["fault"] = a.scenario, a.fault
+        (rig.out / "result.json").write_text(json.dumps(res, indent=1, default=str))
+        brief = {k: v for k, v in res.items() if k not in ("a", "b", "pixel_a", "pixel_b", "steps")}
+        print(json.dumps(brief, indent=1, default=str))
+        for s in res.get("steps", []):
+            print("  ", s)
+        print(("PASS" if res["pass"] else "FAIL"), a.scenario, a.fault or "")
+        rc = 0 if res["pass"] else 1
+    finally:
+        for r in rec:
+            if r.poll() is None:
+                r.kill()
+        rig.stop()
+    sys.exit(rc)
+
+
+if __name__ == "__main__":
+    main()

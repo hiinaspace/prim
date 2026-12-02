@@ -47,12 +47,13 @@ pub struct PrimCowatch {
     report: Option<PlayerReport>,
     last_tick_us: u64,
     fault_no_correction: bool,
+    fault_truncate_off: bool,
 }
 
 #[godot_api]
 impl INode for PrimCowatch {
     fn init(base: Base<Node>) -> Self {
-        Self { base, pre: None, host: None, has_src: false, report: None, last_tick_us: 0, fault_no_correction: false }
+        Self { base, pre: None, host: None, has_src: false, report: None, last_tick_us: 0, fault_no_correction: false, fault_truncate_off: false }
     }
 
     fn process(&mut self, _: f64) {
@@ -99,6 +100,9 @@ impl PrimCowatch {
                 let pre = self.pre.take().unwrap();
                 let mut cfg = Config::new(pre.me, now_ms());
                 cfg.faults.no_correction = self.fault_no_correction;
+                if self.fault_truncate_off {
+                    cfg.early_eof_slack_s = 1e9; // every end of stream counts as a clean finish
+                }
                 let (cw, boot) = Cowatch::new(cfg, mono_us());
                 let mut h = Host::new(pre.client, cw, pre.subs, GodotSink::default(), false);
                 let mut q = vec![];
@@ -237,6 +241,12 @@ impl PrimCowatch {
     #[func]
     fn set_fault_no_correction(&mut self, on: bool) {
         self.fault_no_correction = on;
+    }
+
+    /// Test hook: early-EOF handling off (red-before-green for the early-EOF oracle).
+    #[func]
+    fn set_fault_truncate_off(&mut self, on: bool) {
+        self.fault_truncate_off = on;
     }
 
     /// What the player is doing now. `state`: loading, ready, seeking, buffering, ended, error.

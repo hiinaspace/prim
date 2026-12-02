@@ -39,8 +39,11 @@ var _shown := false
 var _status_timer := 0.0
 var last_report := {}
 ## Faults for the oracles (PRIM_VIDEO_FAULT): "no_correction" turns the drift correction off,
-## "ignore_pause" drops pause/play requests from this client before they reach the machine.
+## "offset:S" also seeks S seconds past every target (so this screen runs S early, uncorrected),
+## "ignore_pause" drops pause requests from this client before they reach the machine,
+## "truncate_off" treats every end of stream as a clean finish.
 var fault := OS.get_environment("PRIM_VIDEO_FAULT")
+var fault_offset := 0.0
 
 
 func setup(s) -> void:
@@ -76,8 +79,12 @@ func setup(s) -> void:
 	cowatch.player_cmd.connect(_on_cmd)
 	cowatch.notice.connect(_on_notice)
 	cowatch.stopped.connect(func(reason): notice_text = "Lost the room: " + reason; changed.emit())
-	if fault == "no_correction":
+	if fault == "no_correction" or fault.begins_with("offset:"):
 		cowatch.set_fault_no_correction(true)
+	if fault.begins_with("offset:"):
+		fault_offset = float(fault.substr(7))
+	if fault == "truncate_off":
+		cowatch.set_fault_truncate_off(true)
 	session.changed.connect(_session_changed)
 	_session_changed()
 
@@ -158,7 +165,7 @@ func _on_cmd(kind: String, a: Dictionary) -> void:
 		"seek":
 			if _load_pending:
 				return # the machine seeks again once the report says the file is loaded
-			_seek_target = float(a.t)
+			_seek_target = float(a.t) + fault_offset
 			_seek_issued_ms = Time.get_ticks_msec()
 			_finished = false
 			player.seek(_seek_target)
