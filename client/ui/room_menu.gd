@@ -29,8 +29,16 @@ var _pending_box: VBoxContainer
 var _room_box: VBoxContainer
 
 
-func setup(s) -> void:
+var video # RoomVideo (media/room_video.gd), or null
+var _watch_box: VBoxContainer
+var _watch_edit: LineEdit
+var _watch_status: Label
+var _watch_play: Button
+
+
+func setup(s, v = null) -> void:
 	session = s
+	video = v
 	layer = 10
 	panel = PanelContainer.new()
 	add_child(panel)
@@ -132,6 +140,8 @@ func setup(s) -> void:
 	roster.fit_content = true
 	roster.scroll_active = false
 	_room_box.add_child(roster)
+	if video != null:
+		_build_watch()
 	mic_button = CheckButton.new()
 	mic_button.text = "Microphone on"
 	mic_button.toggled.connect(func(on): if on != session.voice.get("mic", false): session.set_mic(on))
@@ -196,3 +206,51 @@ func refresh() -> void:
 			nm2 if nm2 != "" else "unnamed", " (you)" if k == s.me else "", "", s.short(k),
 			"online" if on else "offline"])
 	roster.text = "\n".join(lines)
+
+
+## The theater controls: a URL or file field, Load, Play/Pause and seek buttons. They go to
+## the shared playback (prim-cowatch), so everyone's screen follows.
+func _build_watch() -> void:
+	_watch_box = VBoxContainer.new()
+	_watch_box.name = "Watch"
+	_room_box.add_child(_watch_box)
+	var h := Label.new()
+	h.text = "Theater screen"
+	_watch_box.add_child(h)
+	var row := HBoxContainer.new()
+	_watch_box.add_child(row)
+	_watch_edit = LineEdit.new()
+	_watch_edit.name = "WatchSource"
+	_watch_edit.placeholder_text = "video URL or file path"
+	_watch_edit.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_watch_edit.text_submitted.connect(func(t): video.load_source(t))
+	row.add_child(_watch_edit)
+	var load_b := Button.new()
+	load_b.name = "WatchLoad"
+	load_b.text = "Load"
+	load_b.pressed.connect(func(): video.load_source(_watch_edit.text))
+	row.add_child(load_b)
+	var ctl := HBoxContainer.new()
+	_watch_box.add_child(ctl)
+	for spec in [["-30s", -30.0], ["-10s", -10.0]]:
+		var b := Button.new()
+		b.text = spec[0]
+		b.pressed.connect(func(): video.seek_by(spec[1]))
+		ctl.add_child(b)
+	_watch_play = Button.new()
+	_watch_play.name = "WatchPlay"
+	_watch_play.text = "Play / Pause"
+	_watch_play.pressed.connect(func(): video.toggle())
+	ctl.add_child(_watch_play)
+	for spec in [["+10s", 10.0], ["+30s", 30.0]]:
+		var b := Button.new()
+		b.text = spec[0]
+		b.pressed.connect(func(): video.seek_by(spec[1]))
+		ctl.add_child(b)
+	_watch_status = Label.new()
+	_watch_status.name = "WatchStatus"
+	_watch_status.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_watch_status.custom_minimum_size.x = 400
+	_watch_box.add_child(_watch_status)
+	video.changed.connect(func(): _watch_status.text = video.status_text)
+	_watch_status.text = video.status_text

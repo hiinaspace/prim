@@ -1,0 +1,287 @@
+extends Node
+## The theater screen's video, kept on the same moment as everyone else's by prim-cowatch.
+##
+## Three parts. `PrimCowatch` (native, Rust) is the shared-playback machine on its own daemon
+## connection; this node is its player: it turns the machine's commands (load, seek, pause,
+## speed) into calls on libmpv-zero's `MPVPlayer`, and tells it every frame what the player
+## is doing (`report`). The screen mesh found through the world's "prim_screen" group shows
+## the `MPVTexture`; audio is plain stereo (Steam Audio speakers are a later round).
+## Person commands (`load_source`, `toggle`, `seek_to`, ...) go to the machine, never straight
+## to the player, so a pause or seek from here reaches everyone including this player.
+##
+## Without the libmpv-zero extension or without a rendering device (headless) `available` is
+## false and nothing starts: no capability record is advertised, so the room never expects
+## this client to play.
+
+signal changed
+
+var session
+var cowatch # PrimCowatch
+var player # MPVPlayer
+var tex # MPVTexture
+var available := false
+var why_not := ""
+var token := 0
+var current_source := ""
+var status_text := "Nothing loaded."
+var notice_text := ""
+var started_me := ""
+
+var _load_pending := false
+var _errored := false
+var _finished := false
+var _seek_target := -1.0
+var _seek_issued_ms := 0
+var _last_pos := 0.0
+var _screen: Node
+var _mat: StandardMaterial3D
+var _shown := false
+var _status_timer := 0.0
+var last_report := {}
+## Faults for the oracles (PRIM_VIDEO_FAULT): "no_correction" turns the drift correction off,
+## "ignore_pause" drops pause/play requests from this client before they reach the machine.
+var fault := OS.get_environment("PRIM_VIDEO_FAULT")
+
+
+func setup(s) -> void:
+	session = s
+	if DisplayServer.get_name() == "headless" or RenderingServer.get_rendering_device() == null:
+		why_not = "no rendering device (headless)"
+	elif not ClassDB.class_exists("MPVPlayer") or not ClassDB.class_exists("MPVTexture"):
+		why_not = "this build has no libmpv-zero video runtime"
+	elif not ClassDB.class_exists("PrimCowatch"):
+		why_not = "this build has no PrimCowatch"
+	if why_not != "":
+		status_text = "Video unavailable: " + why_not
+		print("room-video: unavailable (%s)" % why_not)
+		return
+	available = true
+	tex = ClassDB.instantiate("MPVTexture")
+	player = ClassDB.instantiate("MPVPlayer")
+	player.name = "MPVPlayer"
+	player.output_texture = tex
+	add_child(player)
+	var out := AudioStreamPlayer.new()
+	out.name = "ScreenAudio"
+	out.bus = "Master"
+	add_child(out)
+	player.set_stereo_audio_target(player.get_path_to(out))
+	player.set_direct_stereo(true)
+	player.file_loaded.connect(_on_file_loaded)
+	player.playback_error.connect(_on_error)
+	player.playback_finished.connect(func(): _finished = true)
+	cowatch = ClassDB.instantiate("PrimCowatch")
+	cowatch.name = "PrimCowatch"
+	add_child(cowatch)
+	cowatch.player_cmd.connect(_on_cmd)
+	cowatch.notice.connect(_on_notice)
+	cowatch.stopped.connect(func(reason): notice_text = "Lost the room: " + reason; changed.emit())
+	if fault == "no_correction":
+		cowatch.set_fault_no_correction(true)
+	session.changed.connect(_session_changed)
+	_session_changed()
+
+
+func _session_changed() -> void:
+	if not available:
+		return
+	if session.me != "" and session.lifecycle == "open" and started_me != session.me:
+		started_me = session.me
+		cowatch.start(session.socket, session.me)
+		print("room-video: cowatch started as %s" % session.short(session.me))
+	elif session.me == "" and started_me != "":
+		started_me = ""
+		cowatch.stop()
+		player.stop()
+		current_source = ""
+
+
+# ---- person commands (the menu and the test driver call these) ----------------------
+
+func load_source(src: String) -> void:
+	if available:
+		cowatch.load_source(src)
+
+
+func toggle() -> void:
+	if available:
+		cowatch.user_toggle()
+
+
+func play() -> void:
+	if available:
+		cowatch.user_play()
+
+
+func pause() -> void:
+	if available and fault != "ignore_pause":
+		cowatch.user_pause()
+
+
+func seek_to(t: float) -> void:
+	if available:
+		cowatch.user_seek_to(t)
+
+
+func seek_by(dt: float) -> void:
+	if available:
+		cowatch.user_seek_by(dt)
+
+
+func position_s() -> float:
+	return _last_pos if available else 0.0
+
+
+func duration_s() -> float:
+	return player.get_duration() if available else 0.0
+
+
+func is_paused() -> bool:
+	return player.is_paused() if available else true
+
+
+# ---- the machine's commands ---------------------------------------------------------
+
+func _on_cmd(kind: String, a: Dictionary) -> void:
+	match kind:
+		"load":
+			token = int(a.token)
+			current_source = a.source
+			_load_pending = true
+			_errored = false
+			_finished = false
+			_seek_target = -1.0
+			player.set_playback_speed(1.0)
+			player.load(a.source)
+			player.set_paused(true)
+			status_text = "Loading…"
+		"seek":
+			if _load_pending:
+				return # the machine seeks again once the report says the file is loaded
+			_seek_target = float(a.t)
+			_seek_issued_ms = Time.get_ticks_msec()
+			_finished = false
+			player.seek(_seek_target)
+		"set_paused":
+			player.set_paused(bool(a.paused))
+		"set_speed":
+			player.set_playback_speed(float(a.speed))
+		"stop":
+			current_source = ""
+			_load_pending = false
+			_seek_target = -1.0
+			player.stop()
+			status_text = "Nothing loaded."
+	changed.emit()
+
+
+func _on_file_loaded() -> void:
+	_load_pending = false
+	player.set_paused(true) # the machine unpauses when the room is playing
+	_show_screen()
+	status_text = "Ready"
+	changed.emit()
+
+
+func _on_error(message: String) -> void:
+	_errored = true
+	_load_pending = false
+	status_text = "Playback error: " + message
+	changed.emit()
+
+
+func _on_notice(kind: String, text: String) -> void:
+	notice_text = text
+	print("room-video: notice %s %s" % [kind, text])
+	changed.emit()
+
+
+# ---- the report ----------------------------------------------------------------------
+
+func _process(dt: float) -> void:
+	if not available:
+		return
+	var st: Dictionary = player.get_playback_state()
+	var now := Time.get_ticks_msec()
+	var seeking: bool = false
+	if _seek_target >= 0.0:
+		# mpv's time-pos is stale until the seek lands; hold the target and call it a seek
+		# for at least 150 ms (the `seeking` observation can lag the command).
+		if now - _seek_issued_ms < 150 or st.get("seeking", false):
+			seeking = true
+		else:
+			_seek_target = -1.0
+	var pos: float = _seek_target if seeking else float(st.get("position", 0.0))
+	_last_pos = pos
+	var state := "ready"
+	if _load_pending or st.get("loading", false) and not st.get("loaded", false):
+		state = "loading"
+	elif _errored:
+		state = "error"
+	elif st.get("eof", false) or _finished:
+		state = "ended"
+	elif seeking:
+		state = "seeking"
+	elif st.get("buffering", false):
+		state = "buffering"
+	var dur: float = 0.0 if state == "loading" else float(st.get("duration", 0.0))
+	last_report = {"token": token, "state": state, "position": pos, "duration": dur, "paused": bool(st.get("paused", true))}
+	cowatch.report(token, state, pos, dur, bool(st.get("paused", true)))
+	_status_timer -= dt
+	if _status_timer <= 0.0:
+		_status_timer = 0.25
+		_find_screen()
+		if current_source != "":
+			var v: Dictionary = cowatch.view()
+			status_text = "%s  %.1f / %.1f s%s%s" % [
+				"Paused" if st.get("paused", true) else "Playing", pos, dur,
+				"" if not v.get("clock_ready", false) else "  sync %+.0f ms" % (float(v.get("drift_s", 0.0)) * 1000.0)
+				if not is_nan(float(v.get("drift_s", NAN))) else "",
+				("  (" + notice_text + ")") if notice_text != "" else ""]
+		changed.emit()
+
+
+# ---- the screen ----------------------------------------------------------------------
+
+func _find_screen() -> void:
+	var s := get_tree().get_first_node_in_group("prim_screen")
+	if s != _screen:
+		_screen = s
+		_shown = false
+		if _screen != null and (current_source != "" or _mat != null):
+			_show_screen()
+
+
+func _show_screen() -> void:
+	if _screen == null:
+		_find_screen()
+	if _screen == null or not (_screen is MeshInstance3D):
+		return
+	if _mat == null:
+		_mat = StandardMaterial3D.new()
+		_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+		_mat.albedo_texture = tex
+		_mat.albedo_texture_force_srgb = true
+	(_screen as MeshInstance3D).material_override = _mat
+	_shown = true
+
+
+## Where the screen is in window pixels, for the oracles: the bounding rect of its four
+## corners as the camera sees them, or an empty Rect2 when it is not in view.
+func screen_rect(camera: Camera3D) -> Rect2:
+	if _screen == null or not (_screen is MeshInstance3D):
+		return Rect2()
+	var mesh: Mesh = (_screen as MeshInstance3D).mesh
+	var aabb := mesh.get_aabb()
+	var xf: Transform3D = (_screen as Node3D).global_transform
+	var lo := Vector2(INF, INF)
+	var hi := Vector2(-INF, -INF)
+	for sx in [0.0, 1.0]:
+		for sy in [0.0, 1.0]:
+			var p: Vector3 = xf * (aabb.position + Vector3(aabb.size.x * sx, aabb.size.y * sy, aabb.size.z * 0.5))
+			if camera.is_position_behind(p):
+				return Rect2()
+			var q := camera.unproject_position(p)
+			lo = Vector2(minf(lo.x, q.x), minf(lo.y, q.y))
+			hi = Vector2(maxf(hi.x, q.x), maxf(hi.y, q.y))
+	return Rect2(lo, hi - lo)

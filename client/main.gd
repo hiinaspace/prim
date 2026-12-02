@@ -56,6 +56,7 @@ var xrprobe: XRProbe
 var probe_vp: SubViewport
 var session # RoomSession (net/room_session.gd): host/join/invite/identity/profile
 var menu # RoomMenu (ui/room_menu.gd)
+var video # RoomVideo (media/room_video.gd): the screen's video, kept in step by prim-cowatch
 var avatars # AvatarManager (avatar/avatar_manager.gd): remote members' heads and hands
 var publisher # PosePublisher (avatar/pose_publisher.gd): my head and hands, 20 Hz
 var hand_nodes := {} # "left"/"right" -> XRController3D when in VR
@@ -93,10 +94,14 @@ func _ready() -> void:
 	var who := str(args.get("name", OS.get_environment("PRIM_NAME")))
 	if who != "" and DisplayServer.get_name() != "headless":
 		get_window().title = "Prim — %s" % who
+	video = preload("res://media/room_video.gd").new()
+	video.name = "RoomVideo"
+	add_child(video)
+	video.setup(session)
 	menu = preload("res://ui/room_menu.gd").new()
 	menu.name = "RoomMenu"
 	add_child(menu)
-	menu.setup(session)
+	menu.setup(session, video if video.available else null)
 	avatars = preload("res://avatar/avatar_manager.gd").new()
 	add_child(avatars)
 	avatars.setup(client, func(): return session.me, func(k): return session.names.get(k, ""))
@@ -111,6 +116,11 @@ func _ready() -> void:
 		pt.name = "PoseTest"
 		add_child(pt)
 		pt.run(self, args["pose-test"], args.get("test-dir", ""))
+	if args.has("video-test"):
+		var vt = preload("res://media/video_test.gd").new()
+		vt.name = "VideoTest"
+		add_child(vt)
+		vt.run(self, video, args["video-test"])
 	if args.has("role"):
 		var t = preload("res://net/room_test.gd").new()
 		t.name = "RoomTest"
@@ -127,7 +137,7 @@ func _parse_args() -> void:
 	var i := 0
 	while i < a.size():
 		var k: String = a[i]
-		if k in ["--socket", "--hold", "--report", "--screenshot", "--name", "--walk", "--role", "--test-dir", "--pose-test"]:
+		if k in ["--socket", "--hold", "--report", "--screenshot", "--name", "--walk", "--role", "--test-dir", "--pose-test", "--video-test"]:
 			args[k.substr(2)] = a[i + 1]
 			i += 2
 		else:
