@@ -42,13 +42,14 @@ def load_mod(name):
 # ---- range server with a reset fault ---------------------------------------------------------
 
 class Server:
-    """Serves FILE with Range support. reset_frac: the first `resets` responses whose byte range
-    crosses that fraction of the file are cut there with a TCP reset (what a flaky CDN does)."""
+    """Serves FILE with Range support. With reset_frac, the first `resets` body requests die at that
+    fraction of the file (at once for a range that starts beyond it) with a TCP reset, like
+    crates/prim/tests/watch.rs's flaky server; mpv's own reconnects absorb the first few."""
 
     def __init__(self, path: Path, reset_frac=None, resets=1):
         self.path, self.size = path, path.stat().st_size
         self.cut = int(self.size * reset_frac) if reset_frac else None
-        self.resets_left, self.reset_count, self.requests = resets, 0, []
+        self.resets_total, self.reset_count, self.requests, self.n = resets, 0, [], 0
         srv = self
 
         class H(http.server.BaseHTTPRequestHandler):
@@ -75,14 +76,20 @@ class Server:
                         lo = int(m.group(1))
                         if m.group(2):
                             hi = min(hi, int(m.group(2)))
-                srv.requests.append((lo, hi))
+                # Ranges inside the body die; the last 30% (where this mp4 keeps its index) is served, so
+                # the file opens and plays until the buffered part runs out.
+                dying = bool(srv.cut) and srv.n < srv.resets_total and lo < srv.size * 0.7
+                srv.n += 1 if dying else 0
+                srv.requests.append((lo, hi, dying))
                 self.send_response(206 if part else 200)
                 self.send_header("Content-Type", "video/mp4")
                 self.send_header("Accept-Ranges", "bytes")
                 self.send_header("Content-Length", str(hi - lo + 1))
+                self.send_header("Connection", "close")
                 if part:
                     self.send_header("Content-Range", f"bytes {lo}-{hi}/{srv.size}")
                 self.end_headers()
+                self.close_connection = True
                 if head:
                     return
                 with open(srv.path, "rb") as f:
@@ -90,14 +97,14 @@ class Server:
                     pos = lo
                     try:
                         while pos <= hi:
-                            if srv.cut and srv.resets_left > 0 and lo < srv.cut <= hi and pos >= srv.cut:
-                                srv.resets_left -= 1
+                            if dying and pos >= srv.cut:
+                                # the flaky CDN: the connection dies partway through the promised body
+                                time.sleep(0.3)
                                 srv.reset_count += 1
                                 self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
                                 self.connection.close()
-                                self.close_connection = True
                                 return
-                            n = min(65536, hi - pos + 1, (srv.cut - pos) if (srv.cut and lo < srv.cut and pos < srv.cut) else 1 << 30)
+                            n = min(65536, hi - pos + 1, (srv.cut - pos) if (dying and pos < srv.cut) else 1 << 30)
                             self.wfile.write(f.read(n))
                             pos += n
                     except (BrokenPipeError, ConnectionResetError):
@@ -484,9 +491,9 @@ def sc_eof(rig, srv, a):
             dur = 60.0
             if (v.get("finished") or r.get("state") == "ended" and v.get("finished")) and r["pos"] < dur - 5:
                 early.append({"who": w, "t": r["t"] - t0, "pos": r["pos"]})
-    res = {"resets_served": srv.reset_count, "requests": len(srv.requests), "max_reload_attempts": reloads, "max_pos": max_pos,
+    res = {"resets_served": srv.reset_count, "requests": len(srv.requests), "request_log": srv.requests, "max_reload_attempts": reloads, "max_pos": max_pos,
            "shown_finished_early": early[:3]}
-    res["pass"] = bool(ok and srv.reset_count >= 1 and not early and all(p > 0.52 * 60 for p in max_pos.values()))
+    res["pass"] = bool(ok and srv.reset_count >= 1 and reloads >= 1 and not early and all(p > 0.52 * 60 for p in max_pos.values()))
     return res
 
 
@@ -499,6 +506,7 @@ def main():
     ap.add_argument("--display", choices=["sway", "current"], default="sway")
     ap.add_argument("--video", help="block-clock mp4 (default: generated into OUT/../bc30.mp4)")
     ap.add_argument("--seconds", type=int, default=60)
+    ap.add_argument("--resets", type=int, default=40, help="eof: how many responses crossing the cut are reset (mpv's own reconnect absorbs the first few)")
     a = ap.parse_args()
     a.out = a.out or f"/tmp/p2w-{a.scenario}{'-' + a.fault if a.fault else ''}"
     rig = Rig(a)
@@ -507,7 +515,7 @@ def main():
         video.parent.mkdir(parents=True, exist_ok=True)
         (video.parent / "CACHEDIR.TAG").write_text("Signature: 8a477f597d28d172789f06886806bc55\n")
         subprocess.run([sys.executable, str(TOOLS / "blockclock.py"), str(video), "--seconds", str(a.seconds)], check=True)
-    srv = Server(video, reset_frac=0.5 if a.scenario == "eof" else None, resets=1)
+    srv = Server(video, reset_frac=0.5 if a.scenario == "eof" else None, resets=a.resets)
     rc = 1
     rec = []
     try:

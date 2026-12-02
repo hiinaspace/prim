@@ -191,6 +191,10 @@ func _on_file_loaded() -> void:
 
 
 func _on_error(message: String) -> void:
+	if fault == "truncate_off":
+		_finished = true # the fault: a dropped stream looks like a clean end of file
+		_load_pending = false
+		return
 	_errored = true
 	_load_pending = false
 	status_text = "Playback error: " + message
