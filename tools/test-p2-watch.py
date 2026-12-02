@@ -375,27 +375,36 @@ def sc_drift(rig, srv, a, audio=False):
     else:
         res["pass"] = False
         res["why"] = "too few decoded captures (screen not visible or <60 px wide)"
-    if audio:
-        res.update(audio_report(rig, pa, pb))
     return res
 
 
 def audio_report(rig, pa, pb):
+    """Audio zero (the unix time the stream's second 0 reaches the sink) from the tick onsets, with the
+    whole-second index of each tick taken from the picture clock (they agree to far better than 0.5 s),
+    so an audio start that is late by whole seconds cannot hide as an offset."""
+    import numpy as np
     out = {}
-    ta = load_mod("x0_timing")
+    ba = load_mod("blockclock_audio")
+    zs = {}
     for w, p in (("a", pa), ("b", pb)):
         try:
-            z = ta.aud_zero(rig.out / w)
-            out[f"audio_{w}"] = {k: z[k] for k in ("zero5", "n", "err_s", "audio_fit_resid_ms", "kinds")}
-            if p:
-                out[f"audio_minus_picture_{w}_ms"] = (z["zero5"] - p["t0_mean"]) * 1e3
-            out[f"_z{w}"] = z["zero5"]
+            r = ba.ticks(str(rig.out / w / "audio"))
+            if not p:
+                raise RuntimeError("no picture zero")
+            t0 = p["t0_mean"]
+            us = np.array([x["unix"] for x in r["ticks"]])
+            k = np.round(us - t0)
+            sel = (k >= 1) & (k <= 25)
+            z = float(np.mean(us[sel] - k[sel]))
+            resid = us[sel] - k[sel] - z
+            zs[w] = z
+            out[f"audio_{w}"] = {"n_ticks": int(len(us)), "first_tick_k": int(k[0]) if len(k) else None, "err_bar_ms": r["err_s"] * 1e3,
+                                  "resid_std_ms": float(resid.std() * 1e3), "audio_zero_unix": z}
+            out[f"audio_minus_picture_{w}_ms"] = (z - t0) * 1e3
         except Exception as e:
             out[f"audio_{w}"] = repr(e)
-    if "_za" in out and "_zb" in out:
-        out["audio_delta_b_minus_a_ms"] = (out["_zb"] - out["_za"]) * 1e3
-    out.pop("_za", None)
-    out.pop("_zb", None)
+    if len(zs) == 2:
+        out["audio_delta_b_minus_a_ms"] = (zs["b"] - zs["a"]) * 1e3
     return out
 
 
