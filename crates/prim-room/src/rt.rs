@@ -183,9 +183,10 @@ pub struct SeqSocket {
 impl SeqSocket {
     fn from_fd(fd: OwnedFd) -> io::Result<SeqSocket> {
         set_bufs(fd.as_raw_fd());
-        Ok(SeqSocket {
-            fd: AsyncFd::new(fd)?,
-        })
+        // SAFETY: the AsyncFd takes ownership of `fd`; nothing else holds, closes or replaces
+        // that descriptor while it is registered.
+        let fd = unsafe { AsyncFd::register(fd) }?;
+        Ok(SeqSocket { fd })
     }
 
     /// Connect to a daemon's `rt.sock` (clients and tests).
@@ -866,7 +867,9 @@ async fn lane_main(
     mut lane_rx: mpsc::UnboundedReceiver<LaneCmd>,
     stop: Arc<Notify>,
 ) {
-    let listener = match AsyncFd::new(listener_fd) {
+    // SAFETY: the AsyncFd takes ownership of `listener_fd`; nothing else holds, closes or
+    // replaces that descriptor while it is registered.
+    let listener = match unsafe { AsyncFd::register(listener_fd) } {
         Ok(fd) => SeqListener { fd },
         Err(e) => {
             tracing::error!("rt listener: {e}");
