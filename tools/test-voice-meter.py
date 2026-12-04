@@ -212,7 +212,7 @@ def run(rig, prim: Path, env: dict, out: Path, leak: bool) -> None:
     v = r.voice()
     check(not v.get("mic") and r.sent() == sent_a, "muted test: mute state unchanged, nothing sent to the room", f"mic={v.get('mic')} sent {sent_a} -> {r.sent()}")
     check(bool(wait_for(lambda: r.captures() == [], 6)), "muted test: the capture stream is closed afterwards", ", ".join(r.captures()))
-    check(v.get("loopback", {}).get("state") == "idle", "the loopback is idle afterwards", repr(v.get("loopback")))
+    check(v.get("loopback", {}).get("state") == "done", "the loopback says done afterwards (played to its end)", repr(v.get("loopback")))
 
     # --- the loopback while live: peers still receive nothing ---------------------------------
     r.ctl("session", "mic", "on")
@@ -261,15 +261,34 @@ def run(rig, prim: Path, env: dict, out: Path, leak: bool) -> None:
     idle = wait_for(lambda: r.voice().get("loopback", {}).get("state") == "idle", 3)
     check(p3.returncode == 0 and bool(idle), "cancel stops the test and the state is idle", f"exit {p3.returncode} after {time.time() - t0:.1f} s")
     try:
-        pc.communicate(timeout=10)
+        _, pce = pc.communicate(timeout=10)
     except subprocess.TimeoutExpired:
         pc.kill()
-        pc.communicate()
+        _, pce = pc.communicate()
+    check(pc.returncode != 0 and "cancel" in pce, "the cancelled test's own command does not claim success",
+          f"exit {pc.returncode} {pce.strip()[:120]!r}")
     v = r.voice()
     check(bool(v.get("mic")), "after cancel the microphone is live as it was", f"mic={v.get('mic')}")
     s5 = r.sent()
     time.sleep(1.0)
     check(r.sent() > s5, "after cancel the room is sent audio again")
+
+    # --- the requester dies mid-recording: a closed microphone is not left open ----------------
+    r.ctl("session", "mic", "off")
+    wait_for(lambda: r.captures() == [] and not r.voice().get("mic"), 8)
+    pk = r.popen_ctl("voice", "test", "--seconds", "10")
+    wait_for(lambda: r.voice().get("loopback", {}).get("state") == "recording" and r.captures() != [], 8)
+    was_open = r.captures() != []
+    pk.kill()
+    pk.communicate()
+    t0 = time.time()
+    closed = wait_for(lambda: r.captures() == [], 7)
+    check(was_open and bool(closed) and time.time() - t0 < 6.5,
+          "the requester is killed mid-recording: the muted microphone closes within the lease",
+          f"was open {was_open}, closed after {time.time() - t0:.1f} s")
+    check(bool(wait_for(lambda: r.voice().get("loopback", {}).get("state") == "idle", 3)), "and the abandoned test is idle, not stuck",
+          repr(r.voice().get("loopback")))
+    check(not r.voice().get("mic"), "the mute state is as it was (muted)")
 
     # --- no device ---------------------------------------------------------------------------
     server = next(p for p in rig.procs if getattr(p, "pname", "") == "pipewire-pulse")

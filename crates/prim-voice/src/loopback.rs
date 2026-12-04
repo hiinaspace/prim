@@ -54,6 +54,8 @@ enum Phase {
         tail: usize,
     },
     Failed(String),
+    /// The last test played to its end; the length in tenths of a second.
+    Done(u16),
 }
 
 /// What a report says about the test.
@@ -199,7 +201,8 @@ impl Loopback {
         if *pos >= buf.len() {
             *tail += 1;
             if *tail > TAIL_BLOCKS {
-                *p = Phase::Idle;
+                let of = ((buf.len() as u64 * 10) / SAMPLE_RATE as u64).min(u16::MAX as u64) as u16;
+                *p = Phase::Done(of);
                 self.set_flags(&p);
             }
         }
@@ -208,11 +211,18 @@ impl Loopback {
     /// Notice a test that cannot go on: no microphone samples, a stalled microphone, or
     /// speakers that are not open. `input_failed` / `output_down` come from the device
     /// manager (`why` is its last error).
-    pub fn tick(&self, now_us: u64, input_failed: bool, output_down: bool, why: &str) {
+    pub fn tick(&self, now_us: u64, input_failed: bool, output_down: bool, requester_gone: bool, why: &str) {
         if !self.gating.load(Ordering::SeqCst) {
             return;
         }
         let mut p = self.lock();
+        if requester_gone && matches!(*p, Phase::Recording { .. }) {
+            // Whoever asked stopped renewing the microphone lease (its process died): the
+            // microphone is not held open for a test nobody is waiting for.
+            *p = Phase::Idle;
+            self.set_flags(&p);
+            return;
+        }
         let reason = match &*p {
             Phase::Recording { started_us, last_us, .. } => {
                 let detail = if why.is_empty() { String::new() } else { format!(": {why}") };
@@ -256,6 +266,7 @@ impl Loopback {
                 reason: String::new(),
             },
             Phase::Failed(r) => Status { state: state::FAILED, t_ds: 0, of_ds: 0, reason: r.clone() },
+            Phase::Done(of) => Status { state: state::DONE, t_ds: *of, of_ds: *of, reason: String::new() },
         }
     }
 }
@@ -291,7 +302,7 @@ mod tests {
     }
 
     #[test]
-    fn records_then_plays_then_is_idle_and_gates_the_encoder_throughout() {
+    fn records_then_plays_then_is_done_and_gates_the_encoder_throughout() {
         let l = Loopback::new(false);
         assert!(!l.blocks_send() && !l.recording());
         l.start(1, true, 48_000, 1_000).unwrap();
@@ -311,8 +322,9 @@ mod tests {
         for _ in 0..(48_000 / BLOCK + TAIL_BLOCKS + 2) {
             run_block(&l);
         }
-        assert_eq!(l.status().state, state::IDLE);
-        assert!(!l.blocks_send(), "idle: the gate is back to mic_live alone");
+        let s = l.status();
+        assert_eq!((s.state, s.t_ds, s.of_ds), (state::DONE, 10, 10), "played to its end is `done`, not `idle`");
+        assert!(!l.blocks_send(), "done: the gate is back to mic_live alone");
         let (a, _) = run_block(&l);
         assert!(a.iter().all(|s| *s == 0.0), "nothing is mixed when idle");
     }
@@ -364,25 +376,25 @@ mod tests {
     fn a_microphone_that_never_answers_or_stalls_fails_the_test() {
         let l = Loopback::new(false);
         l.start(1, true, 48_000, 1_000_000).unwrap();
-        l.tick(1_000_000 + FIRST_SAMPLES_US - 1, false, false, "");
+        l.tick(1_000_000 + FIRST_SAMPLES_US - 1, false, false, false, "");
         assert_eq!(l.status().state, state::RECORDING, "still waiting for the first samples");
-        l.tick(1_000_000 + FIRST_SAMPLES_US + 1, false, false, "the audio device stopped responding");
+        l.tick(1_000_000 + FIRST_SAMPLES_US + 1, false, false, false, "the audio device stopped responding");
         let s = l.status();
         assert_eq!(s.state, state::FAILED);
         assert!(s.reason.contains("delivered no audio") && s.reason.contains("stopped responding"), "{}", s.reason);
 
         l.start(1, true, 48_000, 0).unwrap();
         l.feed(48_000, &[0.1; 480], 10);
-        l.tick(10 + STALL_US + 1, false, false, "");
+        l.tick(10 + STALL_US + 1, false, false, false, "");
         assert!(l.status().reason.contains("stopped delivering"), "{}", l.status().reason);
 
         l.start(1, true, 48_000, 0).unwrap();
-        l.tick(5, true, false, "no usable input");
+        l.tick(5, true, false, false, "no usable input");
         assert!(l.status().reason.contains("would not open"), "{}", l.status().reason);
 
         l.start(1, true, 48_000, 0).unwrap();
         l.feed(48_000, &vec![0.1; 48_000], 5);
-        l.tick(6, false, true, "");
+        l.tick(6, false, true, false, "");
         assert!(l.status().reason.contains("speakers are not open"), "{}", l.status().reason);
     }
 
@@ -431,5 +443,44 @@ mod tests {
         let l = Loopback::new(true);
         l.start(1, true, 48_000, 0).unwrap();
         assert!(!l.blocks_send());
+    }
+
+    #[test]
+    fn only_a_full_playback_reads_done_a_cancel_or_a_lost_requester_reads_idle() {
+        let l = Loopback::new(false);
+        l.start(1, true, 48_000, 0).unwrap();
+        l.feed(48_000, &vec![0.1; 48_000], 5);
+        l.cancel();
+        assert_eq!(l.status().state, state::IDLE, "cancel during playback is not done");
+        l.start(1, true, 48_000, 0).unwrap();
+        l.cancel();
+        assert_eq!(l.status().state, state::IDLE);
+        // A new request is welcome after a done.
+        l.start(1, true, 48_000, 0).unwrap();
+        l.feed(48_000, &vec![0.1; 48_000], 5);
+        for _ in 0..(48_000 / BLOCK + TAIL_BLOCKS + 2) {
+            run_block(&l);
+        }
+        assert_eq!(l.status().state, state::DONE);
+        l.start(1, true, 48_000, 0).unwrap();
+        assert_eq!(l.status().state, state::RECORDING);
+        l.cancel();
+        assert_eq!(l.status().state, state::IDLE, "cancel clears a done too");
+    }
+
+    #[test]
+    fn a_recording_whose_requester_is_gone_stops_and_releases_the_microphone() {
+        let l = Loopback::new(false);
+        l.start(8, true, 48_000, 0).unwrap();
+        l.feed(48_000, &[0.1; 480], 10);
+        assert!(l.recording());
+        l.tick(20, false, false, true, "");
+        assert_eq!(l.status().state, state::IDLE);
+        assert!(!l.recording() && !l.blocks_send(), "the microphone need is released");
+        // Playing does not need the requester.
+        l.start(1, true, 48_000, 0).unwrap();
+        l.feed(48_000, &vec![0.1; 48_000], 5);
+        l.tick(20, false, false, true, "");
+        assert_eq!(l.status().state, state::PLAYING);
     }
 }

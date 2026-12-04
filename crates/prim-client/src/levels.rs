@@ -43,12 +43,33 @@ pub fn to_dbfs(lin: f32) -> f32 {
     }
 }
 
-/// The newest reading, or `None` when the file does not exist or is not a levels file.
+/// A reading older than this is not a reading: the writer rewrites the file every 50 ms, so
+/// this is eight missed ticks. One rule for every reader (the file's modification time, not
+/// a sequence number that a duplicate tick or a dead writer would fool).
+pub const FRESH_MS: u64 = 400;
+
+/// Is a file last written `age` ago fresh enough to believe?
+pub fn is_fresh(age: std::time::Duration) -> bool {
+    age.as_millis() as u64 <= FRESH_MS
+}
+
+/// The newest reading, or `None` when the file does not exist or is not a levels file. A
+/// file nobody has written to lately (voice died, or stopped) reads as `present: false`.
 pub fn read(path: &Path) -> Option<Reading> {
     let f = std::fs::File::open(path).ok()?;
     let mut b = [0u8; 32];
     f.read_exact_at(&mut b, 0).ok()?;
-    parse(&b)
+    let mut r = parse(&b)?;
+    let age = f
+        .metadata()
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| std::time::SystemTime::now().duration_since(t).ok())
+        .unwrap_or_default();
+    if !is_fresh(age) {
+        r.present = false;
+    }
+    Some(r)
 }
 
 pub fn parse(b: &[u8; 32]) -> Option<Reading> {
@@ -87,5 +108,23 @@ mod tests {
         assert!(!r.present, "zeros with the flag clear are an absent meter, not a quiet one");
         assert_eq!(r.rms_db(), DB_FLOOR);
         assert!(parse(&[0u8; 32]).is_none());
+    }
+
+    #[test]
+    fn a_file_nobody_wrote_lately_is_absent_whatever_it_says() {
+        use std::time::Duration;
+        assert!(is_fresh(Duration::from_millis(100)) && is_fresh(Duration::from_millis(400)));
+        assert!(!is_fresh(Duration::from_millis(2000)));
+        let dir = std::env::temp_dir().join(format!("prim-levels-fresh-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("voice.levels");
+        std::fs::write(&p, file(9, 0.5, 0.25, 1)).unwrap();
+        let r = read(&p).unwrap();
+        assert!(r.present, "just written: believed");
+        let old = std::time::SystemTime::now() - Duration::from_secs(30);
+        std::fs::File::options().write(true).open(&p).unwrap().set_modified(old).unwrap();
+        let r = read(&p).unwrap();
+        assert!(!r.present, "a dead writer's last sample is not a level");
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

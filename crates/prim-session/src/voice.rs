@@ -54,6 +54,9 @@ struct Inner {
     /// the connection to the room daemon) and its answer.
     audio_req: Option<AudioReq>,
     audio_res: Option<Result<VoiceStatus, String>>,
+    /// A caller of `audio` owns the hand-off from its request to its answer (no second caller
+    /// may take the first one's reply).
+    audio_busy: bool,
 }
 
 #[derive(Clone)]
@@ -86,6 +89,7 @@ impl Owner {
                 report: None,
                 audio_req: None,
                 audio_res: None,
+                audio_busy: false,
             }),
             kick: Condvar::new(),
             done: Condvar::new(),
@@ -172,13 +176,15 @@ impl Owner {
         }
         // One at a time: the slot is a hand-off, not a queue.
         let deadline = Instant::now() + CONFIRM + Duration::from_millis(1500);
-        while g.audio_req.is_some() || g.audio_res.is_some() {
+        while g.audio_busy {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 return Err("voice is busy with another audio request".into());
             }
             g = self.done.wait_timeout(g, left).unwrap_or_else(|e| e.into_inner()).0;
         }
+        g.audio_busy = true;
+        g.audio_res = None;
         g.audio_req = Some(AudioReq { monitor, test, seconds });
         self.kick.notify_all();
         let deadline = Instant::now() + CONFIRM + Duration::from_millis(1500);
@@ -193,6 +199,7 @@ impl Owner {
             }
             g = self.done.wait_timeout(g, left).unwrap_or_else(|e| e.into_inner()).0;
         };
+        g.audio_busy = false;
         self.done.notify_all();
         let st = res?;
         // Show what voice just said without making the report look fresher than it is.
@@ -372,7 +379,8 @@ impl Voice {
         // (the wanted state, never a claim voice has not confirmed) and the reason says why.
         let (mic_level, loopback) = match &fresh {
             Some(s) => (s.mic_level, s.loopback.clone()),
-            None => (None, Default::default()),
+            // Not an answer: neither idle nor done. A front end waiting on a test keeps waiting.
+            None => (None, prim_client::wire::Loopback { state: "unknown".into(), ..Default::default() }),
         };
         let (mic, deaf, audio_open, audio_error) = match &fresh {
             Some(s) => (!s.muted, s.deaf, s.audio_open, s.audio_error.clone()),

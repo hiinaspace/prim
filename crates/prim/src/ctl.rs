@@ -508,6 +508,7 @@ fn meter_line(rms_db: f32, peak_db: f32) -> String {
 
 /// `prim ctl voice level`: hold a monitor lease on the session (renewed every second; the
 /// lease lapses by itself if this process dies) and print the voice-owned levels file at 20 Hz.
+/// The file counts only while it is fresh (`prim_client::levels`): the one rule for both modes.
 async fn voice_level(socket: &std::path::Path, args: &Args) -> Result<ExitCode> {
     use prim_client::session::{SessionClient, SessionRequest};
     let (once, json) = (args.has("once"), args.has("json"));
@@ -524,10 +525,10 @@ async fn voice_level(socket: &std::path::Path, args: &Args) -> Result<ExitCode> 
     }
     let started = std::time::Instant::now();
     let mut last_lease = started;
-    let mut last_seq = None;
-    let mut printed = false;
-    let mut absent_shown = false;
     let mut first_present: Option<std::time::Instant> = None;
+    let mut last_present = started;
+    let mut last_seq = None;
+    let mut absent_shown = false;
     let mut tick = tokio::time::interval(Duration::from_millis(50));
     let code = loop {
         tokio::select! {
@@ -538,42 +539,42 @@ async fn voice_level(socket: &std::path::Path, args: &Args) -> Result<ExitCode> 
             let _ = lease(true);
             last_lease = std::time::Instant::now();
         }
-        let r = prim_client::levels::read(&path);
-        // Fresh: the writer bumps `seq` every tick; an unchanged one means it is gone.
-        let fresh = match (&r, last_seq) {
-            (Some(r), Some(prev)) => r.seq != prev,
-            (Some(_), None) => true,
-            _ => false,
-        };
-        if let Some(r) = &r {
-            last_seq = Some(r.seq);
-        }
-        // A stream that just opened reads low for its first few windows (the device is still
-        // filling): `--once` takes the first fresh reading 0.4 s after the first present one.
-        if r.as_ref().is_some_and(|r| r.present) && first_present.is_none() {
-            first_present = Some(std::time::Instant::now());
-        }
-        let warm = !once || first_present.is_some_and(|t| t.elapsed() >= Duration::from_millis(400));
-        match r.filter(|r| r.present && warm && (fresh || !printed)) {
+        let r = prim_client::levels::read(&path).filter(|r| r.present);
+        let now = std::time::Instant::now();
+        match r {
             Some(r) => {
-                if json {
-                    println!("{{\"present\":true,\"rms_db\":{:.1},\"peak_db\":{:.1}}}", r.rms_db(), r.peak_db());
-                } else if once {
-                    println!("{}", meter_line(r.rms_db(), r.peak_db()));
-                } else {
-                    use std::io::Write;
-                    print!("\r{}", meter_line(r.rms_db(), r.peak_db()));
-                    let _ = std::io::stdout().flush();
-                }
-                printed = true;
+                first_present.get_or_insert(now);
+                last_present = now;
                 absent_shown = false;
+                // A stream that just opened reads low for its first few windows (the device is
+                // still filling): `--once` takes the first reading 0.4 s after the first one.
                 if once {
-                    break ExitCode::SUCCESS;
+                    if first_present.is_some_and(|t| t.elapsed() >= Duration::from_millis(400)) {
+                        if json {
+                            println!("{{\"present\":true,\"rms_db\":{:.1},\"peak_db\":{:.1}}}", r.rms_db(), r.peak_db());
+                        } else {
+                            println!("{}", meter_line(r.rms_db(), r.peak_db()));
+                        }
+                        break ExitCode::SUCCESS;
+                    }
+                } else if last_seq != Some(r.seq) {
+                    last_seq = Some(r.seq);
+                    if json {
+                        println!("{{\"present\":true,\"rms_db\":{:.1},\"peak_db\":{:.1}}}", r.rms_db(), r.peak_db());
+                    } else {
+                        use std::io::Write;
+                        print!("\r{}", meter_line(r.rms_db(), r.peak_db()));
+                        let _ = std::io::stdout().flush();
+                    }
                 }
             }
             None => {
-                let waited = started.elapsed() > Duration::from_millis(2500);
-                if once && waited && (first_present.is_none() || started.elapsed() > Duration::from_secs(6)) {
+                // Never present for 2.5 s from the start, or gone for 1 s since: no stream.
+                let gone = match first_present {
+                    None => started.elapsed() > Duration::from_millis(2500),
+                    Some(_) => now.duration_since(last_present) > Duration::from_millis(1000),
+                };
+                if once && gone {
                     if json {
                         println!("{{\"present\":false}}");
                     } else {
@@ -581,14 +582,14 @@ async fn voice_level(socket: &std::path::Path, args: &Args) -> Result<ExitCode> 
                     }
                     break ExitCode::FAILURE;
                 }
-                if waited && !absent_shown {
+                if !once && gone && !absent_shown {
                     if json {
                         println!("{{\"present\":false}}");
                     } else {
                         eprintln!("\nprim ctl: no microphone stream is open (waiting; Ctrl-C to stop)");
                     }
                     absent_shown = true;
-                    printed = false;
+                    last_seq = None;
                 }
             }
         }
@@ -600,8 +601,31 @@ async fn voice_level(socket: &std::path::Path, args: &Args) -> Result<ExitCode> 
     Ok(code)
 }
 
+/// What one look at the loopback state means for `voice test`.
+#[derive(Debug, PartialEq, Eq)]
+pub enum TestStep {
+    Wait,
+    /// Played back to its end: the only success.
+    Done,
+    /// It ended without playing to the end (cancelled from elsewhere, or the requester was lost).
+    Cancelled,
+    Failed(String),
+}
+
+/// `seen`: this process has seen the test recording or playing since it asked.
+pub fn test_step(state: &str, seen: bool, reason: &str) -> TestStep {
+    match state {
+        "failed" => TestStep::Failed(reason.to_string()),
+        "done" if seen => TestStep::Done,
+        "idle" if seen => TestStep::Cancelled,
+        // "unknown" (voice's report is stale), a "done" left from an earlier test before ours
+        // began, or "idle" before it began: keep looking.
+        _ => TestStep::Wait,
+    }
+}
+
 /// `prim ctl voice test [--seconds N] [--cancel]`: start the loopback test and follow it to
-/// its end. Exit 0 when the playback finished, 1 when it was refused or failed.
+/// its end. Exit 0 only when the playback finished; 1 when it was refused, cancelled or failed.
 fn voice_test(socket: &std::path::Path, args: &Args) -> Result<ExitCode> {
     use prim_client::session::{SessionClient, SessionRequest};
     let session = SessionClient::new(socket);
@@ -642,6 +666,7 @@ fn voice_test(socket: &std::path::Path, args: &Args) -> Result<ExitCode> {
     let deadline = Duration::from_secs(u64::from(if seconds == 0 { 4 } else { seconds }) * 2 + 15);
     let mut seen = false;
     let mut last = String::new();
+    let mut polls = 0u32;
     loop {
         let lb = st.voice.loopback.clone();
         let line = match lb.state.as_str() {
@@ -659,23 +684,29 @@ fn voice_test(socket: &std::path::Path, args: &Args) -> Result<ExitCode> {
             println!("{line}");
             last = line;
         }
-        match lb.state.as_str() {
-            "failed" => {
-                eprintln!("prim ctl: loopback test failed: {}", lb.reason);
-                return Ok(ExitCode::FAILURE);
-            }
-            "idle" if seen => {
+        match test_step(&lb.state, seen, &lb.reason) {
+            TestStep::Done => {
                 println!("done");
                 return Ok(ExitCode::SUCCESS);
             }
-            _ => {}
+            TestStep::Cancelled => {
+                eprintln!("prim ctl: the loopback test was cancelled before it played back");
+                return Ok(ExitCode::FAILURE);
+            }
+            TestStep::Failed(why) => {
+                eprintln!("prim ctl: loopback test failed: {why}");
+                return Ok(ExitCode::FAILURE);
+            }
+            TestStep::Wait => {}
         }
         if begun.elapsed() > deadline {
-            eprintln!("prim ctl: the loopback test did not finish in time");
+            eprintln!("prim ctl: the loopback test did not finish in time (voice stopped answering?)");
             return Ok(ExitCode::FAILURE);
         }
         std::thread::sleep(Duration::from_millis(250));
-        st = match session.call(&SessionRequest::Status) {
+        polls += 1;
+        // The recording is held only while this process says it is still here.
+        st = match if polls % 4 == 0 { session.call(&SessionRequest::VoiceMonitor { on: true }) } else { session.call(&SessionRequest::Status) } {
             Ok(st) => st,
             Err(e) => {
                 eprintln!("prim ctl: {e}");
@@ -966,6 +997,17 @@ mod tests {
         }
         assert!(check_delegation(&parse(&["grant", "member", "ab"])).is_ok());
         assert!(check_delegation(&parse(&["invite"])).is_ok());
+    }
+
+    #[test]
+    fn a_test_is_a_success_only_when_it_played_to_its_end() {
+        use TestStep::*;
+        assert_eq!(test_step("done", true, ""), Done);
+        assert_eq!(test_step("idle", true, ""), Cancelled, "idle after recording or playing is a cancel, not a success");
+        assert_eq!(test_step("unknown", true, ""), Wait, "a lost report is not an end");
+        assert_eq!(test_step("idle", false, ""), Wait);
+        assert_eq!(test_step("done", false, ""), Wait, "a done left by an earlier test");
+        assert_eq!(test_step("failed", false, "no mic"), Failed("no mic".into()));
     }
 
     #[test]

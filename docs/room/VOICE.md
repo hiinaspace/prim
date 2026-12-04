@@ -283,6 +283,9 @@ infers state from launch arguments, pids or files (`--audio-status` is gone).
 - When the session dies, voice is asked to stop (SIGTERM through the parent-death signal), which a
   wedged or stopped voice process may not act on at once.
 - Log rotation happens when a run starts, so a long-running voice can grow `voice.log` past 512 KB.
+- A numeric `mic_level` can outlive a closed capture stream by up to 300 ms (the presence window).
+- If a session-layer audio request times out while voice is still working on it, its late answer
+  is discarded by the next request, not delivered to it (concurrent requests no longer cross).
 - A voice process frozen with an unmute already queued applies it when it resumes; the session's
   withdrawing mute follows within about a second.
 
@@ -319,9 +322,22 @@ filling) can read low; `prim ctl voice level --once` skips them.
   `mic_live`, the wanted state, or what peers hear. `prim ctl voice level` holds it while it
   runs; the session API is `{"op":"voice_monitor","on":true}`.
 
+**Gate and controller.** The send decision is made for the samples of each encoder pass as they
+arrive: a test cuts the gate at once (no fade-out frame of test audio), and a partial frame left
+after a muted pass is dropped, so audio captured while muted (a meter holds the stream open)
+cannot ride out with the first frame after an unmute. A meter or test request is not the
+controller: it never renews the 3 s controller deadline, and an expired one is enforced before the
+request is looked at.
+
+**Freshness.** `voice.levels` counts only while its modification time is under 400 ms old
+(`prim_client::levels::read` sets `present` false otherwise), the same rule in `--once` and
+continuous mode; a dead voice's last sample is absent.
+
 **Loopback test.** `VoiceAudioControl{test: start{seconds}}` records `seconds` (default 4, at
 most 10) from the microphone, then plays the recording through the speakers (device output,
-not the room mix). States: `idle`, `recording`, `playing`, `failed`.
+not the room mix). States: `idle`, `recording`, `playing`, `done` (played to its end; the only
+success, held until the next request or a cancel), `failed`; the session reports `unknown` while
+voice's report is stale (a waiter keeps waiting, it does not read that as an end).
 
 - The recording is bounded by the length cap (10 s at the device rate, never more than 10 s of
   samples kept) and freed when the test ends.
@@ -331,7 +347,9 @@ not the room mix). States: `idle`, `recording`, `playing`, `failed`.
   touched, so the mute state before equals the mute state after.
 - A request while a test runs is refused with a reason (`a loopback test is already running
   (cancel it first)`) and the running test goes on. `cancel` stops either phase at once and
-  leaves `idle`.
+  leaves `idle`. The requester renews the monitor lease (about once a second) while it waits;
+  a recording whose requester stops renewing is abandoned within the lease (3 s) and the
+  microphone closes again. `prim ctl voice test` succeeds only on `done`.
 - It fails (state `failed`, `reason` text, kept until the next request) when the microphone
   will not open, delivers nothing for 2.5 s or stops for 1 s, or the speakers are not open.
   With no sound server that is the whole story: `prim ctl voice test` exits 1 with the reason.

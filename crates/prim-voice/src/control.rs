@@ -106,6 +106,14 @@ impl Control {
             && self.mic_live.swap(false, Ordering::SeqCst)
     }
 
+    /// A meter or loopback request arrived. It is not the controller: it never renews the
+    /// controller deadline (a stalled controller whose meter keeps asking must not keep a
+    /// live microphone live), and a deadline already past is enforced first. True when this
+    /// call muted.
+    pub fn diagnostic_arrived(&self) -> bool {
+        self.enforce_deadline()
+    }
+
     /// The microphone stream is wanted right now.
     pub fn wants_input(&self) -> bool {
         self.in_device && self.mic_live.load(Ordering::SeqCst)
@@ -367,6 +375,10 @@ fn apply_audio(sh: &Shared, monitor: Option<bool>, test: TestOp) -> String {
             String::new()
         }
         TestOp::Start { seconds } => {
+            // The request is itself the first lease: the requester renews it (about every
+            // second) for as long as it waits for the recording, and a requester that dies
+            // lets the recording go within the lease (`Loopback::tick`).
+            sh.ctl.monitor_until_us.store(mono_us() + MONITOR_LEASE_US, Ordering::SeqCst);
             let rate = sh.gen.capture_rate.load(Ordering::SeqCst);
             match sh.loopback.start(seconds, sh.ctl.has_capture(&sh.cfg), rate, mono_us()) {
                 Ok(()) => {
@@ -447,6 +459,24 @@ fn report(sh: &Shared, ack: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_meter_request_neither_renews_nor_outruns_the_controller_deadline() {
+        let c = Control::new(&Config {
+            supervised: true,
+            ..Config::default()
+        });
+        c.mic_live.store(true, Ordering::SeqCst);
+        // The controller spoke long ago; the meter's renewal is the first message after a stall.
+        c.last_ctl_us.store(1, Ordering::SeqCst);
+        assert!(c.diagnostic_arrived(), "the expired deadline is enforced first");
+        assert!(!c.mic_live.load(Ordering::SeqCst), "a stalled controller's live microphone is muted");
+        // A diagnostic never counts as the controller being there.
+        c.mic_live.store(true, Ordering::SeqCst);
+        let before = c.last_ctl_us.load(Ordering::SeqCst);
+        c.diagnostic_arrived();
+        assert_eq!(c.last_ctl_us.load(Ordering::SeqCst), before, "no renewal from a meter");
+    }
 
     #[test]
     fn wire_flags_follow_the_targets() {

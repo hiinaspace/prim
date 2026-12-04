@@ -221,8 +221,12 @@ fn handle(sh: &Shared, m: RtMsg, read_us: u64, matched: &mut bool) -> Flow {
             });
         }
         RtMsg::VoiceAudioControl { req, monitor, test } => {
-            // A meter or a test is a controller too: the session asks for them.
-            sh.ctl.last_ctl_us.store(crate::clock::mono_us(), Ordering::SeqCst);
+            // A meter or a test is not the controller: it does not renew the deadline, and a
+            // deadline already past is enforced before the request is looked at.
+            if sh.ctl.diagnostic_arrived() {
+                sh.stats.bump("link_mutes");
+                sh.send_cmd(crate::control::Cmd::Announce);
+            }
             sh.send_cmd(crate::control::Cmd::Audio { req, monitor, test });
         }
         RtMsg::TrackingLease { held } => tracking_lease(sh, held),

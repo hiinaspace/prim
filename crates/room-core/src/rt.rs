@@ -93,6 +93,9 @@ pub mod loopback {
     pub const PLAYING: u8 = 2;
     /// The last test failed; `reason` says why. It stays until the next request.
     pub const FAILED: u8 = 3;
+    /// The last test played back to its end (cancel and failure never read as this). It stays
+    /// until the next request or a cancel.
+    pub const DONE: u8 = 4;
     /// Longest reason carried (bytes).
     pub const REASON_MAX: usize = 120;
     /// The longest test a request may ask for, in seconds (bounds the voice client's memory).
@@ -104,6 +107,7 @@ pub mod loopback {
             IDLE => "idle",
             RECORDING => "recording",
             PLAYING => "playing",
+            DONE => "done",
             _ => "failed",
         }
     }
@@ -488,7 +492,7 @@ impl RtMsg {
                     _ => return Err(DecodeError::Field("mic level")),
                 };
                 let state = r.u8()?;
-                if state > loopback::FAILED {
+                if state > loopback::DONE {
                     return Err(DecodeError::Field("loopback state"));
                 }
                 let t_ds = r.u16()?;
@@ -674,6 +678,15 @@ mod tests {
                 of_ds: 40,
                 reason: String::new(),
                 refused: "a test is already running".into(),
+            },
+            RtMsg::VoiceAudio {
+                ack: 0,
+                mic: None,
+                state: loopback::DONE,
+                t_ds: 40,
+                of_ds: 40,
+                reason: String::new(),
+                refused: String::new(),
             },
             RtMsg::VoiceAudio {
                 ack: 0,

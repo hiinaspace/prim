@@ -337,6 +337,8 @@ impl Shared {
             crate::clock::mono_us(),
             matches!(inp, dev::FAILED | dev::LOST),
             self.ctl.wants_output() && out != dev::OPEN,
+            // The requester renews the monitor lease while it waits for the recording.
+            !self.ctl.monitoring(),
             &why,
         );
     }

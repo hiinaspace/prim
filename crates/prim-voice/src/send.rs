@@ -124,6 +124,24 @@ impl MicGate {
         &self.out
     }
 
+    /// Samples waiting for a whole frame.
+    pub fn pending(&self) -> usize {
+        self.buf.len()
+    }
+
+    /// A hard cut for a loopback test: gain 0 now (no fade-out frame of test audio) and
+    /// whatever was half-built is dropped.
+    pub fn cut(&mut self) {
+        self.gain = 0.0;
+        self.buf.clear();
+    }
+
+    /// Drop the partial frame: samples captured while muted must not ride out with the first
+    /// frame after an unmute (the gate judges a frame when it drains, not when it was captured).
+    pub fn discard_partial(&mut self) {
+        self.buf.clear();
+    }
+
     /// The next whole frame, judged against `live` as of now. `fade` false is the seeded
     /// test fault: the gain jumps, which clicks.
     pub fn next(&mut self, live: bool, fade: bool) -> Option<Gated> {
@@ -213,6 +231,32 @@ pub fn feed_gated<F: FnMut(VoicePacket) -> bool>(
         }
     }
     true
+}
+
+/// One encoder pass over freshly captured `pcm`. The decision to send is made for the samples
+/// of this pass as they arrive, not later when a frame drains: a loopback test (`blocked`)
+/// cuts the gate at once, and what remains of a partial frame after a muted pass is dropped.
+#[allow(clippy::too_many_arguments)]
+pub fn gate_pass<F: FnMut(VoicePacket) -> bool>(
+    enc: &mut VoiceEncoder,
+    gate: &mut MicGate,
+    pcm: &[f32],
+    mic_live: bool,
+    blocked: bool,
+    fade: bool,
+    stats: Option<&crate::shared::Stats>,
+    counts: &mut GateCounts,
+    emit: F,
+) -> bool {
+    let live = mic_live && !blocked;
+    if blocked {
+        gate.cut();
+    }
+    let ok = feed_gated(enc, gate, pcm, || live, fade, stats, counts, emit);
+    if !live {
+        gate.discard_partial();
+    }
+    ok
 }
 
 fn gate_rate(g: &MicGate) -> u32 {
@@ -358,12 +402,13 @@ fn encoder_loop(sh: &Shared) {
         let enc = enc.as_mut().unwrap();
         let gate = gate.get_or_insert_with(|| MicGate::new(rate, gate_gain));
         let before = counts;
-        let ok = feed_gated(
+        let ok = gate_pass(
             enc,
             gate,
             &tmp[..n],
+            sh.ctl.mic_live.load(Ordering::SeqCst),
             // A loopback test keeps the gate shut whatever `mic_live` says: it never talks to the room.
-            || sh.ctl.mic_live.load(Ordering::SeqCst) && !sh.loopback.blocks_send(),
+            sh.loopback.blocks_send(),
             fade,
             Some(&sh.stats),
             &mut counts,
@@ -608,6 +653,77 @@ mod tests {
             (wall_frames as u32) * 960,
             "timestamp counts the muted time"
         );
+    }
+
+    fn new_enc(rate: u32) -> VoiceEncoder {
+        VoiceEncoder::new(VoiceEncoderConfig {
+            input_sample_rate: rate,
+            enable_dtx: true,
+            ..Default::default()
+        })
+        .unwrap()
+    }
+
+    /// Starting a loopback test while speaking: nothing captured from then on is encoded
+    /// (no fade-out frame of the test's audio), only the END marker of the talkspurt.
+    #[test]
+    fn a_test_starting_mid_speech_lets_no_audio_through() {
+        let rate = 48_000;
+        let frame = (rate / 50) as usize;
+        let mut enc = new_enc(rate);
+        let mut gate = MicGate::new(rate, 1.0);
+        let mut counts = GateCounts::default();
+        let mut pkts: Vec<VoicePacket> = Vec::new();
+        let mut pos = 0usize;
+        for _ in 0..10 {
+            let pcm = tone_at(rate, frame, pos);
+            pos += frame;
+            gate_pass(&mut enc, &mut gate, &pcm, true, false, true, None, &mut counts, |p| {
+                pkts.push(p);
+                true
+            });
+        }
+        let voiced = pkts.iter().filter(|p| !p.payload.is_empty()).count();
+        assert!(voiced >= 9);
+        // The test starts: this pass and the next hold audio that must not leave. Half a
+        // frame first, so a partial frame is also in play.
+        for n in [frame / 2, frame, frame, frame * 3 / 2] {
+            let pcm = tone_at(rate, n, pos);
+            pos += n;
+            gate_pass(&mut enc, &mut gate, &pcm, true, true, true, None, &mut counts, |p| {
+                pkts.push(p);
+                true
+            });
+        }
+        let voiced_after = pkts.iter().filter(|p| !p.payload.is_empty()).count();
+        assert_eq!(voiced_after, voiced, "no voiced packet after the test began");
+        assert_eq!(gate.pending(), 0);
+    }
+
+    /// Capture runs while muted (a meter watches): a partial frame captured then is dropped,
+    /// so unmuting does not send it.
+    #[test]
+    fn a_partial_frame_captured_while_muted_is_not_sent_on_unmute() {
+        let rate = 48_000;
+        let frame = (rate / 50) as usize;
+        let mut enc = new_enc(rate);
+        let mut gate = MicGate::new(rate, 0.0);
+        let mut counts = GateCounts::default();
+        let mut pkts: Vec<VoicePacket> = Vec::new();
+        let pcm = tone_at(rate, frame + frame / 2, 0);
+        gate_pass(&mut enc, &mut gate, &pcm, false, false, true, None, &mut counts, |p| {
+            pkts.push(p);
+            true
+        });
+        assert_eq!(gate.pending(), 0, "the half frame captured while muted is gone");
+        // Unmute with exactly half a frame: nothing is complete, so nothing is sent yet.
+        let pcm = tone_at(rate, frame / 2, 0);
+        gate_pass(&mut enc, &mut gate, &pcm, true, false, true, None, &mut counts, |p| {
+            pkts.push(p);
+            true
+        });
+        assert!(pkts.iter().all(|p| p.payload.is_empty()), "nothing voiced left while muted");
+        assert_eq!(gate.pending(), frame / 2);
     }
 
     #[test]
