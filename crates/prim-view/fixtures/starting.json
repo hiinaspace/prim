@@ -1,0 +1,76 @@
+{
+ "name": "starting",
+ "title": "Starting up, opening devices",
+ "source": "captured from a real prim session (CI bundle) on a private sound-server graph by tools/record-voice-states.py",
+ "frames": [
+  {
+   "t_ms": 0,
+   "ok": true,
+   "voice": {
+    "running": false,
+    "wanted": true,
+    "mic": false,
+    "deaf": false,
+    "state": "off",
+    "detail": "",
+    "pid": null,
+    "starts": 0,
+    "audio_open": false,
+    "audio_error": "voice is not running"
+   }
+  },
+  {
+   "t_ms": 250,
+   "ok": true,
+   "voice": {
+    "running": true,
+    "wanted": true,
+    "mic": false,
+    "deaf": false,
+    "state": "running",
+    "detail": "",
+    "pid": 2393273,
+    "starts": 1,
+    "audio_open": false,
+    "audio_error": "starting voice"
+   }
+  },
+  {
+   "t_ms": 500,
+   "ok": true,
+   "voice": {
+    "running": true,
+    "wanted": true,
+    "mic": false,
+    "deaf": false,
+    "state": "running",
+    "detail": "",
+    "pid": 2393273,
+    "starts": 1,
+    "audio_open": true,
+    "audio_error": ""
+   }
+  },
+  {
+   "t_ms": 1000,
+   "ok": true,
+   "voice": {
+    "running": true,
+    "wanted": true,
+    "mic": false,
+    "deaf": false,
+    "state": "running",
+    "detail": "",
+    "pid": 2393273,
+    "starts": 1,
+    "audio_open": true,
+    "audio_error": ""
+   }
+  }
+ ],
+ "phases": [
+  "off",
+  "starting",
+  "ready"
+ ]
+}

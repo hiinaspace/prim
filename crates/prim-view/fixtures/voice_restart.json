@@ -1,0 +1,93 @@
+{
+ "name": "voice_restart",
+ "title": "Voice process killed and restarted",
+ "source": "captured from a real prim session (CI bundle) on a private sound-server graph by tools/record-voice-states.py",
+ "frames": [
+  {
+   "t_ms": 0,
+   "ok": true,
+   "voice": {
+    "running": true,
+    "wanted": true,
+    "mic": true,
+    "deaf": false,
+    "state": "running",
+    "detail": "",
+    "pid": 2393273,
+    "starts": 1,
+    "audio_open": true,
+    "audio_error": ""
+   }
+  },
+  {
+   "t_ms": 750,
+   "ok": true,
+   "voice": {
+    "running": false,
+    "wanted": true,
+    "mic": true,
+    "deaf": false,
+    "state": "restarting",
+    "detail": "stopped; restarting",
+    "pid": null,
+    "starts": 1,
+    "audio_open": false,
+    "audio_error": "stopped; restarting"
+   }
+  },
+  {
+   "t_ms": 1751,
+   "ok": true,
+   "voice": {
+    "running": true,
+    "wanted": true,
+    "mic": true,
+    "deaf": false,
+    "state": "running",
+    "detail": "",
+    "pid": 2393790,
+    "starts": 2,
+    "audio_open": false,
+    "audio_error": "starting voice"
+   }
+  },
+  {
+   "t_ms": 2001,
+   "ok": true,
+   "voice": {
+    "running": true,
+    "wanted": true,
+    "mic": true,
+    "deaf": false,
+    "state": "running",
+    "detail": "",
+    "pid": 2393790,
+    "starts": 2,
+    "audio_open": true,
+    "audio_error": ""
+   }
+  },
+  {
+   "t_ms": 3251,
+   "ok": true,
+   "voice": {
+    "running": true,
+    "wanted": true,
+    "mic": true,
+    "deaf": false,
+    "state": "running",
+    "detail": "",
+    "pid": 2393790,
+    "starts": 2,
+    "audio_open": true,
+    "audio_error": ""
+   }
+  }
+ ],
+ "phases": [
+  "ready",
+  "restarting",
+  "starting",
+  "ready"
+ ]
+}

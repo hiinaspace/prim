@@ -1,0 +1,74 @@
+{
+ "name": "deafened",
+ "title": "Deafened",
+ "source": "captured from a real prim session (CI bundle) on a private sound-server graph by tools/record-voice-states.py",
+ "frames": [
+  {
+   "t_ms": 0,
+   "ok": true,
+   "voice": {
+    "running": true,
+    "wanted": true,
+    "mic": true,
+    "deaf": false,
+    "state": "running",
+    "detail": "",
+    "pid": 2393273,
+    "starts": 1,
+    "audio_open": true,
+    "audio_error": ""
+   }
+  },
+  {
+   "t_ms": 750,
+   "ok": true,
+   "voice": {
+    "running": true,
+    "wanted": true,
+    "mic": true,
+    "deaf": true,
+    "state": "running",
+    "detail": "",
+    "pid": 2393273,
+    "starts": 1,
+    "audio_open": true,
+    "audio_error": ""
+   }
+  },
+  {
+   "t_ms": 2251,
+   "ok": true,
+   "voice": {
+    "running": true,
+    "wanted": true,
+    "mic": true,
+    "deaf": true,
+    "state": "running",
+    "detail": "",
+    "pid": 2393273,
+    "starts": 1,
+    "audio_open": true,
+    "audio_error": ""
+   }
+  },
+  {
+   "t_ms": 3501,
+   "ok": true,
+   "voice": {
+    "running": true,
+    "wanted": true,
+    "mic": true,
+    "deaf": true,
+    "state": "running",
+    "detail": "",
+    "pid": 2393273,
+    "starts": 1,
+    "audio_open": true,
+    "audio_error": ""
+   }
+  }
+ ],
+ "phases": [
+  "ready"
+ ]
+}

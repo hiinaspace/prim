@@ -1,0 +1,108 @@
+{
+ "name": "device_error",
+ "title": "Sound server gone: device error",
+ "source": "captured from a real prim session (CI bundle) on a private sound-server graph by tools/record-voice-states.py",
+ "frames": [
+  {
+   "t_ms": 0,
+   "ok": true,
+   "voice": {
+    "running": true,
+    "wanted": true,
+    "mic": true,
+    "deaf": false,
+    "state": "running",
+    "detail": "",
+    "pid": 2393273,
+    "starts": 1,
+    "audio_open": true,
+    "audio_error": ""
+   }
+  },
+  {
+   "t_ms": 1000,
+   "ok": true,
+   "voice": {
+    "running": true,
+    "wanted": true,
+    "mic": true,
+    "deaf": false,
+    "state": "running",
+    "detail": "",
+    "pid": 2393273,
+    "starts": 1,
+    "audio_open": false,
+    "audio_error": "no usable audio output (speakers)"
+   }
+  },
+  {
+   "t_ms": 2501,
+   "ok": true,
+   "voice": {
+    "running": true,
+    "wanted": true,
+    "mic": true,
+    "deaf": false,
+    "state": "running",
+    "detail": "",
+    "pid": 2393273,
+    "starts": 1,
+    "audio_open": false,
+    "audio_error": "no usable audio output (speakers)"
+   }
+  },
+  {
+   "t_ms": 4001,
+   "ok": true,
+   "voice": {
+    "running": true,
+    "wanted": true,
+    "mic": true,
+    "deaf": false,
+    "state": "running",
+    "detail": "",
+    "pid": 2393273,
+    "starts": 1,
+    "audio_open": false,
+    "audio_error": "no usable audio output (speakers)"
+   }
+  },
+  {
+   "t_ms": 4501,
+   "ok": true,
+   "voice": {
+    "running": true,
+    "wanted": true,
+    "mic": true,
+    "deaf": false,
+    "state": "running",
+    "detail": "",
+    "pid": 2393273,
+    "starts": 1,
+    "audio_open": true,
+    "audio_error": ""
+   }
+  },
+  {
+   "t_ms": 5502,
+   "ok": true,
+   "voice": {
+    "running": true,
+    "wanted": true,
+    "mic": true,
+    "deaf": false,
+    "state": "running",
+    "detail": "",
+    "pid": 2393273,
+    "starts": 1,
+    "audio_open": true,
+    "audio_error": ""
+   }
+  }
+ ],
+ "phases": [
+  "ready",
+  "device_error",
+  "ready"
+ ]
+}
