@@ -17,8 +17,15 @@ extends RefCounted
 ##   many_on    nine alternating presses, the last one Unmute (voice must go live: liveness)
 ##   ui         right after presses the button shows the last press, marked pending until
 ##              voice reports it
-
-const MUTED_FRAMES := 3 # a fade tail and an end marker may follow a mute
+## Wiring round 4 (the voice process is the authority; quiet is checked with no settling:
+## zero frames from the instant the Mute is acknowledged):
+##   deafen_after_cli_mute  live from the menu, `prim ctl session mic off`, then the menu
+##              (not yet refreshed) presses Deafen: the mic stays muted (astra 7)
+##   stale_refused  `prim ctl session mic on` then `off`, then the menu (still showing the
+##              older state) presses Unmute: refused, the switch shows off again
+##   session_down   live, the session is killed, Mute pressed while it is down: the menu
+##              brings a session back and the Mute still lands (astra 3)
+##   same voice     every case runs on one voice process and one stream incarnation
 
 var t # room_test.gd node: _check, _wait, get_tree
 var session
@@ -46,8 +53,17 @@ func run(test) -> void:
 	await _control()
 	await _double()
 	await _reconnect()
+	var pid0 := int(session.voice.get("pid", -1))
+	var inc0 := int(rep.get("incarnation", 0))
 	await _many(12, "many")
 	await _many_on()
+	await _deafen_after_cli_mute()
+	await _stale_refused()
+	await _session_down()
+	var rep1: Dictionary = await _report()
+	t._check("presses: mute and deafen never restarted voice (same pid, same incarnation)",
+		int(session.voice.get("pid", -2)) == pid0 and int(rep1.get("incarnation", -1)) == inc0,
+		{"pid0": pid0, "inc0": inc0, "voice": session.voice, "report": rep1})
 
 
 # ---- probes ------------------------------------------------------------------------
@@ -116,14 +132,45 @@ func _press(on: bool) -> void:
 
 
 func _quiet(name: String, settle: float, extra := {}) -> void:
-	await _wait_s(settle)
-	var w: Dictionary = await _watch(2.0)
+	# Wait only for the acknowledgement (the menu no longer pending, voice reporting muted),
+	# then no frame at all may follow: no settling allowance.
+	var end := Time.get_ticks_msec() + int((settle + 3.0) * 1000.0)
+	var v: Dictionary = await _report()
+	while (_pending_shown() or _live(v)) and Time.get_ticks_msec() < end:
+		await _frames(1)
+		v = await _report()
+	var s0: int = await _sent()
+	var w: Dictionary = await _watch_from(2.0, s0)
 	w.merge(extra)
 	w["report_now"] = await _report()
-	t._check("presses %s: last press Mute -> voice muted by its own report, no frames" % name,
-		w["live_samples"] == 0 and w["frames"] <= MUTED_FRAMES, w)
+	t._check("presses %s: last press Mute -> from its acknowledgement voice reports muted and sends no frame" % name,
+		w["live_samples"] == 0 and w["frames"] == 0, w)
 	t._check("presses %s: the menu shows the last press (off)" % name, not menu.mic_button.button_pressed,
 		{"button": menu.mic_button.button_pressed, "voice": session.voice})
+
+
+## From a frame count taken at the instant that matters: live reports and frames since.
+func _watch_from(secs: float, s0: int) -> Dictionary:
+	var live := 0
+	var n := 0
+	var most := 0
+	var end := Time.get_ticks_msec() + int(secs * 1000.0)
+	while Time.get_ticks_msec() < end:
+		if _live(await _report()):
+			live += 1
+		most = maxi(most, (await _sent()) - s0)
+		n += 1
+		await _wait_s(0.02)
+	return {"live_samples": live, "samples": n, "frames": most}
+
+
+func _prim(args: Array) -> Dictionary:
+	var out := []
+	var all := ["ctl", "--socket", OS.get_environment("PRIM_SOCKET")]
+	all.append_array(args)
+	var code := OS.execute(OS.get_environment("PRIM_BIN"), PackedStringArray(all), out, true)
+	var d = JSON.parse_string(out[0] if out.size() > 0 else "")
+	return {"code": code, "json": d if d is Dictionary else {}, "out": out}
 
 
 ## The menu marks a press "pending" until voice reports it (the design rule's UI half).
@@ -210,3 +257,67 @@ func _many_on() -> void:
 	t._check("presses many_on: last press Unmute -> voice live and frames flow", _live(w["report_now"]) and w["frames"] >= 20, w)
 	_press(false)
 	await _quiet("many_on cleanup", 3.0)
+
+
+func _go_live(name: String) -> bool:
+	_press(true)
+	var v: Dictionary = await _report_until(func(x): return _live(x), 6.0)
+	return t._check("presses %s: live from the menu" % name, _live(v), v)
+
+
+## astra 7: the CLI mutes; the menu, which has not refreshed, presses Deafen right after.
+func _deafen_after_cli_mute() -> void:
+	await _reset("deafen_after_cli_mute")
+	if not await _go_live("deafen_after_cli_mute"):
+		return
+	await _wait_s(1.5) # the menu shows live
+	# OS.execute blocks this frame: no reply or poll can reach the menu before the press.
+	var r := _prim(["session", "mic", "off"])
+	menu.deafen_button.button_pressed = true
+	var s0: int = await _sent()
+	var w: Dictionary = await _watch_from(2.0, s0)
+	var v: Dictionary = await _report_until(func(x): return x.get("deaf", false), 5.0)
+	w["cli"] = r
+	w["report_now"] = v
+	t._check("presses deafen_after_cli_mute: Deafen after a CLI mute keeps the mic muted, no frame (astra 7)",
+		w["live_samples"] == 0 and w["frames"] == 0 and v.get("deaf", false) and not _live(v), w)
+	menu.deafen_button.button_pressed = false
+	await _report_until(func(x): return not x.get("deaf", true), 5.0)
+
+
+## A press made from a state that is no longer current is refused, and the switch shows the
+## current state again.
+func _stale_refused() -> void:
+	await _reset("stale_refused")
+	var r1 := _prim(["session", "mic", "on"])
+	var r2 := _prim(["session", "mic", "off"])
+	_press(true) # the menu still shows off from before the CLI changes
+	var s0: int = await _sent()
+	var w: Dictionary = await _watch_from(2.0, s0)
+	await _wait_s(0.5)
+	w["cli"] = [r1["code"], r2["code"]]
+	w["button"] = menu.mic_button.button_pressed
+	w["pending"] = _pending_shown()
+	w["voice"] = session.voice
+	t._check("presses stale_refused: an Unmute from a stale view is refused, no frame",
+		w["live_samples"] == 0 and w["frames"] == 0, w)
+	t._check("presses stale_refused: the switch is refreshed to voice's state (off, not pending)",
+		not menu.mic_button.button_pressed and not _pending_shown(), w)
+
+
+## astra 3: Mute pressed while the session is down still lands on the running voice.
+func _session_down() -> void:
+	await _reset("session_down")
+	if not await _go_live("session_down"):
+		return
+	await _wait_s(1.5)
+	var st := _prim(["session", "status"])
+	var spid := int(st["json"].get("pid", -1))
+	if not t._check("presses session_down: know the session pid", spid > 0, st):
+		return
+	OS.execute("kill", ["-KILL", str(spid)])
+	_press(false)
+	var v: Dictionary = await _report_until(func(x): return x.get("reported", false) and not _live(x), 10.0)
+	t._check("presses session_down: the Mute pressed while the session was down landed", not _live(v),
+		{"report": v, "voice": session.voice})
+	await _quiet("session_down", 3.0)

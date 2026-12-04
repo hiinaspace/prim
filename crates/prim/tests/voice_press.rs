@@ -1,13 +1,20 @@
-//! Wiring fix 3 oracle (Rust half): the person's last press is what voice does, whatever
-//! order the requests reach `prim session` in and whatever happens to the voice process
-//! meanwhile.
+//! Wiring round 4 oracle (Rust half): the microphone is never live after a Mute, whoever
+//! presses what, in whatever order the requests arrive, and whatever happens to the session
+//! or the voice process meanwhile. Mute and Deafen never restart voice.
 //!
 //! Real processes: one room daemon (in this test), a real `prim session` (spawned), and the
 //! real voice client it starts (tone "microphone", null output: never real devices).
 //! The assertions read **voice's own report** (`VoiceStatus` from the daemon: what the
 //! voice process reported, never the session's belief) and the **encoded frames** voice
 //! puts on the wire (`rt.sent`, the `VoiceOut` packets the daemon accepted from the voice
-//! holder; a muted voice client encodes nothing).
+//! holder). Quiet is checked **from the instant** of the acknowledgement (or the press),
+//! with no settling wait: zero frames after voice acknowledged a Mute, until an accepted
+//! Unmute.
+//!
+//! Each case names the item it covers: `hole N` is `wiring-check.md` D N, `astra N` is item
+//! N of `wiring-fix3-check-astra.md`.
+//!
+//! How each front end talks is in `mod fe`, the only part that depends on the protocol.
 //!
 //! The Godot half (menu -> RoomSession -> PrimClient -> session) is
 //! `client/net/voice_press_test.gd`, driven by `tools/test-voice-press.py`.
@@ -17,36 +24,107 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use prim_client::session::{SessionClient, SessionRequest, SessionStatus};
+use prim_client::session::{SessionClient, SessionRequest, SessionStatus, VoiceState};
 use prim_room::daemon::{Daemon, DaemonOpts, Start};
 use prim_room::local::{Client, ReplyJson, Request};
+use prim_room::rt::VoiceStatusJson;
 use prim_room::transport::iroh::{IrohConfig, IrohTransport, PeerAddrs, RelaySetting};
 
-/// What a front end sends for one press, given the whole desired state after it and the
-/// sequence the press was given where it happened (as `room_session.gd` sends it through
-/// `PrimClient.session_request("set_voice", ...)`).
-fn press(mic: bool, deaf: bool, seq: u64) -> SessionRequest {
-    SessionRequest::SetVoice { mic: Some(mic), deaf: Some(deaf), seq: Some(seq) }
-}
+/// The requests each front end sends, as built at the commit under test. A front end acts on
+/// what it last saw (`seen`), never on anything newer.
+mod fe {
+    use super::*;
 
-/// CLOCK_MONOTONIC microseconds: where a press happens, this is its sequence.
-fn now_seq() -> u64 {
-    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-    // SAFETY: ts is a valid out pointer.
-    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
-    ts.tv_sec as u64 * 1_000_000 + ts.tv_nsec as u64 / 1_000
+    /// CLOCK_MONOTONIC microseconds (where a press happens, a942bf1 numbers it with this).
+    pub fn now_seq() -> u64 {
+        let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: ts is a valid out pointer.
+        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+        ts.tv_sec as u64 * 1_000_000 + ts.tv_nsec as u64 / 1_000
+    }
+
+    /// The Godot menu's Microphone switch (room_session.gd `set_mic`): the whole desired state
+    /// it holds, with the press's sequence.
+    pub fn godot_mic(on: bool, seen: &VoiceState) -> SessionRequest {
+        godot_mic_at(on, seen, now_seq())
+    }
+
+    /// The same press, made at `when` (delivered later).
+    pub fn godot_mic_at(on: bool, seen: &VoiceState, when: u64) -> SessionRequest {
+        SessionRequest::SetVoice { mic: Some(on), deaf: Some(seen.want_deaf), seq: Some(when) }
+    }
+
+    /// The menu's Deafen switch: again the whole desired state the menu holds.
+    pub fn godot_deaf(on: bool, seen: &VoiceState) -> SessionRequest {
+        SessionRequest::SetVoice { mic: Some(seen.want_mic), deaf: Some(on), seq: Some(now_seq()) }
+    }
+
+    /// `prim ui`'s Mic button: it flips the mic it shows and sends both fields
+    /// (supervise.rs `restart_with`).
+    pub fn ui_mic_click(seen: &VoiceState) -> Vec<SessionRequest> {
+        vec![SessionRequest::SetMic { on: !seen.mic }, SessionRequest::SetDeafen { on: seen.deaf }]
+    }
+
+    /// `prim ctl session mic on|off`.
+    pub fn cli_mic(on: bool, _seen: &VoiceState) -> SessionRequest {
+        SessionRequest::SetVoice { mic: Some(on), deaf: None, seq: Some(now_seq()) }
+    }
+
+    /// `prim ctl session deafen on|off`.
+    pub fn cli_deaf(on: bool, _seen: &VoiceState) -> SessionRequest {
+        SessionRequest::SetVoice { mic: None, deaf: Some(on), seq: Some(now_seq()) }
+    }
+
+    /// A CLI Unmute and a Godot Mute made in the same microsecond (astra 2).
+    pub fn same_instant(seen: &VoiceState) -> (SessionRequest, SessionRequest) {
+        let s = now_seq();
+        (
+            SessionRequest::SetVoice { mic: Some(true), deaf: None, seq: Some(s) },
+            SessionRequest::SetVoice { mic: Some(false), deaf: Some(seen.want_deaf), seq: Some(s) },
+        )
+    }
+
+    /// The old unsequenced path, as an Unmute: what a writer that knows nothing sends.
+    pub fn unmute_without_version() -> SessionRequest {
+        SessionRequest::SetMic { on: true }
+    }
+
+    /// `prim ctl voice mute|unmute` straight to the daemon, from what it read before.
+    pub fn direct_mic(req: u64, on: bool, _seen: &VoiceStatusJson) -> Request {
+        Request::VoiceControl { req, mic: Some(on), deaf: None, tray_live: None, incarnation: None }
+    }
+
+    /// The session's reply says voice acknowledged the request (a942bf1: the desired state
+    /// it carries was applied).
+    pub fn acked(v: &VoiceState) -> bool {
+        !v.pending && v.applied_seq >= v.seq
+    }
+
+    /// Env for a session whose relay of an Unmute is held this long (test hook).
+    pub fn hold_unmute_env(ms: &'static str) -> Vec<(&'static str, &'static str)> {
+        vec![("PRIM_SESSION_TEST_SEND_DELAY_MS", ms), ("PRIM_SESSION_TEST_UNMUTE_DELAY_MS", ms)]
+    }
 }
 
 struct Room {
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
     daemon: Option<Daemon>,
     socket: PathBuf,
-    session: std::process::Child,
+    session: Option<std::process::Child>,
+    env: Vec<(String, String)>,
+    /// Processes this test started itself (a hand-started voice, a tracker).
+    others: Vec<std::process::Child>,
 }
 
 impl Room {
-    /// A founded room with a `prim session` attached to it (voice starts muted).
     async fn start(extra_env: &[(&str, &str)]) -> Room {
+        let mut r = Room::daemon_only(extra_env).await;
+        r.spawn_session();
+        r
+    }
+
+    /// A founded room with no session yet.
+    async fn daemon_only(extra_env: &[(&str, &str)]) -> Room {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("room.sock");
         let opts = DaemonOpts {
@@ -70,20 +148,68 @@ impl Room {
         })
         .await
         .unwrap();
+        let env = extra_env.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        Room { dir, daemon: Some(daemon), socket, session: None, env, others: vec![] }
+    }
+
+    fn rt_socket(&self) -> PathBuf {
+        self.dir.path().join("rt.sock")
+    }
+
+    fn spawn_session(&mut self) {
         let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_prim"));
         cmd.args(["session", "--socket"])
-            .arg(&socket)
+            .arg(&self.socket)
             .env("PRIM_BIN", env!("CARGO_BIN_EXE_prim"))
             .env("PRIM_SESSION_VOICE_TEST", "1")
-            .env("XDG_STATE_HOME", dir.path().join("xdg-state"))
+            .env("XDG_STATE_HOME", self.dir.path().join("xdg-state"))
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
-        for (k, v) in extra_env {
+        for (k, v) in &self.env {
             cmd.env(k, v);
         }
-        let session = cmd.spawn().unwrap();
-        Room { _dir: dir, daemon: Some(daemon), socket, session }
+        self.session = Some(cmd.spawn().unwrap());
+    }
+
+    /// The session dies (SIGKILL); voice keeps running.
+    fn kill_session(&mut self) {
+        if let Some(mut s) = self.session.take() {
+            let _ = s.kill();
+            let _ = s.wait();
+        }
+    }
+
+    /// `prim voice` started by hand (not by a session): tone mic, null sink, muted, and no
+    /// `--incarnation` on its command line.
+    fn spawn_voice_by_hand(&mut self) {
+        let c = std::process::Command::new(env!("CARGO_BIN_EXE_prim"))
+            .arg("voice")
+            .arg(format!("--rt-socket={}", self.rt_socket().display()))
+            .args(["--capture=tone:auto", "--output=null", "--start-muted"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        self.others.push(c);
+    }
+
+    /// A tracking source holding the tracking lease (voice safety-mutes when it goes).
+    fn spawn_tracker(&mut self) -> u32 {
+        let c = std::process::Command::new(env!("CARGO_BIN_EXE_prim"))
+            .arg("voice")
+            .arg("track")
+            .arg(format!("--rt-socket={}", self.rt_socket().display()))
+            .args(["--yaw", "0"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = c.id();
+        self.others.push(c);
+        pid
     }
 
     fn sc(&self) -> SessionClient {
@@ -92,7 +218,29 @@ impl Room {
 
     /// One request on its own connection, as `PrimClient.session_request` sends each one.
     fn call(&self, r: &SessionRequest) -> SessionStatus {
-        self.sc().call(r).unwrap_or_else(|e| panic!("{r:?}: {e}"))
+        tokio::task::block_in_place(|| self.sc().call(r).unwrap_or_else(|e| panic!("{r:?}: {e}")))
+    }
+
+    /// A press whose reply is the acknowledgement (waits for it where the reply is not).
+    fn press(&self, r: &SessionRequest) -> SessionStatus {
+        let mut st = self.call(r);
+        let end = Instant::now() + Duration::from_secs(5);
+        while !fe::acked(&st.voice) {
+            assert!(Instant::now() < end, "{r:?} never acknowledged: {:?}", st.voice);
+            std::thread::sleep(Duration::from_millis(2));
+            st = self.call(&SessionRequest::Status);
+        }
+        st
+    }
+
+    fn presses(&self, rs: &[SessionRequest]) {
+        for r in rs {
+            self.press(r);
+        }
+    }
+
+    fn seen(&self) -> VoiceState {
+        self.call(&SessionRequest::Status).voice
     }
 
     /// Voice's own report (through the daemon, which keeps what voice last reported) and
@@ -107,7 +255,19 @@ impl Room {
             ReplyJson::Status { status } => status.rt.map(|r| r.sent).unwrap_or(0),
             other => panic!("status: {other:?}"),
         };
-        Probe { running: v.voice_running && v.reported, live: v.voice_running && v.reported && !v.muted, inc: v.incarnation, sent }
+        Probe {
+            running: v.voice_running && v.reported,
+            live: v.voice_running && v.reported && !v.muted,
+            deaf: v.voice_running && v.reported && v.deaf,
+            inc: v.incarnation,
+            sent,
+            report: v,
+        }
+    }
+
+    async fn direct(&self, mk: impl FnOnce(u64) -> Request) -> ReplyJson {
+        let mut c = Client::connect(&self.socket).await.unwrap();
+        c.call(mk).await.unwrap()
     }
 
     async fn wait(&self, secs: u64, what: &str, mut f: impl FnMut(&Probe) -> bool) -> Probe {
@@ -118,31 +278,58 @@ impl Room {
                 return p;
             }
             assert!(Instant::now() < end, "timed out waiting for {what}: {p:?}");
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
     }
 
-    /// Sample voice for `ms`: was its report ever live, and how many frames went out.
-    async fn watch(&self, ms: u64) -> Watch {
-        let first = self.probe().await;
+    /// From `base` (taken at the instant that matters) for `ms`: voice never reports a live
+    /// mic and puts no frame on the wire. Sampled every 10 ms, no settling allowed.
+    async fn quiet_from(&self, what: &str, base: &Probe, ms: u64) {
         let end = Instant::now() + Duration::from_millis(ms);
-        let mut live = 0;
-        let mut last = first;
-        while Instant::now() < end {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            last = self.probe().await;
-            live += last.live as u32;
+        let mut n = 0;
+        loop {
+            let p = self.probe().await;
+            n += 1;
+            assert!(
+                !p.live && p.sent == base.sent,
+                "{what}: voice went live or sent after the Mute: {} frames since, sample {n}, now {p:?}",
+                p.sent - base.sent
+            );
+            if Instant::now() >= end {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        Watch { live_samples: live + first.live as u32, frames: last.sent - first.sent }
+    }
+
+    /// A live mic puts frames on the wire (so a quiet result is not vacuous).
+    async fn flowing(&self, what: &str) {
+        let a = self.probe().await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let b = self.probe().await;
+        assert!(b.live && b.sent >= a.sent + 10, "{what}: a live mic must send frames: {a:?} -> {b:?}");
     }
 
     async fn ready(&self) -> Probe {
         let end = Instant::now() + Duration::from_secs(30);
-        while !self.sc().status().map(|s| s.voice.running).unwrap_or(false) {
+        while !tokio::task::block_in_place(|| self.sc().status().map(|s| s.voice.running).unwrap_or(false)) {
             assert!(Instant::now() < end, "voice never started");
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        self.wait(20, "voice reporting", |p| p.running).await
+        let p = self.wait(20, "voice reporting", |p| p.running).await;
+        assert!(!p.live, "voice must start muted: {p:?}");
+        p
+    }
+
+    async fn go_live(&self) {
+        let seen = self.seen();
+        self.press(&fe::cli_mic(true, &seen));
+        self.wait(5, "voice reports a live mic", |p| p.live).await;
+        self.flowing("go live").await;
+    }
+
+    fn voice_pid(&self) -> Option<u32> {
+        tokio::task::block_in_place(|| self.sc().status().ok().and_then(|s| s.voice.pid))
     }
 }
 
@@ -152,103 +339,323 @@ impl Drop for Room {
         let vpid = sc.status().ok().and_then(|s| s.voice.pid);
         let _ = sc.call(&SessionRequest::Quit);
         std::thread::sleep(Duration::from_millis(400));
-        let _ = self.session.kill();
-        let _ = self.session.wait();
+        self.kill_session();
         if let Some(p) = vpid {
             // SAFETY: SIGTERM to the voice client of the session this test started.
             unsafe { libc::kill(p as i32, libc::SIGTERM) };
+        }
+        for c in &mut self.others {
+            let _ = c.kill();
+            let _ = c.wait();
         }
         // The daemon goes with the test's runtime.
         drop(self.daemon.take());
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
 struct Probe {
     running: bool,
     live: bool,
+    deaf: bool,
     inc: u32,
     sent: u64,
+    report: VoiceStatusJson,
 }
 
-#[derive(Debug)]
-struct Watch {
-    live_samples: u32,
-    frames: u64,
+/// The instant a Mute was acknowledged: voice must already report muted.
+async fn acked_mute(r: &Room, what: &str) -> Probe {
+    let p = r.probe().await;
+    assert!(!p.live, "{what}: the Mute was acknowledged but voice reports a live mic: {p:?}");
+    p
 }
 
-/// A muted voice client may still emit the tail of its fade and an end marker.
-const MUTED_FRAMES: u64 = 3;
-
-/// The oracle can see a live mic (so "muted" passes below are not vacuous): one press, the
-/// report goes live and frames flow; one more, it goes quiet.
-async fn positive_control(r: &Room) {
-    tokio::task::block_in_place(|| r.call(&press(true, false, now_seq())));
-    r.wait(5, "voice reports a live mic", |p| p.live).await;
-    let w = r.watch(1000).await;
-    assert!(w.frames >= 20, "a live tone mic must put frames on the wire: {w:?}");
-    tokio::task::block_in_place(|| r.call(&press(false, false, now_seq())));
-    r.wait(5, "voice reports muted", |p| p.running && !p.live).await;
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    let w = r.watch(1000).await;
-    assert!(w.live_samples == 0 && w.frames <= MUTED_FRAMES, "muted voice sends nothing: {w:?}");
+/// Same voice process, same stream: nothing was restarted.
+fn same_voice(what: &str, pid0: Option<u32>, inc0: u32, r: &Room, p: &Probe) {
+    assert_eq!(r.voice_pid(), pid0, "{what}: the voice process changed");
+    assert_eq!(p.inc, inc0, "{what}: the voice incarnation changed");
 }
 
-/// Hole 2 (wiring-check D2): Godot sends every request on its own thread and connection, so
-/// two presses can reach the session in the opposite order. Here they do, deterministically:
-/// Unmute is pressed first and Mute second, and Mute is delivered (and answered) first.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn two_presses_delivered_out_of_order_end_on_the_last_press() {
+fn spawn_call(r: &Room, req: SessionRequest) -> std::thread::JoinHandle<Result<(), String>> {
+    let sock = r.socket.clone();
+    std::thread::spawn(move || SessionClient::new(&sock).call(&req).map(|_| ()).map_err(|e| e.to_string()))
+}
+
+macro_rules! rt_test {
+    ($name:ident, $body:expr) => {
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn $name() {
+            $body.await
+        }
+    };
+}
+
+// ---- the cases -------------------------------------------------------------------------
+
+// Positive control and the plain property: one Unmute, frames flow; one Mute, nothing from
+// the instant of its acknowledgement.
+rt_test!(control_a_mute_is_quiet_from_its_ack, async {
+    let r = Room::start(&[]).await;
+    let p0 = r.ready().await;
+    let pid0 = r.voice_pid();
+    r.go_live().await;
+    let seen = r.seen();
+    r.press(&fe::godot_mic(false, &seen));
+    let base = acked_mute(&r, "control").await;
+    r.quiet_from("control", &base, 2000).await;
+    same_voice("control", pid0, p0.inc, &r, &r.probe().await);
+});
+
+// hole 2 (wiring-check D2): Unmute pressed first and Mute second, delivered in the other order.
+rt_test!(hole2_two_presses_out_of_order_end_muted, async {
     let r = Room::start(&[]).await;
     r.ready().await;
-    positive_control(&r).await;
-    let s = now_seq();
-    let unmute = press(true, false, s);
-    let mute = press(false, false, s + 1);
-    tokio::task::block_in_place(|| {
-        r.call(&mute);
-        r.call(&unmute);
-    });
-    tokio::time::sleep(Duration::from_millis(1500)).await;
-    let w = r.watch(2000).await;
-    assert!(
-        w.live_samples == 0 && w.frames <= MUTED_FRAMES,
-        "the last press was Mute, but voice went live: {w:?} (voice now {:?})",
-        r.probe().await
-    );
-}
+    let seen = r.seen();
+    let unmute = fe::godot_mic(true, &seen);
+    let mute = fe::godot_mic(false, &seen);
+    r.press(&mute);
+    let base = acked_mute(&r, "hole 2").await;
+    r.call(&unmute);
+    r.quiet_from("hole 2", &base, 2500).await;
+});
 
-/// Hole 3 (wiring-check D3): a send planned for voice process P is still on its way when P
-/// dies; the person presses Mute; another front end turns voice on, which relaunches Q. Q
-/// must never receive P's unmute: it starts muted and stays muted, by its own report and
-/// on the wire. The session holds each planned send for 1.5 s (test hook) so Q holds the
-/// lease before P's send goes out, every run.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_relaunch_during_a_retry_never_opens_the_new_voice() {
-    let r = Room::start(&[("PRIM_SESSION_TEST_SEND_DELAY_MS", "1500")]).await;
+// hole 3 (wiring-check D3): an Unmute on its way to voice process P while P dies; Mute is
+// pressed; another front end turns voice on and the session relaunches Q. Q never opens.
+rt_test!(hole3_a_relaunch_during_a_retry_never_opens_the_new_voice, async {
+    let r = Room::start(&fe::hold_unmute_env("1500")).await;
     let p0 = r.ready().await;
-    let st = tokio::task::block_in_place(|| r.call(&SessionRequest::Status));
-    let pid_p = st.voice.pid.expect("voice pid") as i32;
-    let sock = r.socket.clone();
-    let unmute = press(true, false, now_seq());
-    let t1 = std::thread::spawn(move || SessionClient::new(&sock).call(&unmute).map(|_| ()).map_err(|e| e.to_string()));
-    // The supervisor has planned the unmute for P and is holding it.
+    let pid_p = r.voice_pid().expect("voice pid") as i32;
+    let seen = r.seen();
+    let t1 = spawn_call(&r, fe::godot_mic(true, &seen));
     tokio::time::sleep(Duration::from_millis(300)).await;
     // SAFETY: killing the voice client this test's session started.
     unsafe { libc::kill(pid_p, libc::SIGKILL) };
-    let sock = r.socket.clone();
-    let mute = press(false, false, now_seq());
-    let t2 = std::thread::spawn(move || SessionClient::new(&sock).call(&mute).map(|_| ()).map_err(|e| e.to_string()));
+    let t2 = spawn_call(&r, fe::godot_mic(false, &seen));
     tokio::time::sleep(Duration::from_millis(100)).await;
-    // Another front end (prim ctl, later the tray) turns voice on: the session relaunches.
-    let on = tokio::task::block_in_place(|| r.call(&SessionRequest::Voice { on: true }));
+    let on = r.call(&SessionRequest::Voice { on: true });
     assert!(on.voice.running && on.voice.pid != Some(pid_p as u32), "no relaunch: {:?}", on.voice);
     let q = r.wait(10, "the new voice process holds the lease", |p| p.running && p.inc != p0.inc).await;
-    let w = r.watch(3500).await;
+    assert!(!q.live, "Q started live: {q:?}");
+    r.quiet_from("hole 3", &q, 3500).await;
     let _ = (t1.join(), t2.join());
-    assert!(
-        w.live_samples == 0 && w.frames <= MUTED_FRAMES,
-        "the relaunched voice went live after the last press was Mute: {w:?} (Q {q:?}, now {:?})",
-        r.probe().await
-    );
-}
+});
+
+// astra 1: `prim ui` clicks Unmute and its request is late; Godot presses Mute and voice
+// acknowledges it; then the `prim ui` request arrives.
+rt_test!(astra1_a_late_prim_ui_unmute_does_not_beat_a_godot_mute, async {
+    let r = Room::start(&[]).await;
+    r.ready().await;
+    let seen = r.seen();
+    let ui = fe::ui_mic_click(&seen); // shows muted: this click is an Unmute
+    r.press(&fe::godot_mic(false, &seen));
+    let base = acked_mute(&r, "astra 1").await;
+    for q in &ui {
+        r.call(q);
+    }
+    r.quiet_from("astra 1", &base, 2500).await;
+});
+
+// astra 1, second half: the Unmute half of a `prim ui` click lands; a Godot Mute is made;
+// the rest of the `prim ui` click lands; then the Mute.
+rt_test!(astra1b_the_rest_of_a_prim_ui_click_does_not_drop_a_later_mute, async {
+    let r = Room::start(&[]).await;
+    r.ready().await;
+    let seen = r.seen();
+    let ui = fe::ui_mic_click(&seen);
+    r.press(&ui[0]);
+    r.wait(5, "voice live from the prim ui click", |p| p.live).await;
+    let seen = r.seen();
+    let mute = fe::godot_mic(false, &seen);
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    r.presses(&ui[1..]);
+    r.press(&mute);
+    let base = acked_mute(&r, "astra 1b").await;
+    r.quiet_from("astra 1b", &base, 2500).await;
+});
+
+// astra 2: a CLI Unmute and a Godot Mute made at the same instant; the CLI one arrives first.
+rt_test!(astra2_presses_made_at_the_same_instant_end_on_the_mute, async {
+    let r = Room::start(&[]).await;
+    r.ready().await;
+    let seen = r.seen();
+    let (cli_unmute, godot_mute) = fe::same_instant(&seen);
+    r.press(&cli_unmute);
+    r.press(&godot_mute);
+    let base = acked_mute(&r, "astra 2").await;
+    r.quiet_from("astra 2", &base, 2500).await;
+});
+
+// astra 3: voice is live; the session dies; Mute is pressed while it is down and delivered
+// to the replacement session after it adopted the running (live) voice.
+rt_test!(astra3_a_mute_pressed_while_the_session_is_down_still_mutes, async {
+    let mut r = Room::start(&[]).await;
+    let p0 = r.ready().await;
+    let pid0 = r.voice_pid();
+    r.go_live().await;
+    let seen = r.seen();
+    r.kill_session();
+    let mute = fe::godot_mic_at(false, &seen, fe::now_seq());
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    r.spawn_session();
+    let end = Instant::now() + Duration::from_secs(10);
+    while !tokio::task::block_in_place(|| r.sc().status().map(|s| s.voice.running).unwrap_or(false)) {
+        assert!(Instant::now() < end, "the new session never adopted voice");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    r.press(&mute);
+    let base = acked_mute(&r, "astra 3").await;
+    r.quiet_from("astra 3", &base, 2500).await;
+    same_voice("astra 3", pid0, p0.inc, &r, &r.probe().await);
+});
+
+// astra 4: an Unmute is on its way to the same voice process (held 1.5 s by a test hook)
+// when Mute is pressed. From the instant of the Mute press the mic never opens.
+rt_test!(astra4_an_unmute_in_flight_never_opens_the_mic_after_the_mute_press, async {
+    let r = Room::start(&fe::hold_unmute_env("1500")).await;
+    r.ready().await;
+    let seen = r.seen();
+    let t1 = spawn_call(&r, fe::godot_mic(true, &seen));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let base = r.probe().await;
+    assert!(!base.live, "astra 4: live before the Mute press: {base:?}");
+    let t2 = spawn_call(&r, fe::godot_mic(false, &seen));
+    r.quiet_from("astra 4 (from the press)", &base, 3500).await;
+    let _ = (t1.join(), t2.join());
+});
+
+// astra 5: voice P was started by something else (no --incarnation); the session adopted it.
+// An Unmute for P is in flight when P dies, Mute is pressed, and Q is relaunched.
+rt_test!(astra5_an_unmute_for_an_adopted_process_never_reaches_its_successor, async {
+    let mut r = Room::daemon_only(&fe::hold_unmute_env("1500")).await;
+    r.spawn_voice_by_hand();
+    r.wait(20, "hand-started voice reporting", |p| p.running).await;
+    r.spawn_session();
+    let p0 = r.ready().await;
+    let pid_p = r.voice_pid().expect("adopted voice pid") as i32;
+    let seen = r.seen();
+    let t1 = spawn_call(&r, fe::godot_mic(true, &seen));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // SAFETY: the voice client this test started.
+    unsafe { libc::kill(pid_p, libc::SIGKILL) };
+    let t2 = spawn_call(&r, fe::godot_mic(false, &seen));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let on = r.call(&SessionRequest::Voice { on: true });
+    assert!(on.voice.running && on.voice.pid != Some(pid_p as u32), "no relaunch: {:?}", on.voice);
+    let q = r.wait(10, "the new voice process holds the lease", |p| p.running && p.inc != p0.inc).await;
+    assert!(!q.live, "Q started live: {q:?}");
+    r.quiet_from("astra 5", &q, 3500).await;
+    let _ = (t1.join(), t2.join());
+});
+
+// astra 6: `prim ctl voice unmute`, built from what it read before, arrives after a Godot
+// Mute was acknowledged.
+rt_test!(astra6_a_late_direct_unmute_does_not_open_the_mic, async {
+    let r = Room::start(&[]).await;
+    r.ready().await;
+    let before = r.probe().await.report;
+    let seen = r.seen();
+    r.press(&fe::godot_mic(false, &seen));
+    let base = acked_mute(&r, "astra 6").await;
+    let reply = r.direct(|req| fe::direct_mic(req, true, &before)).await;
+    eprintln!("astra 6: direct unmute answered {reply:?}");
+    r.quiet_from("astra 6", &base, 2500).await;
+});
+
+// astra 6, reverse: a direct Mute is never undone by the session.
+rt_test!(astra6b_a_direct_mute_is_not_undone, async {
+    let r = Room::start(&[]).await;
+    r.ready().await;
+    r.go_live().await;
+    let now = r.probe().await.report;
+    let reply = r.direct(|req| fe::direct_mic(req, false, &now)).await;
+    assert!(matches!(reply, ReplyJson::Voice { .. }), "direct mute: {reply:?}");
+    let base = acked_mute(&r, "astra 6b").await;
+    r.quiet_from("astra 6b", &base, 2500).await;
+});
+
+// astra 7: voice live from the menu; the CLI mutes; the menu (not yet refreshed) deafens.
+rt_test!(astra7_deafen_never_reopens_a_muted_mic, async {
+    let r = Room::start(&[]).await;
+    let p0 = r.ready().await;
+    let pid0 = r.voice_pid();
+    let seen = r.seen();
+    r.press(&fe::godot_mic(true, &seen));
+    r.wait(5, "live from the menu", |p| p.live).await;
+    let godot_seen = r.seen();
+    r.press(&fe::cli_mic(false, &r.seen()));
+    let base = acked_mute(&r, "astra 7").await;
+    r.call(&fe::godot_deaf(true, &godot_seen));
+    r.wait(5, "voice reports deaf", |p| p.deaf).await;
+    r.quiet_from("astra 7", &base, 2500).await;
+    same_voice("astra 7", pid0, p0.inc, &r, &r.probe().await);
+});
+
+// astra 7, safety variant: the tracker goes, voice mutes itself; a deafen-only request
+// arrives right after. Then (liveness) an Unmute made from what is now on screen works.
+rt_test!(astra7b_deafen_right_after_a_safety_mute_keeps_the_mic_muted, async {
+    let mut r = Room::start(&[]).await;
+    r.ready().await;
+    let tracker = r.spawn_tracker();
+    r.wait(10, "tracking lease held", |p| p.report.tracking_held).await;
+    r.go_live().await;
+    // SAFETY: the tracker this test started.
+    unsafe { libc::kill(tracker as i32, libc::SIGKILL) };
+    let base = r.wait(5, "voice's safety mute", |p| !p.live).await;
+    r.call(&fe::cli_deaf(true, &r.seen()));
+    r.quiet_from("astra 7b", &base, 2500).await;
+    let seen = r.seen();
+    r.call(&fe::godot_mic(true, &seen));
+    r.wait(5, "an Unmute after the safety mute goes live", |p| p.live).await;
+});
+
+// The unsequenced path (old SetMic) cannot open the mic: an Unmute needs what the sender saw.
+rt_test!(an_unmute_without_a_version_is_refused, async {
+    let r = Room::start(&[]).await;
+    let base = r.ready().await;
+    r.call(&fe::unmute_without_version());
+    r.quiet_from("unversioned unmute", &base, 2000).await;
+});
+
+// Deafen orderings: an Undeafen made before a Deafen and delivered after it is refused.
+rt_test!(a_stale_undeafen_is_refused_and_deafen_never_touches_the_mic, async {
+    let r = Room::start(&[]).await;
+    let p0 = r.ready().await;
+    let pid0 = r.voice_pid();
+    r.press(&fe::cli_deaf(true, &r.seen()));
+    r.wait(5, "deaf", |p| p.deaf).await;
+    let seen = r.seen();
+    let undeafen = fe::godot_deaf(false, &seen);
+    let deafen = fe::godot_deaf(true, &seen);
+    r.press(&deafen);
+    r.call(&undeafen);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let p = r.probe().await;
+    assert!(p.deaf && !p.live, "the stale Undeafen must not land, nor open the mic: {p:?}");
+    same_voice("deafen", pid0, p0.inc, &r, &p);
+});
+
+// Many writers, many presses: the voice process and its stream never change.
+rt_test!(mute_and_deafen_from_every_writer_never_restart_voice, async {
+    let r = Room::start(&[]).await;
+    let p0 = r.ready().await;
+    let pid0 = r.voice_pid();
+    for i in 0..6 {
+        let s = r.seen();
+        r.call(&fe::godot_mic(i % 2 == 0, &s));
+        let s = r.seen();
+        r.call(&fe::cli_deaf(i % 2 == 0, &s));
+        let s = r.seen();
+        for q in fe::ui_mic_click(&s) {
+            r.call(&q);
+        }
+        let now = r.probe().await.report;
+        let _ = r.direct(|req| fe::direct_mic(req, false, &now)).await;
+    }
+    let s = r.seen();
+    r.press(&fe::godot_mic(false, &s));
+    let p = acked_mute(&r, "many writers").await;
+    same_voice("many writers", pid0, p0.inc, &r, &p);
+    let st = r.call(&SessionRequest::Status);
+    assert_eq!(st.voice.starts, 1, "one start only: {:?}", st.voice);
+});
