@@ -221,11 +221,14 @@ impl Owner {
                     // The request is queued at a voice that does not answer: the unmute must
                     // not be left to fire when it wakes up, so it is withdrawn now.
                     if push && matches!(other, Err(prim_client::client::VoiceError::NoAck)) && g.gen == gen {
-                        if want_mic && g.want_mic {
+                        // Only what voice last said differs from: a confirmed live mic or an
+                        // already-open ear is not a pending request.
+                        let (was_muted, was_deaf) = g.report.as_ref().map_or((true, false), |(_, s)| (s.muted, s.deaf));
+                        if want_mic && g.want_mic && was_muted {
                             g.want_mic = false;
                             g.gen += 1;
                         }
-                        if !want_deaf && !g.want_deaf {
+                        if !want_deaf && !g.want_deaf && was_deaf {
                             g.want_deaf = true;
                             g.gen += 1;
                         }
