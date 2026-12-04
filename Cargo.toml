@@ -24,3 +24,10 @@ opt-level = 3
 # Dependencies ship without debug info: shrinks target/ by gigabytes; their backtraces are rarely
 # needed. Our own crates keep full debug info.
 debug = false
+
+# room-core's simulator and authority tests spend their time in room-core's own code: at
+# opt-level 1 tests/sim.rs takes 31 s instead of 82 s on 4 CPUs (2.6x), for about a second
+# more compile. Debugging room-core in a debugger gets slightly harder; set it to 0 locally
+# if that matters.
+[profile.dev.package.room-core]
+opt-level = 1
