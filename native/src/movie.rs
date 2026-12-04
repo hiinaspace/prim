@@ -12,7 +12,7 @@
 //! Ask in multiples of 128 frames and nothing is buffered here, so the renderer adds no latency
 //! beyond the HRIR's own delay (see `crates/prim-movie`).
 
-use godot::builtin::{GString, PackedVector2Array, StringName, Transform3D, Vector3, VarDictionary};
+use godot::builtin::{GString, PackedVector2Array, Transform3D, Vector3, VarDictionary};
 use godot::classes::native::AudioFrame;
 use godot::classes::{
     AudioServer, AudioStream, AudioStreamPlayback, AudioStreamPlaybackResampled, AudioStreamPlayer, IAudioStream,
@@ -402,9 +402,9 @@ impl PrimMovieSpeakers {
             let dist = (dv[0] * dv[0] + dv[1] * dv[1] + dv[2] * dv[2]).sqrt();
             // Azimuth: 0 ahead, positive to the listener's right, degrees.
             let az = local[0].atan2(-local[2]).to_degrees();
-            d.set(StringName::from(format!("{}_azimuth_deg", names[i])), az as f64);
-            d.set(StringName::from(format!("{}_distance_m", names[i])), dist as f64);
-            d.set(StringName::from(format!("{}_gain", names[i])), prim_movie::speaker_gain(dist, s.scene.near, s.scene.far) as f64);
+            d.set(&GString::from(format!("{}_azimuth_deg", names[i]).as_str()).to_variant(), &(az as f64).to_variant());
+            d.set(&GString::from(format!("{}_distance_m", names[i]).as_str()).to_variant(), &(dist as f64).to_variant());
+            d.set(&GString::from(format!("{}_gain", names[i]).as_str()).to_variant(), &(prim_movie::speaker_gain(dist, s.scene.near, s.scene.far) as f64).to_variant());
         }
         d
     }
