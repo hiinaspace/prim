@@ -1,0 +1,19 @@
+# cargo-nextest: each test runs in its own process, tests from all binaries share one
+# pool of threads. `cargo nextest run --profile ci` is what CI runs; doctests are not run
+# by nextest and go through `cargo test --doc` separately.
+[profile.default]
+# Tests that take this long are reported as SLOW; none is killed by default.
+slow-timeout = { period = "60s" }
+
+[profile.ci]
+fail-fast = false
+# No retries: a test that passes only on retry is a finding, not noise to hide.
+retries = 0
+failure-output = "immediate-final"
+status-level = "fail"
+final-status-level = "slow"
+# Kill a hung test after 5 minutes instead of waiting for the job timeout.
+slow-timeout = { period = "60s", terminate-after = 5 }
+
+[profile.ci.junit]
+path = "junit.xml"
