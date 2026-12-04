@@ -20,26 +20,30 @@ pub struct Streams {
 }
 
 #[cfg(not(feature = "device"))]
-pub fn open(_sh: &Arc<Shared>) -> Result<Streams> {
+pub fn open_input(_sh: &Arc<Shared>) -> Result<Streams> {
     Ok(Streams {})
 }
 
+#[cfg(not(feature = "device"))]
+pub fn open_output(_sh: &Arc<Shared>) -> Result<Streams> {
+    Ok(Streams {})
+}
+
+/// The microphone stream alone: it is opened when the microphone goes live and closed when it
+/// is muted, so a muted person has no capture stream and no microphone indicator.
 #[cfg(feature = "device")]
-pub fn open(sh: &Arc<Shared>) -> Result<Streams> {
-    use crate::config::{CaptureSpec, OutputSpec};
-    let input = if matches!(sh.cfg.capture, CaptureSpec::Device) {
-        Some(open_input(sh)?)
-    } else {
-        None
-    };
-    let output = if matches!(sh.cfg.output, OutputSpec::Device) {
-        Some(open_output(sh)?)
-    } else {
-        None
-    };
+pub fn open_input(sh: &Arc<Shared>) -> Result<Streams> {
     Ok(Streams {
-        _input: input,
-        _output: output,
+        _input: Some(build_input(sh)?),
+        _output: None,
+    })
+}
+
+#[cfg(feature = "device")]
+pub fn open_output(sh: &Arc<Shared>) -> Result<Streams> {
+    Ok(Streams {
+        _input: None,
+        _output: Some(build_output(sh)?),
     })
 }
 
@@ -57,7 +61,7 @@ fn error_callback(sh: &Arc<Shared>) -> impl FnMut(cpal::Error) + Send + 'static 
 }
 
 #[cfg(feature = "device")]
-fn open_output(sh: &Arc<Shared>) -> Result<cpal::Stream> {
+fn build_output(sh: &Arc<Shared>) -> Result<cpal::Stream> {
     use anyhow::Context;
     use cpal::traits::{DeviceTrait, StreamTrait};
 
@@ -114,7 +118,7 @@ fn open_output(sh: &Arc<Shared>) -> Result<cpal::Stream> {
 }
 
 #[cfg(feature = "device")]
-fn open_input(sh: &Arc<Shared>) -> Result<cpal::Stream> {
+fn build_input(sh: &Arc<Shared>) -> Result<cpal::Stream> {
     use anyhow::Context;
     use cpal::traits::{DeviceTrait, StreamTrait};
     use cpal::SampleFormat;

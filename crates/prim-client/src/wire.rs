@@ -126,6 +126,12 @@ pub struct VoiceStatus {
     pub deaf: bool,
     pub tray_live: bool,
     pub reported: bool,
+    /// The voice client says the audio devices its settings need are open.
+    #[serde(default)]
+    pub audio_open: bool,
+    /// Why not (empty while open).
+    #[serde(default)]
+    pub audio_error: String,
     pub tracking_held: bool,
 }
 

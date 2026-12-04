@@ -397,6 +397,32 @@ async fn voice(socket: &std::path::Path, args: &Args) -> Result<ExitCode> {
             return Ok(ExitCode::from(2));
         }
     };
+    // Mic and deafen have one write path: the session that supervises voice (it remembers
+    // what is wanted and re-applies it when voice is replaced). With no session answering,
+    // the request goes straight to the voice client as before.
+    let op = match op {
+        VoiceOp::Control { mic, deaf, tray_live } if mic.is_some() || deaf.is_some() => {
+            let session = prim_client::session::SessionClient::new(socket);
+            if session.alive() {
+                use prim_client::session::SessionRequest;
+                for req in mic
+                    .map(|on| SessionRequest::SetMic { on })
+                    .into_iter()
+                    .chain(deaf.map(|on| SessionRequest::SetDeafen { on }))
+                {
+                    if let Err(e) = session.call(&req) {
+                        eprintln!("prim ctl: the session did not take it: {e}");
+                        return Ok(ExitCode::FAILURE);
+                    }
+                }
+                // What is left (a tray flag) or, with nothing left, a question.
+                VoiceOp::Control { mic: None, deaf: None, tray_live }
+            } else {
+                VoiceOp::Control { mic, deaf, tray_live }
+            }
+        }
+        other => other,
+    };
     let mut c = Client::connect(socket)
         .await
         .with_context(|| format!("connecting to {}", socket.display()))?;

@@ -58,7 +58,32 @@ pub mod report_bits {
     pub const DEAF: u8 = 1 << 1;
     /// The supervisor said a tracking-lease loss is not a reason to mute.
     pub const TRAY_LIVE: u8 = 1 << 2;
-    pub const ALL: u8 = MUTED | DEAF | TRAY_LIVE;
+    /// Every audio device the current settings need is open and has called back. The
+    /// voice client answers this itself: nothing else can know it.
+    pub const AUDIO_OPEN: u8 = 1 << 3;
+    /// Bits 4 and 5: why audio is not open (`AUDIO_*`), meaningful while `AUDIO_OPEN` is 0.
+    pub const AUDIO_WHY_SHIFT: u8 = 4;
+    pub const AUDIO_WHY_MASK: u8 = 0b11 << AUDIO_WHY_SHIFT;
+    /// Starting, or opening a device the settings just asked for.
+    pub const AUDIO_WHY_OPENING: u8 = 0;
+    pub const AUDIO_WHY_OUTPUT: u8 = 1;
+    pub const AUDIO_WHY_INPUT: u8 = 2;
+    /// A device stopped answering or went away after it had been open.
+    pub const AUDIO_WHY_LOST: u8 = 3;
+    pub const ALL: u8 = MUTED | DEAF | TRAY_LIVE | AUDIO_OPEN | AUDIO_WHY_MASK;
+
+    /// The line the room menu shows for `state`'s audio reason (empty when audio is open).
+    pub fn audio_reason(state: u8) -> &'static str {
+        if state & AUDIO_OPEN != 0 {
+            return "";
+        }
+        match (state & AUDIO_WHY_MASK) >> AUDIO_WHY_SHIFT {
+            AUDIO_WHY_OUTPUT => "no usable audio output (speakers)",
+            AUDIO_WHY_INPUT => "no usable audio input (microphone)",
+            AUDIO_WHY_LOST => "the audio device stopped responding",
+            _ => "opening the audio devices",
+        }
+    }
 }
 
 pub mod peer_flags {
@@ -486,7 +511,7 @@ mod tests {
             vec![0x87, 1, 0, 0, 0, 3, 0, 0],
             vec![0x87, 0, 0, 0, 0, 1, 0, 0],
             vec![0x87, 1, 0, 0, 0, 0, 0, 9],
-            vec![0x06, 0, 0, 0, 0, 8],
+            vec![0x06, 0, 0, 0, 0, 0x40],
             vec![0x88, 2],
             vec![0x88],
             vec![0x87, 1, 0, 0, 0, 1, 1],

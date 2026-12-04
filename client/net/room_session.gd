@@ -17,7 +17,7 @@ extends Node
 signal changed
 
 const POLL_S := 0.15
-const SESSION_POLL_S := 1.0
+const SESSION_POLL_S := 0.5
 const CONNECT_WAIT_S := 3.0
 
 var client: PrimClient

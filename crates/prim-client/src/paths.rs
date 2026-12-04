@@ -36,11 +36,6 @@ pub fn voice_levels(room_sock: &Path) -> PathBuf {
     room_sock.with_file_name("voice.levels")
 }
 
-/// Where `prim voice` says whether its audio devices are open (`voice.audio.json`).
-pub fn voice_audio(room_sock: &Path) -> PathBuf {
-    room_sock.with_file_name("voice.audio.json")
-}
-
 /// Logs of what the session spawned (`room.log`, `voice.log`, `session.log`).
 pub fn log_dir() -> PathBuf {
     let base = std::env::var_os("XDG_STATE_HOME")

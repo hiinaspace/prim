@@ -7,11 +7,11 @@
 //!
 //! - A second `prim session` finds the socket answering and just prints the first one's
 //!   status (single instance), so "start one if none is running" is safe from anywhere.
-//! - Everything it spawns gets its own process group and outlives it: quitting Godot or
-//!   even killing the session leaves the room and voice running, and a new session
-//!   adopts both (it finds the daemon on `room.sock` and the voice client in `/proc`).
-//! - Mic and deafen are restart-based for now: [`Control::set_voice_state`] is the one
-//!   function round VC replaces with an IPC call to the voice client.
+//! - The room daemon gets its own process group and outlives the session (quitting Godot
+//!   or killing the session leaves the room running; a new session finds it on
+//!   `room.sock`). The voice client does not: it dies with the session.
+//! - Mic and deafen are owned by the voice client; [`Control::set_voice_state`] is the one
+//!   function that changes them, by asking it.
 
 mod daemon;
 mod procs;
@@ -116,18 +116,23 @@ impl Control {
         Ok(status_of(&s))
     }
 
-    /// The one place mic and deafen change. Today a change replaces the voice client
-    /// (`--takeover`); round VC makes it a request to the running client instead.
+    /// The one place mic and deafen change: it records what is wanted and pushes it to the
+    /// running voice client, which alone owns the real state (see `voice`).
     pub fn set_voice_state(&self, mic: Option<bool>, deaf: Option<bool>) -> Result<SessionStatus, String> {
-        let mut s = self.lock();
-        let (m, d) = (mic.unwrap_or(s.voice.mic), deaf.unwrap_or(s.voice.deaf));
-        if mic == Some(true) || deaf.is_some() {
-            s.voice.wanted = true;
-        }
-        let room_up = s.room.phase() == "up";
-        let sock = s.room_socket.clone();
-        s.voice.set_state(m, d, room_up, &sock);
-        Ok(status_of(&s))
+        let owner = {
+            let mut s = self.lock();
+            if mic == Some(true) || deaf.is_some() {
+                s.voice.wanted = true;
+            }
+            let room_up = s.room.phase() == "up";
+            let sock = s.room_socket.clone();
+            s.voice.ensure_running(room_up, &sock);
+            s.voice.owner.clone()
+        };
+        // Record the change and wait for voice to confirm it, without holding the lock the
+        // supervisor needs.
+        owner.set(mic, deaf);
+        Ok(self.status())
     }
 
     pub fn quit(&self) -> SessionStatus {
@@ -186,9 +191,13 @@ pub fn run(opts: Options) -> Result<()> {
     let listener = bind(&ctl_path)?;
     let mut room = Room::new();
     let mut voice = Voice::new(opts.voice);
-    // Adopt whatever an earlier session (or Godot of an older build) left running.
+    // The room daemon outlives a session and is adopted. Voice does not: it dies with its
+    // session, and a voice an older build left is taken over by the next start.
     room.adopt(&opts.room_socket);
-    voice.adopt(&opts.room_socket);
+    {
+        let (owner, sock) = (voice.owner.clone(), opts.room_socket.clone());
+        std::thread::Builder::new().name("voice-link".into()).spawn(move || owner.run_link(sock))?;
+    }
     let state = Arc::new(Mutex::new(State {
         room_socket: opts.room_socket.clone(),
         room,

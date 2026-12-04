@@ -6,7 +6,7 @@
 //! thread, which sets the atomics, waits (bounded) until the encoder and the mixer have
 //! passed a frame boundary with the new targets, then reports.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::Arc;
 use std::time::Duration;
@@ -15,7 +15,7 @@ use room_core::rt::{report_bits, RtMsg};
 use room_core::voice::voice_state;
 
 use crate::clock::mono_us;
-use crate::config::{CaptureSpec, Config};
+use crate::config::{CaptureSpec, Config, OutputSpec};
 use crate::rtio::SendOutcome;
 use crate::shared::Shared;
 
@@ -24,6 +24,24 @@ pub const APPLY_WAIT_US: u64 = 100_000;
 
 /// How often an announce that did not go out is tried again.
 pub const REANNOUNCE_US: u64 = 250_000;
+
+/// How long a supervised client goes on without hearing from its controller before it
+/// mutes itself (the session asks every 0.5 s, so this is several missed questions).
+pub const LINK_GRACE_US: u64 = 3_000_000;
+
+/// What one audio device stream is doing (`Control::audio_out` / `audio_in`).
+pub mod dev {
+    /// Not open, and not being opened (no device wanted, or not yet tried).
+    pub const CLOSED: u8 = 0;
+    /// Opened, no callback yet.
+    pub const OPENING: u8 = 1;
+    /// Open and calling back.
+    pub const OPEN: u8 = 2;
+    /// The device would not open.
+    pub const FAILED: u8 = 3;
+    /// It was open and stopped answering or went away.
+    pub const LOST: u8 = 4;
+}
 
 pub struct Control {
     /// Target: the microphone is live (not muted).
@@ -37,18 +55,60 @@ pub struct Control {
     /// The newest version the encoder / the mixer has run a pass under.
     pub enc_seen: AtomicU64,
     pub mix_seen: AtomicU64,
+    /// The speakers / the microphone as `dev` states. Only the device manager writes them.
+    pub audio_out: AtomicU8,
+    pub audio_in: AtomicU8,
+    /// The configuration opens a speaker stream / a microphone stream (the microphone one
+    /// only while `mic_live`).
+    out_device: bool,
+    in_device: bool,
+    /// When a controller (a `VoiceControl`, even a question) last arrived.
+    pub last_ctl_us: AtomicU64,
 }
 
 impl Control {
     pub fn new(cfg: &Config) -> Control {
         Control {
-            mic_live: AtomicBool::new(!cfg.start_muted),
+            // A supervised client starts muted whatever else it was given: the supervisor
+            // applies what the person wants once it can talk to us.
+            mic_live: AtomicBool::new(!cfg.start_muted && !cfg.supervised),
             deaf: AtomicBool::new(cfg.start_deaf),
             tray_live: AtomicBool::new(cfg.tray_live),
             tracking_held: AtomicBool::new(false),
             version: AtomicU64::new(0),
             enc_seen: AtomicU64::new(0),
             mix_seen: AtomicU64::new(0),
+            audio_out: AtomicU8::new(dev::CLOSED),
+            audio_in: AtomicU8::new(dev::CLOSED),
+            out_device: matches!(cfg.output, OutputSpec::Device),
+            in_device: matches!(cfg.capture, CaptureSpec::Device),
+            last_ctl_us: AtomicU64::new(mono_us()),
+        }
+    }
+
+    /// The microphone stream is wanted right now.
+    pub fn wants_input(&self) -> bool {
+        self.in_device && self.mic_live.load(Ordering::SeqCst)
+    }
+
+    pub fn wants_output(&self) -> bool {
+        self.out_device
+    }
+
+    /// (every device the current settings need is open, why not as an `AUDIO_WHY_*`).
+    /// Muted, the microphone is not needed: with nothing to open, nothing is missing.
+    pub fn audio(&self) -> (bool, u8) {
+        let why = |state: u8, failed: u8| match state {
+            dev::OPEN => None,
+            dev::FAILED => Some(failed),
+            dev::LOST => Some(report_bits::AUDIO_WHY_LOST),
+            _ => Some(report_bits::AUDIO_WHY_OPENING),
+        };
+        let out = if self.wants_output() { why(self.audio_out.load(Ordering::SeqCst), report_bits::AUDIO_WHY_OUTPUT) } else { None };
+        let inp = if self.wants_input() { why(self.audio_in.load(Ordering::SeqCst), report_bits::AUDIO_WHY_INPUT) } else { None };
+        match out.or(inp) {
+            None => (true, 0),
+            Some(w) => (false, w),
         }
     }
 
@@ -79,6 +139,10 @@ impl Control {
         }
         if self.tray_live.load(Ordering::SeqCst) {
             s |= report_bits::TRAY_LIVE;
+        }
+        match self.audio() {
+            (true, _) => s |= report_bits::AUDIO_OPEN,
+            (false, why) => s |= why << report_bits::AUDIO_WHY_SHIFT,
         }
         s
     }
@@ -114,6 +178,9 @@ pub enum Cmd {
         deaf: Option<bool>,
         tray_live: Option<bool>,
     },
+    /// A question, not a change: answer with the report. (It also counts as the controller
+    /// being there, see [`LINK_GRACE_US`].)
+    Query { req: u32 },
     /// Re-announce the current state (after a (re)connect).
     Announce,
     /// The tracking lease went away. The control thread decides whether that mutes, in
@@ -138,6 +205,9 @@ pub fn spawn(sh: Arc<Shared>, rx: Receiver<Cmd>) -> std::thread::JoinHandle<()> 
                         pending = !apply(&sh, req, mic, deaf, tray_live);
                         last_try = mono_us();
                     }
+                    Ok(Cmd::Query { req }) => {
+                        send_report(&sh, req);
+                    }
                     Ok(Cmd::Announce) => {
                         pending = !report(&sh, 0);
                         last_try = mono_us();
@@ -156,6 +226,17 @@ pub fn spawn(sh: Arc<Shared>, rx: Receiver<Cmd>) -> std::thread::JoinHandle<()> 
                         }
                     }
                     Err(RecvTimeoutError::Timeout) => {
+                        // A supervised client whose controller has gone quiet does not stay
+                        // live: muting is the safe direction, and the controller (if it comes
+                        // back) sees the report and follows it.
+                        if sh.cfg.supervised
+                            && sh.ctl.mic_live.load(Ordering::SeqCst)
+                            && mono_us().saturating_sub(sh.ctl.last_ctl_us.load(Ordering::SeqCst)) > LINK_GRACE_US
+                        {
+                            sh.stats.bump("link_mutes");
+                            pending = !apply(&sh, 0, Some(false), None, None);
+                            last_try = mono_us();
+                        }
                         // A state change that could not be put on the wire (socket full, link
                         // down) is announced again until it goes out, so the room's flags
                         // cannot stay stale.
@@ -219,6 +300,15 @@ fn apply(
     report(sh, req)
 }
 
+/// Answer a question: the report alone (nothing changed, so peers hear nothing).
+fn send_report(sh: &Shared, ack: u32) -> bool {
+    if !sh.link.is_up() {
+        return false;
+    }
+    let state = sh.ctl.report_state();
+    sh.link.send(&RtMsg::VoiceReport { ack, state }) == SendOutcome::Sent
+}
+
 /// Tell the daemon (and so peers) the state: the wire flags first, then the report that
 /// answers `ack`.
 /// `true` when both messages were sent.
@@ -278,6 +368,44 @@ mod tests {
     }
 
     #[test]
+    fn audio_needs_only_the_devices_the_settings_use() {
+        let cfg = Config {
+            capture: CaptureSpec::Device,
+            output: OutputSpec::Device,
+            start_muted: true,
+            ..Config::default()
+        };
+        let c = Control::new(&cfg);
+        // Muted: the microphone is not needed, the speakers are.
+        assert_eq!(c.audio(), (false, report_bits::AUDIO_WHY_OPENING));
+        c.audio_out.store(dev::OPEN, Ordering::SeqCst);
+        assert_eq!(c.audio(), (true, 0), "speakers open, muted: nothing else is needed");
+        assert_ne!(c.report_state() & report_bits::AUDIO_OPEN, 0);
+        // Unmuting needs the microphone, which is not open yet.
+        c.mic_live.store(true, Ordering::SeqCst);
+        assert_eq!(c.audio(), (false, report_bits::AUDIO_WHY_OPENING));
+        c.audio_in.store(dev::FAILED, Ordering::SeqCst);
+        assert_eq!(c.audio(), (false, report_bits::AUDIO_WHY_INPUT));
+        assert_eq!(report_bits::audio_reason(c.report_state()), "no usable audio input (microphone)");
+        c.audio_in.store(dev::OPEN, Ordering::SeqCst);
+        assert_eq!(c.audio(), (true, 0));
+        c.audio_out.store(dev::LOST, Ordering::SeqCst);
+        assert_eq!(c.audio(), (false, report_bits::AUDIO_WHY_LOST));
+        // No device configured: nothing to open, always ready.
+        assert_eq!(Control::new(&Config::default()).audio(), (true, 0));
+    }
+
+    #[test]
+    fn a_supervised_client_starts_muted_whatever_it_is_given() {
+        let c = Control::new(&Config {
+            supervised: true,
+            start_muted: false,
+            ..Config::default()
+        });
+        assert!(!c.mic_live.load(Ordering::SeqCst));
+    }
+
+    #[test]
     fn start_flags_set_the_targets() {
         let cfg = Config {
             start_muted: true,
@@ -288,8 +416,8 @@ mod tests {
         let c = Control::new(&cfg);
         assert_eq!(
             c.report_state(),
-            report_bits::MUTED | report_bits::DEAF | report_bits::TRAY_LIVE
+            report_bits::MUTED | report_bits::DEAF | report_bits::TRAY_LIVE | report_bits::AUDIO_OPEN
         );
-        assert_eq!(Control::new(&Config::default()).report_state(), 0);
+        assert_eq!(Control::new(&Config::default()).report_state(), report_bits::AUDIO_OPEN);
     }
 }

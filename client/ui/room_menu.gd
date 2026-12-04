@@ -202,8 +202,10 @@ func refresh() -> void:
 	var off: String = s.voice_off_reason()
 	voice_label.visible = off != ""
 	voice_label.text = "Voice off: %s" % off if off != "" else ""
-	mic_button.disabled = not s.voice_ready()
-	deafen_button.disabled = mic_button.disabled
+	# Muting is always possible: a live microphone's toggle stays enabled even when the
+	# audio is not ready, so no state leaves the person unable to turn it off.
+	mic_button.disabled = not s.voice_ready() and not s.voice.get("mic", false)
+	deafen_button.disabled = not s.voice_ready()
 	invite_button.disabled = s.lifecycle != "open"
 	copy_button.disabled = s.invite == ""
 	var lines := PackedStringArray()
