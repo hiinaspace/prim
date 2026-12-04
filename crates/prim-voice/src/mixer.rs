@@ -122,6 +122,9 @@ pub struct Mixer {
     /// Output gain of the deafen fade: 1 hearing, 0 deaf.
     deaf_gain: f32,
     deaf_flushed: bool,
+    /// The last head each talker's avatar was read at: reused when the pose map is busy (the
+    /// subscription thread is writing), so the audio thread never waits on it.
+    last_head: std::collections::HashMap<Key, Option<[f32; 3]>>,
 }
 
 /// Scale a stereo block by a gain that moves linearly from `g0` to `g1` across it (one
@@ -165,6 +168,7 @@ impl Mixer {
             tail_blocks,
             deaf_gain: 1.0,
             deaf_flushed: false,
+            last_head: std::collections::HashMap::new(),
         }
     }
 
@@ -198,13 +202,17 @@ impl Mixer {
         self.right.fill(0.0);
 
         let pose = *timed(&sh.listener, &mut lock_ns);
+        let room = sh.cfg.room_frame;
         let (lpos, lrot) = match pose {
             Some(p) => (p.pose.pos, p.pose.rot),
+            // Room frame: a listener nobody is tracking sits on their own seat, facing the table.
+            None if room => timed(&sh.seats, &mut lock_ns).room_default_listener(),
             None => (
                 [0.0, crate::seats::HEAD_HEIGHT_M, 0.0],
                 [0.0, 0.0, 0.0, 1.0],
             ),
         };
+        let (mut at_avatar, mut at_seat) = (0u64, 0u64);
         if let Some(p) = pose {
             // The pose's own source stamp, to now: how stale the head is at this block.
             let age = now.saturating_sub(p.source_mono_us);
@@ -307,8 +315,38 @@ impl Mixer {
                 continue;
             }
 
-            let seat = timed(&sh.seats, &mut lock_ns).position(&key);
-            let (dir, dist) = local_direction(lpos, lrot, seat);
+            let seat = if room {
+                // Where the talker's avatar is (their `member/<id>/pose`); a member with no
+                // fresh pose (their Godot is closed) is heard from their fixed seat.
+                let head = match sh.poses.try_head_at(&key, now) {
+                    Some(h) => {
+                        self.last_head.insert(key, h);
+                        h
+                    }
+                    None => self.last_head.get(&key).copied().flatten(),
+                };
+                match head {
+                    Some(h) => {
+                        at_avatar += 1;
+                        h
+                    }
+                    None => {
+                        at_seat += 1;
+                        let seats = timed(&sh.seats, &mut lock_ns);
+                        if sh.cfg.test_seat_shift {
+                            seats.room_position_shifted(&key)
+                        } else {
+                            seats.room_position(&key)
+                        }
+                    }
+                }
+            } else {
+                timed(&sh.seats, &mut lock_ns).position(&key)
+            };
+            let (mut dir, dist) = local_direction(lpos, lrot, seat);
+            if sh.cfg.test_flip_azimuth {
+                dir[0] = -dir[0];
+            }
             let t_hrtf = Instant::now();
             self.renderer.render_source(
                 slot,
@@ -347,6 +385,8 @@ impl Mixer {
         *g.counters.entry("mixer_peer_blocks_rendered").or_insert(0) += rendered;
         *g.counters.entry("mixer_peer_blocks_tail").or_insert(0) += tail;
         *g.counters.entry("mixer_peer_blocks_skipped").or_insert(0) += skipped;
+        *g.counters.entry("mixer_blocks_at_avatar").or_insert(0) += at_avatar;
+        *g.counters.entry("mixer_blocks_at_seat").or_insert(0) += at_seat;
         drop(g);
         sh.ctl.mix_seen.store(ctl_version, Ordering::SeqCst);
         &self.inter

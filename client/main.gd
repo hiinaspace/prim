@@ -58,6 +58,7 @@ var session # RoomSession (net/room_session.gd): host/join/invite/identity/profi
 var menu # RoomMenu (ui/room_menu.gd)
 var avatars # AvatarManager (avatar/avatar_manager.gd): remote members' heads and hands
 var publisher # PosePublisher (avatar/pose_publisher.gd): my head and hands, 20 Hz
+var listener_sender # ListenerSender (avatar/listener_sender.gd): my head to voice, every frame
 var hand_nodes := {} # "left"/"right" -> XRController3D when in VR
 var sub_pose := -1
 var sub_profile := -1
@@ -104,6 +105,9 @@ func _ready() -> void:
 	publisher = preload("res://avatar/pose_publisher.gd").new()
 	add_child(publisher)
 	publisher.setup(client, self, func(): return session.lifecycle == "open" and session.me != "")
+	listener_sender = preload("res://avatar/listener_sender.gd").new()
+	add_child(listener_sender)
+	listener_sender.setup(self, _rt_socket_path(sock))
 	if OS.get_environment("PRIM_FAULT") == "stale":
 		avatars.stale_s = 0.05 # the fault: avatars expire faster than poses arrive
 	if args.has("pose-test"):
@@ -111,6 +115,11 @@ func _ready() -> void:
 		pt.name = "PoseTest"
 		add_child(pt)
 		pt.run(self, args["pose-test"], args.get("test-dir", ""))
+	if args.has("voice-test"):
+		var vt = preload("res://avatar/voice_seat_test.gd").new()
+		vt.name = "VoiceSeatTest"
+		add_child(vt)
+		vt.run(self, args["voice-test"], args.get("test-dir", ""))
 	if args.has("role"):
 		var t = preload("res://net/room_test.gd").new()
 		t.name = "RoomTest"
@@ -122,12 +131,37 @@ func _ready() -> void:
 		_verify.call_deferred()
 
 
+## The daemon's realtime socket: `--rt-socket`, else `rt.sock` beside the room socket (the
+## session supervisor's layout), else the default runtime directory's.
+func _rt_socket_path(sock: String) -> String:
+	if args.has("rt-socket"):
+		return str(args["rt-socket"])
+	if sock != "":
+		return sock.get_base_dir().path_join("rt.sock")
+	# The same defaults as crates/prim-client/src/paths.rs: $XDG_RUNTIME_DIR/prim/rt.sock, else
+	# /tmp/prim-<uid>/rt.sock (no prim/ subdirectory there).
+	var xdg := OS.get_environment("XDG_RUNTIME_DIR")
+	if xdg != "":
+		return xdg.path_join("prim/rt.sock")
+	return "/tmp/prim-%s/rt.sock" % _uid()
+
+
+## The real uid, as paths.rs reads it (the owner of /proc/self); Godot has no call for it.
+func _uid() -> String:
+	var f := FileAccess.open("/proc/self/status", FileAccess.READ)
+	if f != null:
+		for line in f.get_as_text().split("\n"):
+			if line.begins_with("Uid:"):
+				return line.split("\t", false)[1] if "\t" in line else line.substr(4).strip_edges().split(" ")[0]
+	return "0"
+
+
 func _parse_args() -> void:
 	var a := OS.get_cmdline_user_args()
 	var i := 0
 	while i < a.size():
 		var k: String = a[i]
-		if k in ["--socket", "--hold", "--report", "--screenshot", "--name", "--walk", "--role", "--test-dir", "--pose-test"]:
+		if k in ["--socket", "--hold", "--report", "--screenshot", "--name", "--walk", "--role", "--test-dir", "--pose-test", "--rt-socket", "--voice-test"]:
 			args[k.substr(2)] = a[i + 1]
 			i += 2
 		else:

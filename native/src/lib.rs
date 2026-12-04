@@ -2,6 +2,7 @@ mod media;
 mod network;
 mod pose;
 mod prim_client;
+mod rt;
 mod session;
 mod xr_monitor;
 pub mod viseme;

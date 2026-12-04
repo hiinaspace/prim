@@ -14,6 +14,7 @@ use crate::hist::{AtomicHist, Hist};
 use crate::ring::Ring;
 use crate::control::Control;
 use crate::rtio::Link;
+use crate::poses::PoseBook;
 use crate::seats::Seats;
 
 /// Frames per mixer block (10 ms at 48 kHz).
@@ -298,6 +299,8 @@ pub struct Shared {
     pub stats: Stats,
     pub senders: Mutex<Senders>,
     pub seats: Mutex<Seats>,
+    /// Where each member's avatar is (`member/*/pose` over room.sock); empty unless `room_frame`.
+    pub poses: PoseBook,
     pub listener: Mutex<Option<ListenerState>>,
     /// (incarnation, hz) of every `tone:auto`-style stream seen, for the tone stats.
     pub tones: Mutex<Vec<(u32, f32)>>,

@@ -19,6 +19,7 @@ pub trait Flags {
 /// The flags that take a value (the rest are booleans), for the caller's scanner.
 pub const VALUED_FLAGS: &[&str] = &[
     "rt-socket",
+    "room-socket",
     "capture",
     "output",
     "skew-ppm",
@@ -56,6 +57,9 @@ options:
   --capture SRC         device (default input) | wav:PATH (looped) | tone:HZ | tone:auto | none
   --skew-ppm N          pace a wav/tone capture N ppm fast (negative: slow)
   --output SINK         device (default output) | wav:PATH | null
+  --room-socket PATH    room daemon's local socket, for members' avatar poses (default: room.sock beside rt.sock)
+  --seat-frame          legacy geometry: talkers on the fixed table around the listener's own seat frame, whatever
+                        poses the room has (implied by --seat / --seat-index; the R0 harness)
   --seat KEYHEX=DEG     put a member at an azimuth (repeatable; a key prefix of 4+ hex digits works)
   --seat-index N=DEG    same, by index among the other members sorted by key
   --stats PATH          write JSON stats every second and at exit
@@ -66,6 +70,9 @@ options:
   --test-drop-burst N,M TEST ONLY: of every N media packets drop M consecutive ones
   --test-reorder N,K    TEST ONLY: hold every Nth media packet and send it after K more (K=1 swaps)
   --test-no-idle-skip   TEST ONLY: mixer renders silent peers too (A/B for the idle skip)
+  --test-flip-azimuth   TEST ONLY: mirror every talker left-right at the renderer (V1 oracle fault)
+  --test-keep-last-pose TEST ONLY: a talker whose pose went stale stays where it was last seen (V1 oracle fault)
+  --test-seat-shift     TEST ONLY: a talker with no pose is put on the next member's seat (V1 oracle fault)
   --test-no-fade        TEST ONLY: mute and unmute without the 10 ms fade (clicks)
   --start-muted         start with the microphone muted (change it with `prim ctl voice`)
   --start-deaf          start deafened (nothing is rendered; the outgoing stream is unaffected)
@@ -141,6 +148,20 @@ pub struct Config {
     pub test_no_idle_skip: bool,
     /// Test-only: mute and unmute without the fade.
     pub test_no_fade: bool,
+    /// V1: talkers are placed where their avatars are (`member/*/pose` records read over
+    /// `room_socket`), the listener pose is in the same room frame, and a member with no fresh
+    /// pose sits on a fixed seat of a table at the room origin. False: the R0 geometry (fixed seats
+    /// in the listener's own seat frame). The command line sets it unless `--seat-frame` or an
+    /// explicit seat is given; library tests keep the default (false).
+    pub room_frame: bool,
+    /// The room daemon's local API socket (poses are read from it).
+    pub room_socket: Option<PathBuf>,
+    /// Test-only fault: mirror every talker left-right at the renderer.
+    pub test_flip_azimuth: bool,
+    /// Test-only fault: never expire a talker's last known position to the seat.
+    pub test_keep_last_pose: bool,
+    /// Test-only fault: seat a pose-less talker one place along the table.
+    pub test_seat_shift: bool,
     /// Start with the microphone muted / the output deafened.
     pub start_muted: bool,
     pub start_deaf: bool,
@@ -172,6 +193,11 @@ impl Default for Config {
             test_reorder: None,
             test_no_idle_skip: false,
             test_no_fade: false,
+            room_frame: false,
+            room_socket: None,
+            test_flip_azimuth: false,
+            test_keep_last_pose: false,
+            test_seat_shift: false,
             start_muted: false,
             start_deaf: false,
             tray_live: false,
@@ -267,6 +293,11 @@ impl Config {
         for s in f.values("seat-index") {
             c.seats.push(parse_seat(s, true)?);
         }
+        c.room_frame = !f.has("seat-frame") && c.seats.is_empty();
+        c.room_socket = f.value("room-socket").map(PathBuf::from);
+        c.test_flip_azimuth = f.has("test-flip-azimuth");
+        c.test_keep_last_pose = f.has("test-keep-last-pose");
+        c.test_seat_shift = f.has("test-seat-shift");
         c.stats_path = f.value("stats").map(PathBuf::from);
         c.stats_tone = f.has("stats-tone");
         c.dtx = !f.has("no-dtx");

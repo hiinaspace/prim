@@ -59,6 +59,7 @@ impl Client {
             stats: Stats::new(),
             senders: Mutex::new(Senders::default()),
             seats: Mutex::new(seats),
+            poses: crate::poses::PoseBook::default(),
             listener: Mutex::new(None),
             tones: Mutex::new(Vec::new()),
             shutdown: AtomicBool::new(false),
@@ -111,6 +112,10 @@ impl Client {
         sh.send_cmd(crate::control::Cmd::Announce);
         threads.push(crate::send::spawn(sh.clone()));
         threads.push(crate::recv::spawn(sh.clone()));
+        if let Some(path) = sh.cfg.room_socket.clone().filter(|_| sh.cfg.room_frame) {
+            sh.poses.set_keep_last(sh.cfg.test_keep_last_pose);
+            threads.push(crate::poses::spawn(sh.clone(), path)?);
+        }
         threads.push(crate::mixer::spawn(sh.clone()));
         if crate::output::needs_pacer(&sh.cfg.output) {
             threads.push(crate::output::spawn_pacer(sh.clone())?);
