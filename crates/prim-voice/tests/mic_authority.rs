@@ -144,8 +144,7 @@ impl Handler for Real {
         self.0.safety_mute()
     }
     fn link_lost(&mut self) -> bool {
-        // 0f514d5: losing the link changes nothing; voice reconnects with its old state.
-        false
+        self.0.link_lost()
     }
     fn mic_ver(&self) -> u64 {
         self.0.mic_ver()

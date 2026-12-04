@@ -53,6 +53,8 @@ A lease is a role held by one realtime-socket session. Roles: `voice` and
 - **Reconnect inside one process (round VC).** Losing the lease to expiry or a closed
   socket does not end `prim voice`: it connects again with `Hello` carrying the **same
   incarnation** and its current mic/listening flags, backing off 50 ms, 100 ms ... 1 s.
+  Before the first attempt it **mutes itself** (wiring round 4, link loss; see
+  `VOICE-CONTROL.md`), so it always comes back muted; deafen and `tray_live` are kept.
   Because the incarnation is unchanged, the daemon's outbound fence keeps the stream and
   peers see no new stream (no receiver reset). The room key `member/<id>/voice` flickers to
   flags 0 for the instant between release and the new acquire. `Revoked{takeover}`,

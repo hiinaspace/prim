@@ -48,6 +48,14 @@ from 1 in that process. So:
 - **The safety mute** (the tracking lease went from held to released and `tray_live` is
   off) is a Mute like any other: it bumps the mic version, so every Unmute made from a view
   older than the safety mute is refused.
+- **Link loss.** When voice loses its link to the daemon (the daemon restarted, or voice
+  stalled past its lease, as on a suspend) it mutes itself before it tries to reconnect:
+  a Mute like any other, applied in queue order after every command read before the loss,
+  sealed, and taking a new version even if the mic was already muted. Only then does it
+  connect, so the handshake's flags and its Announce say muted. This is what makes the
+  session's answer to a Mute during the gap honest: "no voice holds the lease, so nothing
+  is sending" stays true when voice comes back. It applies whatever `tray_live` says. The
+  person unmutes again from what voice then reports.
 
 ## What "applied" means on the wire
 
@@ -100,19 +108,33 @@ voice --rt 0x06 VoiceReport{ack, state, mic_ver, deaf_ver, refused}--> daemon --
   state, refused or not. If the session is down, it brings one back (which adopts the
   running voice) and sends the same press once more.
 - **`prim ui`**: the Mic and Deafen buttons send `set_mic` / `set_deafen` with the versions
-  of the status it shows. "Deafen also mutes" is two commands (Deafen, then Mute).
+  of the status it shows, and then show voice's reply. When voice refused the press the
+  window says "changed elsewhere: press again" for a few seconds. "Deafen also mutes" is
+  two commands (Deafen, then Mute). Its `PRIM_UI_DEMO=voice,mic` screenshot hook presses
+  only in voice test mode (tone microphone, null speakers).
+- **`prim ctl`**: a refused Unmute / Undeafen prints the reply and a `refused:` line with
+  the current state, and exits 1.
 
 What a person sees: a quick Unmute right after a Mute, pressed before the Mute's reply came
 back, can be refused (it was made from a view the Mute has since changed). The switch then
-shows muted, and the next press works.
+shows muted, and the next press works. After a daemon blip (or a suspend) voice is back
+muted.
+
+Known and accepted:
+- A Mute whose reply was lost, then an Unmute, then the Mute's retry: ends muted (the
+  retry applies; it fails closed).
+- The fade-out of audio captured before the Mute can still leave the daemon for peers just
+  after the ack; nothing captured after the press is sent.
 
 ## Tests
 
 - `crates/prim-voice/tests/mic_authority.rs`: the rule under a seeded many-writer
-  simulation (3000 seeds: delays, reordering, duplicates, safety mutes, restarts), with the
+  simulation (3000 seeds: delays, reordering, duplicates, safety mutes, restarts, link loss), with the
   rejected designs as faults the checker must catch; and "no frame after a Mute's ack" on the
   socket.
 - `crates/prim/tests/voice_press.rs`: every writer through the real processes, zero frames
-  from the instant voice acknowledges a Mute; each case names the hole it covers.
+  from the instant voice acknowledges a Mute (`frames_while_muted` is read off the ack's own
+  socket order); each case names the hole it covers, including link loss and `prim ctl`'s
+  exit code on a refusal.
 - `client/net/voice_press_test.gd` (`tools/test-voice-press.py`): the same through the Godot
   menu.

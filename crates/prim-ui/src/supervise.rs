@@ -243,6 +243,8 @@ pub struct Voice {
     socket: PathBuf,
     test: bool,
     last: Instant,
+    /// When voice last refused a press from this window (its state had changed since).
+    refused_at: Option<Instant>,
 }
 
 /// Running state of the session's voice client.
@@ -269,6 +271,7 @@ impl Voice {
             test: std::env::var_os("PRIM_UI_VOICE_TEST").is_some()
                 || std::env::var_os("PRIM_SESSION_VOICE_TEST").is_some(),
             last: Instant::now() - Duration::from_secs(10),
+            refused_at: None,
         }
     }
 
@@ -280,9 +283,19 @@ impl Voice {
     fn ask(&mut self, req: SessionRequest) {
         let sc = SessionClient::new(&self.socket);
         match sc.ensure_running(&self.socket).and_then(|_| sc.call(&req)) {
-            Ok(st) => self.apply(&st),
+            Ok(st) => {
+                // The reply is voice's report, refused or not: show it (apply), and say why
+                // the button did not do what was pressed.
+                self.refused_at = st.voice.refused.then(Instant::now);
+                self.apply(&st)
+            }
             Err(e) => self.sup.state = ProcState::Failed(e.to_string()),
         }
+    }
+
+    /// Voice refused this window's last press within the last few seconds.
+    pub fn refused_recently(&self) -> bool {
+        self.refused_at.is_some_and(|t| t.elapsed() < Duration::from_secs(4))
     }
 
     fn apply(&mut self, st: &prim_client::session::SessionStatus) {

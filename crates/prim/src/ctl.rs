@@ -441,6 +441,16 @@ async fn voice(socket: &std::path::Path, args: &Args) -> Result<ExitCode> {
     match r {
         ReplyJson::Voice { voice } => {
             println!("{}", serde_json::to_string(&voice)?);
+            if voice.refused {
+                eprintln!(
+                    "prim ctl: refused: the state changed since that version; voice is now {} and {} (mic_ver {}, deaf_ver {})",
+                    if voice.muted { "muted" } else { "live" },
+                    if voice.deaf { "deafened" } else { "hearing" },
+                    voice.mic_ver,
+                    voice.deaf_ver
+                );
+                return Ok(ExitCode::FAILURE);
+            }
             Ok(ExitCode::SUCCESS)
         }
         ReplyJson::Error { code } => {
@@ -734,6 +744,16 @@ fn session(socket: &std::path::Path, args: &Args) -> Result<ExitCode> {
         .call(&req)
         .with_context(|| format!("no session on {} (start one: `prim session`)", sc.socket.display()))?;
     println!("{}", serde_json::to_string_pretty(&st)?);
+    if st.voice.refused {
+        eprintln!(
+            "prim ctl: refused: the state changed since that version; voice is now {} and {} (mic_ver {}, deaf_ver {})",
+            if st.voice.mic { "live" } else { "muted" },
+            if st.voice.deaf { "deafened" } else { "hearing" },
+            st.voice.mic_ver,
+            st.voice.deaf_ver
+        );
+        return Ok(ExitCode::FAILURE);
+    }
     Ok(ExitCode::SUCCESS)
 }
 

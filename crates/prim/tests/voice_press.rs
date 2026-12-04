@@ -284,12 +284,21 @@ impl Room {
 
     /// From `base` (taken at the instant that matters) for `ms`: voice never reports a live
     /// mic and puts no frame on the wire. Sampled every 10 ms, no settling allowed.
+    ///
+    /// The frame count is also judged at the acknowledgement itself, not only from `base`
+    /// on: the daemon counts every frame it accepts while voice's last report (read off the
+    /// same socket, in order) says muted (`frames_while_muted`). A frame between the ack
+    /// and the first probe is counted there.
     async fn quiet_from(&self, what: &str, base: &Probe, ms: u64) {
         let end = Instant::now() + Duration::from_millis(ms);
         let mut n = 0;
         loop {
             let p = self.probe().await;
             n += 1;
+            assert_eq!(
+                p.report.frames_while_muted, 0,
+                "{what}: the daemon accepted frames while voice's last report said muted, sample {n}, now {p:?}"
+            );
             assert!(
                 !p.live && p.sent == base.sent,
                 "{what}: voice went live or sent after the Mute: {} frames since, sample {n}, now {p:?}",
@@ -299,6 +308,15 @@ impl Room {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// The session is relaying a press (it holds an Unmute for the test hook's delay).
+    async fn relaying(&self, what: &str) {
+        let end = Instant::now() + Duration::from_secs(5);
+        while !self.seen().pending {
+            assert!(Instant::now() < end, "{what}: the press never reached the session");
+            tokio::time::sleep(Duration::from_millis(2)).await;
         }
     }
 
@@ -437,11 +455,11 @@ rt_test!(hole3_a_relaunch_during_a_retry_never_opens_the_new_voice, async {
     let pid_p = r.voice_pid().expect("voice pid") as i32;
     let seen = r.seen();
     let t1 = spawn_call(&r, fe::godot_mic(true, &seen));
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    r.relaying("hole 3: the Unmute is in flight").await;
     // SAFETY: killing the voice client this test's session started.
     unsafe { libc::kill(pid_p, libc::SIGKILL) };
+    r.wait(5, "hole 3: P gone from the daemon", |p| !p.running).await;
     let t2 = spawn_call(&r, fe::godot_mic(false, &seen));
-    tokio::time::sleep(Duration::from_millis(100)).await;
     let on = r.call(&SessionRequest::Voice { on: true });
     assert!(on.voice.running && on.voice.pid != Some(pid_p as u32), "no relaunch: {:?}", on.voice);
     let q = r.wait(10, "the new voice process holds the lease", |p| p.running && p.inc != p0.inc).await;
@@ -525,7 +543,7 @@ rt_test!(astra4_an_unmute_in_flight_never_opens_the_mic_after_the_mute_press, as
     r.ready().await;
     let seen = r.seen();
     let t1 = spawn_call(&r, fe::godot_mic(true, &seen));
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    r.relaying("astra 4: the Unmute is in flight").await;
     let base = r.probe().await;
     assert!(!base.live, "astra 4: live before the Mute press: {base:?}");
     let t2 = spawn_call(&r, fe::godot_mic(false, &seen));
@@ -544,14 +562,14 @@ rt_test!(astra5_an_unmute_for_an_adopted_process_never_reaches_its_successor, as
     let pid_p = r.voice_pid().expect("adopted voice pid") as i32;
     let seen = r.seen();
     let t1 = spawn_call(&r, fe::godot_mic(true, &seen));
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    r.relaying("astra 5: the Unmute is in flight").await;
     // Kill P and reap it (this test is its parent: an unreaped P would stay a zombie that
     // the session's liveness check still counts as running).
     let p = r.others.iter_mut().find(|c| c.id() as i32 == pid_p).expect("hand-started voice");
     let _ = p.kill();
     let _ = p.wait();
+    r.wait(5, "astra 5: P gone from the daemon", |p| !p.running).await;
     let t2 = spawn_call(&r, fe::godot_mic(false, &seen));
-    tokio::time::sleep(Duration::from_millis(100)).await;
     let end = Instant::now() + Duration::from_secs(5);
     let on = loop {
         let on = r.call(&SessionRequest::Voice { on: true });

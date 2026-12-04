@@ -2732,7 +2732,9 @@ def vc_reconnect_run(args, res, audio, mode="sever"):
         cl.pollers()
         time.sleep(1.5)
         st0 = vc_wait_running(T1)
-        # change a state so the reconnect has something to re-apply: unmute stays, tray_live and deaf set at start
+        # tray_live and deaf set at start must survive each reconnect. The mic does not: a
+        # voice that loses its link mutes itself (docs/room/VOICE-CONTROL.md, link loss), so
+        # after each one the person unmutes from the state voice reports.
         cuts = []
         kinds = ["sever", "expired", "sever", "expired", "sever"] if mode in ("sever", "restart") else []
         for k in kinds:
@@ -2758,11 +2760,14 @@ def vc_reconnect_run(args, res, audio, mode="sever"):
                     v = r.get("voice") or {}
                     if proxy.sessions > s_before and v.get("voice_running") and v.get("reported"):
                         back = mono()
+                        came_back_muted = bool(v.get("muted"))
+                        vc_call(T1, mic=True)
                         break
                 except Exception:
                     pass
                 time.sleep(0.01)
-            cuts.append({"kind": k, "t_cut": t_cut, "down_s": None if back is None else back - t_cut, "alive": T1.voice.alive()})
+            cuts.append({"kind": k, "t_cut": t_cut, "down_s": None if back is None else back - t_cut, "alive": T1.voice.alive(),
+                         "came_back_muted": back is not None and came_back_muted})
             time.sleep(1.5)
         out["cuts"] = cuts
         if mode == "takeover":
@@ -2817,8 +2822,9 @@ def vc_reconnect_checks(o):
                  o["t1_final"].get("incarnation") == o["inc0"] and st.get("incarnation") == o["inc0"] and len(inc_rows) == 1 and o["peer"].get("new_streams") == 1 and pr.get("target_resets") == 0,
                  "incarnation %s -> %s (daemon %s), room saw %s, listener new_streams %s target_resets %s late %s dup %s" % (
                      o["inc0"], o["t1_final"].get("incarnation"), st.get("incarnation"), sorted(inc_rows), o["peer"].get("new_streams"), pr.get("target_resets"), pr.get("late"), pr.get("duplicate"))))
-    rows.append(("vc-3c", "the state is re-applied: still deafened and tray-live after the reconnects, as the daemon reports it",
-                 st.get("deaf") is True and st.get("tray_live") is True and st.get("mic") is True and f.get("deaf") is True and f.get("tray_live") is True,
+    rows.append(("vc-3c", "the state is re-applied: still deafened and tray-live after the reconnects, as the daemon reports it; "
+                 "the mic came back muted every time (link-loss mute) and an Unmute from the reported version opened it",
+                 all(c.get("came_back_muted") for c in cuts) and st.get("deaf") is True and st.get("tray_live") is True and st.get("mic") is True and f.get("deaf") is True and f.get("tray_live") is True,
                  "daemon voice status %s; client control %s" % ({k: st.get(k) for k in ("voice_running", "mic", "deaf", "tray_live", "listening", "incarnation")}, {k: f.get(k) for k in ("deaf", "tray_live", "mic_live", "link_up")})))
     t0, x = o["t0"], o["xl"]
     last = cuts[-1]["t_cut"] if cuts else 0
@@ -2836,7 +2842,7 @@ def vc_reconnect_checks(o):
                 quiet_s += w
             t += w
         gaps.append(round(quiet_s, 2))
-    rows.append(("vc-3d", "audio resumes at the listener after every reconnect (tone back at >= 50 %% of its earlier level) with a short gap",
+    rows.append(("vc-3d", "audio resumes at the listener after every reconnect and Unmute (tone back at >= 50 %% of its earlier level) with a short gap",
                  amp_before > 0.01 and amp_after >= 0.5 * amp_before and all(g <= 1.5 for g in gaps),
                  "tone amp before %.4f, after the last cut %.4f; quiet seconds around each cut %s; drop_no_link %s" % (amp_before, amp_after, gaps, f.get("drop_no_link"))))
     return rows

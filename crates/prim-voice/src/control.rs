@@ -107,6 +107,15 @@ impl Authority {
         Verdict::Applied
     }
 
+    /// Voice lost its link to the daemon: a Mute like any other, applied whether or not the
+    /// mic was live (so every Unmute made before the loss is stale), and whatever the tray
+    /// says. A voice that comes back is muted and announces it. `true` if the mic was live.
+    pub fn link_lost(&mut self) -> bool {
+        let was = self.mic_live;
+        self.mic(false, 0);
+        was
+    }
+
     /// Voice's own safety mute (tracking lost, no tray): a Mute like any other.
     pub fn safety_mute(&mut self) -> bool {
         if self.mic_live {
@@ -141,6 +150,10 @@ pub struct Control {
     pub wire: Mutex<()>,
     /// The decision state (only the control thread changes it).
     pub auth: Mutex<Authority>,
+    /// Link-loss mutes asked for (by the reader, before it reconnects) and applied (by the
+    /// control thread, after the seal).
+    pub link_mutes_asked: AtomicU64,
+    pub link_mutes_done: AtomicU64,
 }
 
 impl Control {
@@ -157,6 +170,8 @@ impl Control {
             sealed: AtomicBool::new(cfg.start_muted),
             wire: Mutex::new(()),
             auth: Mutex::new(Authority::new(incarnation, !cfg.start_muted, cfg.start_deaf)),
+            link_mutes_asked: AtomicU64::new(0),
+            link_mutes_done: AtomicU64::new(0),
         }
     }
 
@@ -217,6 +232,8 @@ pub enum Cmd {
     /// The tracking lease went away. The control thread decides whether that mutes, in
     /// queue order (see [`Control::on_tracking_lost`]).
     TrackingLost,
+    /// The daemon link went down; the reader waits for this Mute before it reconnects.
+    LinkLost,
 }
 
 impl Cmd {
@@ -244,6 +261,14 @@ pub fn spawn(sh: Arc<Shared>, rx: Receiver<Cmd>) -> std::thread::JoinHandle<()> 
                         }
                         None => continue,
                     },
+                    Ok(Cmd::LinkLost) => {
+                        let was = sh.ctl.auth.lock().unwrap().mic_live;
+                        sh.stats.bump(if was { "link_safety_mutes" } else { "link_safety_bumps" });
+                        pending = !handle(&sh, Cmd::LinkLost);
+                        last_try = mono_us();
+                        sh.ctl.link_mutes_done.fetch_add(1, Ordering::SeqCst);
+                        continue;
+                    }
                     Ok(c) => c,
                     Err(RecvTimeoutError::Timeout) => {
                         // A state change that could not be put on the wire (socket full, link
@@ -293,11 +318,22 @@ fn handle(sh: &Shared, cmd: Cmd) -> bool {
             sh.stats.bump("control_applies");
             report(sh, req, false)
         }
-        Cmd::Mic { req, live, expect } => {
+        Cmd::Mic { .. } | Cmd::LinkLost => {
+            let (req, live, expect) = match cmd {
+                Cmd::Mic { req, live, expect } => (req, live, expect),
+                _ => (0, false, 0),
+            };
             let (verdict, before) = {
                 let mut a = c.auth.lock().unwrap();
                 let before = a.mic_live;
-                (a.mic(live, expect), before)
+                let v = match cmd {
+                    Cmd::LinkLost => {
+                        a.link_lost();
+                        Verdict::Applied
+                    }
+                    _ => a.mic(live, expect),
+                };
+                (v, before)
             };
             if verdict == Verdict::Refused {
                 sh.stats.bump("control_refused");
@@ -425,6 +461,9 @@ mod tests {
         assert!(a.mic_live);
         assert_eq!(a.mic(true, v2), Verdict::Refused, "a retry of an applied Unmute is refused");
         assert!(a.safety_mute());
+        let v = a.mic_ver();
+        assert!(!a.link_lost(), "already muted");
+        assert!(a.mic_ver() > v, "a link loss takes a version even when muted");
         assert!(!a.mic_live);
         assert_eq!(a.mic(true, a.mic_ver() - 1), Verdict::Refused, "the safety mute took a version");
         // Another process never accepts this one's versions, even with the same counter.

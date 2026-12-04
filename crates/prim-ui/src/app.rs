@@ -278,7 +278,9 @@ impl App {
                 if let Some(u) = d.split(',').find_map(|p| p.strip_prefix("watch=")) {
                     self.start_watch(u.to_string());
                 }
-                if d.contains("voice") {
+                // Screenshot runs only (PRIM_UI_DEMO): and only with the tone microphone and
+                // null speakers, so this press can never open a real microphone.
+                if d.contains("voice") && self.voice.test_mode() {
                     self.voice.start(false);
                     // Screenshot runs only: read voice's first report, then press.
                     for _ in 0..20 {
@@ -705,6 +707,11 @@ impl App {
                     {
                         let m = !self.voice.mic;
                         self.voice.set_mic(m);
+                    }
+                    if self.voice.refused_recently() {
+                        ui.weak("changed elsewhere: press again")
+                            .on_hover_text("Voice's state changed since this window last looked (another window, a script, or voice's own safety mute). The buttons show what voice is doing now.");
+                        ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
                     }
                     let deaf = voice_on && self.voice.deaf;
                     if tool_button(

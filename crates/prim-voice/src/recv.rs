@@ -107,6 +107,19 @@ fn reconnect(sh: &Shared) -> bool {
     };
     sh.stats.bump("reconnects");
     let t0 = mono_us();
+    // Mute before anything else (docs/room/VOICE-CONTROL.md, link loss): while the link is
+    // down a Mute pressed anywhere is answered "nothing is sending" and never reaches us,
+    // so we must not come back live. The control thread applies it in queue order (after
+    // any command read before the loss), seals the send path, and only then do we connect:
+    // the handshake's flags and the Announce say muted.
+    let ticket = sh.ctl.link_mutes_asked.fetch_add(1, Ordering::SeqCst) + 1;
+    sh.send_cmd(crate::control::Cmd::LinkLost);
+    while sh.ctl.link_mutes_done.load(Ordering::SeqCst) < ticket {
+        if sh.is_shutdown() {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
     let mut busy_since: Option<u64> = None;
     let mut attempt = 0u32;
     loop {
