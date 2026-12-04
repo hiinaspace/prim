@@ -42,6 +42,7 @@ var fault_swap_hands := OS.get_environment("PRIM_FAULT") == "swap-hands"
 var _acc := 0.0
 var _fitted := false
 var chase: Camera3D # F3: a camera in front of me, looking back, to see my own body
+var send_enabled := true # test hook: stop sending the body (the log still records what would be sent)
 var script_override := {} # test hook: a fixed tracking dictionary (the IK oracle), wins over everything
 
 
@@ -183,7 +184,7 @@ func _send() -> void:
 	var bytes := Wire.encode(snap)
 	seq = (seq + 1) & 0xffff
 	var any := false
-	for key in manager.body_targets():
+	for key in (manager.body_targets() if send_enabled else []):
 		if client.send_datagram(key, Wire.CHANNEL, bytes, MAX_AGE_MS):
 			sent_to[key] = int(sent_to.get(key, 0)) + 1
 			any = true

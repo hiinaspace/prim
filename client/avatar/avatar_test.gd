@@ -67,8 +67,22 @@ func _jl(path: String, v: Dictionary) -> void:
 
 
 func _snap_png(n: String) -> void:
+	# the menu and the status text hidden: a still of the scene, not of the HUD
+	var hidden := []
+	var stack: Array = [app]
+	while not stack.is_empty():
+		var nd: Node = stack.pop_back()
+		for c in nd.get_children():
+			if (c is Control or c is CanvasLayer) and c.visible:
+				c.visible = false
+				hidden.append(c)
+			elif not c is Viewport:
+				stack.append(c)
+	await get_tree().process_frame
 	await RenderingServer.frame_post_draw
 	get_viewport().get_texture().get_image().save_png(dir.path_join(n + ".png"))
+	for c in hidden:
+		c.visible = true
 
 
 # ---- M1 -----------------------------------------------------------------------------------
@@ -293,6 +307,32 @@ func _do(line: String) -> void:
 		"shot":
 			await _snap_png(w[1])
 			_jl(dir.path_join("probe.jsonl"), {"ev": "shot", "name": w[1]})
+		"loss":
+			app.avatars.loss = float(w[1])
+			_jl(dir.path_join("probe.jsonl"), {"ev": "loss", "p": app.avatars.loss})
+		"stopsend":
+			app.local_body.send_enabled = false
+			_jl(dir.path_join("probe.jsonl"), {"ev": "stopsend"})
+		"startsend":
+			app.local_body.send_enabled = true
+			_jl(dir.path_join("probe.jsonl"), {"ev": "startsend"})
+		"view":
+			app.camera.position = Vector3(float(w[1]), float(w[2]), float(w[3]))
+			app.mover.yaw = deg_to_rad(float(w[4]))
+			app.mover.camera.basis = Basis.from_euler(Vector3(0.0, app.mover.yaw, 0.0))
+		"viewbody":
+			# stand 2.2 m in front of the first remote avatar, looking at it
+			for k in app.avatars.avatars:
+				var h: Transform3D = app.avatars.avatars[k].head.global_transform
+				var fwd := -h.basis.z
+				fwd.y = 0.0
+				fwd = fwd.normalized()
+				app.camera.position = Vector3(h.origin.x, 1.5, h.origin.z) + fwd * 2.2
+				app.mover.yaw = Basis.looking_at(-fwd, Vector3.UP).get_euler().y
+				app.mover.camera.basis = Basis.from_euler(Vector3(0.0, app.mover.yaw, 0.0))
+				break
+		"localbody":
+			app.local_body.body.visible = w[1] == "1"
 		"chase":
 			app.local_body.toggle_chase()
 		"quit":

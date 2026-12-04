@@ -35,6 +35,7 @@ var body_old := 0 # reordered/duplicate
 var body_off := 0 # arrived while this client was not drawing (should stay 0: senders skip us)
 var body_unknown := 0 # from a member with no avatar yet
 var body_lost_sim := 0 # dropped by the test-only loss simulation
+var fault_no_flag := OS.get_environment("PRIM_FAULT") == "no-flag"
 var loss := 0.0 # PRIM_AVATAR_LOSS: test-only receive-side loss probability
 var _rng := RandomNumberGenerator.new()
 var body_log_path := "" # test hook: one JSON line per frame, per remote avatar (what is displayed)
@@ -96,6 +97,11 @@ func _publish_flag() -> void:
 func body_targets() -> Array:
 	var out := []
 	var me := str(me_fn.call())
+	if fault_no_flag: # oracle fault: bodies go to everyone, flag or not
+		for k in avatars:
+			if k != me:
+				out.append(k)
+		return out
 	for k in peer_drawing:
 		if peer_drawing[k] and k != me:
 			out.append(k)
@@ -255,7 +261,7 @@ func _log_body(av) -> void:
 	var rots := []
 	for i in Wire.N:
 		var bi: int = b.bone_idx[i]
-		var q: Quaternion = b.skeleton.get_bone_pose_rotation(bi) if bi >= 0 else Quaternion.IDENTITY
+		var q: Quaternion = b._lpose(bi).basis.get_rotation_quaternion() if bi >= 0 else Quaternion.IDENTITY
 		rots.append([q.x, q.y, q.z, q.w])
 	var curls := []
 	for h in 2:
