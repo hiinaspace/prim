@@ -99,7 +99,8 @@ static func _walk(root: Node3D, n: Node, xf: Transform3D, out: Dictionary) -> vo
 						out.warnings.append("second screen %s ignored" % path)
 					else:
 						out.screen = {"path": path, "pos": cxf.origin, "normal": cxf.basis.z.normalized(),
-							"size": Vector2(float(m.get("width", 0)), float(m.get("height", 0)))}
+							"size": Vector2(float(m.get("width", 0)), float(m.get("height", 0))),
+							"light": m.get("light", null)}
 				"speaker":
 					out.speakers.append({"path": path, "channel": str(m.get("channel", "")), "pos": cxf.origin})
 				"spawn":
@@ -140,10 +141,33 @@ static func _apply(root: Node3D, placement: Dictionary) -> void:
 		we.name = "WorldEnvironment"
 		we.environment = e
 		root.add_child(we)
+		e.ssr_enabled = bool(env.get("ssr", false)) # opt-in: screen-space reflections cost GPU time (Forward+ only)
+		if e.ssr_enabled:
+			e.ssr_max_steps = 64
+			e.ssr_fade_in = 0.1
+			e.ssr_fade_out = 2.0
+			e.ssr_depth_tolerance = 0.3
+	if placement.screen != null and placement.screen.get("light") is Dictionary:
+		add_screen_light(root.get_node(placement.screen.path) as Node3D, placement.screen)
 	var shadows := bool(env.get("shadows", true))
 	for l in root.find_children("*", "DirectionalLight3D", true, false):
 		(l as DirectionalLight3D).shadow_enabled = shadows # glTF has no shadow flag
 	_filter_textures(root)
+
+
+## Optional `light` on the screen role ({energy, range}): an AreaLight3D the size of the screen, facing the room (the screen quad faces +Z, a
+## light emits down -Z, so it is turned half a turn). room_video.gd sets its area_texture to the video, so the film's light and colour reach the room.
+static func add_screen_light(screen_node: Node3D, screen: Dictionary) -> AreaLight3D:
+	var cfg: Dictionary = screen.light
+	var l := AreaLight3D.new()
+	l.name = "ScreenLight"
+	l.area_size = screen.size
+	l.area_range = float(cfg.get("range", 12.0))
+	l.light_energy = float(cfg.get("energy", 1.0))
+	l.rotation = Vector3(0, PI, 0)
+	l.position = Vector3(0, 0, 0.02)
+	screen_node.add_child(l)
+	return l
 
 
 ## Mipmaps and anisotropic filtering on every albedo texture, so thin lines (a metre grid) fade

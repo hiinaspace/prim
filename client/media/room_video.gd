@@ -326,6 +326,9 @@ func _show_screen() -> void:
 		_mat.albedo_texture = tex
 		_mat.albedo_texture_force_srgb = true
 	(_screen as MeshInstance3D).material_override = _mat
+	var sl := _screen.get_node_or_null("ScreenLight") as AreaLight3D # a world that asks for a screen light (PrimWorld.add_screen_light)
+	if sl != null:
+		sl.area_texture = tex
 	_shown = true
 
 

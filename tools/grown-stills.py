@@ -24,6 +24,7 @@ ap = argparse.ArgumentParser()
 ap.add_argument("--client")
 ap.add_argument("--old", action="store_true")
 ap.add_argument("--world", required=True)
+ap.add_argument("--mode", default="worldstills", help="avatar-test mode: worldstills (iteration 2) or worldstills3 (iteration 3)")
 ap.add_argument("--godot")
 ap.add_argument("--bundle", default=str(ROOT))
 ap.add_argument("--out", default=None)
@@ -152,8 +153,8 @@ def main():
         genv["PRIM_FAULT"] = ""
         mesa_env(genv)
         p = spawn("godot", [godot_bin(), "--display-driver", "wayland", "--audio-driver", "Dummy", "--path", Path(a.client).resolve() if a.client else BUNDLE / "client", "--xr-mode", "off",
-                            "--max-fps", "60", "--resolution", "1280x720", "--", "--desktop", "--name", "gbx", "--avatar-test", "worldstills", "--test-dir", OUT, "--world", Path(a.world).resolve()], env=genv)
-        end = time.time() + 120
+                            "--max-fps", "60", "--resolution", "1280x720", "--", "--desktop", "--name", "gbx", "--avatar-test", a.mode, "--test-dir", OUT, "--world", Path(a.world).resolve()], env=genv)
+        end = time.time() + 400
         while p.poll() is None and time.time() < end:
             time.sleep(0.5)
         if p.poll() is None:

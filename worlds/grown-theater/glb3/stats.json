@@ -1,0 +1,38 @@
+{
+ "A": {
+  "path": "/w/out/glb3-full/A-theater-full.glb",
+  "bytes": 10407220,
+  "texture_bytes": 5346717,
+  "triangles": 96438
+ },
+ "A-viewer": {
+  "path": "/w/out/glb3/A-theater-full.glb",
+  "bytes": 5944140,
+  "texture_bytes": 883668,
+  "triangles": 96438
+ },
+ "B": {
+  "path": "/w/out/glb3-full/B-theater-noemissive.glb",
+  "bytes": 10344712,
+  "texture_bytes": 5285798,
+  "triangles": 96438
+ },
+ "B-viewer": {
+  "path": "/w/out/glb3/B-theater-noemissive.glb",
+  "bytes": 5917152,
+  "texture_bytes": 858264,
+  "triangles": 96438
+ },
+ "C": {
+  "path": "/w/out/glb3-full/C-theater-quiet.glb",
+  "bytes": 8904572,
+  "texture_bytes": 3844090,
+  "triangles": 96438
+ },
+ "C-viewer": {
+  "path": "/w/out/glb3/C-theater-quiet.glb",
+  "bytes": 5735132,
+  "texture_bytes": 674663,
+  "triangles": 96438
+ }
+}

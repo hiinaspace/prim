@@ -20,13 +20,14 @@ On the **glTF root** (`extensions.PRIM_world`):
 | `environment.ambient` | `[r,g,b]` | optional: a flat ambient light colour instead of the sky's (a closed room wants this; the default sky tints ambient blue) |
 | `environment.ambient_energy` | number | with `ambient`; default 1 |
 | `environment.shadows` | bool | realtime shadows from directional lights; default `true` (glTF has no flag) |
+| `environment.ssr` | bool | optional, default `false`: screen-space reflections (Forward+ only; costs GPU time) so a glossy floor can mirror the screen |
 | `scale_marks` | object | optional: the client draws metre labels (`x`, `z`: `[min,max]` along the floor axes; `heights`: list of metres up the wall at `wall_x`) |
 
 On a **node** (`nodes[i].extensions.PRIM_world`), one `role` per node:
 
 | role | extra fields | meaning |
 | --- | --- | --- |
-| `screen` | `width`, `height` (m) | the video surface; its mesh gets the picture; one per world |
+| `screen` | `width`, `height` (m); optional `light`: `{energy, range}` | the video surface; its mesh gets the picture; one per world. With `light`, the loader adds an `AreaLight3D` the size of the screen facing the room, and the video drives its `area_texture`, so the film lights the room |
 | `speaker` | `channel`: `left` or `right` | where that channel's audio is placed |
 | `spawn` | none | where a joining member starts; the node's -Z is the way they face |
 
