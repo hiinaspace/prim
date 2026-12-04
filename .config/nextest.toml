@@ -18,6 +18,23 @@ slow-timeout = { period = "60s", terminate-after = 5 }
 [profile.ci.junit]
 path = "junit.xml"
 
+# Tests that assert on wall-clock latency or need a quiet host for their fault to inject.
+# Never run more test threads than CPUs: with 14 threads on 7 CPUs three of them failed
+# (p99 13 ms, a 14.6 ms host stall, a garbled opus loopback). At the default 7 threads they
+# passed in 6 of 6 full runs with room-core at opt 1 (the watch one failed once at opt 0).
+# If one starts failing under load, uncomment this: each then holds 4 of the pool's slots.
+# Measured cost on the 7-CPU runner: about 25 s per full run (98-110 s instead of 74-79 s).
+# [[profile.default.overrides]]
+# filter = '''
+#   test(=rt_delay_stays_small_while_the_core_is_flooded)
+#   | test(=listener_poses_are_forwarded_at_once_and_replaced_not_queued)
+#   | test(=listener_age_is_stamped_per_block_from_the_source_time)
+#   | test(=two_talkers_render_non_silent_stereo_placed_on_their_seats_at_the_matched_level)
+#   | (binary_id(prim::audio) & test(=loopback_goes_through_opus))
+#   | (binary_id(prim::watch) & test(=hidden_half_second_offset_is_corrected))
+# '''
+# threads-required = 4
+
 # Start the longest binaries first so they are not the tail of the run.
 [[profile.default.overrides]]
 filter = 'binary_id(room-core::sim) | binary_id(room-core::authority_model)'
