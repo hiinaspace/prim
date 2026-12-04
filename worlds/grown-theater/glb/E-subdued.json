@@ -1,0 +1,82 @@
+{
+ "variant": "E-subdued",
+ "params": {
+  "seed": 55,
+  "edge": 0.6,
+  "tilt": 10.0,
+  "azimuth": 0.0,
+  "center": [
+   0.0,
+   3.2,
+   2.6
+  ],
+  "ycan": 2.95,
+  "corridor": 0.8,
+  "fade_z0": -0.5,
+  "fade_z1": 3.8,
+  "rho_min": 0.04,
+  "keep_margin": 0.3,
+  "roots": "sides",
+  "n_roots": 4,
+  "n_attr": 90,
+  "attr_pow": 1.5,
+  "wobble": 0.45,
+  "beta": 0.6,
+  "dir_vert": 0.8,
+  "infill": 0.12,
+  "bmin": 2,
+  "gens": 3,
+  "loop": 0.25,
+  "decay": 0.3,
+  "r0": 0.008,
+  "murray": 3.0,
+  "rmax": 0.06,
+  "organic": 0.05,
+  "bend": 0.03,
+  "smooth": 0.8,
+  "nucleus": 1.0,
+  "nuc_sigma": 1.2,
+  "max_tris": 150000
+ },
+ "mesh": {
+  "segments": 626,
+  "joints": 112,
+  "triangles": 8524,
+  "vertices": 7628
+ },
+ "checks": {
+  "nodes": 208,
+  "nodes_in_keepout_hull(margin 0.30)": 0,
+  "min_z_of_any_node": -1.045,
+  "nodes_below_2.2m": 38,
+  "low_nodes_not_at_a_side_or_back_wall(|x|>2.9 or z>4.9)": 0,
+  "radius_cm_twig_min_max": [
+   0.8,
+   2.59
+  ],
+  "radius_cm_max_below_2.2m": 2.59,
+  "strut_direction_deviation_deg(mean,max)": [
+   1.37,
+   5.02
+  ],
+  "rib_graph_degree_hist(deg:count)": {
+   "1": 61,
+   "2": 95,
+   "3": 40,
+   "4": 6,
+   "5": 4,
+   "7": 1
+  },
+  "nodes_degree>=6 (star-like)": 1,
+  "fraction_of_nodes_at_z>0": 0.966,
+  "nodes_per_z_band[-6,-3,0,2,4,6]": [
+   0,
+   7,
+   40,
+   73,
+   88
+  ]
+ },
+ "glb_bytes": 246360,
+ "seconds": 1.9
+}

@@ -19,7 +19,7 @@ var hud: Label
 
 func setup(m, desktop: bool) -> void:
 	model = m
-	var loaded := PrimWorld.load_file(WORLD_FILE)
+	var loaded := PrimWorld.load_requested(PrimWorld.requested_path(OS.get_cmdline_user_args(), OS.get_environment("PRIM_WORLD")), WORLD_FILE)
 	if loaded.root == null:
 		push_error("room_view: world %s failed to load" % WORLD_FILE)
 	else:

@@ -32,6 +32,36 @@ static func load_file(path: String) -> Dictionary:
 	return {"root": root, "placement": placement}
 
 
+## The world file a developer asked for: `--world PATH` (user args) beats $PRIM_WORLD; "" means the default room.
+static func requested_path(cli: PackedStringArray, env: String) -> String:
+	var i := cli.find("--world")
+	if i >= 0 and i + 1 < cli.size():
+		return cli[i + 1]
+	return env.strip_edges()
+
+
+## load_file(requested) when one was asked for, else (or when it is missing or does not load) load_file(default_path).
+## Adds `used` (the path actually loaded) and `fallback_reason` ("" when nothing went wrong). Local dev option only.
+static func load_requested(requested: String, default_path: String) -> Dictionary:
+	var reason := ""
+	if requested != "":
+		if not FileAccess.file_exists(requested):
+			reason = "--world/PRIM_WORLD file not found: %s" % requested
+		else:
+			var r := load_file(requested)
+			if r.root != null:
+				r["used"] = requested
+				r["fallback_reason"] = ""
+				return r
+			reason = "--world/PRIM_WORLD file is not a loadable glTF: %s" % requested
+		push_warning("PrimWorld: %s; using the default room %s" % [reason, default_path])
+		print("PrimWorld: %s; using the default room %s" % [reason, default_path])
+	var d := load_file(default_path)
+	d["used"] = default_path
+	d["fallback_reason"] = reason
+	return d
+
+
 ## Placement dictionary, world space relative to `root`:
 ## {version, screen: {path, pos, basis_z, size}|null, speakers: [{path, channel, pos}],
 ##  spawn: {path, pos, yaw}|null, environment: {...}, scale_marks: {...}, warnings: [String]}
