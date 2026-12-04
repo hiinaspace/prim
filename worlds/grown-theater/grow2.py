@@ -33,15 +33,15 @@ from glb_out import Glb, SCREEN_W, SCREEN_H, SCREEN_Y, SCREEN_Z
 BASE = dict(grow.BASE)
 BASE.update(chamber="mixed", edge=0.45, tilt=0.0, azimuth=0.0, center=(0.0, 3.0, 0.5), bmin=1, bmax=1.1, fmin=0.12, depthk=2.5,
             n_roots=12, n_attr=900, attr_pow=1.0, wobble=0.4, beta=0.55, dir_vert=0.9, infill=0.9, loop=1.0, gens=5, decay=0.3,
-            r0=0.012, murray=2.5, rmax=0.11, smooth=0.95, organic=0.0, bend=0.0, nucleus=0.0,
+            r0=0.014, murray=2.5, rmax=0.12, smooth=0.95, organic=0.0, bend=0.0, nucleus=0.0,
             maturity_thr=0.5, maturity_lo=0.0, mat_lambda=(4.0, 8.0), keep_margin=0.3, rho_min=0.05,
             shell_tris=40000, leaves=False, n_plates=0, max_tris=150000)
 
 VARIANTS = {
-    "T1-theater-mature": dict(chamber="theater", seed=11, maturity_thr=0.36, n_roots=14, n_attr=1100, infill=0.95, edge=0.45),
-    "T2-mixed-half": dict(chamber="mixed", seed=22, maturity_thr=0.5, n_roots=12, n_attr=900, infill=0.9, edge=0.45),
-    "T3-cave-sparse": dict(chamber="cave", seed=33, maturity_thr=0.62, n_roots=9, n_attr=520, infill=0.6, loop=0.7, edge=0.55, rmax=0.13, r0=0.014),
-    "T4-mixed-half-leaves": dict(chamber="mixed", seed=22, maturity_thr=0.5, n_roots=12, n_attr=900, infill=0.9, edge=0.45, leaves=True, n_plates=1400),
+    "T1-theater-mature": dict(chamber="theater", seed=11, maturity_thr=0.36, n_roots=14, n_attr=1600, infill=0.95, edge=0.45),
+    "T2-mixed-half": dict(chamber="mixed", seed=22, maturity_thr=0.5, n_roots=12, n_attr=1300, infill=0.95, edge=0.45),
+    "T3-cave-sparse": dict(chamber="cave", seed=33, maturity_thr=0.62, n_roots=9, n_attr=800, infill=0.8, loop=0.8, edge=0.55, rmax=0.13, r0=0.014),
+    "T4-mixed-half-leaves": dict(chamber="mixed", seed=22, maturity_thr=0.5, n_roots=12, n_attr=1300, infill=0.95, edge=0.45, leaves=True, n_plates=1400),
 }
 
 
@@ -81,7 +81,7 @@ def build(P, ch, log=print):
     # surface role: ceiling (rock above), wall, floor (rock below)
     ny = nrm_in[:, 1]
     role_w = np.where(ny > 0.45, 1.0, np.where(ny < -0.6, 0.0, 0.9))
-    zw = 0.2 + 0.8 * smoothstep(-4.5, 1.0, pos[:, 2])  # thinner toward the screen wall
+    zw = 0.1 + 0.9 * smoothstep(-4.0, 1.5, pos[:, 2])  # thinner toward the screen wall
     rho = smoothstep(0.1, 0.9, amask) * role_w * mfac * zw * smoothstep(0.35, 1.5, pos[:, 1])
     allowed = cand & (fv < -P["fmin"]) & (fv > -P["bmax"]) & ~inkeep & (amask > 0.12) & (role_w > 0) & (pos[:, 1] > 0.5)  # paths may cross bare regions; rho only steers attractors and infill
     E = q["edges"]; ED = q["edge_dir"]

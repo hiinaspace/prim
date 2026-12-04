@@ -23,13 +23,13 @@ GRID_HI = np.array([8.2, 7.2, 8.0])
 CHAMBERS = {
     # more theater: fan-shaped plan, stepped raked floor, vault, subdued relief (thin layers, shallow breakout)
     "theater": dict(seed=101, w0=4.0, wfan=1.3, fan_pow=1.5, curve=0.0, H0=3.6, Hback=5.2, vault=0.7, floor="steps", zr0=1.8, n_steps=3, riser=0.14, tread=1.35,
-                    amp=0.6, warp=0.28, ledge=0.24, bias=0.05, spacing=(0.40, 1.0, 1.5), jitter=0.30, chips=12, tilt0=6.0),
+                    amp=0.6, warp=0.35, ledge=0.20, bias=0.04, spacing=(0.40, 0.70, 0.95), jitter=0.30, chips=14, tilt0=6.0),
     # in between
-    "mixed": dict(seed=202, w0=4.0, wfan=1.0, fan_pow=1.4, curve=0.9, H0=3.6, Hback=5.4, vault=0.9, floor="ramp", zr0=2.0, ramp_rise=0.45, amp=0.85, warp=0.40,
-                  ledge=0.28, bias=0.08, spacing=(0.36, 0.85, 1.25), jitter=0.40, chips=24, tilt0=9.0),
+    "mixed": dict(seed=202, w0=4.0, wfan=1.0, fan_pow=1.4, curve=0.9, H0=3.6, Hback=5.4, vault=0.9, floor="ramp", zr0=2.0, ramp_rise=0.45, amp=0.85, warp=0.50,
+                  ledge=0.25, bias=0.06, spacing=(0.34, 0.60, 0.85), jitter=0.40, chips=26, tilt0=9.0),
     # more cave: curved plan, bigger overbreak and warp, chunkier blocks, uneven ceiling
-    "cave": dict(seed=303, w0=4.0, wfan=1.2, fan_pow=1.2, curve=1.8, H0=3.6, Hback=5.8, vault=1.2, floor="ramp", zr0=2.2, ramp_rise=0.4, amp=1.15, warp=0.65,
-                 ledge=0.38, bias=0.12, spacing=(0.50, 1.1, 1.6), jitter=0.50, chips=36, tilt0=12.0),
+    "cave": dict(seed=303, w0=4.0, wfan=1.2, fan_pow=1.2, curve=1.8, H0=3.6, Hback=5.8, vault=1.2, floor="ramp", zr0=2.2, ramp_rise=0.4, amp=1.15, warp=0.80,
+                 ledge=0.33, bias=0.10, spacing=(0.45, 0.80, 1.10), jitter=0.50, chips=40, tilt0=12.0),
 }
 
 
@@ -110,7 +110,7 @@ class Chamber:
         for _ in range(7):
             k = r.normal(size=3)
             k /= np.linalg.norm(k)
-            K.append((k * 2 * np.pi / r.uniform(2.2, 6.0), r.uniform(0, 2 * np.pi), r.uniform(0.5, 1.0)))
+            K.append((k * 2 * np.pi / r.uniform(2.8, 7.0), r.uniform(0, 2 * np.pi), r.uniform(0.5, 1.0)))
         self.wk = K
         self.wnorm = sum(a for _, _, a in K) ** -1 * 2.2
 
@@ -139,10 +139,10 @@ class Chamber:
         az0 = r.uniform(0, 2 * np.pi)
         n0 = np.array([np.sin(t0) * np.cos(az0), np.cos(t0), np.sin(t0) * np.sin(az0)])  # near-horizontal bedding
         a1 = np.radians(r.uniform(15, 40))
-        dip1 = np.radians(r.uniform(65, 82))
+        dip1 = np.radians(r.uniform(32, 55))
         n1 = np.array([np.cos(a1) * np.sin(dip1), np.cos(dip1), np.sin(a1) * np.sin(dip1)])
         a2 = a1 + np.radians(r.uniform(55, 95))
-        dip2 = np.radians(r.uniform(65, 82))
+        dip2 = np.radians(r.uniform(32, 55))
         n2 = np.array([np.cos(a2) * np.sin(dip2), np.cos(dip2), np.sin(a2) * np.sin(dip2)])
         self.N = np.array([n0, n1, n2]) / np.linalg.norm([n0, n1, n2], axis=1)[:, None]
         self.Ninv = np.linalg.inv(self.N)
@@ -242,8 +242,8 @@ class Chamber:
             i, j, k = ij[s]
             g = np.array([gx[i, j, k], gy[i, j, k], gz[i, j, k]])
             g /= np.linalg.norm(g) + 1e-9  # points into rock
-            rad = r.uniform(0.14, 0.32)
-            c = pts[s] + g * rad * r.uniform(0.55, 0.8)
+            rad = r.uniform(0.22, 0.5)
+            c = pts[s] + g * rad * r.uniform(0.86, 0.94)  # shallow dish: depth 6-14 % of the radius
             lo = np.maximum(((c - rad - 0.1 - GRID_LO) / self.h).astype(int), 0)
             hi = np.minimum(((c + rad + 0.1 - GRID_LO) / self.h).astype(int) + 2, np.array(self.shape))
             sl = (slice(lo[0], hi[0]), slice(lo[1], hi[1]), slice(lo[2], hi[2]))

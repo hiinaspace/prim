@@ -153,11 +153,11 @@ def main():
         mesa_env(genv)
         p = spawn("godot", [godot_bin(), "--display-driver", "wayland", "--audio-driver", "Dummy", "--path", Path(a.client).resolve() if a.client else BUNDLE / "client", "--xr-mode", "off",
                             "--max-fps", "60", "--resolution", "1280x720", "--", "--desktop", "--name", "gbx", "--avatar-test", "worldstills", "--test-dir", OUT, "--world", Path(a.world).resolve()], env=genv)
-        end = time.time() + 300
+        end = time.time() + 120
         while p.poll() is None and time.time() < end:
             time.sleep(0.5)
         if p.poll() is None:
-            print("FAIL godot did not finish in 300 s; see godot.log")
+            print("FAIL godot did not finish in 120 s; see godot.log")
             return 2
         done = OUT / "worldstills.done"
         print("done:", done.read_text().strip() if done.exists() else f"no done file (rc={p.returncode}); see {OUT}/godot.log")

@@ -60,8 +60,8 @@ func _go() -> void:
 		cl.visible = false
 	for lb in app.find_children("*", "Label3D", true, false):
 		lb.visible = false
-	if app.local_body != null:
-		app.local_body.visible = false
+	if app.local_body != null and app.local_body.body != null:
+		app.local_body.body.visible = false
 	var scr: Dictionary = view.placement.screen
 	var screen_node := get_tree().get_first_node_in_group("prim_screen") as MeshInstance3D
 	var sm := StandardMaterial3D.new()
