@@ -114,6 +114,10 @@ func _aim() -> void:
 	main.camera.global_position = c + n * d
 	main.camera.look_at(c)
 	main.camera.rotate_y(deg_to_rad(_turn_deg))
+	# desktop_move.gd rebuilds the camera basis from its own yaw and pitch every frame: hand it the aim.
+	if main.mover != null:
+		main.mover.yaw = main.camera.rotation.y
+		main.mover.pitch = main.camera.rotation.x
 
 
 ## "menu off": nothing but the screen in the capture (menu, roster text, peers' avatars hidden).
