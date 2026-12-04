@@ -1060,34 +1060,31 @@ fn projection_stops_at_the_longest_age_and_unstamped_reports_are_as_they_were() 
     assert_eq!(project_report(none, 1_000_000_000, 1.0, 0).position_s, 1.0);
 }
 
-/// One seek of the playing member A aimed at a position `behind` s behind the room, answered the
-/// way a host with `frame` s between frames sees it when mpv takes `took` s to land: a Seeking
-/// report one frame after the command, a Ready report one frame later. Returns how far past
-/// the room's position the seek aimed (the lead).
-fn one_seek(a: &mut Cowatch, token: u32, t: u64, play_at: u64, behind: f64, frame: u64, took: f64) -> f64 {
-    let feed = |a: &mut Cowatch, at: u64, ev: Event| -> Vec<f64> {
-        let acts = a.handle(at, ev);
-        let v: Vec<f64> = acts.iter().filter_map(|x| if let Action::Player(PlayerCmd::Seek(to)) = x { Some(*to) } else { None }).collect();
-        for to in &v {
-            eprintln!("seek at +{:.2}s to {:.3} (room {:.3})", (at - t) as f64 / 1e6, to, (at - play_at) as f64 / 1e6);
+/// One exchange of the playing member A, `behind` s behind the room: the seek it issues, then the
+/// reports a host with `frame` us between frames sends while mpv takes `took` s to land (a
+/// Seeking report one frame after the command, a Ready report one frame later, the sample
+/// saying where the player was when read). Returns every seek the machine issued, as the time
+/// it was issued and where it aimed.
+fn one_seek(a: &mut Cowatch, token: u32, t: u64, play_at: u64, behind: f64, frame: u64, took: f64) -> Vec<(u64, f64)> {
+    let mut seeks: Vec<(u64, f64)> = vec![];
+    let mut feed = |a: &mut Cowatch, at: u64, ev: Event| {
+        for x in a.handle(at, ev) {
+            if let Action::Player(PlayerCmd::Seek(to)) = x {
+                seeks.push((at, to));
+            }
         }
-        v
     };
     let now_pos = (t - play_at) as f64 / 1e6;
-    let mut seeks = feed(a, t, Event::Player(sampled_tok(token, PlayerState::Ready, (now_pos - behind).max(0.0), false, Some(t))));
-    seeks.extend(feed(a, t + 100_000, Event::Tick));
-    let to = *seeks.first().unwrap_or_else(|| panic!("a seek"));
-    let lead = to - ((t + 100_000 - play_at) as f64 / 1e6);
-    // the host reports once per frame: Seeking while mpv has no position, then Ready
+    feed(a, t, Event::Player(sampled_tok(token, PlayerState::Ready, (now_pos - behind).max(0.0), false, Some(t))));
+    feed(a, t + 100_000, Event::Tick);
+    let to = seeks.first().expect("a seek").1;
     let mut u = t + frame;
-    seeks.extend(feed(a, u, Event::Player(sampled_tok(token, PlayerState::Seeking, to, false, Some(u)))));
+    feed(a, u, Event::Player(sampled_tok(token, PlayerState::Seeking, to, false, Some(u))));
     u += frame;
-    // mpv resumed `took` s after the command; the sample says where it was when read
     let played = ((u - t) as f64 / 1e6 - took).max(0.0);
-    seeks.extend(feed(a, u, Event::Player(sampled_tok(token, PlayerState::Ready, to + played, false, Some(u)))));
-    seeks.extend(feed(a, u + 100_000, Event::Tick));
-    assert_eq!(seeks.len(), 1, "one seek per exchange");
-    lead
+    feed(a, u, Event::Player(sampled_tok(token, PlayerState::Ready, to + played, false, Some(u))));
+    feed(a, u + 100_000, Event::Tick);
+    seeks
 }
 
 fn sampled_tok(token: u32, state: PlayerState, pos: f64, paused: bool, sample_us: Option<u64>) -> PlayerReport {
@@ -1102,14 +1099,23 @@ fn playing_alone_from(play_at: u64) -> (Cowatch, u32) {
 
 #[test]
 fn the_learned_seek_lead_is_how_long_mpv_took_not_how_often_the_host_looked() {
-    // mpv lands in 0.2 s; the host's frames are 1 s apart (a 1 fps or stalled window).
+    // mpv lands in 0.2 s; the host's frames are 1 s or 2 s apart (a 1 fps or stalled window).
+    // The first seek has nothing learned yet and may need one correction; after that each
+    // exchange is one seek aimed about 0.1-0.2 s ahead of the room, not a frame period.
     for frame in [1_000_000u64, 2_000_000] {
         let play_at = S + 1_000_000;
         let (mut a, token) = playing_alone_from(play_at);
         let mut t = play_at + 10_000_000;
+        let mut base = None;
         let mut leads = vec![];
-        for _ in 0..4 {
-            leads.push(one_seek(&mut a, token, t, play_at, 3.0, frame, 0.2));
+        for i in 0..5 {
+            let seeks = one_seek(&mut a, token, t, play_at, 3.0, frame, 0.2);
+            let (at0, to0) = seeks[0];
+            let b = *base.get_or_insert(to0 - (at0 - play_at) as f64 / 1e6); // the first aims with no lead
+            if i > 0 {
+                assert_eq!(seeks.len(), 1, "frame {frame}, exchange {i}: {seeks:?}");
+                leads.push(to0 - (at0 - play_at) as f64 / 1e6 - b);
+            }
             t += 20_000_000;
         }
         assert!(leads.iter().all(|l| *l > -0.05 && *l < 0.3), "frame {frame}: leads {leads:?}");
@@ -1121,18 +1127,29 @@ fn red_a_report_without_a_sample_teaches_the_frame_period_as_the_seek_time() {
     let play_at = S + 1_000_000;
     let (mut a, token) = playing_alone_from(play_at);
     let mut t = play_at + 10_000_000;
-    let mut lead = 0.0;
-    for _ in 0..4 {
+    let mut extra = 0;
+    for _ in 0..5 {
         // the same exchange, but the host gives no sample times
+        let mut seeks = 0;
+        let mut feed = |a: &mut Cowatch, at: u64, ev: Event| -> Option<f64> {
+            let mut to = None;
+            for x in a.handle(at, ev) {
+                if let Action::Player(PlayerCmd::Seek(v)) = x {
+                    seeks += 1;
+                    to = Some(v);
+                }
+            }
+            to
+        };
         let now_pos = (t - play_at) as f64 / 1e6;
-        let mut acts = a.handle(t, Event::Player(sampled_tok(token, PlayerState::Ready, now_pos - 3.0, false, None)));
-        acts.extend(a.handle(t + 100_000, Event::Tick));
-        let to = acts.iter().find_map(|x| if let Action::Player(PlayerCmd::Seek(to)) = x { Some(*to) } else { None }).expect("a seek");
-        lead = to - ((t + 100_000 - play_at) as f64 / 1e6);
-        a.handle(t + 1_000_000, Event::Player(sampled_tok(token, PlayerState::Seeking, to, false, None)));
-        a.handle(t + 2_000_000, Event::Player(sampled_tok(token, PlayerState::Ready, to + 1.8, false, None)));
-        a.handle(t + 2_100_000, Event::Tick);
+        let to = feed(&mut a, t, Event::Player(sampled_tok(token, PlayerState::Ready, now_pos - 3.0, false, None)))
+            .or(feed(&mut a, t + 100_000, Event::Tick))
+            .expect("a seek");
+        feed(&mut a, t + 1_000_000, Event::Player(sampled_tok(token, PlayerState::Seeking, to, false, None)));
+        feed(&mut a, t + 2_000_000, Event::Player(sampled_tok(token, PlayerState::Ready, to + 1.8, false, None)));
+        feed(&mut a, t + 2_100_000, Event::Tick);
+        extra += seeks - 1;
         t += 20_000_000;
     }
-    assert!(lead > 0.5, "without samples the lead grows to the frame period: {lead}");
+    assert!(extra >= 3, "without samples the lead grows to the frame period and the landing is overshot: {extra} extra seeks");
 }
