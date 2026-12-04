@@ -108,6 +108,7 @@ func _ready() -> void:
 	_start_fps_log()
 	_setup_camera()
 	_load_view()
+	_place_at_spawn()
 	client = PrimClient.new()
 	client.name = "PrimClient"
 	add_child(client)
@@ -226,6 +227,21 @@ func _parse_args() -> void:
 	want_xr = not args.has("desktop")
 
 
+var desk_dx := 0.0 # this desktop client's sideways offset from the spawn point
+var xr_origin: XROrigin3D
+
+
+## Stands the viewer on the world's spawn point (set once the room view has loaded the world): the
+## XR origin there facing its -Z; on the desktop an eye-height camera beside it, looking at the screen.
+func _place_at_spawn() -> void:
+	var sp: Transform3D = view.spawn_transform()
+	if xr_active:
+		xr_origin.transform = sp
+	else:
+		camera.global_transform = sp * Transform3D(Basis.IDENTITY, Vector3(desk_dx, 1.7, 0.0)) # facing the spawn's -Z
+		mover.setup(camera) # re-read the look angles
+
+
 func _setup_camera() -> void:
 	if want_xr:
 		var xr := XRServer.find_interface("OpenXR")
@@ -234,6 +250,7 @@ func _setup_camera() -> void:
 			xr_active = true
 	var origin := XROrigin3D.new()
 	origin.name = "XROrigin3D"
+	xr_origin = origin
 	add_child(origin)
 	if xr_active:
 		xr_camera = XRCamera3D.new()
@@ -258,9 +275,8 @@ func _setup_camera() -> void:
 			dx = OS.get_environment("PRIM_SPAWN_X").to_float()
 		elif sock != "":
 			dx = (float(absi(sock.hash()) % 7) - 3.0) * 0.6
-		camera.position = Vector3(dx, 1.7, 3.5)
+		desk_dx = dx
 		add_child(camera)
-		camera.look_at(Vector3(0, 1.1, -1.0))
 		camera.current = true
 		mover = preload("res://desktop_move.gd").new()
 		add_child(mover)

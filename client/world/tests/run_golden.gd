@@ -1,6 +1,6 @@
 extends SceneTree
 ## Golden test: PRIM_world markup in (fixture.gltf) -> placement out (golden.json), then the
-## same check on the real theater.glb. Run:
+## same check on the shipped greybox.glb. Run:
 ##   godot --headless --path client --script res://world/tests/run_golden.gd
 ## Exit code is the number of failed checks.
 
@@ -14,21 +14,21 @@ func _init() -> void:
 	if fx.root != null:
 		compare("fixture placement", summarize(fx.placement), JSON.parse_string(FileAccess.get_file_as_string("res://world/tests/golden.json")))
 		check("Hidden node untouched by markup", not (fx.root as Node).find_child("Hidden", true, false).has_meta("prim_world"))
-	var th := PrimWorld.load_file("res://room/theater.glb")
-	check("theater.glb loads", th.root != null)
+	var th := PrimWorld.load_file("res://room/greybox.glb")
+	check("greybox.glb loads", th.root != null)
 	if th.root != null:
 		var p: Dictionary = th.placement
-		check("theater: no warnings", p.warnings.is_empty(), str(p.warnings))
-		check("theater screen at (0,1.1458,-2), 3.555x2", p.screen != null
-			and (p.screen.pos as Vector3).distance_to(Vector3(0, 1.1457692, -2)) < 1e-4
-			and (p.screen.size as Vector2).distance_to(Vector2(3.555, 2)) < 1e-4
+		check("greybox: no warnings", p.warnings.is_empty(), str(p.warnings))
+		check("greybox screen at (0,1.8,-5.95), 4x2.25, facing +Z", p.screen != null
+			and (p.screen.pos as Vector3).distance_to(Vector3(0, 1.8, -5.95)) < 1e-4
+			and (p.screen.size as Vector2).distance_to(Vector2(4.0, 2.25)) < 1e-4
 			and (p.screen.normal as Vector3).distance_to(Vector3(0, 0, 1)) < 1e-4, str(p.screen))
-		check("theater speakers at screen +-2 m", p.speakers.size() == 2
-			and (p.speakers[0].pos as Vector3).distance_to(Vector3(-2, 1.1457692, -2)) < 1e-4
-			and (p.speakers[1].pos as Vector3).distance_to(Vector3(2, 1.1457692, -2)) < 1e-4, str(p.speakers))
-		check("theater spawn at origin facing -Z", p.spawn != null
+		check("greybox speakers 3 m either side of the centre", p.speakers.size() == 2
+			and (p.speakers[0].pos as Vector3).distance_to(Vector3(-3, 1.8, -5.85)) < 1e-4
+			and (p.speakers[1].pos as Vector3).distance_to(Vector3(3, 1.8, -5.85)) < 1e-4, str(p.speakers))
+		check("greybox spawn at origin facing -Z", p.spawn != null
 			and (p.spawn.pos as Vector3).length() < 1e-4 and absf(p.spawn.yaw) < 1e-4, str(p.spawn))
-		check("theater environment carried", p.environment.get("tonemap") == "filmic")
+		check("greybox environment carried", p.environment.get("tonemap") == "linear" and p.environment.get("shadows") == false)
 	print("golden: %d failure(s)" % fails)
 	quit(fails)
 

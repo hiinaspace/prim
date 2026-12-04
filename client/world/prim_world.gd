@@ -34,13 +34,14 @@ static func load_file(path: String) -> Dictionary:
 
 ## Placement dictionary, world space relative to `root`:
 ## {version, screen: {path, pos, basis_z, size}|null, speakers: [{path, channel, pos}],
-##  spawn: {path, pos, yaw}|null, environment: {...}, warnings: [String]}
+##  spawn: {path, pos, yaw}|null, environment: {...}, scale_marks: {...}, warnings: [String]}
 static func place(root: Node3D) -> Dictionary:
 	var out := {"version": 0, "screen": null, "speakers": [], "spawn": null,
-		"environment": {}, "warnings": []}
+		"environment": {}, "scale_marks": {}, "warnings": []}
 	var rootmeta: Dictionary = root.get_meta("prim_world_root", {})
 	out.version = int(rootmeta.get("version", 0))
 	out.environment = rootmeta.get("environment", {})
+	out.scale_marks = rootmeta.get("scale_marks", {})
 	if out.version != 1:
 		out.warnings.append("PRIM_world version %s, expected 1" % out.version)
 	_walk(root, root, Transform3D.IDENTITY, out)
@@ -101,12 +102,45 @@ static func _apply(root: Node3D, placement: Dictionary) -> void:
 		e.sky = sky
 		e.tonemap_mode = TONEMAPS.get(str(env.get("tonemap", "linear")), Environment.TONE_MAPPER_LINEAR)
 		e.glow_enabled = bool(env.get("glow", false))
+		if env.has("ambient"): # a flat ambient light instead of the sky's: neutral in a closed room
+			e.ambient_light_source = Environment.AMBIENT_SOURCE_COLOR
+			e.ambient_light_color = _color(env.get("ambient"), Color.GRAY)
+			e.ambient_light_energy = float(env.get("ambient_energy", 1.0))
 		var we := WorldEnvironment.new()
 		we.name = "WorldEnvironment"
 		we.environment = e
 		root.add_child(we)
+	var shadows := bool(env.get("shadows", true))
 	for l in root.find_children("*", "DirectionalLight3D", true, false):
-		(l as DirectionalLight3D).shadow_enabled = true # glTF has no shadow flag
+		(l as DirectionalLight3D).shadow_enabled = shadows # glTF has no shadow flag
+	_filter_textures(root)
+
+
+## Mipmaps and anisotropic filtering on every albedo texture, so thin lines (a metre grid) fade
+## with distance instead of shimmering, on a desktop window and more so in a headset.
+static func _filter_textures(root: Node) -> void:
+	var done := {}
+	for mi in root.find_children("*", "MeshInstance3D", true, false):
+		var mesh: Mesh = (mi as MeshInstance3D).mesh
+		if mesh == null:
+			continue
+		for i in mesh.get_surface_count():
+			var m := mesh.surface_get_material(i) as BaseMaterial3D
+			if m == null:
+				continue
+			m.texture_filter = BaseMaterial3D.TEXTURE_FILTER_LINEAR_WITH_MIPMAPS_ANISOTROPIC
+			var t := m.albedo_texture
+			if t == null:
+				continue
+			if not done.has(t):
+				var img := t.get_image()
+				if img != null and not img.has_mipmaps():
+					img = img.duplicate()
+					img.generate_mipmaps()
+					done[t] = ImageTexture.create_from_image(img)
+				else:
+					done[t] = t
+			m.albedo_texture = done[t]
 
 
 static func _color(v, fallback: Color) -> Color:
