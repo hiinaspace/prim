@@ -471,6 +471,13 @@ pub struct VoiceStatusJson {
     /// The client has sent a `VoiceReport` on this session (before it, `muted`/`deaf` are
     /// derived from the wire flags and `tray_live` is false).
     pub reported: bool,
+    /// The client says every audio device its settings need is open (`report_bits::AUDIO_OPEN`).
+    /// False before its first report.
+    #[serde(default)]
+    pub audio_open: bool,
+    /// Why not, in the client's words (empty while open).
+    #[serde(default)]
+    pub audio_error: String,
     /// A `tracking_source` lease is held.
     pub tracking_held: bool,
 }
@@ -1107,6 +1114,8 @@ impl Core {
             },
             tray_live: report.is_some_and(|r| r & report_bits::TRAY_LIVE != 0),
             reported: report.is_some(),
+            audio_open: report.is_some_and(|r| r & report_bits::AUDIO_OPEN != 0),
+            audio_error: report.map(report_bits::audio_reason).unwrap_or("").to_string(),
             tracking_held,
         }
     }

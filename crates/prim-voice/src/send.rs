@@ -304,6 +304,10 @@ fn encoder_loop(sh: &Shared) {
     while !sh.is_shutdown() {
         // The control version this pass will honour: read before the frame boundaries it
         // covers, so "seen" means "every frame from here on used the new target".
+        if sh.ctl.enforce_deadline() {
+            sh.stats.bump("link_mutes");
+            sh.send_cmd(crate::control::Cmd::Announce);
+        }
         let ctl_version = sh.ctl.version.load(Ordering::SeqCst);
         let g = sh.gen.device_gen.load(Ordering::SeqCst);
         if g != my_gen {

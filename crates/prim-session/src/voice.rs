@@ -1,64 +1,322 @@
-//! `prim voice` as a child of the session: kept running while a room is up, relaunched
-//! when it loses its lease, replaced (for now) when mic or deafen change.
+//! `prim voice` as a child of the session, and the one place its mic and deafen state is
+//! decided.
+//!
+//! The voice client is the only owner of "is the microphone live", "am I deafened" and "are
+//! my audio devices open". This module keeps only what the person asked for (`want_mic`,
+//! `want_deaf`) and pushes it over the room daemon's control channel; what the menu shows
+//! is voice's own answer to a question asked within the last moment. No answer (a frozen,
+//! starting or dead client) is "owner unavailable": nothing is inferred from launch
+//! arguments, pids or files.
+//!
+//! - Every voice process starts supervised: muted, and muting itself if this session goes
+//!   quiet. The link thread pushes the wanted state as soon as the process answers.
+//! - A process is proven ours by the incarnation we gave it on its command line coming
+//!   back in its report; nothing else is ever signalled. A voice left by an older session
+//!   is not adopted (a new start takes the lease over it).
+//! - The voice process dies with this session (parent-death signal, see `procs`).
 
-use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::process::Child;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use prim_client::paths;
 use prim_client::session::VoiceState;
+use prim_client::wire::VoiceStatus;
 
 use crate::procs;
+
+/// An answer older than this is no answer.
+const FRESH: Duration = Duration::from_millis(1500);
+/// How often the link asks when nothing else wakes it.
+const ASK_EVERY: Duration = Duration::from_millis(500);
+/// How long a setter waits for voice to confirm.
+const CONFIRM: Duration = Duration::from_millis(1500);
+/// A run this long counts as healthy: the next failure starts the back-off over.
+const STABLE: Duration = Duration::from_secs(30);
+const BACKOFF_MAX: Duration = Duration::from_secs(60);
+
+struct Inner {
+    want_mic: bool,
+    want_deaf: bool,
+    pid: Option<i32>,
+    /// What the running process was told to call itself (`--incarnation`).
+    incarnation: u32,
+    /// One per started process, and the epoch whose desired state voice has acknowledged.
+    epoch: u64,
+    synced: u64,
+    /// One per change of the wanted state, and the last one voice acknowledged.
+    gen: u64,
+    acked: u64,
+    report: Option<(Instant, VoiceStatus)>,
+}
+
+/// The wanted state and the latest answer from voice, shared with the link thread.
+pub struct Owner {
+    m: Mutex<Inner>,
+    kick: Condvar,
+    done: Condvar,
+}
+
+impl Owner {
+    pub fn new() -> Arc<Owner> {
+        Arc::new(Owner {
+            m: Mutex::new(Inner {
+                // Being in the room without talking is the default.
+                want_mic: false,
+                want_deaf: false,
+                pid: None,
+                incarnation: 0,
+                epoch: 0,
+                synced: 0,
+                gen: 0,
+                acked: 0,
+                report: None,
+            }),
+            kick: Condvar::new(),
+            done: Condvar::new(),
+        })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.m.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn spawned(&self, pid: i32, incarnation: u32) {
+        let mut g = self.lock();
+        g.pid = Some(pid);
+        g.incarnation = incarnation;
+        g.epoch += 1;
+        g.report = None;
+        self.kick.notify_all();
+    }
+
+    fn gone(&self) {
+        let mut g = self.lock();
+        g.pid = None;
+        g.report = None;
+        self.done.notify_all();
+    }
+
+    /// Back to the documented start: muted and hearing.
+    fn reset(&self) {
+        let mut g = self.lock();
+        g.want_mic = false;
+        g.want_deaf = false;
+        g.gen += 1;
+    }
+
+    /// The one write path for mic and deafen (the menu and `prim ctl voice` both end here).
+    /// Records what is wanted, then waits (briefly) for voice to confirm. Muting is
+    /// recorded before anything else and cannot be undone by an older answer.
+    pub fn set(&self, mic: Option<bool>, deaf: Option<bool>) {
+        let mut g = self.lock();
+        if let Some(m) = mic {
+            g.want_mic = m;
+        }
+        if let Some(d) = deaf {
+            g.want_deaf = d;
+        }
+        g.gen += 1;
+        let want = g.gen;
+        self.kick.notify_all();
+        let deadline = Instant::now() + CONFIRM;
+        while g.acked < want && g.pid.is_some() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            g = self.done.wait_timeout(g, left).unwrap_or_else(|e| e.into_inner()).0;
+        }
+        // Unconfirmed: the direction that is not the safe one is dropped, not kept for later.
+        // A click that voice never saw must not take effect when it comes back; the person
+        // clicks again once it answers. (Muting stays: it is pushed until voice confirms.)
+        if g.acked < want {
+            let mut dropped = false;
+            if mic == Some(true) && g.want_mic {
+                g.want_mic = false;
+                dropped = true;
+            }
+            if deaf == Some(false) && !g.want_deaf {
+                g.want_deaf = true;
+                dropped = true;
+            }
+            if dropped {
+                g.gen += 1;
+                self.kick.notify_all();
+            }
+        }
+    }
+
+    pub fn wanted(&self) -> (bool, bool) {
+        let g = self.lock();
+        (g.want_mic, g.want_deaf)
+    }
+
+    /// Voice's answer, if it is recent enough to show.
+    fn fresh(&self) -> Option<VoiceStatus> {
+        let g = self.lock();
+        g.report
+            .as_ref()
+            .filter(|(t, _)| t.elapsed() < FRESH)
+            .map(|(_, s)| s.clone())
+    }
+
+    fn has_ever_answered(&self) -> bool {
+        self.lock().report.is_some()
+    }
+
+    /// The link thread: keep asking voice, and keep telling it what is wanted until it
+    /// agrees. Runs for the life of the session.
+    pub fn run_link(self: Arc<Self>, sock: PathBuf) {
+        let client = prim_client::Client::start(prim_client::transport::UnixTransport::new(sock));
+        loop {
+            let (pid, incarnation, epoch, gen, want_mic, want_deaf, push) = {
+                let mut g = self.lock();
+                if g.pid.is_none() || (g.epoch == g.synced && g.gen == g.acked) {
+                    g = self.kick.wait_timeout(g, ASK_EVERY).unwrap_or_else(|e| e.into_inner()).0;
+                }
+                (
+                    g.pid,
+                    g.incarnation,
+                    g.epoch,
+                    g.gen,
+                    g.want_mic,
+                    g.want_deaf,
+                    g.epoch != g.synced || g.gen != g.acked,
+                )
+            };
+            if pid.is_none() {
+                continue;
+            }
+            let answer = if push {
+                client.voice_control(Some(want_mic), Some(want_deaf), None)
+            } else {
+                client.voice_control(None, None, None)
+            };
+            let mut g = self.lock();
+            let mut failed = false;
+            match answer {
+                Ok(st) if st.voice_running && st.reported && st.incarnation == incarnation && g.epoch == epoch => {
+                    if push {
+                        g.synced = epoch;
+                        g.acked = g.acked.max(gen);
+                    }
+                    if g.gen == gen {
+                        // Voice can mute itself (it lost this session, or tracking): that
+                        // sticks. Anything that does not match the wanted state otherwise
+                        // is pushed again, a mute first.
+                        if st.muted && g.want_mic {
+                            g.want_mic = false;
+                        }
+                        if (!st.muted && !g.want_mic) || st.deaf != g.want_deaf {
+                            g.gen += 1;
+                        }
+                    }
+                    g.report = Some((Instant::now(), st));
+                }
+                // Someone else holds the lease, or nothing answered: not our owner.
+                other => {
+                    failed = true;
+                    // The request is queued at a voice that does not answer: the unmute must
+                    // not be left to fire when it wakes up, so it is withdrawn now.
+                    if push && matches!(other, Err(prim_client::client::VoiceError::NoAck)) && g.gen == gen {
+                        // Only what voice last said differs from: a confirmed live mic or an
+                        // already-open ear is not a pending request.
+                        let (was_muted, was_deaf) = g.report.as_ref().map_or((true, false), |(_, s)| (s.muted, s.deaf));
+                        if want_mic && g.want_mic && was_muted {
+                            g.want_mic = false;
+                            g.gen += 1;
+                        }
+                        if !want_deaf && !g.want_deaf && was_deaf {
+                            g.want_deaf = true;
+                            g.gen += 1;
+                        }
+                    }
+                }
+            }
+            self.done.notify_all();
+            drop(g);
+            if failed && push {
+                // Voice has not taken the lease yet: do not spin.
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+    }
+}
 
 pub struct Voice {
     /// The session starts voice by itself once a room is up.
     pub wanted: bool,
-    pub mic: bool,
-    pub deaf: bool,
+    pub owner: Arc<Owner>,
     child: Option<Child>,
-    /// A voice client left by an earlier session (we have no `Child`, only its pid).
-    adopted: Option<i32>,
     state: &'static str,
     detail: String,
     starts: u32,
-    restarts: VecDeque<Instant>,
     /// Private-sink mode for tests: a tone "microphone" and a null output, never real devices.
     test: bool,
+    started_at: Instant,
+    /// How long to wait after the next failure, and when to try again (None: not until
+    /// someone asks).
+    backoff: Duration,
+    retry_at: Option<Instant>,
+    /// The retry should take the lease over (it was lost to another program).
+    retry_takeover: bool,
 }
 
 impl Voice {
     pub fn new(auto: bool) -> Voice {
         Voice {
             wanted: auto,
-            // The mic starts muted: being in the room without talking is the default.
-            mic: false,
-            deaf: false,
+            owner: Owner::new(),
             child: None,
-            adopted: None,
             state: "off",
             detail: String::new(),
             starts: 0,
-            restarts: VecDeque::new(),
             test: std::env::var_os("PRIM_SESSION_VOICE_TEST").is_some()
                 || std::env::var_os("PRIM_UI_VOICE_TEST").is_some(),
+            started_at: Instant::now(),
+            backoff: Duration::ZERO,
+            retry_at: None,
+            retry_takeover: false,
         }
     }
 
     fn pid(&self) -> Option<i32> {
-        self.child.as_ref().map(|c| c.id() as i32).or(self.adopted)
+        self.child.as_ref().map(|c| c.id() as i32)
     }
 
     pub fn running(&self) -> bool {
-        self.pid().is_some()
+        self.child.is_some()
     }
 
     pub fn view(&self) -> VoiceState {
+        let fresh = self.owner.fresh();
+        let (want_mic, want_deaf) = self.owner.wanted();
+        // What the menu shows is voice's own answer. Without one the microphone shows as wanted
+        // (the wanted state, never a claim voice has not confirmed) and the reason says why.
+        let (mic, deaf, audio_open, audio_error) = match &fresh {
+            Some(s) => (!s.muted, s.deaf, s.audio_open, s.audio_error.clone()),
+            None => {
+                let why = if !self.running() {
+                    if self.detail.is_empty() { "voice is not running".to_string() } else { self.detail.clone() }
+                } else if self.owner.has_ever_answered() {
+                    "voice is not answering".to_string()
+                } else {
+                    "starting voice".to_string()
+                };
+                // Not knowing is not "off": a microphone that was live stays shown as it was wanted
+                // (so its mute stays offered); only a mute click or voice's own answer changes it.
+                (want_mic, want_deaf, false, why)
+            }
+        };
         VoiceState {
+            audio_open,
+            audio_error,
             running: self.running(),
             wanted: self.wanted,
-            mic: self.mic,
-            deaf: self.deaf,
+            mic,
+            deaf,
             state: self.state.to_string(),
             detail: self.detail.clone(),
             pid: self.pid().map(|p| p as u32),
@@ -66,15 +324,14 @@ impl Voice {
         }
     }
 
-    fn args(&self, sock: &Path, takeover: bool) -> Vec<String> {
-        let capture = match (self.mic, self.test) {
-            (false, _) => "none",
-            (true, true) => "tone:auto",
-            (true, false) => "device",
-        };
-        let output = if self.deaf || self.test { "null" } else { "device" };
+    fn args(&self, sock: &Path, takeover: bool, incarnation: u32) -> Vec<String> {
+        // The devices follow the wanted state inside voice; the session only says what
+        // kind of sources and sinks there are. Tests get a tone and a null sink.
+        let (capture, output) = if self.test { ("tone:auto", "null") } else { ("device", "device") };
         let mut a = vec![
             "voice".to_string(),
+            "--supervised".to_string(),
+            format!("--incarnation={incarnation}"),
             format!("--rt-socket={}", paths::rt_socket(sock).display()),
             // Poses are read from the room daemon: say where it is instead of letting voice guess.
             format!("--room-socket={}", sock.display()),
@@ -90,60 +347,63 @@ impl Voice {
 
     /// Keep this a single place: how a start is made.
     fn start(&mut self, sock: &Path, takeover: bool) {
-        let args = self.args(sock, takeover);
-        match procs::spawn(&args, "voice.log") {
+        self.retry_at = None;
+        let incarnation = random_incarnation();
+        let args = self.args(sock, takeover, incarnation);
+        match procs::spawn_tied(&args, "voice.log") {
             Ok(c) => {
+                self.owner.spawned(c.id() as i32, incarnation);
                 self.child = Some(c);
-                self.adopted = None;
                 self.state = "running";
                 self.detail.clear();
                 self.starts += 1;
+                self.started_at = Instant::now();
             }
             Err(e) => {
                 self.state = "failed";
                 self.detail = e.to_string();
+                self.schedule_retry(Duration::from_secs(1), false);
             }
         }
     }
 
-    fn kill_running(&mut self, sock: &Path) {
+    fn schedule_retry(&mut self, base: Duration, takeover: bool) {
+        self.backoff = if self.backoff.is_zero() { base } else { (self.backoff * 2).min(BACKOFF_MAX) };
+        self.retry_at = Some(Instant::now() + self.backoff);
+        self.retry_takeover = takeover;
+    }
+
+    fn kill_running(&mut self) {
         if let Some(mut c) = self.child.take() {
             procs::terminate(c.id() as i32);
             std::thread::spawn(move || {
                 let _ = c.wait();
             });
         }
-        if let Some(p) = self.adopted.take() {
-            procs::terminate(p);
-        }
-        // Any other voice client on this room (a stray from an older window).
-        for (pid, _) in procs::find("voice", "rt-socket", &[paths::rt_socket(sock)], false) {
-            procs::terminate(pid);
-        }
+        self.owner.gone();
     }
 
     pub fn stop(&mut self) {
-        let sock = std::env::var_os("PRIM_SOCKET")
-            .map(PathBuf::from)
-            .unwrap_or_else(paths::room_socket);
-        self.stop_at(&sock);
-    }
-
-    pub fn stop_at(&mut self, sock: &Path) {
-        self.kill_running(sock);
+        self.kill_running();
         self.state = "off";
         self.detail.clear();
+        self.retry_at = None;
+        self.backoff = Duration::ZERO;
         // Next time voice is turned on it starts muted and hearing, as documented.
-        self.mic = false;
-        self.deaf = false;
+        self.owner.reset();
+    }
+
+    pub fn stop_at(&mut self, _sock: &Path) {
+        self.stop();
     }
 
     /// Someone turned voice on. If another program held the lease (or voice kept
     /// failing), this is the person saying "take it": start with `--takeover`.
     pub fn turn_on(&mut self, room_up: bool, sock: &Path) {
         self.wanted = true;
-        if !self.running() && matches!(self.state, "busy" | "failed") {
-            self.restarts.clear();
+        if !self.running() && matches!(self.state, "busy" | "failed" | "restarting") {
+            self.backoff = Duration::ZERO;
+            self.retry_at = None;
             self.state = "off";
             self.detail.clear();
             if room_up {
@@ -152,34 +412,10 @@ impl Voice {
         }
     }
 
-    /// Round VC replaces the body of this with a request to the running client.
-    pub fn set_state(&mut self, mic: bool, deaf: bool, room_up: bool, sock: &Path) {
-        let changed = (mic, deaf) != (self.mic, self.deaf);
-        self.mic = mic;
-        self.deaf = deaf;
-        if !self.running() {
-            if self.wanted && room_up {
-                self.start(sock, true);
-            }
-            return;
-        }
-        if changed {
-            self.kill_running(sock);
-            self.child = None;
+    /// Make sure a client runs for a change of mic or deafen.
+    pub fn ensure_running(&mut self, room_up: bool, sock: &Path) {
+        if !self.running() && self.wanted && room_up {
             self.start(sock, true);
-        }
-    }
-
-    /// Find a voice client for this room that is already running and treat it as ours.
-    /// Its mic and deafen state is read from its own command line.
-    pub fn adopt(&mut self, sock: &Path) {
-        let found = procs::find("voice", "rt-socket", &[paths::rt_socket(sock)], false);
-        if let Some((pid, argv)) = found.into_iter().next() {
-            self.mic = procs::flag_value(&argv, "capture").is_some_and(|c| c != "none");
-            self.deaf = procs::flag_value(&argv, "output").is_some_and(|o| o == "null") && !self.test;
-            self.adopted = Some(pid);
-            self.state = "running";
-            self.wanted = true;
         }
     }
 
@@ -187,8 +423,12 @@ impl Voice {
         if let Some(c) = &mut self.child {
             if let Ok(Some(st)) = c.try_wait() {
                 self.child = None;
+                self.owner.gone();
+                if self.started_at.elapsed() >= STABLE {
+                    self.backoff = Duration::ZERO;
+                }
+                let one = Duration::from_secs(1);
                 match st.code() {
-                    Some(0) | None => self.state = "off",
                     Some(3) => {
                         self.state = "busy";
                         self.detail = "another program holds the voice lease".into();
@@ -197,38 +437,136 @@ impl Voice {
                         self.state = "off";
                         self.detail = "the room daemon went away".into();
                     }
+                    // A usage or configuration error: trying again changes nothing.
+                    Some(2) => {
+                        self.state = "failed";
+                        self.detail = explain_exit(2, &procs::last_run_log("voice.log"));
+                    }
                     Some(4) => {
-                        let now = Instant::now();
-                        self.restarts.retain(|t| now.duration_since(*t) < Duration::from_secs(30));
-                        if self.restarts.len() >= 5 {
-                            self.state = "failed";
-                            self.detail = "keeps stopping; not restarting".into();
-                        } else {
-                            self.restarts.push_back(now);
-                            self.state = "restarting";
-                            self.detail = "lost its lease; restarting".into();
-                            self.start(sock, true);
-                        }
+                        self.state = "restarting";
+                        self.detail = "lost its lease; restarting".into();
+                        self.schedule_retry(one, true);
+                    }
+                    // The audio devices would not open: devices come and go (a headset
+                    // plugged in, the sound server restarted), so look again, slowly.
+                    Some(6) => {
+                        self.state = "failed";
+                        self.detail = explain_exit(6, &procs::last_run_log("voice.log"));
+                        self.schedule_retry(Duration::from_secs(5), false);
+                    }
+                    // Success or a signal: it was told to stop, or it crashed. Never
+                    // relaunch at once.
+                    Some(0) | None => {
+                        self.state = "restarting";
+                        self.detail = "stopped; restarting".into();
+                        self.schedule_retry(one, false);
                     }
                     Some(n) => {
                         self.state = "failed";
-                        self.detail = format!("exited with {n}: {}", procs::last_log_line("voice.log"));
+                        self.detail = explain_exit(n, &procs::last_run_log("voice.log"));
+                        self.schedule_retry(one, false);
                     }
                 }
             }
         }
-        if let Some(p) = self.adopted {
-            if !procs::pid_alive(p) {
-                self.adopted = None;
-                self.state = "off";
-            }
+        if self.wanted && room_up && !self.running() && self.retry_at.is_some_and(|t| Instant::now() >= t) {
+            let takeover = self.retry_takeover;
+            self.start(sock, takeover);
         }
-        // Voice follows the room: start it when a room is up, drop it when the room is gone.
+        // Voice follows the room: start it when a room is up.
         if self.wanted && room_up && !self.running() && self.state == "off" {
             self.start(sock, false);
         }
-        if !room_up && self.running() && self.child.is_some() {
-            // Voice exits by itself (code 5) when the daemon is gone; nothing to do.
-        }
+    }
+}
+
+fn random_incarnation() -> u32 {
+    use std::io::Read;
+    let mut b = [0u8; 4];
+    if std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut b)).is_err() {
+        b = (std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos())
+            .unwrap_or(1))
+        .to_le_bytes();
+    }
+    u32::from_le_bytes(b).max(1)
+}
+
+/// One line for the room menu from a failed voice client's last run: which device it could
+/// not open and the cause, without the sound libraries' own chatter (`ALSA lib ...`).
+fn explain_exit(code: i32, log: &str) -> String {
+    let lines: Vec<&str> = log
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with("---") && !l.starts_with("ALSA lib"))
+        .collect();
+    let cause = lines.last().copied().unwrap_or("no message");
+    let cause = cause.strip_prefix("prim voice: ").unwrap_or(cause);
+    let what = if log.contains("output stream") {
+        "no usable audio output (speakers)"
+    } else if log.contains("input stream") || log.contains("input config") || log.contains("default input") {
+        "no usable audio input (microphone)"
+    } else if log.contains("default output") {
+        "no usable audio output (speakers)"
+    } else {
+        return format!("exited with {code}: {cause}");
+    };
+    format!("{what}: {cause}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{explain_exit, Voice};
+    use prim_client::wire::VoiceStatus;
+    use std::time::{Duration, Instant};
+
+    fn answer(v: &Voice, age: Duration, muted: bool, open: bool) {
+        let st = VoiceStatus {
+            voice_running: true,
+            reported: true,
+            muted,
+            audio_open: open,
+            audio_error: if open { String::new() } else { "no speakers".into() },
+            ..Default::default()
+        };
+        v.owner.lock().report = Some((Instant::now() - age, st));
+    }
+
+    #[test]
+    fn the_menu_shows_voices_own_fresh_answer_and_nothing_else() {
+        let v = Voice::new(false);
+        let s = v.view();
+        assert!(!s.audio_open && !s.mic, "nothing runs");
+        // An answer from voice, however it got there, is what shows while it is recent.
+        answer(&v, Duration::ZERO, false, true);
+        let s = v.view();
+        assert!(s.audio_open && s.mic && s.audio_error.is_empty());
+        answer(&v, Duration::ZERO, true, false);
+        let s = v.view();
+        assert!(!s.audio_open && !s.mic && s.audio_error == "no speakers");
+        // An old answer is no answer: owner unavailable, with a reason, never "open".
+        answer(&v, Duration::from_secs(3), false, true);
+        let s = v.view();
+        assert!(!s.audio_open && !s.mic && !s.audio_error.is_empty());
+    }
+
+    #[test]
+    fn a_missing_device_is_named_without_alsa_chatter() {
+        let log = "--- t ---\nALSA lib dlmisc.c:339:(x) Cannot open shared library libasound_module_pcm_pipewire.so\n\
+Error: opening the output stream (48 kHz stereo f32)\n\nCaused by:\n    ALSA function 'snd_pcm_open' failed with error 'No such device or address (6)'\n";
+        assert_eq!(
+            explain_exit(1, log),
+            "no usable audio output (speakers): ALSA function 'snd_pcm_open' failed with error 'No such device or address (6)'"
+        );
+        let mic = "Error: input config\n\nCaused by:\n    no default input device\n";
+        assert!(explain_exit(1, mic).starts_with("no usable audio input (microphone): "));
+        // The client's own one-line form of the same failure.
+        let one = "prim voice: opening the output stream (48 kHz stereo f32): ALSA function 'snd_pcm_open' failed\n";
+        assert_eq!(
+            explain_exit(1, one),
+            "no usable audio output (speakers): opening the output stream (48 kHz stereo f32): ALSA function 'snd_pcm_open' failed"
+        );
+        assert_eq!(explain_exit(2, "usage: prim voice\n"), "exited with 2: usage: prim voice");
     }
 }

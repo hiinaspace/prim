@@ -75,6 +75,8 @@ options:
   --test-seat-shift     TEST ONLY: a talker with no pose is put on the next member's seat (V1 oracle fault)
   --test-no-fade        TEST ONLY: mute and unmute without the 10 ms fade (clicks)
   --start-muted         start with the microphone muted (change it with `prim ctl voice`)
+  --supervised          a supervisor (`prim session`) owns the user's mute: start muted whatever else
+                        is given, and mute when no controller has spoken for 3 s
   --start-deaf          start deafened (nothing is rendered; the outgoing stream is unaffected)
   --tray-live           the tracking process is the mute authority: do not mute when it goes away
   --input-device ID     microphone to use instead of the saved choice or the system default
@@ -165,6 +167,9 @@ pub struct Config {
     /// Start with the microphone muted / the output deafened.
     pub start_muted: bool,
     pub start_deaf: bool,
+    /// A supervisor owns the user's mute: the microphone starts muted whatever else is
+    /// given, and a controller that goes quiet for [`crate::control::LINK_GRACE_US`] mutes it.
+    pub supervised: bool,
     /// The tracking process (the tray) is the mute authority: losing it does not mute.
     pub tray_live: bool,
     /// The daemon's rt socket, so the reader can connect again after a lost lease.
@@ -200,6 +205,7 @@ impl Default for Config {
             test_seat_shift: false,
             start_muted: false,
             start_deaf: false,
+            supervised: false,
             tray_live: false,
             rt_socket: None,
             audio: None,
@@ -327,6 +333,7 @@ impl Config {
         c.test_no_fade = f.has("test-no-fade");
         c.start_muted = f.has("start-muted");
         c.start_deaf = f.has("start-deaf");
+        c.supervised = f.has("supervised");
         c.tray_live = f.has("tray-live");
         if let Some(v) = f.value("min-delay-ms") {
             c.min_delay_ms = Some(v.parse().with_context(|| format!("--min-delay-ms {v:?}"))?);

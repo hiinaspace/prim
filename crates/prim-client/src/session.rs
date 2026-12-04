@@ -57,7 +57,7 @@ pub enum SessionRequest {
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
 pub struct VoiceState {
-    /// A voice client process is running.
+    /// A voice client process is running (not necessarily answering: see `audio_error`).
     pub running: bool,
     /// Someone asked for voice (it runs once there is a room).
     pub wanted: bool,
@@ -68,11 +68,18 @@ pub struct VoiceState {
     /// What went wrong, for "failed" and "restarting".
     #[serde(default)]
     pub detail: String,
-    /// Process id of the voice client; changes whenever voice is replaced.
+    /// Process id of the voice client; it changes only when the process is restarted after it stopped.
     #[serde(default)]
     pub pid: Option<u32>,
-    /// How many voice clients this session has started (adoption does not count).
+    /// How many voice clients this session has started.
     pub starts: u32,
+    /// The client has its speakers (and microphone, when unmuted) open right now. A client
+    /// that is starting, or lost its device, reports false; `audio_error` says why.
+    #[serde(default)]
+    pub audio_open: bool,
+    /// The latest reason the devices are not open; empty once they are.
+    #[serde(default)]
+    pub audio_error: String,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]

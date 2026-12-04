@@ -932,9 +932,7 @@ async fn voice_reply(req: &Request, rt: &Option<RtShared>) -> ReplyJson {
             tray_live,
             ..
         } => {
-            if mic.is_none() && deaf.is_none() && tray_live.is_none() {
-                return err("bad_request");
-            }
+            // Nothing to change is a question: the client answers with its report.
             match rt.voice_control(*mic, *deaf, *tray_live).await {
                 Ok(voice) => ReplyJson::Voice { voice },
                 Err(code) => err(code),

@@ -18,6 +18,7 @@ var invite_button: Button
 var invite_edit: LineEdit
 var copy_button: Button
 var leave_button: Button
+var voice_label: Label
 var mic_button: CheckButton
 var deafen_button: CheckButton
 var quit_button: Button
@@ -142,13 +143,19 @@ func setup(s, v = null) -> void:
 	_room_box.add_child(roster)
 	if video != null:
 		_build_watch()
+	voice_label = Label.new()
+	voice_label.name = "VoiceOff"
+	voice_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	voice_label.add_theme_color_override("font_color", Color(1.0, 0.55, 0.45))
+	voice_label.visible = false
+	_room_box.add_child(voice_label)
 	mic_button = CheckButton.new()
 	mic_button.text = "Microphone on"
-	mic_button.toggled.connect(func(on): if on != session.voice.get("mic", false): session.set_mic(on))
+	mic_button.toggled.connect(func(on): session.set_mic(on))
 	_room_box.add_child(mic_button)
 	deafen_button = CheckButton.new()
 	deafen_button.text = "Deafen (hear no one)"
-	deafen_button.toggled.connect(func(on): if on != session.voice.get("deaf", false): session.set_deafen(on))
+	deafen_button.toggled.connect(func(on): session.set_deafen(on))
 	_room_box.add_child(deafen_button)
 	leave_button = Button.new()
 	leave_button.text = "Leave room"
@@ -190,9 +197,15 @@ func refresh() -> void:
 		mic_button.set_pressed_no_signal(s.voice.get("mic", false))
 	if deafen_button.button_pressed != s.voice.get("deaf", false):
 		deafen_button.set_pressed_no_signal(s.voice.get("deaf", false))
-	var vr: bool = s.voice.get("running", false)
-	mic_button.disabled = not s.voice.get("wanted", false) and not vr
-	deafen_button.disabled = mic_button.disabled
+	# No voice process (no audio device, another program holds it, never started): say why and
+	# disable the controls, instead of toggles that snap back.
+	var off: String = s.voice_off_reason()
+	voice_label.visible = off != ""
+	voice_label.text = "Voice off: %s" % off if off != "" else ""
+	# Muting is always possible: a live microphone's toggle stays enabled even when the
+	# audio is not ready, so no state leaves the person unable to turn it off.
+	mic_button.disabled = not s.voice_ready() and not s.voice.get("mic", false)
+	deafen_button.disabled = not s.voice_ready()
 	invite_button.disabled = s.lifecycle != "open"
 	copy_button.disabled = s.invite == ""
 	var lines := PackedStringArray()

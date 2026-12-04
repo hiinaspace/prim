@@ -11,6 +11,11 @@ default = ["device"]
 # Real audio devices (cpal: ALSA/PipeWire). Without it only wav/tone/null sources and sinks exist.
 device = ["dep:cpal"]
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# cpal's pure-Rust PulseAudio client: PulseAudio and PipeWire (pipewire-pulse) desktops, no library or
+# ALSA plugin needed at run time. Linux only: the feature has no host elsewhere.
+cpal = { version = "0.18", optional = true, features = ["pulseaudio"] }
+
 [dependencies]
 anyhow = "1"
 cpal = { version = "0.18", optional = true }
