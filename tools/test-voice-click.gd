@@ -67,6 +67,17 @@ func _process(dt: float) -> bool:
 			blocked = menu.mic_button.disabled
 			if not blocked:
 				menu.mic_button.button_pressed = bool(c.get("on", false)) # emits toggled, as a click does
+		"mic_rapid":
+			# Unmute and mute again before any reply: two clicks in one frame.
+			blocked = menu.mic_button.disabled
+			if not blocked:
+				menu.mic_button.button_pressed = true
+				menu.mic_button.button_pressed = false
+		"deaf_rapid":
+			blocked = menu.deafen_button.disabled
+			if not blocked:
+				menu.deafen_button.button_pressed = true
+				menu.deafen_button.button_pressed = false
 		"deaf":
 			blocked = menu.deafen_button.disabled
 			if not blocked:

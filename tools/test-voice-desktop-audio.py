@@ -351,6 +351,19 @@ def run_session_checks(rig: ht.Rig, prim: Path, env: dict, out: Path, godot: str
         r = click.do("deaf", False)
         check(not r.get("blocked") and not voice_now().get("deaf") and r.get("deaf_pressed") is False and menu_matches(r),
               "click undeafen: voice and the menu say hearing", f"menu deaf={r.get('deaf_pressed')} status deaf={voice_now().get('deaf')}")
+        # Two quick clicks, unmute then mute, with no wait between: the last click wins.
+        click.do("mic", False)
+        r = click.do("mic_rapid")
+        time.sleep(1.5)
+        st = voice_now()
+        check(not r.get("blocked") and not st.get("mic") and r.get("mic_pressed") is False and source_of_capture(penv) == [],
+              "a quick unmute then mute ends muted, with no capture stream", f"status mic={st.get('mic')} menu mic={r.get('mic_pressed')} capture={source_of_capture(penv)}")
+        r = click.do("deaf_rapid")
+        time.sleep(1.0)
+        st = voice_now()
+        check(not st.get("deaf") and r.get("deaf_pressed") is False, "a quick deafen then undeafen ends hearing", f"status deaf={st.get('deaf')} menu deaf={r.get('deaf_pressed')}")
+        click.do("mic", True)
+        wait_for(lambda: SOURCE in source_of_capture(penv), 5)
         # Both off: speakers still open and ready (the readiness rule), no capture stream.
         click.do("mic", False)
         r = click.do("deaf", True)

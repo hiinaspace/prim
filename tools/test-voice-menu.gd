@@ -92,4 +92,20 @@ func _init() -> void:
 	st.voice = real.voice
 	menu.refresh()
 	check(real.voice.is_empty() and menu.mic_button.disabled and menu.deafen_button.disabled and menu.voice_label.visible, "failed status reply: stale voice dropped, controls disabled")
+	# freshness: a snapshot older than the menu allows reads as unavailable, with the reason, and keeps a
+	# live microphone's mute available
+	real.voice = R.duplicate()
+	real.voice["mic"] = true
+	real._voice_at = Time.get_ticks_msec() - 3000
+	real._expire_voice(Time.get_ticks_msec())
+	st.voice = real.voice
+	menu.refresh()
+	check(not real.voice.get("audio_open", true) and str(real.voice.get("audio_error", "")) != "" and menu.voice_label.visible, "a session that stopped answering: unavailable with a reason: " + menu.voice_label.text)
+	check(not menu.mic_button.disabled and menu.deafen_button.disabled and menu.mic_button.button_pressed, "stale snapshot: mute stays available, mic not shown as off")
+	# ordering: an older reply arriving after a newer one is ignored
+	real.voice = {}
+	real._calls = {1: [real._apply_session, 5], 2: [real._apply_session, 3]}
+	real._on_session_reply(1, {"ok": true, "voice": {"running": true, "mic": true, "audio_open": true}})
+	real._on_session_reply(2, {"ok": true, "voice": {"running": true, "mic": false, "audio_open": true}})
+	check(real.voice.get("mic", false) == true, "a late older reply does not overwrite a newer one")
 	quit(1 if bad > 0 else 0)
