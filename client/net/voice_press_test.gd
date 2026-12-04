@@ -131,6 +131,17 @@ func _pending_shown() -> bool:
 	return session.has_method("voice_pending") and session.voice_pending()
 
 
+## Every case starts from the same place whatever the one before did: voice muted by its
+## own report, and the menu knowing it (a status poll has landed).
+func _reset(name: String) -> void:
+	if menu.mic_button.button_pressed or _live(await _report()):
+		_press(false)
+	var v: Dictionary = await _report_until(func(x): return x.get("reported", false) and not _live(x), 10.0)
+	await _wait_s(1.5)
+	t._check("presses %s: starts muted" % name, not _live(v) and not menu.mic_button.button_pressed,
+		{"report": v, "button": menu.mic_button.button_pressed})
+
+
 # ---- cases --------------------------------------------------------------------------
 
 func _control() -> void:
@@ -144,6 +155,7 @@ func _control() -> void:
 
 
 func _double() -> void:
+	await _reset("double")
 	_press(true)
 	await _frames(1)
 	_press(false)
@@ -158,6 +170,7 @@ func _double() -> void:
 
 
 func _reconnect() -> void:
+	await _reset("reconnect")
 	var pid := int(session.voice.get("pid", -1))
 	if not t._check("presses reconnect: know the voice pid", pid > 0, session.voice):
 		return
@@ -177,6 +190,7 @@ func _reconnect() -> void:
 
 
 func _many(n: int, name: String) -> void:
+	await _reset(name)
 	var rng := RandomNumberGenerator.new()
 	rng.seed = 7
 	for i in n:
@@ -186,6 +200,7 @@ func _many(n: int, name: String) -> void:
 
 
 func _many_on() -> void:
+	await _reset("many_on")
 	for i in 9:
 		_press(i % 2 == 0)
 		await _frames(1 + i % 3)
