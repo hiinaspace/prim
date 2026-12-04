@@ -218,11 +218,12 @@ def run_tone_check(rig: ht.Rig, prim: Path, env: dict, out: Path) -> None:
     rt = Path(env["XDG_RUNTIME_DIR"])
     penv = env | {"PULSE_SERVER": f"unix:{rt}/pulse/native", "PRIM_AUDIO_SETTINGS": str(out / "audio.json")}
     penv.pop("PRIM_SESSION_VOICE_TEST", None)
-    raw = out / "monitor.f32"
-    rec = rig.spawn("parec", ["parec", f"--device={SINK}.monitor", "--raw", "--format=float32le", "--rate=48000",
-                              "--channels=1", f"--file={raw}"], penv)
+    raw = out / "monitor.f32"  # raw samples from parec's stdout
+    rec = rig.spawn("parec", ["sh", "-c", f"exec parec --device={SINK}.monitor --raw --format=float32le --rate=48000 "
+                              f"--channels=1 > '{raw}'"], penv)
     time.sleep(0.5)
     p = sh([prim, "voice", "test", "--capture", "tone:440", "--output", "device", "--seconds", "2"], penv, 30)
+    (out / "voice-test.txt").write_text(p.stdout + p.stderr)
     time.sleep(0.5)
     rec.terminate()
     rec.wait(timeout=5)
@@ -235,7 +236,14 @@ def run_tone_check(rig: ht.Rig, prim: Path, env: dict, out: Path) -> None:
     n = len(data) // 4
     xs = list(struct.unpack(f"<{n}f", data[: n * 4])) if n else []
     peak = max((abs(x) for x in xs), default=0.0)
-    seg = xs[len(xs) // 4 : len(xs) // 4 + 48000] if len(xs) >= 96000 else xs
+    # The tone plays after the recording phase: take the loudest half second.
+    win = 24000
+    best, seg = -1.0, []
+    for i in range(0, max(len(xs) - win, 0) + 1, 2400):
+        w = xs[i : i + win]
+        e = sum(x * x for x in w)
+        if e > best:
+            best, seg = e, w
     on = goertzel(seg, 48000, 440.0) if seg else 0.0
     off = max(goertzel(seg, 48000, f) for f in (300.0, 700.0, 1000.0)) if seg else 1.0
     check(peak > 0.01 and on > 20 * off, "the tone arrives at the sink, at 440 Hz",

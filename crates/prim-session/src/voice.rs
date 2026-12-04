@@ -242,6 +242,7 @@ fn explain_exit(code: i32, log: &str) -> String {
         .filter(|l| !l.is_empty() && !l.starts_with("---") && !l.starts_with("ALSA lib"))
         .collect();
     let cause = lines.last().copied().unwrap_or("no message");
+    let cause = cause.strip_prefix("prim voice: ").unwrap_or(cause);
     let what = if log.contains("output stream") {
         "no usable audio output (speakers)"
     } else if log.contains("input stream") || log.contains("input config") || log.contains("default input") {
@@ -268,6 +269,12 @@ Error: opening the output stream (48 kHz stereo f32)\n\nCaused by:\n    ALSA fun
         );
         let mic = "Error: input config\n\nCaused by:\n    no default input device\n";
         assert!(explain_exit(1, mic).starts_with("no usable audio input (microphone): "));
+        // The client's own one-line form of the same failure.
+        let one = "prim voice: opening the output stream (48 kHz stereo f32): ALSA function 'snd_pcm_open' failed\n";
+        assert_eq!(
+            explain_exit(1, one),
+            "no usable audio output (speakers): opening the output stream (48 kHz stereo f32): ALSA function 'snd_pcm_open' failed"
+        );
         assert_eq!(explain_exit(2, "usage: prim voice\n"), "exited with 2: usage: prim voice");
     }
 }
