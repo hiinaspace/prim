@@ -144,7 +144,7 @@ def node(name, **kw):
 t_floor, t_wall = texture(FLOOR_PNG), texture(WALL_PNG)
 m_floor = material("Floor", (1, 1, 1), t_floor)
 m_wall = material("Wall", (1, 1, 1), t_wall)
-g = lin(0.76)
+g = lin(0.62)
 m_ceil = material("Ceiling", (g, g, g))
 g = lin(0.10)
 m_screen = material("Screen", (g, g, g), unlit=True)  # replaced by the picture at run time
@@ -199,9 +199,9 @@ gltf = {
     "asset": {"version": "2.0", "generator": "tools/make-greybox-world.py"},
     "extensionsUsed": ["PRIM_world", "KHR_lights_punctual", "KHR_materials_unlit"],
     "extensions": {
-        "KHR_lights_punctual": {"lights": [{"type": "directional", "color": [1, 1, 1], "intensity": 0.45, "name": "Sun"}]},
+        "KHR_lights_punctual": {"lights": [{"type": "directional", "color": [1, 1, 1], "intensity": 0.3, "name": "Sun"}]},
         "PRIM_world": {"version": 1, "environment": {
-            "sky_horizon": [0.5, 0.5, 0.5], "ground_horizon": [0.5, 0.5, 0.5], "ambient": [0.5, 0.5, 0.5], "ambient_energy": 0.7,
+            "sky_horizon": [0.5, 0.5, 0.5], "ground_horizon": [0.5, 0.5, 0.5], "ambient": [0.5, 0.5, 0.5], "ambient_energy": 1.0,
             "tonemap": "linear", "glow": False, "shadows": False},
             "scale_marks": {"x": [-3, 3], "z": [-5, 5], "heights": [1, 2, 3], "wall_x": X0 + 0.02}}},
     "scene": 0, "scenes": [{"name": "Greybox", "nodes": root_children}],

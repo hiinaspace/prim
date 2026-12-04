@@ -53,6 +53,20 @@ def godot_bin():
     sys.exit("no Godot engine: pass --godot or set PRIM_GODOT")
 
 
+def ensure_import(client):
+    """A fresh bundle has neither the native library in client/bin/linux nor client/.godot (class cache, extension
+    list): stage and import once, headless, as tools/run-client and prim-try do."""
+    lib = client / "bin/linux/libprim_native.so"
+    src = BUNDLE / "target/debug/libprim_native.so"
+    if not lib.exists() and src.exists():
+        lib.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, lib)
+    ext = client / ".godot/extension_list.cfg"
+    if not ext.exists() or "prim" not in ext.read_text():
+        shutil.rmtree(client / ".godot", ignore_errors=True)
+        subprocess.run([godot_bin(), "--headless", "--path", str(client), "--import"], capture_output=True, timeout=300)
+
+
 def mesa_env(env):
     """Off NixOS the engine needs the Mesa Vulkan ICD (tools/run-client does the same)."""
     try:
@@ -128,6 +142,7 @@ def main():
     penv.update(PRIM_SOCKET=str(d / "room.sock"), PRIM_BIN=str(prim), XDG_STATE_HOME=str(RT / "state"), XDG_DATA_HOME=str(RT / "data"), PRIM_NAME="gbx")
     try:
         subprocess.run([prim, "ctl", "--socket", penv["PRIM_SOCKET"], "session", "ensure"], env=penv, capture_output=True, timeout=40)
+        ensure_import(Path(a.client).resolve() if a.client else BUNDLE / "client")
         env = display()
         genv = dict(env)
         genv.update(penv)
