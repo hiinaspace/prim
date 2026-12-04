@@ -123,6 +123,8 @@ trait Handler {
     fn mic(&mut self, live: bool, expect: u64) -> bool;
     fn deafen(&mut self, on: bool, expect: u64) -> bool;
     fn safety_mute(&mut self) -> bool;
+    /// Voice lost its link to the daemon. `true` when that closed a live mic.
+    fn link_lost(&mut self) -> bool;
     fn mic_ver(&self) -> u64;
     fn deaf_ver(&self) -> u64;
     fn mic_live(&self) -> bool;
@@ -140,6 +142,10 @@ impl Handler for Real {
     }
     fn safety_mute(&mut self) -> bool {
         self.0.safety_mute()
+    }
+    fn link_lost(&mut self) -> bool {
+        // 0f514d5: losing the link changes nothing; voice reconnects with its old state.
+        false
     }
     fn mic_ver(&self) -> u64 {
         self.0.mic_ver()
@@ -162,6 +168,8 @@ enum Fault {
     SafetyKeepsVersion,
     /// The counter alone: a new process starts again at 1.
     NoIncarnation,
+    /// Losing the daemon link leaves the mic as it was (voice comes back live).
+    NoLinkLossMute,
 }
 
 struct Faulty {
@@ -214,6 +222,14 @@ impl Handler for Faulty {
         }
         true
     }
+    fn link_lost(&mut self) -> bool {
+        let was = self.live;
+        if self.fault != Fault::NoLinkLossMute {
+            self.live = false;
+            self.n += 1;
+        }
+        was && !self.live
+    }
     fn mic_ver(&self) -> u64 {
         self.ver(self.n)
     }
@@ -263,11 +279,16 @@ fn run(seed: u64, make: &dyn Fn(u32) -> Box<dyn Handler>) -> Result<RunStats, St
     let mut views = vec![View { mic_ver: h.mic_ver(), deaf_ver: h.deaf_ver(), truth: (0, 0) }; senders];
     let mut net: Vec<Msg> = Vec::new();
     let mut st = RunStats::default();
+    // Voice's link to the daemon is down until this step. While it is down a press reaches
+    // no voice: the session answers a Mute "nothing is sending" (accepted) and refuses an
+    // Unmute.
+    let mut link_down_until: Option<u64> = None;
     let steps = 200 + rng.below(400);
     for now in 0..steps {
         match rng.below(100) {
-            // a sender refreshes its view (a status poll, a reply)
-            0..=24 => {
+            // a sender refreshes its view (a status poll, a reply); with the link down the
+            // session has nothing newer to show
+            0..=24 if link_down_until.is_none() => {
                 let s = rng.below(senders as u64) as usize;
                 views[s] = View { mic_ver: h.mic_ver(), deaf_ver: h.deaf_ver(), truth: (proc_id, hist) };
             }
@@ -302,9 +323,22 @@ fn run(seed: u64, make: &dyn Fn(u32) -> Box<dyn Handler>) -> Result<RunStats, St
                 h = make(inc(&mut rng));
                 hist = 0;
                 last = None;
+                link_down_until = None;
                 st.restarts += 1;
             }
+            // voice loses its link to the daemon (a daemon restart, a stall past the lease)
+            71..=72 if link_down_until.is_none() => {
+                link_down_until = Some(now + 1 + rng.below(20));
+                st.link_losses += 1;
+                if h.link_lost() {
+                    hist += 1;
+                    last = Some((false, true));
+                }
+            }
             _ => {}
+        }
+        if link_down_until.is_some_and(|t| t <= now) {
+            link_down_until = None;
         }
         // deliver what is due, in random order (reordering)
         let mut due: Vec<Msg> = Vec::new();
@@ -318,6 +352,15 @@ fn run(seed: u64, make: &dyn Fn(u32) -> Box<dyn Handler>) -> Result<RunStats, St
         });
         while !due.is_empty() {
             let m = due.swap_remove(rng.below(due.len() as u64) as usize);
+            if link_down_until.is_some() {
+                // Nothing reached voice. An accepted Mute is part of what the person did.
+                if let Op::Mic(false) = m.op {
+                    hist += 1;
+                    last = Some((false, true));
+                    st.lost_mutes += 1;
+                }
+                continue;
+            }
             match m.op {
                 Op::Mic(live) => {
                     let mic_before = h.mic_live();
@@ -364,6 +407,8 @@ struct RunStats {
     refused: u64,
     safety: u64,
     restarts: u64,
+    link_losses: u64,
+    lost_mutes: u64,
 }
 
 fn real(inc: u32) -> Box<dyn Handler> {
@@ -383,17 +428,21 @@ fn many_writers_never_open_the_mic_from_a_stale_view() {
         total.refused += st.refused;
         total.safety += st.safety;
         total.restarts += st.restarts;
+        total.link_losses += st.link_losses;
+        total.lost_mutes += st.lost_mutes;
     }
     // Not vacuous: the runs opened the mic, refused stale presses, safety-muted, restarted.
     assert!(
-        total.unmutes > 5_000 && total.refused > 10_000 && total.safety > 1_000 && total.restarts > 1_000,
+        total.unmutes > 5_000 && total.refused > 10_000 && total.safety > 1_000 && total.restarts > 1_000
+            && total.link_losses > 1_000
+            && total.lost_mutes > 1_000,
         "{total:?}"
     );
 }
 
 #[test]
 fn the_checker_catches_each_rejected_design() {
-    for fault in [Fault::LastWriteWins, Fault::NoCompareAndSet, Fault::SafetyKeepsVersion, Fault::NoIncarnation] {
+    for fault in [Fault::LastWriteWins, Fault::NoCompareAndSet, Fault::SafetyKeepsVersion, Fault::NoIncarnation, Fault::NoLinkLossMute] {
         let make = faulty(fault);
         let caught = (0..3000).filter(|s| run(*s, &make).is_err()).count();
         assert!(caught > 0, "{fault:?} was never caught");

@@ -348,6 +348,8 @@ impl Drop for Room {
         if let Some(p) = vpid {
             // SAFETY: SIGTERM to the voice client of the session this test started.
             unsafe { libc::kill(p as i32, libc::SIGTERM) };
+            // A voice a test left stopped (SIGSTOP) must run to take the SIGTERM.
+            unsafe { libc::kill(p as i32, libc::SIGCONT) };
         }
         for c in &mut self.others {
             let _ = c.kill();
@@ -630,6 +632,71 @@ rt_test!(astra7b_deafen_right_after_a_safety_mute_keeps_the_mic_muted, async {
     let seen = r.seen();
     r.call(&fe::godot_mic(true, &seen));
     r.wait(5, "an Unmute after the safety mute goes live", |p| p.live).await;
+});
+
+// Link loss (outside check, item A): voice is live and loses its link to the daemon (here
+// it stalls past its lease, as on a suspend); Mute is pressed during the gap and the session
+// gives up after its retry window. When voice comes back it must be muted and say so.
+rt_test!(a_mute_pressed_while_voice_has_no_link_holds_when_voice_comes_back, async {
+    let r = Room::start(&[]).await;
+    let p0 = r.ready().await;
+    let pid0 = r.voice_pid();
+    r.go_live().await;
+    let vpid = pid0.expect("voice pid") as i32;
+    // SAFETY: stopping the voice client of the session this test started (Drop resumes it).
+    unsafe { libc::kill(vpid, libc::SIGSTOP) };
+    r.wait(10, "the daemon drops voice's lease", |p| !p.running).await;
+    // Past the daemon's reconnect grace (4 s of `voice_reconnecting`, which the session
+    // reports as "press again"): from here a Mute is answered `voice_not_running`, the
+    // session retries it for 5 s and then accepts it as "nothing is sending". (Probed with
+    // a direct Mute: one more lost Mute.)
+    let end = Instant::now() + Duration::from_secs(10);
+    loop {
+        let now = r.probe().await.report;
+        match r.direct(|req| fe::direct_mic(req, false, &now)).await {
+            ReplyJson::Error { code } if code == "voice_not_running" => break,
+            other => assert!(Instant::now() < end, "never voice_not_running: {other:?}"),
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let seen = r.seen();
+    let t = spawn_call(&r, fe::godot_mic(false, &seen));
+    let res = tokio::task::block_in_place(|| t.join().unwrap());
+    assert!(res.is_ok(), "the Mute during the gap is accepted (nothing is sending): {res:?}");
+    let base = r.probe().await;
+    // SAFETY: as above.
+    unsafe { libc::kill(vpid, libc::SIGCONT) };
+    let back = r.wait(10, "voice back on the link", |p| p.running).await;
+    assert!(!back.live, "voice came back live after a Mute was accepted: {back:?}");
+    r.quiet_from("link loss", &base, 2500).await;
+    let end = Instant::now() + Duration::from_secs(5);
+    while r.seen().mic {
+        assert!(Instant::now() < end, "the session never showed the mute: {:?}", r.seen());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    same_voice("link loss", pid0, p0.inc, &r, &r.probe().await);
+});
+
+// Outside check, item B: a refused Unmute from `prim ctl` is a failure the shell can see,
+// and it prints what voice is doing now.
+rt_test!(a_refused_ctl_unmute_exits_non_zero_and_shows_the_state, async {
+    let r = Room::start(&[]).await;
+    let base = r.ready().await;
+    let sock = format!("--socket={}", r.socket.display());
+    for args in [vec!["voice", "unmute", "1"], vec!["session", "mic", "on", "1"]] {
+        let o = tokio::task::block_in_place(|| {
+            std::process::Command::new(env!("CARGO_BIN_EXE_prim"))
+                .arg("ctl")
+                .arg(&sock)
+                .args(&args)
+                .output()
+                .unwrap()
+        });
+        let out = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+        assert!(!o.status.success(), "prim ctl {args:?}: a refused Unmute exited 0: {out}");
+        assert!(out.contains("refused") && out.contains("muted"), "prim ctl {args:?}: say it was refused and show the state: {out}");
+    }
+    r.quiet_from("refused ctl unmute", &base, 500).await;
 });
 
 // The unsequenced path (old SetMic) cannot open the mic: an Unmute needs what the sender saw.
