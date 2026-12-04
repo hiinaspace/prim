@@ -3,13 +3,13 @@
 # here as they are written. Submodules under dependencies/ keep their own
 # workspaces and are only used through path dependencies.
 [workspace]
-members = ["native", "tools/iroh-hello", "crates/room-core", "crates/prim-room", "crates/prim-voice", "crates/prim", "crates/prim-cowatch", "crates/prim-ui", "crates/prim-events", "crates/prim-client", "crates/prim-watch", "crates/prim-session"]
+members = ["native", "tools/iroh-hello", "crates/room-core", "crates/prim-room", "crates/prim-voice", "crates/prim", "crates/prim-cowatch", "crates/prim-ui", "crates/prim-events", "crates/prim-client", "crates/prim-watch", "crates/prim-session", "tools/plc-spike"]
 exclude = ["dependencies"]
 resolver = "2"
 
 [workspace.dependencies]
-iroh = "1.4.1"
-iroh-base = "1.4.1"
+iroh = "1.5.0"
+iroh-base = "1.5.0"
 
 [patch.crates-io]
 # One vendored libopus (1.5.2, static) for desktop and aarch64.
@@ -24,3 +24,10 @@ opt-level = 3
 # Dependencies ship without debug info: shrinks target/ by gigabytes; their backtraces are rarely
 # needed. Our own crates keep full debug info.
 debug = false
+
+# room-core's simulator and authority tests spend their time in room-core's own code: at
+# opt-level 1 tests/sim.rs takes 31 s instead of 82 s on 4 CPUs (2.6x), for about a second
+# more compile. Debugging room-core in a debugger gets slightly harder; set it to 0 locally
+# if that matters.
+[profile.dev.package.room-core]
+opt-level = 1

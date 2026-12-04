@@ -15,6 +15,7 @@ pub mod device;
 pub mod hist;
 pub mod mixer;
 pub mod output;
+pub mod poses;
 pub mod recv;
 pub mod ring;
 pub mod rtio;
@@ -114,6 +115,10 @@ fn run_client(
     let audio = audio::from_flags(f)?;
     cfg.audio = Some(audio.clone());
     cfg.rt_socket = Some(socket.to_path_buf());
+    if cfg.room_frame && cfg.room_socket.is_none() {
+        // The session's layout: room.sock beside rt.sock.
+        cfg.room_socket = Some(socket.with_file_name("room.sock"));
+    }
     let levels_stop = Arc::new(AtomicBool::new(false));
     audio::spawn_levels_writer(audio, f.value("levels").map(PathBuf::from), levels_stop.clone());
     let conn =

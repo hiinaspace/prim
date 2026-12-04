@@ -4,5 +4,9 @@
 useDefault = true
 
 [allowlist]
-description = "room-core golden wire vectors"
-paths = ['''crates/room-core/tests/vectors/golden\.json''']
+description = "room-core golden wire vectors; public did-method-plc interop vectors"
+paths = [
+  '''crates/room-core/tests/vectors/golden\.json''',
+  # Public PLC audit logs copied from did-method-plc (see SOURCE): did:key public keys and signatures.
+  '''tools/plc-spike/tests/vectors/(valid|invalid)/.*\.json''',
+]

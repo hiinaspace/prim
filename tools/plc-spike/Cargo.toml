@@ -1,0 +1,19 @@
+[package]
+name = "plc-spike"
+version = "0.1.0"
+edition = "2021"
+license = "Unlicense"
+publish = false
+description = "Spike: did:plc-shaped identity ops for Prim, verified offline against the PLC interop vectors"
+
+[dependencies]
+data-encoding = "2"
+sha2 = "0.10"
+p256 = { version = "0.13", features = ["ecdsa", "std"] }
+k256 = { version = "0.13", features = ["ecdsa", "std"] }
+serde_json = "1"
+
+[dev-dependencies]
+ed25519-dalek = { version = "3", default-features = false, features = ["fast", "zeroize"] }
+atproto-plc = "=0.2.0"
+chrono = "0.4"

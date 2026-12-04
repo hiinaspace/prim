@@ -817,9 +817,9 @@ async fn discover(endpoint: Endpoint, state: Arc<Shared>, secret: [u8; 32]) -> R
         if state.stopped.load(Ordering::Acquire) {
             return Ok(());
         }
-        if let Ok(Some(packet)) = tokio::time::timeout(
+        if let Ok(Ok(packet)) = tokio::time::timeout(
             Duration::from_secs(12),
-            client.resolve_most_recent(&key.public_key()),
+            client.resolve(&key.public_key(), pkarr::ResolvePolicy::NetworkOnly),
         )
         .await
         {
@@ -868,8 +868,8 @@ async fn discover(endpoint: Endpoint, state: Arc<Shared>, secret: [u8; 32]) -> R
         let packet = pkarr::SignedPacket::builder()
             .txt(".".try_into()?, json.as_str().try_into()?, 30)
             .sign(&key)?;
-        match tokio::time::timeout(Duration::from_secs(15), client.publish(&packet, None)).await {
-            Ok(Ok(())) => state.event(Event::Status("Friends lobby published".into())),
+        match tokio::time::timeout(Duration::from_secs(15), client.publish(&packet)).await {
+            Ok(Ok(_)) => state.event(Event::Status("Friends lobby published".into())),
             _ => state.event(Event::Status("Hosting; lobby publication retrying…".into())),
         }
         for _ in 0..200 {

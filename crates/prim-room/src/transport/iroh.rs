@@ -1,4 +1,4 @@
-//! QUIC transport over iroh 1.4 (ALPN `prim/1`).
+//! QUIC transport over iroh 1.5 (ALPN `prim/1`).
 //!
 //! * One QUIC connection per peer. The core resolves duplicates; the transport lets two
 //!   transient connections coexist.
