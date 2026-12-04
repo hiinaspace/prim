@@ -11,7 +11,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::Arc;
 use std::time::Duration;
 
-use room_core::rt::{report_bits, RtMsg};
+use room_core::rt::{report_bits, MicLevel, RtMsg, TestOp};
 use room_core::voice::voice_state;
 
 use crate::clock::mono_us;
@@ -28,6 +28,11 @@ pub const REANNOUNCE_US: u64 = 250_000;
 /// How long a supervised client goes on without hearing from its controller before it
 /// mutes itself (the session asks every 0.5 s, so this is several missed questions).
 pub const LINK_GRACE_US: u64 = 3_000_000;
+
+/// How long a microphone-monitor request keeps the capture stream open while muted. The
+/// meter's owner renews it about once a second; if it goes away the microphone closes by
+/// itself, so a watcher that dies cannot leave a muted microphone open.
+pub const MONITOR_LEASE_US: u64 = 3_000_000;
 
 /// What one audio device stream is doing (`Control::audio_out` / `audio_in`).
 pub mod dev {
@@ -64,6 +69,8 @@ pub struct Control {
     in_device: bool,
     /// When a controller (a `VoiceControl`, even a question) last arrived.
     pub last_ctl_us: AtomicU64,
+    /// Until when (`mono_us`) a level meter holds the microphone open while muted; 0: none.
+    pub monitor_until_us: AtomicU64,
     supervised: bool,
 }
 
@@ -84,6 +91,7 @@ impl Control {
             out_device: matches!(cfg.output, OutputSpec::Device),
             in_device: matches!(cfg.capture, CaptureSpec::Device),
             last_ctl_us: AtomicU64::new(mono_us()),
+            monitor_until_us: AtomicU64::new(0),
             supervised: cfg.supervised,
         }
     }
@@ -98,9 +106,36 @@ impl Control {
             && self.mic_live.swap(false, Ordering::SeqCst)
     }
 
+    /// A meter or loopback request arrived. It is not the controller: it never renews the
+    /// controller deadline (a stalled controller whose meter keeps asking must not keep a
+    /// live microphone live), and a deadline already past is enforced first. True when this
+    /// call muted.
+    pub fn diagnostic_arrived(&self) -> bool {
+        self.enforce_deadline()
+    }
+
     /// The microphone stream is wanted right now.
     pub fn wants_input(&self) -> bool {
         self.in_device && self.mic_live.load(Ordering::SeqCst)
+    }
+
+    /// Someone is watching the microphone level: the capture stream is open even while muted.
+    /// The gate in front of the encoder is not touched, so nothing is sent.
+    pub fn monitoring(&self) -> bool {
+        mono_us() < self.monitor_until_us.load(Ordering::SeqCst)
+    }
+
+    /// The capture stream should be open: the microphone is live, or a meter is watching it
+    /// (the loopback test adds its own need, see `Loopback::recording`). Readiness
+    /// (`audio`) asks only [`Control::wants_input`]: a meter is not a reason to report the
+    /// microphone as missing.
+    pub fn wants_capture_stream(&self) -> bool {
+        self.in_device && (self.mic_live.load(Ordering::SeqCst) || self.monitoring())
+    }
+
+    /// A microphone is configured at all (a device, or a synthetic source).
+    pub fn has_capture(&self, cfg: &Config) -> bool {
+        !matches!(cfg.capture, CaptureSpec::None)
     }
 
     pub fn wants_output(&self) -> bool {
@@ -198,6 +233,13 @@ pub enum Cmd {
     /// The tracking lease went away. The control thread decides whether that mutes, in
     /// queue order (see [`Control::on_tracking_lost`]).
     TrackingLost,
+    /// Hold the microphone open for a meter / start or cancel the loopback test; answered
+    /// with a `VoiceAudio` that acks `req`. Mute, deafen and the wire flags are not touched.
+    Audio {
+        req: u32,
+        monitor: Option<bool>,
+        test: TestOp,
+    },
 }
 
 pub fn spawn(sh: Arc<Shared>, rx: Receiver<Cmd>) -> std::thread::JoinHandle<()> {
@@ -207,6 +249,7 @@ pub fn spawn(sh: Arc<Shared>, rx: Receiver<Cmd>) -> std::thread::JoinHandle<()> 
             let mut pending = false;
             let mut last_try = 0u64;
             while !sh.is_shutdown() {
+                sh.loopback_tick();
                 match rx.recv_timeout(Duration::from_millis(50)) {
                     Ok(Cmd::Apply {
                         req,
@@ -219,6 +262,10 @@ pub fn spawn(sh: Arc<Shared>, rx: Receiver<Cmd>) -> std::thread::JoinHandle<()> 
                     }
                     Ok(Cmd::Query { req }) => {
                         send_report(&sh, req);
+                    }
+                    Ok(Cmd::Audio { req, monitor, test }) => {
+                        let refused = apply_audio(&sh, monitor, test);
+                        send_audio(&sh, req, &refused);
                     }
                     Ok(Cmd::Announce) => {
                         pending = !report(&sh, 0);
@@ -312,11 +359,74 @@ fn apply(
     report(sh, req)
 }
 
+/// Take a microphone-monitor and loopback-test request. Returns why a request was refused
+/// (empty: taken).
+fn apply_audio(sh: &Shared, monitor: Option<bool>, test: TestOp) -> String {
+    match monitor {
+        Some(true) => sh.ctl.monitor_until_us.store(mono_us() + MONITOR_LEASE_US, Ordering::SeqCst),
+        Some(false) => sh.ctl.monitor_until_us.store(0, Ordering::SeqCst),
+        None => {}
+    }
+    match test {
+        TestOp::Leave => String::new(),
+        TestOp::Cancel => {
+            sh.loopback.cancel();
+            sh.stats.bump("loopback_cancelled");
+            String::new()
+        }
+        TestOp::Start { seconds } => {
+            // The request is itself the first lease: the requester renews it (about every
+            // second) for as long as it waits for the recording, and a requester that dies
+            // lets the recording go within the lease (`Loopback::tick`).
+            sh.ctl.monitor_until_us.store(mono_us() + MONITOR_LEASE_US, Ordering::SeqCst);
+            let rate = sh.gen.capture_rate.load(Ordering::SeqCst);
+            match sh.loopback.start(seconds, sh.ctl.has_capture(&sh.cfg), rate, mono_us()) {
+                Ok(()) => {
+                    sh.stats.bump("loopback_started");
+                    String::new()
+                }
+                Err(why) => {
+                    sh.stats.bump("loopback_refused");
+                    why
+                }
+            }
+        }
+    }
+}
+
+/// The microphone and loopback state, as the client itself sees them.
+pub fn audio_msg(sh: &Shared, ack: u32, refused: &str) -> RtMsg {
+    let mic = sh.cfg.audio.as_ref().and_then(|a| a.mic_level()).map(|(rms, peak)| MicLevel {
+        rms_cdb: (rms * 100.0).round().clamp(-32_000.0, 32_000.0) as i16,
+        peak_cdb: (peak * 100.0).round().clamp(-32_000.0, 32_000.0) as i16,
+    });
+    let st = sh.loopback.status();
+    RtMsg::VoiceAudio {
+        ack,
+        mic,
+        state: st.state,
+        t_ds: st.t_ds,
+        of_ds: st.of_ds,
+        reason: st.reason,
+        refused: refused.to_string(),
+    }
+}
+
+fn send_audio(sh: &Shared, ack: u32, refused: &str) -> bool {
+    if !sh.link.is_up() {
+        return false;
+    }
+    sh.link.send(&audio_msg(sh, ack, refused)) == SendOutcome::Sent
+}
+
 /// Answer a question: the report alone (nothing changed, so peers hear nothing).
 fn send_report(sh: &Shared, ack: u32) -> bool {
     if !sh.link.is_up() {
         return false;
     }
+    // The audio facts first: the report answers the waiting request, and the daemon must
+    // already hold them when it builds its reply.
+    send_audio(sh, 0, "");
     let state = sh.ctl.report_state();
     sh.link.send(&RtMsg::VoiceReport { ack, state }) == SendOutcome::Sent
 }
@@ -332,6 +442,7 @@ fn report(sh: &Shared, ack: u32) -> bool {
         sh.stats.bump("control_report_no_link");
         return false;
     }
+    send_audio(sh, 0, "");
     let a = sh.link.send(&RtMsg::SetState {
         flags,
         incarnation: sh.incarnation,
@@ -348,6 +459,24 @@ fn report(sh: &Shared, ack: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_meter_request_neither_renews_nor_outruns_the_controller_deadline() {
+        let c = Control::new(&Config {
+            supervised: true,
+            ..Config::default()
+        });
+        c.mic_live.store(true, Ordering::SeqCst);
+        // The controller spoke long ago; the meter's renewal is the first message after a stall.
+        c.last_ctl_us.store(1, Ordering::SeqCst);
+        assert!(c.diagnostic_arrived(), "the expired deadline is enforced first");
+        assert!(!c.mic_live.load(Ordering::SeqCst), "a stalled controller's live microphone is muted");
+        // A diagnostic never counts as the controller being there.
+        c.mic_live.store(true, Ordering::SeqCst);
+        let before = c.last_ctl_us.load(Ordering::SeqCst);
+        c.diagnostic_arrived();
+        assert_eq!(c.last_ctl_us.load(Ordering::SeqCst), before, "no renewal from a meter");
+    }
 
     #[test]
     fn wire_flags_follow_the_targets() {

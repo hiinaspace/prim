@@ -13,6 +13,7 @@ pub mod config;
 pub mod control;
 pub mod device;
 pub mod hist;
+pub mod loopback;
 pub mod mixer;
 pub mod output;
 pub mod poses;

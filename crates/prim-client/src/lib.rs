@@ -10,6 +10,7 @@
 
 pub mod chat;
 pub mod client;
+pub mod levels;
 pub mod paths;
 pub mod pose;
 pub mod room;

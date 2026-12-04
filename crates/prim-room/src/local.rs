@@ -155,6 +155,21 @@ pub enum Request {
     VoiceStatus {
         req: u64,
     },
+    /// Hold the voice client's microphone open for a level meter even while muted
+    /// (`monitor: true` is a lease of a few seconds, renew it about once a second; `false`
+    /// ends it), and start (`test: "start"`, `seconds` 1 to 10, default 4) or cancel
+    /// (`"cancel"`) its loopback test. The reply is the client's report; its
+    /// `loopback.refused` says why a request was not taken. Errors as for `voice_control`,
+    /// and `bad_request` for an unknown `test` word or a length over 10 s.
+    VoiceAudio {
+        req: u64,
+        #[serde(default)]
+        monitor: Option<bool>,
+        #[serde(default)]
+        test: Option<String>,
+        #[serde(default)]
+        seconds: Option<u8>,
+    },
     /// Stop this daemon: it replies `Ok`, saves state and exits (additive, ROOM.md).
     Shutdown {
         req: u64,
@@ -450,6 +465,7 @@ impl Request {
             Request::Drain { .. }
             | Request::VoiceControl { .. }
             | Request::VoiceStatus { .. }
+            | Request::VoiceAudio { .. }
             | Request::Shutdown { .. } => return Ok(None),
         }))
     }
@@ -882,7 +898,10 @@ async fn handle_request(
             .await
         }
     };
-    if let Request::VoiceControl { req: id, .. } | Request::VoiceStatus { req: id } = &req {
+    if let Request::VoiceControl { req: id, .. }
+    | Request::VoiceStatus { req: id }
+    | Request::VoiceAudio { req: id, .. } = &req
+    {
         let reply = voice_reply(&req, rt).await;
         return write_msg(wr, &Event::Reply { req: *id, reply }).await;
     }
@@ -934,6 +953,26 @@ async fn voice_reply(req: &Request, rt: &Option<RtShared>) -> ReplyJson {
         } => {
             // Nothing to change is a question: the client answers with its report.
             match rt.voice_control(*mic, *deaf, *tray_live).await {
+                Ok(voice) => ReplyJson::Voice { voice },
+                Err(code) => err(code),
+            }
+        }
+        Request::VoiceAudio {
+            monitor,
+            test,
+            seconds,
+            ..
+        } => {
+            use room_core::rt::{loopback::MAX_SECONDS, TestOp};
+            let op = match (test.as_deref(), seconds) {
+                (None, None) => TestOp::Leave,
+                (Some("cancel"), None) => TestOp::Cancel,
+                (Some("start"), s) if s.unwrap_or(0) <= MAX_SECONDS => TestOp::Start {
+                    seconds: s.unwrap_or(0),
+                },
+                _ => return err("bad_request"),
+            };
+            match rt.voice_audio(*monitor, op).await {
                 Ok(voice) => ReplyJson::Voice { voice },
                 Err(code) => err(code),
             }

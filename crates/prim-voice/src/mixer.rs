@@ -366,6 +366,8 @@ impl Mixer {
             apply_gain_ramp(&mut self.left, &mut self.right, g0, g1);
         }
         self.deaf_gain = g1;
+        // The loopback test plays after the deafen fade: a person who asked for it hears it.
+        sh.loopback.mix(&mut self.left, &mut self.right);
         for i in 0..BLOCK {
             self.inter[2 * i] = self.left[i];
             self.inter[2 * i + 1] = self.right[i];
