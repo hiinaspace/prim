@@ -14,7 +14,8 @@ prim ctl [--socket PATH] <subcommand>
 
   status [--json]                      room, members, per-peer route (path, datagram size)
   invite [--expiry 1h]                 print an invite token
-  grant keyholder|inviter|member KEY [--expiry 1h]
+  grant member KEY [--expiry 1h]
+  grant keyholder|inviter KEY --experimental-delegation   (delegated authority is unfinished: docs/room/CONTRACTS.md, section Known gaps (delegation))
   revoke KEY | retire KEY [--keep-all]
   close | reopen | leave
   write SCOPE NAME VALUE [--live] [--persistent]   scope: member or room
@@ -33,6 +34,21 @@ prim ctl [--socket PATH] <subcommand>
                                        tray_live, incarnation, voice_running, tracking_held). Fails
                                        with: voice not running, or: no ack, instead of remembering
 ";
+
+/// Delegated authority (keyholder and inviter grants) has known gaps, so the CLI refuses it
+/// unless asked explicitly. This gates the user-facing command only: the room rules and the
+/// local socket still interpret and accept such records exactly as before.
+fn check_delegation(args: &Args) -> Result<()> {
+    let p = &args.positional;
+    let delegating = p.first().map(String::as_str) == Some("grant")
+        && matches!(p.get(1).map(String::as_str), Some("keyholder" | "inviter"));
+    if delegating && !args.has("experimental-delegation") {
+        anyhow::bail!(
+            "delegated authority (keyholder/inviter grants) has known gaps; see docs/room/CONTRACTS.md, \"Known gaps (delegation)\". Re-run with --experimental-delegation to proceed anyway"
+        );
+    }
+    Ok(())
+}
 
 pub async fn run(args: Vec<String>) -> Result<ExitCode> {
     let args = Args::parse(args, &["socket", "expiry", "count", "timeout"])?;
@@ -54,6 +70,7 @@ pub async fn run(args: Vec<String>) -> Result<ExitCode> {
     if args.positional[0] == "session" {
         return session(&socket, &args);
     }
+    check_delegation(&args)?;
     let mut c = Client::connect(&socket)
         .await
         .with_context(|| format!("connecting to {}", socket.display()))?;
@@ -705,6 +722,18 @@ mod tests {
 
     fn p(words: &[&str]) -> Vec<String> {
         words.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn delegation_grants_need_the_opt_in() {
+        let parse = |w: &[&str]| Args::parse(p(w), &["socket", "expiry"]).unwrap();
+        for kind in ["keyholder", "inviter"] {
+            let refused = check_delegation(&parse(&["grant", kind, "ab"])).unwrap_err();
+            assert!(refused.to_string().contains("Known gaps (delegation)"));
+            assert!(check_delegation(&parse(&["grant", kind, "ab", "--experimental-delegation"])).is_ok());
+        }
+        assert!(check_delegation(&parse(&["grant", "member", "ab"])).is_ok());
+        assert!(check_delegation(&parse(&["invite"])).is_ok());
     }
 
     #[test]

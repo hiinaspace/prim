@@ -188,6 +188,26 @@ the chain don't count (they wait, harmlessly, in the set). So:
 - The **current coordinator** is the best claim of the highest term.
 - Apps key on `(generation, term, holder)`, never on "who is coordinator".
 
+### Known gaps (delegation)
+
+Delegated authority (keyholder and inviter grants to anyone but root) is unfinished.
+`prim ctl grant keyholder|inviter` refuses unless given `--experimental-delegation`;
+the room rules still read such records as described here, so existing rooms behave
+as before. Rooms with a single admin (root) are not affected: the attacks below need a
+second party holding delegated power.
+
+- Fixed on main: an invite that is not valid (its signer may not invite) no longer
+  marks its subject key as an invite key.
+- Still open on main: a valid inviter or keyholder can sign an invite naming the key of
+  root, a keyholder or a retired keyholder. That makes the key count as an invite key,
+  which strips the cite waiver from its member grants and so voids the re-admissions it
+  signed, including ones a retirement kept.
+- Candidate fix, parked: the waiver follows the member grant's own issuer authority
+  (keyholder authority, or kept by a valid retirement), whatever invites name the key.
+  It lives on branch `claude/authority-waiver` with Quint moves and invariants that
+  reach the attacks. It has not been independently reviewed. Earlier attempts that
+  excluded role-holders from being invite subjects each left a hole and were dropped.
+
 ## 3. State records
 
 State is keyed and single-writer. `member/<writer>/<name>` is written only by

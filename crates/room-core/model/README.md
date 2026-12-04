@@ -31,6 +31,14 @@ separate moves so random simulation reaches them often.
 Not modelled: lifecycle records and coordinator claims (stage 7), expiry, the invite
 generation binding, signatures, and the 4096-record cap.
 
+## Known gaps
+
+Delegated authority is unfinished; see "Known gaps (delegation)" in
+`docs/room/CONTRACTS.md`. This model reaches no violation on main for the first fix,
+but its moves do not yet reach an inviter or keyholder naming a role-holder's key in an
+invite. Moves and invariants that do reach it, with the candidate fix, are parked on
+branch `claude/authority-waiver`.
+
 ## Running it
 
 Quint 0.35 needs its Rust evaluator for usable speed. `quint` normally downloads it on
