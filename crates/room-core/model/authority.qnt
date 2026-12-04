@@ -92,31 +92,34 @@ module authority {
   pure def authority(rs: RS): Auth = {
     val rset = recs(rs)
     val revs = rset.filter(r => isRev(r))
-    val ik = rset.filter(r => r.kind == "invite").map(r => r.subj)
+    // Stages 1-5 judge no member grant, so the invite-key set (which only member grants
+    // consult) is empty there; afterwards it is the subjects of the VALID invites.
+    val ik0: Set[str] = Set()
     // 1. Root and self revocations; never against root.
     val stage1 = revs.filter(x => x.subj != ROOT and (x.issuer == ROOT or x.issuer == x.subj))
     // 2. Keyholders.
     val khGrants = rset.filter(r => r.kind == "keyholder" and r.issuer == ROOT)
     val keyholders = Set(ROOT).union(
-      khGrants.filter(g => not(stage1.exists(x => masks(rs, x, g, ik)))).map(g => g.subj))
+      khGrants.filter(g => not(stage1.exists(x => masks(rs, x, g, ik0)))).map(g => g.subj))
     // 3. Keyholder revocations (and ones kept by every stage-1 retire of their issuer).
     val stage3 = revs.filter(x =>
       not(stage1.contains(x))
       and x.subj != ROOT
       and not(keyholders.contains(x.subj))
-      and ((keyholders.contains(x.issuer) and x.issuer != ROOT) or kept(rs, stage1, x, keyholders, ik))
-      and not(stage1.exists(s => masks(rs, s, x, ik))))
+      and ((keyholders.contains(x.issuer) and x.issuer != ROOT) or kept(rs, stage1, x, keyholders, ik0))
+      and not(stage1.exists(s => masks(rs, s, x, ik0))))
     val eff = stage1.union(stage3)
     // 4. Inviters: issued by keyholders only.
     val invGrants = rset.filter(g =>
-      g.kind == "inviter" and (keyholders.contains(g.issuer) or kept(rs, eff, g, keyholders, ik)) and not(maskedBy(rs, eff, g, ik)))
+      g.kind == "inviter" and (keyholders.contains(g.issuer) or kept(rs, eff, g, keyholders, ik0)) and not(maskedBy(rs, eff, g, ik0)))
     val inviters = invGrants.map(g => g.subj)
     // 5. Invites.
     val inviteGrants = rset.filter(g =>
       g.kind == "invite"
-      and (keyholders.contains(g.issuer) or inviters.contains(g.issuer) or kept(rs, eff, g, keyholders, ik))
-      and not(maskedBy(rs, eff, g, ik)))
+      and (keyholders.contains(g.issuer) or inviters.contains(g.issuer) or kept(rs, eff, g, keyholders, ik0))
+      and not(maskedBy(rs, eff, g, ik0)))
     val inviteKeys = inviteGrants.map(g => g.subj)
+    val ik = inviteKeys
     // 6. Members; an invite key may issue one member grant ever.
     val memberRecs = rset.filter(r => r.kind == "member")
     val equivocated = inviteKeys.filter(k => memberRecs.filter(r => r.issuer == k).size() > 1)

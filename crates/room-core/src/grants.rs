@@ -490,12 +490,13 @@ impl GrantSet {
             .copied()
             .filter(|r| matches!(r.kind, Kind::Revoke | Kind::Retire))
             .collect();
-        let invite_keys: BTreeSet<Key> = recs
-            .iter()
-            .filter(|r| r.kind == Kind::Invite)
-            .filter_map(|r| r.subject())
-            .collect();
-        let ik = &invite_keys;
+        // Invite keys are the subjects of *valid* invites, known only after stage 5. Only
+        // member grants consult the set (`masks`), and stages 1-5 judge no member grant,
+        // so they run with it empty. Counting unvalidated invites would let any member
+        // sign an invite naming a keyholder's key, which strips the keyholder's
+        // re-admissions of their cite waiver and so removes readmitted members.
+        let no_invite_keys = BTreeSet::new();
+        let ik = &no_invite_keys;
 
         // 1. Root and self revocations; never against root.
         let stage1: Vec<&Record> = revs
@@ -571,7 +572,12 @@ impl GrantSet {
             }
         }
 
-        // 6. Members. An invite key may issue one member grant ever.
+        // 6. Members. An invite key may issue one member grant ever. From here the invite
+        // keys are those of the valid invites.
+        let invite_keys: BTreeSet<Key> = invites.keys().copied().collect();
+        let ik = &invite_keys;
+        let masked = |g: &Record| self.masked_by(effective.iter().copied(), g, ik);
+        let kept_ok = |g: &Record| self.kept_by(&effective, g, &keyholders, ik);
         let mut by_invite_key: BTreeMap<Key, usize> = BTreeMap::new();
         for g in recs.iter().filter(|r| r.kind == Kind::Member) {
             *by_invite_key.entry(g.issuer).or_default() += 1;
