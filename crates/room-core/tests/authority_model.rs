@@ -273,6 +273,21 @@ enum Act {
     AdvSelfRetireKeepAll,
     /// E2 admits a revoked Z, citing Z's revocation.
     AdvRedeemCiting,
+    /// R, A or Z signs an invite naming the key of R or A (an inviter or keyholder
+    /// naming a role-holder's key, or an ordinary member doing so).
+    InviteNamesRole {
+        by: usize,
+        subj: usize,
+    },
+    /// A keyholder makes the invite key E1 an inviter, or root makes it a keyholder.
+    Promote {
+        by: usize,
+        keyholder: bool,
+    },
+    /// A keyholder re-admits M, citing M's latest revocation, if M has one.
+    Readmit {
+        by: usize,
+    },
 }
 
 fn act() -> impl Strategy<Value = Act> {
@@ -288,6 +303,9 @@ fn act() -> impl Strategy<Value = Act> {
         1 => (0..4usize, 0..4usize).prop_map(|(kind, subj)| Act::AdvCiteNewest { kind, subj }),
         1 => Just(Act::AdvSelfRetireKeepAll),
         1 => Just(Act::AdvRedeemCiting),
+        2 => (0..3usize, 0..2usize).prop_map(|(by, subj)| Act::InviteNamesRole { by, subj }),
+        2 => (0..2usize).prop_map(|by| Act::Readmit { by }),
+        1 => (0..2usize, any::<bool>()).prop_map(|(by, keyholder)| Act::Promote { by, keyholder }),
     ]
 }
 
@@ -477,6 +495,27 @@ impl Run {
                 let subj = ["E2", "O", "Z", "M"][subj];
                 rec(kind, "Z", subj, newest, newest, BTreeSet::new())
             }
+            Act::InviteNamesRole { by, subj } => {
+                let by = ["R", "A", "Z"][by];
+                let subj = ["R", "A"][subj];
+                rec("invite", by, subj, 0, latest(by), BTreeSet::new())
+            }
+            Act::Promote { by, keyholder } => {
+                let by = ["R", "A"][by];
+                if !gs.is_keyholder(&key(by)) || (keyholder && by != "R") {
+                    return;
+                }
+                let kind = if keyholder { "keyholder" } else { "inviter" };
+                rec(kind, by, "E1", 0, latest(by), BTreeSet::new())
+            }
+            Act::Readmit { by } => {
+                let by = ["R", "A"][by];
+                let cites = latest("M");
+                if !gs.is_keyholder(&key(by)) || cites == 0 {
+                    return;
+                }
+                rec("member", by, "M", cites, latest(by), BTreeSet::new())
+            }
             Act::AdvRedeemCiting => rec("member", "E2", "Z", latest("Z"), 0, BTreeSet::new()),
             Act::AdvSelfRetireKeepAll => {
                 let own = self
@@ -526,6 +565,59 @@ fn check_props(recs: &[ARec]) -> Result<(), TestCaseError> {
             prop_assert!(a.members.contains(k), "adversary removed {k}");
         }
         prop_assert_eq!(hon.keyholders.contains(k), a.keyholders.contains(k));
+    }
+    // invitesInert: with every invite dropped as the baseline, everything valid there
+    // stays valid, roles are unchanged, and any member the invites add is admitted by a
+    // valid, un-equivocated invite key.
+    let no_invites = {
+        let mut g = GrantSet::new(genesis());
+        g.insert_all(
+            gs.records()
+                .skip(1)
+                .filter(|r| r.kind != Kind::Invite)
+                .cloned(),
+        );
+        rust_auth(&g, &ids)
+    };
+    prop_assert!(
+        no_invites.valid.is_subset(&a.valid),
+        "invites voided records {:?}",
+        no_invites.valid.difference(&a.valid).collect::<Vec<_>>()
+    );
+    prop_assert!(no_invites.members.is_subset(&a.members));
+    prop_assert_eq!(&no_invites.keyholders, &a.keyholders);
+    prop_assert_eq!(&no_invites.inviters, &a.inviters);
+    for m in a.members.difference(&no_invites.members) {
+        prop_assert!(
+            recs.iter().any(|g| g.kind == "member"
+                && &g.subj == m
+                && a.valid.contains(&g.id)
+                && a.invite_keys.contains(&g.issuer)
+                && !a.equivocated.contains(&g.issuer)),
+            "{m} became a member without a valid invite redemption"
+        );
+    }
+    // inviterGrantKeeps: a valid inviter grant never invalidates a member grant that
+    // was valid without it.
+    for r in recs.iter().filter(|r| r.kind == "inviter" && a.valid.contains(&r.id)) {
+        let without = {
+            let mut g = GrantSet::new(genesis());
+            g.insert_all(
+                gs.records()
+                    .skip(1)
+                    .filter(|x| x.id != ids[&r.id])
+                    .cloned(),
+            );
+            rust_auth(&g, &ids)
+        };
+        for i in &without.valid {
+            let is_member_rec = recs.iter().any(|x| x.id == *i && x.kind == "member");
+            prop_assert!(
+                !is_member_rec || a.valid.contains(i),
+                "inviter grant {} voided member grant {i}",
+                r.id
+            );
+        }
     }
     // noLaundering
     let unreadmitted = recs.iter().any(|x| {

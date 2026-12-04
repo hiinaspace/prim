@@ -647,3 +647,197 @@ fn bogus_invite_for_a_keyholder_key_cannot_undo_a_readmission() {
         "a member's invalid invite naming a keyholder removed a readmitted member"
     );
 }
+
+/// Setup shared by the invite-subject tests: `by` re-admits M after root revoked it, so
+/// M is a member only because the re-admission's cite waiver applies.
+fn readmitted(w: &mut World, by: &Identity, m: &Identity) {
+    let rv = w.revoke(&w.root.clone(), m.key());
+    w.grant(by, Kind::Member, m.key(), rv.id);
+    assert!(w.gs.is_member(&m.key()), "readmitted before the attack");
+}
+
+#[test]
+fn inviter_cannot_name_a_keyholder_key_to_undo_a_readmission() {
+    // A valid inviter signs a valid invite whose subject is keyholder A's own key.
+    // The invite names A's key without proof that the inviter controls it. A's member
+    // grants rest on A's own keyholder authority, so the naming must change nothing.
+    let mut w = World::new();
+    let (a, m, z) = (ident(2), ident(4), ident(5));
+    w.keyholder(&a);
+    w.grant(&w.root.clone(), Kind::Inviter, z.key(), RecordId::ZERO);
+    readmitted(&mut w, &a, &m);
+    w.invite(&z, &a, 1, 0);
+    assert!(
+        w.gs.is_member(&m.key()),
+        "an inviter naming a keyholder's key removed a readmitted member"
+    );
+}
+
+#[test]
+fn keyholder_cannot_name_another_keyholder_key_to_undo_a_readmission() {
+    let mut w = World::new();
+    let (a, b, m) = (ident(2), ident(3), ident(4));
+    w.keyholder(&a);
+    w.keyholder(&b);
+    readmitted(&mut w, &a, &m);
+    w.invite(&b, &a, 1, 0);
+    assert!(
+        w.gs.is_member(&m.key()),
+        "a keyholder naming another keyholder's key removed a readmitted member"
+    );
+}
+
+#[test]
+fn inviter_cannot_name_root_to_undo_roots_readmission() {
+    let mut w = World::new();
+    let (m, z) = (ident(4), ident(5));
+    let root = w.root.clone();
+    w.grant(&root, Kind::Inviter, z.key(), RecordId::ZERO);
+    readmitted(&mut w, &root, &m);
+    w.invite(&z, &root, 1, 0);
+    assert!(
+        w.gs.is_member(&m.key()),
+        "an inviter naming root's key removed a readmitted member"
+    );
+}
+
+#[test]
+fn inviter_naming_an_inviter_key_has_no_effect_and_fresh_invites_still_work() {
+    let mut w = World::new();
+    let (a, z, y, e, m) = (ident(2), ident(5), ident(6), ident(7), ident(8));
+    w.keyholder(&a);
+    let root = w.root.clone();
+    w.grant(&root, Kind::Inviter, z.key(), RecordId::ZERO);
+    w.grant(&root, Kind::Inviter, y.key(), RecordId::ZERO);
+    w.open(&root, 1);
+    w.invite(&z, &y, 1, 0);
+    assert!(w.gs.is_member(&a.key()));
+    // A fresh invite key still works exactly as before.
+    w.invite(&z, &e, 1, 0);
+    assert!(w.gs.authority().invites.contains_key(&e.key()));
+    let n = w.nn();
+    w.add(build::grant(
+        &e,
+        w.gs.room(),
+        Kind::Member,
+        m.key(),
+        n,
+        3000,
+        0,
+        0,
+        RecordId::ZERO,
+    ));
+    assert!(w.gs.is_member(&m.key()));
+}
+
+#[test]
+fn key_that_gains_a_role_after_an_invite_named_it_keeps_its_readmissions() {
+    // Same records, any arrival order, same result: the waiver of a keyholder's member
+    // grant never depends on whether an invite also names the keyholder's key.
+    let mut w = World::new();
+    let (z, k, m) = (ident(5), ident(9), ident(4));
+    let root = w.root.clone();
+    w.grant(&root, Kind::Inviter, z.key(), RecordId::ZERO);
+    w.invite(&z, &k, 1, 0);
+    w.keyholder(&k);
+    readmitted(&mut w, &k, &m);
+    let mut rev: Vec<Record> = w.gs.records().cloned().collect();
+    rev.reverse();
+    let mut g2 = GrantSet::new(w.gs.genesis().clone());
+    g2.insert_all(rev);
+    assert!(g2.is_member(&m.key()));
+    assert_eq!(g2.authority().members, w.gs.authority().members);
+}
+
+/// An invite key `e` redeems an invite for `m`; returns the member grant.
+fn redeem(w: &mut World, e: &Identity, m: &Identity) -> Record {
+    let n = w.nn();
+    w.add(build::grant(
+        e,
+        w.gs.room(),
+        Kind::Member,
+        m.key(),
+        n,
+        3000,
+        0,
+        0,
+        RecordId::ZERO,
+    ))
+}
+
+#[test]
+fn promoting_a_redeemed_invite_key_keeps_the_member_it_admitted() {
+    // Round-2 finding: dropping invites whose subject holds a role made an inviter
+    // grant to a redeemed key delete its invite and the member it admitted.
+    for role in [Kind::Inviter, Kind::Keyholder] {
+        let mut w = World::new();
+        let (a, e, m) = (ident(2), ident(7), ident(8));
+        w.keyholder(&a);
+        let root = w.root.clone();
+        w.open(&root, 1);
+        w.invite(&a, &e, 1, 0);
+        let g = redeem(&mut w, &e, &m);
+        assert!(w.gs.is_member(&m.key()), "redeemed");
+        match role {
+            Kind::Inviter => w.grant(&a, role, e.key(), RecordId::ZERO),
+            _ => w.grant(&root, role, e.key(), RecordId::ZERO),
+        };
+        assert!(w.gs.is_valid(&g.id), "{role:?} grant to the invite key voided its redemption");
+        assert!(w.gs.is_member(&m.key()));
+    }
+}
+
+#[test]
+fn naming_a_retired_keyholder_cannot_void_a_kept_readmission() {
+    // Round-2 finding: a keyholder's re-admission kept by its retirement stands on the
+    // keyholder authority it was signed with, so an invite naming that key, visible
+    // before or after the retirement, must not strip its cite waiver.
+    for invite_first in [true, false] {
+        let mut w = World::new();
+        let (a, m, z) = (ident(2), ident(4), ident(5));
+        let root = w.root.clone();
+        w.keyholder(&a);
+        w.grant(&root, Kind::Inviter, z.key(), RecordId::ZERO);
+        let rv = w.revoke(&root, m.key());
+        let g = w.grant(&a, Kind::Member, m.key(), rv.id);
+        if invite_first {
+            w.invite(&z, &a, 1, 0);
+        }
+        let n = w.nn();
+        w.add(build::retire(
+            &root,
+            w.gs.room(),
+            a.key(),
+            n,
+            3500,
+            RecordId::ZERO,
+            vec![g.id],
+        ));
+        if !invite_first {
+            w.invite(&z, &a, 1, 0);
+        }
+        assert!(!w.gs.is_keyholder(&a.key()));
+        assert!(w.gs.is_valid(&g.id), "kept readmission voided (invite_first={invite_first})");
+        assert!(w.gs.is_member(&m.key()));
+    }
+}
+
+#[test]
+fn keyholder_who_is_also_an_invite_key_may_issue_many_members_but_an_invite_key_only_one() {
+    let mut w = World::new();
+    let (a, e, m1, m2, m3) = (ident(2), ident(7), ident(8), ident(10), ident(11));
+    let root = w.root.clone();
+    w.open(&root, 1);
+    // A keyholder named by an invite still signs freely on its own authority.
+    w.keyholder(&a);
+    w.invite(&root, &a, 1, 0);
+    w.grant(&a, Kind::Member, m1.key(), RecordId::ZERO);
+    w.grant(&a, Kind::Member, m2.key(), RecordId::ZERO);
+    assert!(w.gs.is_member(&m1.key()) && w.gs.is_member(&m2.key()));
+    // A plain invite key still may not equivocate.
+    w.invite(&root, &e, 1, 0);
+    redeem(&mut w, &e, &m3);
+    assert!(w.gs.is_member(&m3.key()));
+    redeem(&mut w, &e, &m1);
+    assert!(!w.gs.is_member(&m3.key()), "equivocation must void both grants");
+}
