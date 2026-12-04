@@ -52,6 +52,23 @@ def godot_bin():
     sys.exit("no Godot engine: pass --godot or set PRIM_GODOT")
 
 
+def mesa_env(env):
+    """Off NixOS the engine needs the Mesa Vulkan ICD (tools/run-client does the same)."""
+    try:
+        if "ID=nixos" in Path("/etc/os-release").read_text().split():
+            return env
+    except OSError:
+        pass
+    icd = "share/vulkan/icd.d/radeon_icd.x86_64.json"
+    cands = [os.environ.get("PRIM_MESA"), str(BUNDLE / ".local/mesa")] + sorted(glob.glob(str(Path.home() / ".cache/prim-try/roots/mesa-*"))) + [str(Path.home() / "code/prim-gw/.local/mesa")]
+    for c in cands:
+        if c and (Path(c) / icd).exists():
+            env["VK_DRIVER_FILES"] = str(Path(c) / icd)
+            env["VK_LOADER_LAYERS_DISABLE"] = "~implicit~"
+            break
+    return env
+
+
 def spawn(name, argv, env=None, cwd=None):
     lf = open(OUT / f"{name}.log", "w")
     p = subprocess.Popen([str(x) for x in argv], env=env or os.environ.copy(), stdout=lf, stderr=subprocess.STDOUT,
@@ -113,6 +130,7 @@ def main():
         genv.update(penv)
         genv["XDG_RUNTIME_DIR"] = env["XDG_RUNTIME_DIR"]
         genv["PRIM_FAULT"] = a.fault or ""
+        mesa_env(genv)
         p = spawn("godot", [godot_bin(), "--display-driver", "wayland", "--audio-driver", "Dummy", "--path", BUNDLE / "client", "--xr-mode", "off",
                             "--max-fps", "60", "--resolution", "1280x720", "--", "--desktop", "--name", "avik", "--avatar-test", "ik", "--test-dir", OUT], env=genv)
         end = time.time() + 240

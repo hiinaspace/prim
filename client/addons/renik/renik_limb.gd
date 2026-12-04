@@ -597,7 +597,7 @@ func is_valid_in_skeleton(skeleton: Skeleton3D) -> bool:
 	return curr != -1
 
 
-func _process_modification() -> void:
+func _process_modification_with_delta(_delta: float) -> void: # Godot 4.7: the delta-less virtual is no longer called
 	if not is_valid_in_skeleton(get_skeleton()):
 		return
 	if not target:

@@ -8,6 +8,8 @@ extends RefCounted
 ## sample() returns what the tracking layer gives: {head, left, right (controller-grip transforms,
 ## room frame), flags (PrimPose.FLAG_*), curls (10 floats: left thumb..little, right thumb..little)}.
 ##
+## Poses are kept inside Alicia's reach (about 0.45 m from the shoulder): the IK stops short of a target beyond it.
+##
 ## Frames: positions are in the head's yaw frame (forward -Z, the person's right +X), like
 ## prim-bot. Hand transforms use the controller-grip convention: -Z forward along the fingers
 ## when the hand is held out flat, +Y out of the palm's back.
@@ -51,15 +53,15 @@ static func sample(name: String, t: float, base: Vector3, yaw0: float) -> Dictio
 				curls[5 + f] = 0.5 + 0.5 * sin(TAU_ * 0.5 * t - f * 0.7) # right: a ripple
 				curls[f] = 0.5 + 0.5 * sin(TAU_ * 0.25 * t) # left: slow fist
 		"reach":
-			lp = Vector3(-0.30 - 0.1 * sin(t * 1.1), -0.25 + 0.1 * sin(t * 0.9), -0.45)
-			rp = Vector3(0.30 + 0.1 * sin(t * 1.1), -0.25 + 0.1 * sin(t * 0.9 + 1.0), -0.45)
+			lp = Vector3(-0.28 - 0.08 * sin(t * 1.1), -0.25 + 0.08 * sin(t * 0.9), -0.38)
+			rp = Vector3(0.28 + 0.08 * sin(t * 1.1), -0.25 + 0.08 * sin(t * 0.9 + 1.0), -0.38)
 			lrot = Basis(Vector3.RIGHT, deg_to_rad(-10))
 			rrot = lrot
 			var c := 0.5 + 0.5 * sin(TAU_ * 0.4 * t)
 			for i in 10:
 				curls[i] = c
 		"pose":
-			lp = Vector3(-0.15, -0.05, -0.55)
+			lp = Vector3(-0.15, -0.05, -0.42)
 			rp = Vector3(0.45, -0.45, -0.10)
 			lrot = Basis(Vector3.RIGHT, deg_to_rad(-20))
 			rrot = Basis(Vector3.FORWARD, deg_to_rad(20))

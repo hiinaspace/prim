@@ -197,7 +197,7 @@ func update_skeleton():
 		calculate_leg_lengths()
 		calculate_hip_offset()
 
-func _process_modification():
+func _process_modification_with_delta(_delta: float): # Godot 4.7
 	interpolate_transforms(Engine.get_physics_interpolation_fraction())
 
 

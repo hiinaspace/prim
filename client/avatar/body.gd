@@ -80,6 +80,8 @@ var tracked_mask := 0
 var fault_ik_off := OS.get_environment("PRIM_FAULT") == "ik-off" # oracle fault: the body never follows the targets
 var fault_head_visible := OS.get_environment("PRIM_FAULT") == "head-visible" # oracle fault: own head drawn in first person
 var mirror_lr := false # oracle fault (PRIM_FAULT=mirror-lr): apply left bones to right ones
+var _cache_l: Array[Transform3D] = [] # bone poses as the modifiers left them (see _cache_poses)
+var _cache_g: Array[Transform3D] = []
 var rest_curls := PackedFloat32Array([0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
 
 
@@ -107,8 +109,32 @@ func setup(local: bool, height: float, path: String = Loader.ALICIA) -> bool:
 	for i in Wire.N:
 		bone_idx[i] = skeleton.find_bone(Wire.BONES[i])
 	_build_ik(head_rest)
+	skeleton.skeleton_updated.connect(_cache_poses)
 	set_mode(Mode.IK)
 	return true
+
+
+## Skeleton modifiers (IK, fingers) write their result into the skeleton's output, and the bone poses
+## read back from Skeleton3D afterwards are the pre-modifier ones. This runs on `skeleton_updated`, after
+## the modifiers, and keeps the solved local and global poses; every reader below uses them in IK mode.
+func _cache_poses() -> void:
+	if mode != Mode.IK:
+		return
+	var n := skeleton.get_bone_count()
+	if _cache_l.size() != n:
+		_cache_l.resize(n)
+		_cache_g.resize(n)
+	for b in n:
+		_cache_l[b] = skeleton.get_bone_pose(b)
+		_cache_g[b] = skeleton.get_bone_global_pose(b)
+
+
+func _lpose(b: int) -> Transform3D:
+	return _cache_l[b] if mode == Mode.IK and b < _cache_l.size() else skeleton.get_bone_pose(b)
+
+
+func _gpose(b: int) -> Transform3D:
+	return _cache_g[b] if mode == Mode.IK and b < _cache_g.size() else skeleton.get_bone_global_pose(b)
 
 
 func _prepare_meshes(node: Node) -> void:
@@ -288,11 +314,11 @@ func read_snapshot(seq: int) -> Dictionary:
 	rots.resize(Wire.N)
 	for i in Wire.N:
 		var b := bone_idx[i]
-		rots[i] = skeleton.get_bone_pose_rotation(b) if b >= 0 else Quaternion.IDENTITY
+		rots[i] = _lpose(b).basis.get_rotation_quaternion() if b >= 0 else Quaternion.IDENTITY
 	var hips := bone_idx[0]
 	return {"seq": seq, "scale": model_scale, "root_pos": global_position,
 		"root_rot": global_transform.basis.get_rotation_quaternion(),
-		"hips_pos": skeleton.get_bone_pose_position(hips) if hips >= 0 else Vector3.ZERO, "rots": rots}
+		"hips_pos": _lpose(hips).origin if hips >= 0 else Vector3.ZERO, "rots": rots}
 
 
 ## SNAPSHOT mode: put the bones where the sender solved them.
@@ -329,17 +355,17 @@ func shown_curl(hand: int, finger: int) -> float:
 	if b < 0:
 		return 0.0
 	var rest := skeleton.get_bone_rest(b).basis.get_rotation_quaternion()
-	var cur := skeleton.get_bone_pose_rotation(b)
+	var cur := _lpose(b).basis.get_rotation_quaternion()
 	return (rest.inverse() * cur).get_angle() / CURL_GAIN
 
 
 ## The head position this body shows (the Head bone), room frame.
 func head_bone_position() -> Vector3:
-	return (skeleton.global_transform * skeleton.get_bone_global_pose(_bone("Head"))).origin
+	return (skeleton.global_transform * _gpose(_bone("Head"))).origin
 
 
 func bone_global(bone: String) -> Transform3D:
-	return skeleton.global_transform * skeleton.get_bone_global_pose(_bone(bone))
+	return skeleton.global_transform * _gpose(_bone(bone))
 
 
 ## Refit the model to a different eye height (the person's own): scale only; IK targets follow.

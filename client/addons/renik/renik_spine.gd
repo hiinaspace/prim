@@ -294,7 +294,7 @@ func apply_ik_map_quat(ik_map: Dictionary, global_parent: Transform3D, apply_ord
 			skeleton.set_bone_pose_rotation(apply_i, local_quat)
 
 
-func _process_modification() -> void:
+func _process_modification_with_delta(_delta: float) -> void: # Godot 4.7: the delta-less virtual is no longer called
 	if not is_valid_in_skeleton(get_skeleton()):
 		return
 	perform_torso_ik()

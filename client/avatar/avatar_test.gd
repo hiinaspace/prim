@@ -151,7 +151,8 @@ func _ik() -> void:
 			_check("%s: %s hand on the %s of the head" % [l, side, side.to_lower()], h["side_ok"], {})
 		for side in ["Left", "Right"]:
 			var f: Dictionary = sc["feet"][side]
-			_check("%s: %s foot on the floor (within 4 cm of its standing height)" % [l, side], absf(f["dy"]) <= 0.04, f)
+			# the ankle may tilt in a crouch (heel up, toe down): require it above the floor and not floating
+			_check("%s: %s foot on the floor (ankle 0.02 m above ground up to 4 cm over its standing height)" % [l, side], f["y"] >= 0.02 and f["dy"] <= 0.04, f)
 			_check("%s: %s foot under the body (within 0.6 m of the head's footprint)" % [l, side], f["xz_from_head"] <= 0.6, f)
 		_check("%s: head bone under the eye point" % l, sc["head"]["xz_err"] <= 0.12 and sc["head"]["bone_y"] < sc["head"]["eye_y"] and sc["head"]["bone_y"] > sc["head"]["eye_y"] - 0.25, sc["head"])
 	# fingers: the scripted curls are what is shown
