@@ -397,6 +397,8 @@ def run_session_checks(rig: ht.Rig, prim: Path, env: dict, out: Path, godot: str
     if not back_ok:
         diag(penv)
     if click is not None:
+        # The menu follows the session's status (polled twice a second): wait until it offers the toggle.
+        wait_for(lambda: not click.do("snapshot").get("mic_disabled", True), 8, 0.1)
         r = click.do("mic", True)
         up = bool(wait_for(lambda: SOURCE in source_of_capture(penv), 8))
         check(up and not r.get("blocked") and bool(voice_now().get("mic")) and r.get("mic_pressed") is True,
@@ -425,6 +427,8 @@ def run_session_checks(rig: ht.Rig, prim: Path, env: dict, out: Path, godot: str
         check(ok24, "unmuting a 24-bit microphone keeps voice up with both devices open",
               "" if ok24 else f"state={v5.get('state')!r} menu: {menu_says(v5)}")
         check(source_of_capture(penv) == [SOURCE24], "the capture stream reads the 24-bit source", ", ".join(source_of_capture(penv)))
+    if click is not None:
+        click.do("quit", wait=1)
     sh([prim, "ctl", "--socket", sock, "session", "quit"], senv, 30)
 
 

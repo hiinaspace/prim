@@ -22,7 +22,9 @@ func _init() -> void:
 	var M = load("res://ui/room_menu.gd")
 	sess = S.new()
 	root.add_child(sess)
-	var client := PrimClient.new()
+	var client := PrimClient.new() # a node: it must be in the tree to receive replies
+	client.name = "PrimClient"
+	root.add_child(client)
 	sess.setup(client, OS.get_environment("PRIM_SOCKET"), "tester")
 	menu = M.new()
 	root.add_child(menu)
@@ -35,6 +37,7 @@ func _snapshot(id: int, blocked: bool) -> Dictionary:
 		"mic_disabled": menu.mic_button.disabled, "deaf_disabled": menu.deafen_button.disabled,
 		"label_visible": menu.voice_label.visible, "label": menu.voice_label.text,
 		"voice": sess.voice,
+		"session_ready": sess.session_ready, "session_error": sess._session_error, "phase": sess.phase, "error": sess.error,
 	}
 
 func _process(dt: float) -> bool:
@@ -57,6 +60,9 @@ func _process(dt: float) -> bool:
 		return false
 	var blocked := false
 	match str(c.get("op", "")):
+		"quit":
+			quit(0)
+			return false
 		"mic":
 			blocked = menu.mic_button.disabled
 			if not blocked:
