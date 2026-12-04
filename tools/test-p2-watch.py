@@ -318,7 +318,40 @@ class Rig:
                 os.killpg(p.pid, signal.SIGKILL)
         for name, mod in self.sinks.values():
             subprocess.run(["pactl", "unload-module", mod], capture_output=True)
+        # The daemons start `prim session` helpers of their own that outlive their parent's process
+        # group: find every process of ours by the per-run runtime dir on its command line or in
+        # its environment, stop it, and check that none is left.
+        left = []
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            left = self.leftovers()
+            for pid in left:
+                try:
+                    os.kill(pid, sig)
+                except OSError:
+                    pass
+            end = time.time() + 5
+            while time.time() < end and self.leftovers():
+                time.sleep(0.1)
+        left = self.leftovers()
+        if left:
+            print(f"WARNING: processes of this run still alive: {left}", file=sys.stderr)
         shutil.rmtree(self.rt, ignore_errors=True)
+
+    def leftovers(self):
+        """PIDs (not ours) whose command line or environment names this run's runtime dir."""
+        needle = str(self.rt).encode()
+        me = os.getpid()
+        found = []
+        for d in Path("/proc").iterdir():
+            if not d.name.isdigit() or int(d.name) == me:
+                continue
+            try:
+                blob = (d / "cmdline").read_bytes() + b"\0" + (d / "environ").read_bytes()
+            except OSError:
+                continue
+            if needle in blob:
+                found.append(int(d.name))
+        return found
 
 
 # ---- analysis ---------------------------------------------------------------------------------
@@ -658,8 +691,11 @@ def unfocus_analyze(rig, res):
 
 
 def main():
+    # `timeout`, Ctrl-C and a closed terminal must still run the cleanup in `finally`.
+    for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        signal.signal(sig, lambda *_: sys.exit(130))
     ap = argparse.ArgumentParser()
-    ap.add_argument("scenario", choices=["drift", "propagate", "late", "eof", "av", "unfocus"])
+    ap.add_argument("scenario", choices=["drift", "propagate", "late", "eof", "av", "unfocus", "covered"])
     ap.add_argument("--throttle", default="hidden", help="unfocus: hidden (window on an off-screen workspace) or fpsN (engine frame cap N)")
     ap.add_argument("--window", type=int, default=60, help="unfocus: seconds throttled")
     ap.add_argument("--fault", choices=["offset", "droppause", "truncate", "nocorrect", "stale"])
@@ -670,6 +706,8 @@ def main():
     ap.add_argument("--seconds", type=int, default=60)
     ap.add_argument("--resets", type=int, default=40, help="eof: how many responses crossing the cut are reset (mpv's own reconnect absorbs the first few)")
     a = ap.parse_args()
+    if a.scenario == "covered":  # the window is covered: the old name was `unfocus`
+        a.scenario = "unfocus"
     a.out = a.out or f"/tmp/p2w-{a.scenario}{'-' + a.fault if a.fault else ''}"
     rig = Rig(a)
     if a.scenario == "unfocus":
