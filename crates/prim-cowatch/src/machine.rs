@@ -1809,7 +1809,7 @@ impl Cowatch {
     #[doc(hidden)]
     pub fn debug_state(&self) -> String {
         format!(
-            "src={:?} token={} loaded={} player={:?} reload_at={:?} failed={} finished={} usable={}",
+            "src={:?} token={} loaded={} player={:?} reload_at={:?} failed={} finished={} usable={} seek_lead_s={:.3} speed={:?}",
             self.player_src.as_ref().map(|s| s.1.len()),
             self.load_token,
             self.loaded,
@@ -1817,7 +1817,9 @@ impl Cowatch {
             self.reload_at,
             self.failed,
             self.finished,
-            self.usable().is_some()
+            self.usable().is_some(),
+            self.seek_lead_s,
+            self.cmd_speed
         )
     }
 }

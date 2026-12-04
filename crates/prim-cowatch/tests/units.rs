@@ -1082,6 +1082,7 @@ fn one_seek(a: &mut Cowatch, token: u32, t: u64, play_at: u64, behind: f64, fram
     let played = ((u - t) as f64 / 1e6 - took).max(0.0);
     seeks.extend(feed(a, u, Event::Player(sampled_tok(token, PlayerState::Ready, to + played, false, Some(u)))));
     seeks.extend(feed(a, u + 100_000, Event::Tick));
+    eprintln!("{}", a.debug_state().split("usable").last().unwrap());
     seeks
 }
 
