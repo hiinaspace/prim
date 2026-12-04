@@ -1066,24 +1066,22 @@ fn projection_stops_at_the_longest_age_and_unstamped_reports_are_as_they_were() 
 /// saying where the player was when read). Returns every seek the machine issued, as the time
 /// it was issued and where it aimed.
 fn one_seek(a: &mut Cowatch, token: u32, t: u64, play_at: u64, behind: f64, frame: u64, took: f64) -> Vec<(u64, f64)> {
-    let mut seeks: Vec<(u64, f64)> = vec![];
-    let mut feed = |a: &mut Cowatch, at: u64, ev: Event| {
-        for x in a.handle(at, ev) {
-            if let Action::Player(PlayerCmd::Seek(to)) = x {
-                seeks.push((at, to));
-            }
-        }
+    let feed = |a: &mut Cowatch, at: u64, ev: Event| -> Vec<(u64, f64)> {
+        a.handle(at, ev)
+            .into_iter()
+            .filter_map(|x| if let Action::Player(PlayerCmd::Seek(to)) = x { Some((at, to)) } else { None })
+            .collect()
     };
     let now_pos = (t - play_at) as f64 / 1e6;
-    feed(a, t, Event::Player(sampled_tok(token, PlayerState::Ready, (now_pos - behind).max(0.0), false, Some(t))));
-    feed(a, t + 100_000, Event::Tick);
+    let mut seeks = feed(a, t, Event::Player(sampled_tok(token, PlayerState::Ready, (now_pos - behind).max(0.0), false, Some(t))));
+    seeks.extend(feed(a, t + 100_000, Event::Tick));
     let to = seeks.first().expect("a seek").1;
     let mut u = t + frame;
-    feed(a, u, Event::Player(sampled_tok(token, PlayerState::Seeking, to, false, Some(u))));
+    seeks.extend(feed(a, u, Event::Player(sampled_tok(token, PlayerState::Seeking, to, false, Some(u)))));
     u += frame;
     let played = ((u - t) as f64 / 1e6 - took).max(0.0);
-    feed(a, u, Event::Player(sampled_tok(token, PlayerState::Ready, to + played, false, Some(u))));
-    feed(a, u + 100_000, Event::Tick);
+    seeks.extend(feed(a, u, Event::Player(sampled_tok(token, PlayerState::Ready, to + played, false, Some(u)))));
+    seeks.extend(feed(a, u + 100_000, Event::Tick));
     seeks
 }
 
