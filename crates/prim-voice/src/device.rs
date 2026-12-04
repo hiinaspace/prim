@@ -1,4 +1,5 @@
-//! Audio devices through cpal (ALSA, so PipeWire's ALSA plugin on a desktop). The
+//! Audio devices through cpal (the PulseAudio protocol when a server socket exists, which PipeWire
+//! desktops provide too, else ALSA; see `audio::dev::host`). The
 //! callbacks only copy between the preallocated rings and touch atomics: no allocation,
 //! no contended lock, no logging, no IPC.
 
@@ -66,7 +67,7 @@ fn open_output(sh: &Arc<Shared>) -> Result<cpal::Stream> {
     let cfg = cpal::StreamConfig {
         channels: 2,
         sample_rate: crate::shared::SAMPLE_RATE,
-        buffer_size: cpal::BufferSize::Default,
+        buffer_size: crate::audio::dev::buffer_size(&dev, crate::shared::SAMPLE_RATE, true),
     };
     let ring = sh.out_ring.clone();
     let cb = sh.clone();
@@ -123,7 +124,8 @@ fn open_input(sh: &Arc<Shared>) -> Result<cpal::Stream> {
     }
     let sc = dev.default_input_config().context("input config")?;
     let (fmt, channels, rate) = (sc.sample_format(), sc.channels() as usize, sc.sample_rate());
-    let cfg: cpal::StreamConfig = sc.into();
+    let mut cfg: cpal::StreamConfig = sc.into();
+    cfg.buffer_size = crate::audio::dev::buffer_size(&dev, rate, false);
     // The encoder reads the rate before the first sample can exist.
     sh.gen.capture_rate.store(rate, Ordering::SeqCst);
     let stream = match fmt {

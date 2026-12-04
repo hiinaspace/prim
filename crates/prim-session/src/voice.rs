@@ -212,7 +212,7 @@ impl Voice {
                     }
                     Some(n) => {
                         self.state = "failed";
-                        self.detail = format!("exited with {n}: {}", procs::last_log_line("voice.log"));
+                        self.detail = explain_exit(n, &procs::last_run_log("voice.log"));
                     }
                 }
             }
@@ -230,5 +230,44 @@ impl Voice {
         if !room_up && self.running() && self.child.is_some() {
             // Voice exits by itself (code 5) when the daemon is gone; nothing to do.
         }
+    }
+}
+
+/// One line for the room menu from a failed voice client's last run: which device it could
+/// not open and the cause, without the sound libraries' own chatter (`ALSA lib ...`).
+fn explain_exit(code: i32, log: &str) -> String {
+    let lines: Vec<&str> = log
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with("---") && !l.starts_with("ALSA lib"))
+        .collect();
+    let cause = lines.last().copied().unwrap_or("no message");
+    let what = if log.contains("output stream") {
+        "no usable audio output (speakers)"
+    } else if log.contains("input stream") || log.contains("input config") || log.contains("default input") {
+        "no usable audio input (microphone)"
+    } else if log.contains("default output") {
+        "no usable audio output (speakers)"
+    } else {
+        return format!("exited with {code}: {cause}");
+    };
+    format!("{what}: {cause}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::explain_exit;
+
+    #[test]
+    fn a_missing_device_is_named_without_alsa_chatter() {
+        let log = "--- t ---\nALSA lib dlmisc.c:339:(x) Cannot open shared library libasound_module_pcm_pipewire.so\n\
+Error: opening the output stream (48 kHz stereo f32)\n\nCaused by:\n    ALSA function 'snd_pcm_open' failed with error 'No such device or address (6)'\n";
+        assert_eq!(
+            explain_exit(1, log),
+            "no usable audio output (speakers): ALSA function 'snd_pcm_open' failed with error 'No such device or address (6)'"
+        );
+        let mic = "Error: input config\n\nCaused by:\n    no default input device\n";
+        assert!(explain_exit(1, mic).starts_with("no usable audio input (microphone): "));
+        assert_eq!(explain_exit(2, "usage: prim voice\n"), "exited with 2: usage: prim voice");
     }
 }

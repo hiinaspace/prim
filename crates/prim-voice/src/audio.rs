@@ -413,9 +413,42 @@ pub mod dev {
             .collect()
     }
 
+    /// The audio host. With a PulseAudio-protocol socket present (PulseAudio itself, or PipeWire's
+    /// pipewire-pulse, which is what every PipeWire desktop runs) it is cpal's pure-Rust PulseAudio
+    /// client: no ALSA plugin and no sound-server library has to exist on the machine, which the
+    /// bundle's own libasound could not rely on (it cannot load the system's `pcm.!default`
+    /// pipewire plugin). Otherwise ALSA. `PRIM_AUDIO_HOST=alsa|pulse` forces one.
+    pub fn host() -> cpal::Host {
+        let forced = match std::env::var("PRIM_AUDIO_HOST").ok().as_deref() {
+            Some("alsa") => Some(cpal::HostId::Alsa),
+            #[cfg(target_os = "linux")]
+            Some("pulse") => Some(cpal::HostId::PulseAudio),
+            _ => None,
+        };
+        forced
+            .and_then(|id| cpal::host_from_id(id).ok())
+            .unwrap_or_else(cpal::default_host)
+    }
+
+    /// Stream buffering for `device`. The PulseAudio protocol's default is a buffer of about two
+    /// seconds, far too deep for voice: ask for 40 ms periods on output and 20 ms fragments on
+    /// input. ALSA keeps its own default.
+    pub fn buffer_size(device: &cpal::Device, rate: u32, output: bool) -> cpal::BufferSize {
+        match device.id() {
+            #[cfg(target_os = "linux")]
+            Ok(id) if id.host() == cpal::HostId::PulseAudio => {
+                cpal::BufferSize::Fixed(if output { rate / 25 } else { rate / 50 })
+            }
+            _ => {
+                let _ = (rate, output);
+                cpal::BufferSize::Default
+            }
+        }
+    }
+
     /// Enumerates without opening any stream (no microphone is touched).
     pub fn list() -> Listing {
-        let host = cpal::default_host();
+        let host = host();
         let inputs = host.input_devices().map(|i| i.filter_map(|d| info(&d)).collect()).unwrap_or_default();
         let outputs = host.output_devices().map(|i| i.filter_map(|d| info(&d)).collect()).unwrap_or_default();
         Listing {
@@ -428,7 +461,7 @@ pub mod dev {
 
     /// The device to open, and whether a saved choice was missing (so the default is used).
     pub fn pick(input: bool, want: &Option<DeviceRef>) -> Result<(cpal::Device, Option<String>)> {
-        let host = cpal::default_host();
+        let host = host();
         let devices: Vec<cpal::Device> = if input {
             host.input_devices().map(|i| i.collect()).unwrap_or_default()
         } else {
@@ -539,7 +572,8 @@ fn open_cpal_input(audio: &Arc<Audio>, ring: &Arc<Ring>) -> Result<(cpal::Stream
     }
     let sc = device.default_input_config().context("input config")?;
     let (fmt, channels, rate) = (sc.sample_format(), sc.channels() as usize, sc.sample_rate());
-    let cfg: cpal::StreamConfig = sc.into();
+    let mut cfg: cpal::StreamConfig = sc.into();
+    cfg.buffer_size = dev::buffer_size(&device, rate, false);
     fn build<T>(d: &cpal::Device, cfg: cpal::StreamConfig, ch: usize, a: Arc<Audio>, r: Arc<Ring>) -> Result<cpal::Stream, cpal::Error>
     where
         T: cpal::SizedSample,
@@ -601,7 +635,7 @@ impl Playback {
                     let cfg = cpal::StreamConfig {
                         channels: 2,
                         sample_rate: crate::shared::SAMPLE_RATE,
-                        buffer_size: cpal::BufferSize::Default,
+                        buffer_size: dev::buffer_size(&device, crate::shared::SAMPLE_RATE, true),
                     };
                     let stream = device
                         .build_output_stream(

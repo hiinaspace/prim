@@ -205,6 +205,27 @@ func _on_session_reply(id: int, data: Dictionary) -> void:
 		cb.call(data)
 
 
+## Why this session has no voice, or "" while voice is running (or the session has not said
+## yet). The room menu shows it, so a missing audio device reads as "Voice off: ..." and not as
+## mute buttons that do nothing.
+func voice_off_reason() -> String:
+	if voice.is_empty() or voice.get("running", false):
+		return ""
+	var detail: String = str(voice.get("detail", ""))
+	match str(voice.get("state", "off")):
+		"failed":
+			return detail if detail != "" else "the voice process stopped"
+		"busy":
+			return "another program holds the voice lease"
+		"restarting":
+			return ""
+		_:
+			# "off": wanted and about to start (the session starts it when a room is up) is not a fault.
+			if detail != "":
+				return detail
+			return "" if voice.get("wanted", false) else "not running"
+
+
 func _apply_session(d: Dictionary) -> void:
 	if not d.get("ok", false):
 		# The session went away (killed, crashed): bring one back, it adopts what is running.

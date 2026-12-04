@@ -29,6 +29,15 @@ pub fn last_log_line(name: &str) -> String {
         .unwrap_or_default()
 }
 
+/// What the child's latest run wrote: the log after its last `---` start marker.
+pub fn last_run_log(name: &str) -> String {
+    let all = std::fs::read_to_string(paths::log_dir().join(name)).unwrap_or_default();
+    match all.rfind("\n--- ") {
+        Some(i) => all[i + 1..].to_string(),
+        None => all,
+    }
+}
+
 /// Run `prim <args>` in its own process group with output to `log`: closing or killing the
 /// session does not touch it.
 pub fn spawn(args: &[String], log: &str) -> std::io::Result<Child> {
