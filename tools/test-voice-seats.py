@@ -5,7 +5,7 @@
 # ///
 """V1 oracle: voice comes from where the avatar is. Desktop, headless, one run.
 
-  tools/test-voice-seats.py [--fault flip-azimuth|freeze-listener] [--bundle DIR] [--out DIR] [--display sway|current]
+  tools/test-voice-seats.py [--product] [--fault flip-azimuth|freeze-listener] [--bundle DIR] [--out DIR] [--display sway|current]
 
 Two `prim room` daemons (A founds, B joins; loopback). B's "member" is `prim-bot`, which holds
 the head wherever the harness says (--cmd) and logs every pose with a CLOCK_MONOTONIC stamp; B's
@@ -24,6 +24,13 @@ without avatars, so the side on screen comes from pixels.
   F  talker stops publishing       the avatar vanishes; ears equal E (+-1 dB); voice counts blocks at the seat
   G  talker resumes                the ears follow the avatar again
 
+--product: the same run, but nothing is started with hand-picked sockets. Each member is a
+`prim session` (PRIM_SOCKET, one private state dir), which starts its own room daemon and its own
+`prim voice`; the client finds rt.sock beside PRIM_SOCKET, as `prim-try --pair` does. Only what a
+test must add goes through a PRIM_BIN wrapper that appends flags to the voices the sessions start
+(A: a WAV sink and stats, no microphone; B: a 2 kHz tone) and calls `ctl voice unmute` for B.
+Extra check P: while the friend has a pose, A's voice counts blocks at the avatar and none at the seat.
+
 FAULTS (red before green): flip-azimuth (the voice mixes with the left-right sign flipped),
 freeze-listener (Godot sends its first head pose forever).  A faulted run must exit non-zero.
 Outputs: OUT/result.json, OUT/probe.jsonl, OUT/bot.log.jsonl, OUT/a.wav, stills, logs.
@@ -38,6 +45,8 @@ ap.add_argument("--fault", choices=["flip-azimuth", "freeze-listener"])
 ap.add_argument("--bundle", default=str(ROOT))
 ap.add_argument("--out", default=None)
 ap.add_argument("--display", default="sway", choices=["sway", "current"])
+ap.add_argument("--product", action="store_true",
+                help="launch it the way a person does: `prim session` per member (its own daemon and voice), the client attached by PRIM_SOCKET")
 a = ap.parse_args()
 BUNDLE = Path(a.bundle).resolve()
 OUT = Path(a.out or f"/tmp/prim-voice-seats-{os.getuid()}").resolve()
@@ -100,6 +109,14 @@ def mono_us():
 
 
 def cleanup():
+    if a.product:
+        for n in ("a", "b"):
+            sock = RT / n / "room.sock"
+            if sock.exists():
+                try:
+                    subprocess.run([prim, "ctl", "--socket", sock, "session", "quit"], capture_output=True, timeout=20, env=dict(os.environ, PRIM_BIN=str(prim)))
+                except Exception:
+                    pass
     for p in reversed(procs):
         if p.poll() is None:
             try:
@@ -143,6 +160,69 @@ def start_rig():
     return da, db, key_a, key_b
 
 
+def start_product():
+    """Two `prim session`s the way prim-try --pair starts them. Returns (a_sock, b_sock, key_a, key_b, envs)."""
+    real = str(prim)
+    wrap = RT / "prim-wrap"
+    wrap.write_text(f"""#!/bin/sh
+# test shim: the sessions start voices through PRIM_BIN; add the sinks a test needs (the last flag wins)
+if [ "$1" = voice ]; then
+  case "$(basename "$(dirname "$PRIM_SOCKET")")" in
+    a) exec {real} "$@" --capture none --output wav:{OUT}/a.wav --stats {OUT}/voice-a.stats.json $VSEAT_A_EXTRA ;;
+    b) exec {real} "$@" --capture tone:{int(FREQ)} --output null --stats {OUT}/voice-b.stats.json ;;
+  esac
+fi
+exec {real} "$@"
+""")
+    wrap.chmod(0o755)
+    envs = {}
+    for n in ("a", "b"):
+        d = RT / n
+        d.mkdir()
+        e = {k: v for k, v in os.environ.items() if k not in ("PRIM_SOCKET", "PRIM_EVENT_LOG")}
+        e.update(PRIM_SOCKET=str(d / "room.sock"), PRIM_BIN=str(wrap), PRIM_SESSION_VOICE_TEST="1", XDG_STATE_HOME=str(RT / f"{n}-state"),
+                 XDG_DATA_HOME=str(RT / f"{n}-data"), PRIM_AUDIO_SETTINGS=str(d / "audio.json"), PRIM_NAME=f"vseat-{n}")
+        if n == "a" and a.fault == "flip-azimuth":
+            e["VSEAT_A_EXTRA"] = "--test-flip-azimuth"
+        envs[n] = e
+    def ctl(n, *args, timeout=40):
+        return subprocess.run([prim, "ctl", "--socket", envs[n]["PRIM_SOCKET"], *args], env=envs[n], text=True, capture_output=True, timeout=timeout)
+    def ctl_json(n, *args):
+        r = ctl(n, *args)
+        try:
+            return json.loads(r.stdout)
+        except ValueError:
+            sys.exit(f"ctl {n} {args}: rc={r.returncode} {r.stdout!r} {r.stderr!r}")
+    def wait_open(n):
+        end = time.time() + 30
+        while time.time() < end:
+            r = ctl(n, "status", "--json")
+            try:
+                st = json.loads(r.stdout)
+                if st.get("room") and st.get("lifecycle") == "open":
+                    return st
+            except ValueError:
+                pass
+            time.sleep(0.3)
+        sys.exit(f"{n}: no open room")
+    for n in ("a", "b"):
+        ctl_json(n, "session", "ensure")
+        ctl_json(n, "session", "voice", "on")
+    ctl_json("a", "session", "create", "pair")
+    sta = wait_open("a")
+    tok = ctl("a", "invite").stdout.strip()
+    ctl_json("b", "session", "join", tok)
+    stb = wait_open("b")
+    ctl("b", "voice", "unmute")
+    keys = sorted(m["key"] for m in stb["members"])
+    me_b = stb.get("self") or stb.get("me") or next((m["key"] for m in stb["members"] if m.get("self")), None)
+    key_b = me_b if isinstance(me_b, str) else next(k for k in keys if k not in [m["key"] for m in sta["members"] if m.get("self")])
+    key_a = next(k for k in keys if k != key_b)
+    (OUT / "status-a.json").write_text(json.dumps(sta, indent=1))
+    (OUT / "status-b.json").write_text(json.dumps(stb, indent=1))
+    return envs, key_a, key_b, ctl
+
+
 def display():
     if a.display == "current":
         return dict(os.environ)
@@ -150,7 +230,7 @@ def display():
     d.mkdir(); d.chmod(0o700)
     (d / "cfg").write_text("default_border none\nfocus_follows_mouse no\n")
     env = {k: v for k, v in os.environ.items() if k not in ("WAYLAND_DISPLAY", "DISPLAY", "SWAYSOCK")}
-    env.update(XDG_RUNTIME_DIR=str(d), WLR_BACKENDS="headless", WLR_LIBINPUT_NO_DEVICES="1", WLR_RENDERER=os.environ.get("VSEAT_WLR_RENDERER", "pixman"), WLR_HEADLESS_OUTPUTS="1")
+    env.update(XDG_RUNTIME_DIR=str(d), WLR_BACKENDS="headless", WLR_LIBINPUT_NO_DEVICES="1", WLR_RENDERER=os.environ.get("VSEAT_WLR_RENDERER", "gles2"), WLR_HEADLESS_OUTPUTS="1")
     spawn("sway", ["sway", "-c", d / "cfg"], env=env)
     for _ in range(100):
         socks = glob.glob(str(d / "wayland-*[0-9]"))
@@ -264,27 +344,41 @@ def first_cross(t, y, t_from, target, direction, t_to=None):
 
 # ---- the run ---------------------------------------------------------------------------------
 def main():
-    da, db, key_a, key_b = start_rig()
+    if a.product:
+        envs, key_a, key_b, ctl = start_product()
+        da, db = Path(envs["a"]["PRIM_SOCKET"]).parent, Path(envs["b"]["PRIM_SOCKET"]).parent
+    else:
+        da, db, key_a, key_b = start_rig()
     env = display()
     # B: the "friend". The bot is its pose; its voice sends the tone.
     botlog = OUT / "bot.log.jsonl"
-    spawn("bot", [bot, "--socket", db / "room.sock", "--name", "friend", "--cmd", OUT / "bot-cmd.txt", "--log", botlog])
-    cmd("bot-cmd.txt", "hold %g %g %g" % LEFT)
-    spawn("voice-b", [prim, "voice", "--rt-socket", db / "rt.sock", "--room-socket", db / "room.sock", "--capture", f"tone:{int(FREQ)}", "--output", "null",
-                      "--stats", OUT / "voice-b.stats.json"])
-    # A: the viewer. Voice first (so the listener lease has someone to talk to), then Godot.
-    vargs = [prim, "voice", "--rt-socket", da / "rt.sock", "--room-socket", da / "room.sock", "--capture", "none", "--output", f"wav:{OUT / 'a.wav'}",
-             "--stats", OUT / "voice-a.stats.json"]
-    if a.fault == "flip-azimuth":
-        vargs.append("--test-flip-azimuth")
-    va = spawn("voice-a", vargs)
-    genv = dict(env)
-    genv.update(XDG_DATA_HOME=str(RT / "a-data"), XDG_STATE_HOME=str(RT / "a-state"), PRIM_FAULT="freeze-listener" if a.fault == "freeze-listener" else "")
-    genv.pop("PRIM_SOCKET", None)
+    if not a.product:
+        spawn("bot", [bot, "--socket", db / "room.sock", "--name", "friend", "--cmd", OUT / "bot-cmd.txt", "--log", botlog])
+        cmd("bot-cmd.txt", "hold %g %g %g" % LEFT)
+    if a.product:
+        spawn("bot", [bot, "--socket", db / "room.sock", "--name", "friend", "--cmd", OUT / "bot-cmd.txt", "--log", botlog])
+        cmd("bot-cmd.txt", "hold %g %g %g" % LEFT)
+        genv = dict(env)
+        genv.update(XDG_DATA_HOME=str(RT / "a-data"), XDG_STATE_HOME=str(RT / "a-state"), PRIM_SOCKET=envs["a"]["PRIM_SOCKET"],
+                    PRIM_FAULT="freeze-listener" if a.fault == "freeze-listener" else "")
+        gargs = ["--desktop", "--name", "viewer", "--voice-test", "main", "--test-dir", OUT]
+        va = None
+    else:
+        spawn("voice-b", [prim, "voice", "--rt-socket", db / "rt.sock", "--room-socket", db / "room.sock", "--capture", f"tone:{int(FREQ)}", "--output", "null",
+                          "--stats", OUT / "voice-b.stats.json"])
+        # A: the viewer. Voice first (so the listener lease has someone to talk to), then Godot.
+        vargs = [prim, "voice", "--rt-socket", da / "rt.sock", "--room-socket", da / "room.sock", "--capture", "none", "--output", f"wav:{OUT / 'a.wav'}",
+                 "--stats", OUT / "voice-a.stats.json"]
+        if a.fault == "flip-azimuth":
+            vargs.append("--test-flip-azimuth")
+        va = spawn("voice-a", vargs)
+        genv = dict(env)
+        genv.update(XDG_DATA_HOME=str(RT / "a-data"), XDG_STATE_HOME=str(RT / "a-state"), PRIM_FAULT="freeze-listener" if a.fault == "freeze-listener" else "")
+        genv.pop("PRIM_SOCKET", None)
+        gargs = ["--desktop", "--name", "viewer", "--socket", da / "room.sock", "--rt-socket", da / "rt.sock", "--voice-test", "main", "--test-dir", OUT]
     gdt = godot_bin()
     spawn("godot-a", [gdt, "--display-driver", "wayland", "--audio-driver", "Dummy", "--path", BUNDLE / "client", "--xr-mode", "off", "--max-fps", "60",
-                      "--resolution", "1280x720", "--", "--desktop", "--name", "viewer", "--socket", da / "room.sock", "--rt-socket", da / "rt.sock",
-                      "--voice-test", "main", "--test-dir", OUT], env=genv)
+                      "--resolution", "1280x720", "--", *gargs], env=genv)
     wait_probe(lambda r: r.get("ev") == "ready", 60, "godot ready")
     cmd("cmd.txt", "view %g %g %g 0" % V)
     wait_probe(lambda r: r.get("ev") == "view", 10, "first view")
@@ -302,10 +396,12 @@ def main():
     time.sleep(2.0)
 
     # A: left ------------------------------------------------------------------------------
+    st_p0 = json.load(open(OUT / "voice-a.stats.json"))
     sa = shot("A")
     # B: right
     cmd("bot-cmd.txt", "hold %g %g %g" % RIGHT)
     sb = shot("B", settle=3.0)
+    st_p1 = json.load(open(OUT / "voice-a.stats.json"))
     # C: head turns
     cmd("bot-cmd.txt", "hold %g %g %g" % LEFT)
     cmd("cmd.txt", "view %g %g %g 0" % V)
@@ -350,8 +446,12 @@ def main():
     time.sleep(1.0)
     st_end = json.load(open(OUT / "voice-a.stats.json"))
     # stop the viewer's voice cleanly so the WAV is finalized
-    os.killpg(va.pid, signal.SIGTERM)
-    va.wait(10)
+    if a.product:
+        ctl("a", "session", "voice", "off")
+        time.sleep(2.0)
+    else:
+        os.killpg(va.pid, signal.SIGTERM)
+        va.wait(10)
 
     # ---- analysis ----
     t0 = st_end["control"]["out_t0_mono_us"] if "control" in st_end else st_e["control"]["out_t0_mono_us"]
@@ -369,6 +469,10 @@ def main():
         scr = ("left" if s.get("screen_x", 0) < s["img_w"] / 2 else "right") if s.get("visible") and not s.get("behind") else None
         det = f"ear L-R {i:+.1f} dB; capture diff side {s['diff_side']} (centre x {s['diff_cx']}, {s['diff_px']} px); engine local x {s.get('local_x',0):+.2f} m, screen x {s.get('screen_x',0):.0f}/{s['img_w']}"
         check(f"{nm}: talker is on the {want} on screen, in the engine and at the ears", s["diff_side"] == want and geo == want and scr == want and sgn(i) == want and abs(i) > THR_DB, det)
+    # P: while the friend has a pose, the voice places them at the avatar
+    pa, ps = st_p1["mixer"]["blocks_at_avatar"] - st_p0["mixer"]["blocks_at_avatar"], st_p1["mixer"]["blocks_at_seat"] - st_p0["mixer"]["blocks_at_seat"]
+    check("P: with a posed talker the viewer's voice counts blocks at the avatar and none at the seat", pa > 100 and ps == 0,
+          f"during A and B: blocks_at_avatar +{pa}, blocks_at_seat +{ps}; pose records seen {st_p1['mixer'].get('pose_records')}")
     # C
     ok_c, lats, det = True, [], []
     for k, (yaw, tv) in enumerate(turns):
