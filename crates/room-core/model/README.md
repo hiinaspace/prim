@@ -76,7 +76,7 @@ token Z minted) or `--invariant noReadmission`.
   room-core and checks the five properties after every step.
 - `order_independent` checks that insertion order and batching never change the result.
 
-`model/traces/sample.cases.json` is a committed sample (about 180 KB, 301 record sets)
+`model/traces/sample.cases.json` is a committed sample (about 200 KB, 341 record sets)
 so the replay runs in CI without Quint. It was distilled from 3,000 traces: sets that
 cover every record shape and role outcome seen, plus a few that expose each mutant below.
 
