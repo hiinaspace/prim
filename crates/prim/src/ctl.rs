@@ -527,6 +527,7 @@ async fn voice_level(socket: &std::path::Path, args: &Args) -> Result<ExitCode> 
     let mut last_seq = None;
     let mut printed = false;
     let mut absent_shown = false;
+    let mut first_present: Option<std::time::Instant> = None;
     let mut tick = tokio::time::interval(Duration::from_millis(50));
     let code = loop {
         tokio::select! {
@@ -547,7 +548,13 @@ async fn voice_level(socket: &std::path::Path, args: &Args) -> Result<ExitCode> 
         if let Some(r) = &r {
             last_seq = Some(r.seq);
         }
-        match r.filter(|r| r.present && (fresh || !printed)) {
+        // A stream that just opened reads low for its first few windows (the device is still
+        // filling): `--once` takes the first fresh reading 0.4 s after the first present one.
+        if r.as_ref().is_some_and(|r| r.present) && first_present.is_none() {
+            first_present = Some(std::time::Instant::now());
+        }
+        let warm = !once || first_present.is_some_and(|t| t.elapsed() >= Duration::from_millis(400));
+        match r.filter(|r| r.present && warm && (fresh || !printed)) {
             Some(r) => {
                 if json {
                     println!("{{\"present\":true,\"rms_db\":{:.1},\"peak_db\":{:.1}}}", r.rms_db(), r.peak_db());
@@ -566,7 +573,7 @@ async fn voice_level(socket: &std::path::Path, args: &Args) -> Result<ExitCode> 
             }
             None => {
                 let waited = started.elapsed() > Duration::from_millis(2500);
-                if once && waited {
+                if once && waited && (first_present.is_none() || started.elapsed() > Duration::from_secs(6)) {
                     if json {
                         println!("{{\"present\":false}}");
                     } else {

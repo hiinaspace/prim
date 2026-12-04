@@ -295,7 +295,8 @@ session still keeps only the wanted state. Nothing here is sent to the room.
 **Level.** Voice measures RMS and peak in dBFS (full scale 0, floor -100) over windows of about
 50 ms, on the conditioned input (after gain), before the mute gate, so it moves while muted.
 When no input stream is delivering samples (none open, or the device is lost) there is no level:
-it is absent, never zero.
+it is absent, never zero. The first few windows after a stream opens (about 150 ms, the device is still
+filling) can read low; `prim ctl voice level --once` skips them.
 
 - *Smooth stream, no IPC:* the voice-owned `voice.levels` file beside `room.sock` (`LVL1`, 32
   bytes), rewritten 20 times a second. Flags bit 0 (byte 24) is "a microphone stream is
