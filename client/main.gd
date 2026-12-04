@@ -4,7 +4,7 @@ extends Node3D
 ##
 ## User args (after `--`): --socket PATH  --desktop  --verify  --hold SECS
 ##   --name DISPLAY_NAME  (C1) --role host|guest|forged|replay|expired --test-dir DIR
-##   --report FILE  --screenshot FILE
+##   --report FILE  --screenshot FILE  --walk SECS (desktop: strafe left/right, for tests)
 ## Env: PRIM_SOCKET, PRIM_EVENT_LOG (JSONL event sink), PRIM_FAULT (views1: attach the
 ##   eye probe to a mono viewport, which must trip "render views == scene views").
 
@@ -50,6 +50,7 @@ var model := RoomModel.new()
 var view: Node3D
 var camera: Camera3D
 var xr_camera: XRCamera3D
+var mover: Node # desktop_move.gd, desktop only
 var xr_active := false
 var xrprobe: XRProbe
 var probe_vp: SubViewport
@@ -89,6 +90,9 @@ func _ready() -> void:
 	session.name = "RoomSession"
 	add_child(session)
 	session.setup(client, sock, str(args.get("name", OS.get_environment("PRIM_NAME"))))
+	var who := str(args.get("name", OS.get_environment("PRIM_NAME")))
+	if who != "" and DisplayServer.get_name() != "headless":
+		get_window().title = "Prim — %s" % who
 	menu = preload("res://ui/room_menu.gd").new()
 	menu.name = "RoomMenu"
 	add_child(menu)
@@ -123,7 +127,7 @@ func _parse_args() -> void:
 	var i := 0
 	while i < a.size():
 		var k: String = a[i]
-		if k in ["--socket", "--hold", "--report", "--screenshot", "--name", "--role", "--test-dir", "--pose-test"]:
+		if k in ["--socket", "--hold", "--report", "--screenshot", "--name", "--walk", "--role", "--test-dir", "--pose-test"]:
 			args[k.substr(2)] = a[i + 1]
 			i += 2
 		else:
@@ -153,10 +157,24 @@ func _setup_camera() -> void:
 			hand_nodes[hand.trim_suffix("_hand")] = c
 	else:
 		camera = Camera3D.new()
-		camera.position = Vector3(0, 1.7, 3.5)
+		# Spread desktop clients along the back row so two on one machine do not start
+		# inside each other: $PRIM_SPAWN_X (prim-try --pair sets it), else a stable hash
+		# of this client's room socket.
+		var sock: String = args.get("socket", OS.get_environment("PRIM_SOCKET"))
+		var dx := 0.0
+		if OS.get_environment("PRIM_SPAWN_X").is_valid_float():
+			dx = OS.get_environment("PRIM_SPAWN_X").to_float()
+		elif sock != "":
+			dx = (float(absi(sock.hash()) % 7) - 3.0) * 0.6
+		camera.position = Vector3(dx, 1.7, 3.5)
 		add_child(camera)
 		camera.look_at(Vector3(0, 1.1, -1.0))
 		camera.current = true
+		mover = preload("res://desktop_move.gd").new()
+		add_child(mover)
+		mover.setup(camera)
+		if args.has("walk"):
+			mover.walk(float(args["walk"]))
 
 
 func _load_view() -> void:
