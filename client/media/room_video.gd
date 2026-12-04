@@ -46,8 +46,8 @@ var last_age := 0.0
 ## Faults for the oracles (PRIM_VIDEO_FAULT): "no_correction" turns the drift correction off,
 ## "offset:S" also seeks S seconds past every target (so this screen runs S early, uncorrected),
 ## "ignore_pause" drops pause requests from this client before they reach the machine,
-## "truncate_off" treats every end of stream as a clean finish, "stale_sample" reports the position
-## without bringing it up to date (how it was before P2b).
+## "truncate_off" treats every end of stream as a clean finish, PRIM_VIDEO_SAMPLE_AGE=1 (not a fault)
+## brings the reported position up to date with the sample age (experimental, P2b).
 var fault := OS.get_environment("PRIM_VIDEO_FAULT")
 var fault_offset := 0.0
 
@@ -239,7 +239,9 @@ func _process(dt: float) -> void:
 		# now. Bring it up to now so the room compares like with like (a window that renders 5
 		# frames a second sees samples a frame or two old).
 		last_age = clampf(float(st.get("position_age", 0.0)), 0.0, 2.0)
-		if fault != "stale_sample":
+		# Off by default: the age comes from mpv's wake-up callback, which fires once per batch of
+		# events, so at 2 and 1 frames a second it over-corrects (see p2b-unfocused-audio.md).
+		if OS.get_environment("PRIM_VIDEO_SAMPLE_AGE") == "1":
 			pos += last_age * float(st.get("speed", 1.0))
 	_last_pos = pos
 	var state := "ready"
