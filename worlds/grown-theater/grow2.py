@@ -81,7 +81,7 @@ def build(P, ch, log=print):
     # surface role: ceiling (rock above), wall, floor (rock below)
     ny = nrm_in[:, 1]
     role_w = np.where(ny > 0.45, 1.0, np.where(ny < -0.6, 0.0, 0.9))
-    zw = 0.1 + 0.9 * smoothstep(-4.0, 1.5, pos[:, 2])  # thinner toward the screen wall
+    zw = 0.05 + 0.95 * smoothstep(-3.2, 1.8, pos[:, 2])  # thinner toward the screen wall
     rho = smoothstep(0.1, 0.9, amask) * role_w * mfac * zw * smoothstep(0.35, 1.5, pos[:, 1])
     allowed = cand & (fv < -P["fmin"]) & (fv > -P["bmax"]) & ~inkeep & (amask > 0.12) & (role_w > 0) & (pos[:, 1] > 0.5)  # paths may cross bare regions; rho only steers attractors and infill
     E = q["edges"]; ED = q["edge_dir"]
@@ -264,19 +264,21 @@ def leaf_layer(G, ch, P):
     for v, p in parent.items():
         thin = rad[v] < P["r0"] * 1.7
         tip = not kids.get(v)
-        if not (tip or (thin and rng.random() < 0.15)):
+        if not (tip or (thin and rng.random() < 0.25)):
             continue
         if p < 0:
             continue
         d = pos[v] - pos[p]
         d /= np.linalg.norm(d)
-        for _ in range(2 if tip else 1):
+        if ch.amp_mask(*pos[v][:, None])[0] < 0.5:
+            continue
+        for _ in range(3 if tip else 1):
             # leaf frame: along a direction near d, tilted away from the rock
             away = -nrm_in[v]
             a = d + 0.6 * away + 0.5 * rng.normal(size=3)
             a /= np.linalg.norm(a)
             s = np.cross(a, rng.normal(size=3)); s /= np.linalg.norm(s)
-            L = rng.uniform(0.09, 0.15); W = L * rng.uniform(0.35, 0.5)
+            L = rng.uniform(0.14, 0.24); W = L * rng.uniform(0.38, 0.5)
             base = pos[v] + 0.01 * a
             tip_pt = base + a * L
             mid = base + a * L * 0.45
@@ -300,12 +302,12 @@ def leaf_layer(G, ch, P):
             g = ch.grad(c[None])[0]
             fc = ch.sample(c[None])[0]
             c = c + g * (-fc)  # project onto the surface
-            if abs(ch.sample(c[None])[0]) > 0.05:
+            if abs(ch.sample(c[None])[0]) > 0.05 or ch.amp_mask(*c[:, None])[0] < 0.8:
                 continue
             nrm = -g
             e1 = np.cross(nrm, rng.normal(size=3)); e1 /= np.linalg.norm(e1)
             e2 = np.cross(nrm, e1)
-            r_ = rng.uniform(0.035, 0.08)
+            r_ = rng.uniform(0.07, 0.14)
             ctr = c + nrm * 0.012
             ring = [ctr + r_ * (np.cos(a) * e1 + np.sin(a) * e2 * 0.8) for a in np.linspace(0, 2 * np.pi, 7)[:-1]]
             for i in range(6):
@@ -380,12 +382,13 @@ def run(name, over, outdir, coarse=False, log=print):
     parts_shell = chm.flat_split(v, F)
     G = build(P, ch, log)
     pos, nrm, idx, st, pn, nodes = sweep(G, P)
-    V = verify(G, ch, pos, P)
-    cams = pick_cameras(G, ch, pos)
-    parts = [("Floor", parts_shell["floor"], 0.50, False), ("Rock", parts_shell["rock"], 0.58, False), ("Ribs", (pos, nrm, idx), 0.55, False)]
-    leafst = None
+    lp = leafst = None
     if P["leaves"]:
         lp, leafst = leaf_layer(G, ch, P)
+    V = verify(G, ch, np.vstack([pos, lp[0]]) if lp is not None else pos, P)
+    cams = pick_cameras(G, ch, pos)
+    parts = [("Floor", parts_shell["floor"], 0.50, False), ("Rock", parts_shell["rock"], 0.58, False), ("Ribs", (pos, nrm, idx), 0.55, False)]
+    if P["leaves"]:
         parts.append(("Leaves", lp[:2] + (lp[2],), 0.50, True))
     g = Glb("worlds/grown-theater/grow2.py")
     g.no_marks = True
