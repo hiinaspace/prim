@@ -40,8 +40,12 @@ func _process(dt: float) -> void:
 		_state_t = 0.1
 		var v: Dictionary = video.cowatch.view()
 		var r: Dictionary = video.last_report
+		var ad: Dictionary = video.player.get_audio_diagnostics()
 		_file.store_line(JSON.stringify({"t": Time.get_unix_time_from_system(), "pos": video.position_s(), "paused": video.is_paused(),
-			"state": r.get("state", ""), "view": v, "src": video.current_source, "token": video.token, "notice": video.notice_text}))
+			"state": r.get("state", ""), "view": v, "src": video.current_source, "token": video.token, "notice": video.notice_text,
+			"frames": Engine.get_process_frames(), "cmds": video.cmd_counts,
+			"audio": {"underruns": ad.get("underrun_count", -1), "queued": ad.get("max_queued_frames", -1),
+				"pulls": ad.get("pull_calls_per_channel", []), "gen": ad.get("generation", -1)}}))
 		_file.flush()
 	if _cap_ms > 0 and not _cap_busy and Time.get_ticks_msec() >= _next_cap:
 		_capture()
@@ -70,6 +74,7 @@ func _run(line: String) -> void:
 		"toggle": video.toggle()
 		"seekto": video.seek_to(float(arg))
 		"seekby": video.seek_by(float(arg))
+		"fps": Engine.max_fps = int(arg)
 		"cap": _cap_ms = 0 if arg == "off" else int(arg)
 		"menu": _clean(arg != "off")
 		"shot": _shot.call_deferred(arg)

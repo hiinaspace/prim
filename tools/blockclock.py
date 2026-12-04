@@ -81,15 +81,17 @@ def render(frame: int, cell: int) -> np.ndarray:
     return img
 
 
-def audio(seconds: int, sr=48000) -> np.ndarray:
+def audio(seconds: int, sr=48000, tone=False) -> np.ndarray:
     a = np.zeros(seconds * sr, np.float32)
+    if tone:  # steady 600 Hz under the ticks: a dropout anywhere shows as a dip (P2b chop oracle)
+        a += 0.3 * np.sin(2 * np.pi * 600.0 * np.arange(seconds * sr) / sr).astype(np.float32)
     for s in range(seconds):
         big = s % 10 == 0
         f, d = (2000.0, 0.060) if big else (1000.0, 0.020)
         n = int(d * sr)
         t = np.arange(n) / sr
         env = np.sin(np.pi * np.arange(n) / n) ** 0.5  # soft edges, sharp-ish onset
-        a[s * sr:s * sr + n] = 0.8 * np.sin(2 * np.pi * f * t) * env
+        a[s * sr:s * sr + n] += (0.6 if tone else 0.8) * np.sin(2 * np.pi * f * t) * env
     return a
 
 
@@ -99,10 +101,11 @@ def main():
     ap.add_argument("--fps", type=int, default=30, choices=[30, 60])
     ap.add_argument("--seconds", type=int, default=120)
     ap.add_argument("--cell", type=int, default=160)
+    ap.add_argument("--tone", action="store_true", help="add a steady 600 Hz tone under the ticks")
     a = ap.parse_args()
     sr = 48000
     wav = a.out + ".tmp.wav"
-    pcm = (audio(a.seconds, sr) * 32767).astype("<i2")
+    pcm = (audio(a.seconds, sr, a.tone) * 32767).astype("<i2")
     import wave
     with wave.open(wav, "wb") as w:
         w.setnchannels(1); w.setsampwidth(2); w.setframerate(sr); w.writeframes(pcm.tobytes())

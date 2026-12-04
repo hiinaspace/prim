@@ -38,10 +38,15 @@ var _mat: StandardMaterial3D
 var _shown := false
 var _status_timer := 0.0
 var last_report := {}
+## What the machine told the player to do, counted by kind and logged with wall-clock time, so a
+## test can say "no seeks and no speed changes happened in this window".
+var cmd_counts := {}
+var cmd_log: Array = []
 ## Faults for the oracles (PRIM_VIDEO_FAULT): "no_correction" turns the drift correction off,
 ## "offset:S" also seeks S seconds past every target (so this screen runs S early, uncorrected),
 ## "ignore_pause" drops pause requests from this client before they reach the machine,
-## "truncate_off" treats every end of stream as a clean finish.
+## "truncate_off" treats every end of stream as a clean finish, "frame_clock" reports mpv's
+## time-pos (the displayed frame) instead of the audio position, which is how it was before P2b.
 var fault := OS.get_environment("PRIM_VIDEO_FAULT")
 var fault_offset := 0.0
 
@@ -150,6 +155,10 @@ func is_paused() -> bool:
 # ---- the machine's commands ---------------------------------------------------------
 
 func _on_cmd(kind: String, a: Dictionary) -> void:
+	cmd_counts[kind] = int(cmd_counts.get(kind, 0)) + 1
+	cmd_log.append([Time.get_unix_time_from_system(), kind, str(a)])
+	if cmd_log.size() > 200:
+		cmd_log.pop_front()
 	match kind:
 		"load":
 			token = int(a.token)
@@ -223,6 +232,14 @@ func _process(dt: float) -> void:
 		else:
 			_seek_target = -1.0
 	var pos: float = _seek_target if seeking else float(st.get("position", 0.0))
+	# While playing, report where the sound is, not where the last displayed frame is: mpv's
+	# time-pos moves only as fast as this window presents frames, so in an unfocused or covered
+	# window it lags by hundreds of ms and the room's drift correction seeks (an audible chop)
+	# and nudges speed to chase a drift that is not there. audio-pts follows the audio output.
+	if not seeking and not bool(st.get("paused", true)) and fault != "frame_clock":
+		var apos := float(st.get("audio_position", NAN))
+		if not is_nan(apos) and absf(apos - pos) < 2.0:
+			pos = apos
 	_last_pos = pos
 	var state := "ready"
 	if _load_pending or st.get("loading", false) and not st.get("loaded", false):

@@ -203,7 +203,7 @@ class Rig:
         d.chmod(0o700)
         (d / "cfg").write_text("default_border none\nfocus_follows_mouse no\n")
         env = {k: v for k, v in os.environ.items() if k not in ("WAYLAND_DISPLAY", "DISPLAY", "SWAYSOCK")}
-        env.update(XDG_RUNTIME_DIR=str(d), WLR_BACKENDS="headless", WLR_LIBINPUT_NO_DEVICES="1", WLR_RENDERER="pixman",
+        env.update(XDG_RUNTIME_DIR=str(d), WLR_BACKENDS="headless", WLR_LIBINPUT_NO_DEVICES="1", WLR_RENDERER=os.environ.get("P2_WLR_RENDERER", "pixman"),
                    WLR_HEADLESS_OUTPUTS="1")
         p = self.spawn(f"sway-{who}", ["sway", "-c", d / "cfg"], env=env)
         for _ in range(100):
@@ -215,6 +215,28 @@ class Rig:
             sys.exit(f"sway-{who}: no wayland socket; see {self.out / f'sway-{who}.log'}")
         env["WAYLAND_DISPLAY"] = Path(socks[0]).name
         return env
+
+    def swaymsg(self, who, *args):
+        d = self.rt / f"sway-{who}"
+        socks = glob.glob(str(d / "sway-ipc.*.sock"))
+        env = {**os.environ, "SWAYSOCK": socks[0]}
+        return subprocess.run(["swaymsg", *args], env=env, capture_output=True, text=True, timeout=10)
+
+    def throttle(self, who, how):
+        """Unfocus/occlude WHO's window. `hidden`: the window's workspace goes off screen, so its
+        compositor stops sending frame callbacks (what a covered window or another workspace does
+        on S's desktop). `fpsN`: the engine's frame cap drops to N."""
+        if how == "hidden":
+            r = self.swaymsg(who, "workspace", "number", "2")
+            assert r.returncode == 0, r.stderr
+        elif how.startswith("fps"):
+            self.cmd(who, f"fps {int(how[3:])}")
+
+    def unthrottle(self, who, how):
+        if how == "hidden":
+            self.swaymsg(who, "workspace", "number", "1")
+        elif how.startswith("fps"):
+            self.cmd(who, "fps 60")
 
     def sink(self, who):
         name = f"p2null-{os.getpid()}-{who}"
@@ -506,10 +528,123 @@ def sc_eof(rig, srv, a):
     return res
 
 
+def tone_dropouts(rig, who, t0, t1):
+    """Dropouts in the steady 600 Hz tone of the block-clock video (made with --tone) at WHO's sink
+    between unix t0 and t1: runs where the tone's 2 ms envelope falls below 40% of its median."""
+    import numpy as np, wave
+    pre = str(rig.out / who / "audio")
+    with wave.open(pre + ".wav") as w:
+        d = np.frombuffer(w.readframes(w.getnframes()), "<i2").astype(np.float32) / 32768
+    x = d.reshape(-1, 2).mean(1)
+    ch = np.array(json.load(open(pre + ".json"))["chunks"])
+    rate = 48000
+    z = float((ch[:, 0] - ch[:, 1] / rate).min())  # unix time of sample 0, to within a chunk
+    i0, i1 = int((t0 - z) * rate), int((t1 - z) * rate)
+    seg = x[max(0, i0):i1]
+    n = len(seg)
+    t = np.arange(n) / rate
+    win = int(rate * 0.002)
+    k = np.ones(win, np.float32) / win
+    env = np.sqrt(np.convolve(seg * np.cos(2 * np.pi * 600 * t), k, "same") ** 2 + np.convolve(seg * np.sin(2 * np.pi * 600 * t), k, "same") ** 2)
+    env = env[win:-win]
+    med = float(np.median(env))
+    low = env < 0.4 * med
+    runs, i = [], 0
+    while i < len(low):
+        if low[i]:
+            j = i
+            while j < len(low) and low[j]:
+                j += 1
+            runs.append({"at_s": (i + win) / rate, "ms": (j - i) / rate * 1e3})
+            i = j
+        else:
+            i += 1
+    return {"seconds": n / rate, "tone_median": med, "dropouts": len(runs), "dropout_total_ms": sum(r["ms"] for r in runs),
+            "longest_ms": max([r["ms"] for r in runs], default=0.0), "first": runs[:5]}
+
+
+def tick_timeline(rig, who, t0, t1):
+    """Tick onsets at WHO's sink inside [t0, t1]: how many, the largest deviation of consecutive
+    onsets from 1.000 s, and how many seconds have no tick at all."""
+    ba = load_mod("blockclock_audio")
+    r = ba.ticks(str(rig.out / who / "audio"))
+    us = [x["unix"] for x in r["ticks"] if t0 <= x["unix"] <= t1]
+    gaps = [b - a for a, b in zip(us, us[1:])]
+    missing = sum(max(0, round(g) - 1) for g in gaps)
+    return {"ticks": len(us), "max_dev_ms": max([abs(g - round(g)) for g in gaps], default=0.0) * 1e3, "missing": missing}
+
+
+def cmd_events(rows, t0, t1):
+    """(seconds after t0, kind) for each player command the machine issued to this client in [t0, t1]."""
+    ev, prev = [], None
+    for r in rows:
+        if prev is not None and r["t"] >= t0 and r["t"] <= t1:
+            for k, v in r["cmds"].items():
+                if v > prev.get(k, 0):
+                    ev.append((round(r["t"] - t0, 2), k, v - prev.get(k, 0)))
+        prev = r["cmds"]
+    return ev
+
+
+def counter_delta(rows, key, t0, t1):
+    rs = [r for r in rows if t0 <= r["t"] <= t1]
+    if len(rs) < 2:
+        return None
+    return rs[-1][key] - rs[0][key] if not isinstance(rs[0][key], dict) else {k: rs[-1][key].get(k, 0) - rs[0][key].get(k, 0) for k in rs[-1][key]}
+
+
+def sc_unfocus(rig, srv, a):
+    """A is throttled for --seconds-window s while the film plays: the audio at A's sink must have no
+    dropouts, A's underrun counter must stay flat, the machine must send A no seek or speed
+    commands, and B (never throttled) is the control."""
+    res = {"throttle": a.throttle}
+    ok, _ = both_playing(rig, srv.url())
+    res["loaded"] = ok
+    rig.cmd("a", "play")
+    res["playing"] = rig.wait_for("playing", lambda: all(not rig.last(w).get("paused", True) and rig.last(w).get("pos", 0) > 3 for w in "ab"), 30)
+    for w in "ab":
+        rig.cmd(w, "menu off")
+    time.sleep(4)
+    rig.throttle("a", a.throttle)
+    time.sleep(2)
+    if a.throttle == "hidden":
+        (rig.out / "sway-after-hide.json").write_text(rig.swaymsg("a", "-t", "get_workspaces").stdout + rig.swaymsg("a", "-t", "get_tree").stdout)
+    t0 = time.time()
+    time.sleep(a.window)
+    t1 = time.time()
+    rig.unthrottle("a", a.throttle)
+    time.sleep(1.5)
+    for w in "ab":
+        rig.cmd(w, "menu on")
+    res["_win"] = (t0, t1)
+    res["pass"] = False  # decided in unfocus_analyze once the recorders have finished
+    return res
+
+
+def unfocus_analyze(rig, res):
+    t0, t1 = res.pop("_win")
+    out = {}
+    for w in "ab":
+        rows = rig.rows(w)
+        out[w] = {"frames": counter_delta(rows, "frames", t0, t1), "cmds": counter_delta(rows, "cmds", t0, t1),
+                  "underruns": counter_delta([{**r, "u": r["audio"]["underruns"]} for r in rows], "u", t0, t1),
+                  "pulls": counter_delta([{**r, "p": sum(r["audio"]["pulls"])} for r in rows], "p", t0, t1),
+                  "events": [e for e in cmd_events(rows, t0, t1) if e[1] != "set_speed"][:20],
+                  "tone": tone_dropouts(rig, w, t0 + 1, t1 - 1), "ticks": tick_timeline(rig, w, t0 + 1, t1 - 1)}
+    res.update(out)
+    ca = out["a"]["cmds"] or {}
+    good = (out["a"]["tone"]["dropouts"] == 0 and out["a"]["underruns"] == 0 and out["a"]["ticks"]["missing"] == 0
+            and out["a"]["ticks"]["max_dev_ms"] < 60 and not any(ca.get(k, 0) for k in ("seek", "load")))
+    res["pass"] = bool(res["loaded"] and res["playing"] and good)
+    return res
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("scenario", choices=["drift", "propagate", "late", "eof", "av"])
-    ap.add_argument("--fault", choices=["offset", "droppause", "truncate"])
+    ap.add_argument("scenario", choices=["drift", "propagate", "late", "eof", "av", "unfocus"])
+    ap.add_argument("--throttle", default="hidden", help="unfocus: hidden (window on an off-screen workspace) or fpsN (engine frame cap N)")
+    ap.add_argument("--window", type=int, default=60, help="unfocus: seconds throttled")
+    ap.add_argument("--fault", choices=["offset", "droppause", "truncate", "nocorrect"])
     ap.add_argument("--bundle", default=str(ROOT))
     ap.add_argument("--out", default=None)
     ap.add_argument("--display", choices=["sway", "current"], default="sway")
@@ -519,11 +654,13 @@ def main():
     a = ap.parse_args()
     a.out = a.out or f"/tmp/p2w-{a.scenario}{'-' + a.fault if a.fault else ''}"
     rig = Rig(a)
-    video = Path(a.video) if a.video else Path(f"/tmp/p2-video-cache/bc30-{a.seconds}.mp4")
+    if a.scenario == "unfocus":
+        a.seconds = max(a.seconds, a.window + 40)
+    video = Path(a.video) if a.video else Path(f"/tmp/p2-video-cache/bc30-{a.seconds}{'-tone' if a.scenario == 'unfocus' else ''}.mp4")
     if not video.exists():
         video.parent.mkdir(parents=True, exist_ok=True)
         (video.parent / "CACHEDIR.TAG").write_text("Signature: 8a477f597d28d172789f06886806bc55\n")
-        subprocess.run([sys.executable, str(TOOLS / "blockclock.py"), str(video), "--seconds", str(a.seconds)], check=True)
+        subprocess.run([sys.executable, str(TOOLS / "blockclock.py"), str(video), "--seconds", str(a.seconds)] + (["--tone"] if a.scenario == "unfocus" else []), check=True)
     srv = Server(video, reset_frac=0.5 if a.scenario == "eof" else None, resets=a.resets)
     rc = 1
     rec = []
@@ -535,11 +672,13 @@ def main():
         fault_b = ""
         if a.fault == "offset" and a.scenario in ("drift", "av"):
             fault_b = "offset:0.5"
+        if a.fault == "nocorrect" and a.scenario == "unfocus":
+            fault_a = "no_correction"
         if a.fault == "droppause":
             fault_a = fault_b = "ignore_pause"
         if a.fault == "truncate":
             fault_a = fault_b = "truncate_off"
-        audio = a.scenario == "av"
+        audio = a.scenario in ("av", "unfocus")
         rig.client("a", fault=fault_a, audio=audio)
         if a.scenario != "late":
             rig.client("b", fault=fault_b, audio=audio)
@@ -553,7 +692,7 @@ def main():
                                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
             time.sleep(2)
         res = {"drift": sc_drift, "av": lambda r, s, x: sc_drift(r, s, x, audio=True), "propagate": sc_propagate,
-               "late": sc_late, "eof": sc_eof}[a.scenario](rig, srv, a)
+               "late": sc_late, "eof": sc_eof, "unfocus": sc_unfocus}[a.scenario](rig, srv, a)
         for r in rec:
             r.send_signal(signal.SIGTERM)
         for r in rec:
@@ -561,11 +700,13 @@ def main():
                 r.wait(timeout=20)
             except subprocess.TimeoutExpired:
                 r.kill()
-        if audio:
+        if a.scenario == "av":
             res.update(audio_report(rig, res.get("a"), res.get("b")))
+        if a.scenario == "unfocus":
+            res = unfocus_analyze(rig, res)
         res["scenario"], res["fault"] = a.scenario, a.fault
         (rig.out / "result.json").write_text(json.dumps(res, indent=1, default=str))
-        brief = {k: v for k, v in res.items() if k not in ("a", "b", "pixel_a", "pixel_b", "steps")}
+        brief = {k: v for k, v in res.items() if k not in ("pixel_a", "pixel_b", "steps") and (a.scenario == "unfocus" or k not in ("a", "b"))}
         print(json.dumps(brief, indent=1, default=str))
         for s in res.get("steps", []):
             print("  ", s)
