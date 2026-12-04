@@ -543,11 +543,21 @@ rt_test!(astra5_an_unmute_for_an_adopted_process_never_reaches_its_successor, as
     let seen = r.seen();
     let t1 = spawn_call(&r, fe::godot_mic(true, &seen));
     tokio::time::sleep(Duration::from_millis(300)).await;
-    // SAFETY: the voice client this test started.
-    unsafe { libc::kill(pid_p, libc::SIGKILL) };
+    // Kill P and reap it (this test is its parent: an unreaped P would stay a zombie that
+    // the session's liveness check still counts as running).
+    let p = r.others.iter_mut().find(|c| c.id() as i32 == pid_p).expect("hand-started voice");
+    let _ = p.kill();
+    let _ = p.wait();
     let t2 = spawn_call(&r, fe::godot_mic(false, &seen));
     tokio::time::sleep(Duration::from_millis(100)).await;
-    let on = r.call(&SessionRequest::Voice { on: true });
+    let end = Instant::now() + Duration::from_secs(5);
+    let on = loop {
+        let on = r.call(&SessionRequest::Voice { on: true });
+        if (on.voice.running && on.voice.pid != Some(pid_p as u32)) || Instant::now() > end {
+            break on;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
     assert!(on.voice.running && on.voice.pid != Some(pid_p as u32), "no relaunch: {:?}", on.voice);
     let q = r.wait(10, "the new voice process holds the lease", |p| p.running && p.inc != p0.inc).await;
     assert!(!q.live, "Q started live: {q:?}");
