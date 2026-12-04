@@ -218,6 +218,7 @@ class Chamber:
         self.f = f
         self._chips(log)
         self._connect(log)
+        self._redistance()
         return f
 
     def _chips(self, log):
@@ -265,13 +266,24 @@ class Chamber:
         self.f[out] = 0.02
         log(f"  cavity components: {n}; sealed pockets removed: {int(out.sum())} voxels")
 
+    def _redistance(self):
+        """The box-SDF union is only a distance near the surface; the rib band needs true distance to the rock, so take it from an exact
+        Euclidean distance transform of the cavity mask (f<0), keeping f itself within a voxel of the surface."""
+        inside = self.f < 0
+        d_in = ndimage.distance_transform_edt(inside).astype(np.float32) * self.h
+        d_out = ndimage.distance_transform_edt(~inside).astype(np.float32) * self.h
+        fd = d_out - d_in
+        near = np.abs(self.f) < 1.5 * self.h
+        fd[near] = self.f[near]
+        self.fd = fd
+
     # ---- interpolation ----------------------------------------------------------------------------------------------------
     def sample(self, p):
         """Trilinear f at world points (n,3); points outside the grid read as rock (+1)."""
         g = (np.asarray(p, float) - GRID_LO) / self.h
-        return ndimage.map_coordinates(self.f, g.T, order=1, mode="nearest")
+        return ndimage.map_coordinates(self.fd, g.T, order=1, mode="nearest")
 
-    def grad(self, p, e=0.05):
+    def grad(self, p, e=0.15):
         p = np.asarray(p, float)
         out = np.zeros_like(p)
         for i in range(3):
