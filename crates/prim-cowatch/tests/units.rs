@@ -1082,7 +1082,6 @@ fn one_seek(a: &mut Cowatch, token: u32, t: u64, play_at: u64, behind: f64, fram
     let played = ((u - t) as f64 / 1e6 - took).max(0.0);
     seeks.extend(feed(a, u, Event::Player(sampled_tok(token, PlayerState::Ready, to + played, false, Some(u)))));
     seeks.extend(feed(a, u + 100_000, Event::Tick));
-    eprintln!("{}", a.debug_state().split("usable").last().unwrap());
     seeks
 }
 
@@ -1118,7 +1117,7 @@ fn the_learned_seek_lead_is_how_long_mpv_took_not_how_often_the_host_looked() {
                 }
                 leads.push(to0 - (at0 - play_at) as f64 / 1e6 - b);
             }
-            t += 20_000_000;
+            t += 10_000_000;
         }
         assert!(leads.iter().all(|l| *l > -0.05 && *l < 0.3), "frame {frame}: leads {leads:?}");
     }
@@ -1151,7 +1150,7 @@ fn red_a_report_without_a_sample_teaches_the_frame_period_as_the_seek_time() {
         feed(&mut a, t + 2_000_000, Event::Player(sampled_tok(token, PlayerState::Ready, to + 1.8, false, None)));
         feed(&mut a, t + 2_100_000, Event::Tick);
         extra += seeks - 1;
-        t += 20_000_000;
+        t += 10_000_000;
     }
     assert!(extra >= 3, "without samples the lead grows to the frame period and the landing is overshot: {extra} extra seeks");
 }
