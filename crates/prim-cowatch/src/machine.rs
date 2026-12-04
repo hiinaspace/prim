@@ -1469,15 +1469,17 @@ impl Cowatch {
                 // mpv took, not how often the host looked: a host with 1 s between frames sees
                 // the landing up to a frame late. The sample says where the player was when it was
                 // read, so playback resumed about (position - target) / speed before that.
-                let took = if !self.seen_seeking {
-                    0.0
-                } else if let Some(ts) = r.sample_us {
-                    let played = ((r.position_s - self.seek_target_s) / self.cmd_speed.unwrap_or(1.0)).max(0.0);
-                    ((ts as f64 / 1e6 - played) - t0 as f64 / 1e6).clamp(0.0, 2.0)
-                } else {
-                    now_us.saturating_sub(t0) as f64 / 1e6
-                };
-                self.seek_lead_s = (0.5 * self.seek_lead_s + 0.5 * took).min(1.0);
+                // (A landing the host never reported as in flight teaches nothing: a host at
+                // 1 fps can miss the whole seek between two frames.)
+                if self.seen_seeking {
+                    let took = if let Some(ts) = r.sample_us {
+                        let played = ((r.position_s - self.seek_target_s) / self.cmd_speed.unwrap_or(1.0)).max(0.0);
+                        ((ts as f64 / 1e6 - played) - t0 as f64 / 1e6).clamp(0.0, 2.0)
+                    } else {
+                        now_us.saturating_sub(t0) as f64 / 1e6
+                    };
+                    self.seek_lead_s = (0.5 * self.seek_lead_s + 0.5 * took).min(1.0);
+                }
                 self.seek_started_us = None;
                 self.seen_seeking = false;
                 self.force_next = true;

@@ -631,10 +631,14 @@ def sc_unfocus(rig, srv, a):
     """A is throttled for --seconds-window s while the film plays: the audio at A's sink must have no
     dropouts, A's underrun counter must stay flat, the machine must send A no seek or speed
     commands, and B (never throttled) is the control."""
-    res = {"throttle": a.throttle}
-    ok, _ = both_playing(rig, srv.url())
+    res = {"throttle": a.throttle, "peer": a.peer}
+    # With --peer the room's authority is B, the client that is not covered: A follows its seeks
+    # and pauses, which reach A while A's frames are stalled.
+    drv = "b" if a.peer != "none" else "a"
+    t_cmd = rig.cmd(drv, f"load {srv.url()}")
+    ok = rig.wait_for("both loaded", lambda: all(rig.last(w).get("state") == "ready" and rig.last(w).get("src") == srv.url() for w in "ab"), 40)
     res["loaded"] = ok
-    rig.cmd("a", "play")
+    rig.cmd(drv, "play")
     res["playing"] = rig.wait_for("playing", lambda: all(not rig.last(w).get("paused", True) and rig.last(w).get("pos", 0) > 3 for w in "ab"), 30)
     for w in "ab":
         rig.cmd(w, "menu off")
@@ -650,12 +654,26 @@ def sc_unfocus(rig, srv, a):
         # Main-thread stalls (the window's frame callbacks withheld): 3 s and 8 s gaps with
         # 60 fps between. stall-a stalls A alone; stall-both stalls both at once.
         who = "ab" if a.throttle == "stall-both" else "a"
-        for i, gap in enumerate(__import__("itertools").cycle([3000, 8000])):
-            if time.time() - t0 + gap / 1000 + 4 > a.window:
+        peer_seeks = 0
+        for i, gap in enumerate(__import__("itertools").cycle([3000, 8000] if a.peer == "none" else [8000])):
+            if time.time() - t0 + gap / 1000 + 6 > a.window:
                 break
             for w in who:
                 rig.cmd(w, f"stall {gap}")
-            time.sleep(gap / 1000 + 4)
+            if a.peer == "seek":
+                time.sleep(1.0)
+                rig.cmd("b", "seekby 8" if i % 2 == 0 else "seekby -5")
+                peer_seeks += 1
+                time.sleep(gap / 1000 - 1.0 + 6)
+            elif a.peer == "pause":
+                time.sleep(1.0)
+                rig.cmd("b", "pause")
+                time.sleep(3.0)
+                rig.cmd("b", "play")
+                time.sleep(gap / 1000 - 4.0 + 6)
+            else:
+                time.sleep(gap / 1000 + 4)
+        res["peer_seeks"] = peer_seeks
         time.sleep(max(0, a.window - (time.time() - t0)))
     else:
         time.sleep(a.window)
@@ -686,6 +704,20 @@ def unfocus_analyze(rig, res):
         cw = out[w]["cmds"] or {}
         good = good and (out[w]["tone"]["dropouts"] == 0 and out[w]["underruns"] == 0 and out[w]["ticks"]["missing"] == 0
                          and out[w]["ticks"]["max_dev_ms"] < 60 and not any(cw.get(k, 0) for k in ("seek", "load")))
+    if res["peer"] != "none":
+        # A follows the peer's seeks and pauses: at most one seek of its own per peer seek, none for a
+        # pause; it ends in step with B; and no holes in its sound beyond the seeks themselves
+        # (a paused room is silent, so holes are only judged for seeks).
+        ra, rb = rig.rows("a"), rig.rows("b")
+        seeks_a = (out["a"]["cmds"] or {}).get("seek", 0)
+        tail = [r for r in ra if r["t"] >= t1 - 3]
+        drift_end = max((abs((r["view"] or {}).get("drift_s") or 0.0) for r in tail), default=9.0)
+        pa, pb = ra[-1]["pos"], min(rb, key=lambda r: abs(r["t"] - ra[-1]["t"]))["pos"]
+        res["peer_check"] = {"seeks_a": seeks_a, "peer_seeks": res.get("peer_seeks", 0), "holes_a": out["a"]["tone"]["dropouts"],
+                             "drift_end_s": drift_end, "pos_a_minus_b_s": pa - pb}
+        allowed = res.get("peer_seeks", 0) if res["peer"] == "seek" else 0
+        good = (out["a"]["underruns"] == 0 and seeks_a <= allowed and drift_end < 0.15 and abs(pa - pb) < 0.25
+                and (res["peer"] == "pause" or out["a"]["tone"]["dropouts"] <= seeks_a))
     res["pass"] = bool(res["loaded"] and res["playing"] and good)
     return res
 
@@ -697,6 +729,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("scenario", choices=["drift", "propagate", "late", "eof", "av", "unfocus", "covered"])
     ap.add_argument("--throttle", default="hidden", help="unfocus: hidden (window on an off-screen workspace) or fpsN (engine frame cap N)")
+    ap.add_argument("--peer", choices=["none", "seek", "pause"], default="none", help="unfocus, stall-a: B (the authority) seeks or pauses while A is stalled")
     ap.add_argument("--window", type=int, default=60, help="unfocus: seconds throttled")
     ap.add_argument("--fault", choices=["offset", "droppause", "truncate", "nocorrect", "stale"])
     ap.add_argument("--bundle", default=str(ROOT))
