@@ -553,7 +553,16 @@ fn check_props(recs: &[ARec]) -> Result<(), TestCaseError> {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig { cases: 2000, ..ProptestConfig::default() })]
+    #![proptest_config(ProptestConfig {
+        cases: 2000,
+        // Integration tests have no `src` for proptest's default to mirror, so name the
+        // file: failures are saved here and the seeds in it run first.
+        failure_persistence: Some(Box::new(proptest::test_runner::FileFailurePersistence::Direct(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/proptest-regressions/authority_model.txt"
+        )))),
+        ..ProptestConfig::default()
+    })]
 
     /// Safety properties hold on every prefix of every run.
     #[test]
