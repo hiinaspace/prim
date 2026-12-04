@@ -1101,12 +1101,12 @@ fn the_learned_seek_lead_is_how_long_mpv_took_not_how_often_the_host_looked() {
         let play_at = S + 1_000_000;
         let (mut a, token) = playing_alone_from(play_at);
         let mut t = play_at + 10_000_000;
-        let mut lead = 0.0;
+        let mut leads = vec![];
         for _ in 0..4 {
-            lead = one_seek(&mut a, token, t, play_at, 3.0, frame, 0.2);
+            leads.push(one_seek(&mut a, token, t, play_at, 3.0, frame, 0.2));
             t += 20_000_000;
         }
-        assert!(lead > -0.05 && lead < 0.3, "frame {frame}: lead {lead}");
+        assert!(leads.iter().all(|l| *l > -0.05 && *l < 0.3), "frame {frame}: leads {leads:?}");
     }
 }
 
