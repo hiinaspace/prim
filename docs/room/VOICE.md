@@ -251,6 +251,19 @@ Threads; the device callbacks only copy between preallocated ring buffers:
   (`voice_core::VoiceEncoder`) and sends `VoiceOut`.
 - **Seats are fixed** in R0: seat angles around a table of radius 1.5 m, assigned by
   sorted member key, or given explicitly with `--seat KEY=AZIMUTH`.
+- **Voices come from avatars** (round V1, default when no `--seat`/`--seat-index`/`--seat-frame`):
+  `prim-voice` subscribes to `member/*/pose` on `room.sock` (`--room-socket`, default
+  `room.sock` beside `--rt-socket`) and places each talker at the head of their avatar,
+  sampled 100 ms behind arrival like the client draws it. A member with no fresh record (none,
+  or older than 2 s: Godot closed, or not in VR/desktop client) sits on a fixed seat of the
+  room-frame table: radius 1.5 m, head height 1.6 m, sorted-key order around the room origin;
+  an untracked listener sits on their own seat facing the centre (the same geometry as the R0
+  table). Stats: `mixer.blocks_at_avatar`, `blocks_at_seat`, `pose_records`. `--seat-frame`
+  keeps the R0 listener-frame geometry.
+- **The listener's head** reaches voice at frame rate: the Godot client holds the tracking
+  lease (`PrimRt` in `native/`, `client/avatar/listener_sender.gd`) and sends the camera pose
+  every rendered frame on `rt.sock`, stamped with CLOCK_MONOTONIC. Consequence: when Godot
+  exits, the lease is released and voice mutes unless started with `--tray-live`.
 - **Device change:** a stream error, SIGUSR1, or the watchdog reopens the stream. The watchdog (device manager thread) reopens when an open output or capture callback hasn't run for 300 ms (1.5 s if it never ran), counted `device_stall_reopen`; it restarts its baseline if its own thread was stopped. The reopen is in-process, so the routing env stays. The stream is reopened on the current default device; the
   device generation increments, the capture ring is flushed (stale mic samples are
   discarded), the encoder advances its timestamp over the gap, and the incarnation
