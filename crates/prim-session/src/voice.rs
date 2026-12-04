@@ -55,6 +55,9 @@ impl Link for Daemon {
     fn control(&self, sock: &Path, want: Desired) -> Result<VoiceStatus, VoiceError> {
         let tray = crate::tray::live();
         let c = connect(sock)?;
+        if let Some(d) = test_send_delay() {
+            std::thread::sleep(d);
+        }
         // `voice_reconnecting` is wait-and-retry, never a restart. One short wait here; the
         // supervisor comes back for more.
         for _ in 0..3 {
@@ -65,6 +68,15 @@ impl Link for Daemon {
         }
         Err(VoiceError::Reconnecting)
     }
+}
+
+/// Test only: with `PRIM_SESSION_VOICE_TEST` set, `PRIM_SESSION_TEST_SEND_DELAY_MS` holds
+/// every planned send this long before it goes out, so a test can replace the voice process
+/// inside that window deterministically (`crates/prim/tests/voice_press.rs`).
+fn test_send_delay() -> Option<Duration> {
+    std::env::var_os("PRIM_SESSION_VOICE_TEST")?;
+    let ms: u64 = std::env::var("PRIM_SESSION_TEST_SEND_DELAY_MS").ok()?.parse().ok()?;
+    Some(Duration::from_millis(ms))
 }
 
 fn connect(sock: &Path) -> Result<Client, VoiceError> {

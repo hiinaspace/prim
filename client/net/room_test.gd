@@ -14,6 +14,8 @@ extends Node
 ##            invite's key cannot be signed for, so the room must refuse it
 ##   replay   the guest's already-used token: must be refused
 ##   expired  a 1.5 s invite used after it expired: must be refused
+##   presses  (tools/test-voice-press.py) the menu's Mute/Unmute presses against voice's own
+##            report and its encoded frames (net/voice_press_test.gd)
 ## Files in --test-dir carry the handshake (invite, host key, port) between roles.
 ## ROOM_TEST_FAULT: "no-revoke" (host never revokes), "valid-token" (the forged role gets
 ## the real token) -- the negative controls that must turn the report red.
@@ -26,7 +28,7 @@ var role := ""
 var checks: Array = []
 var fault := OS.get_environment("ROOM_TEST_FAULT")
 # Roles that started their own session and end it; attach/reattach leave it to the driver.
-const ROLES_THAT_OWN_SESSION := ["host", "guest", "forged", "forgedsig", "replay", "expired"]
+const ROLES_THAT_OWN_SESSION := ["presses", "host", "guest", "forged", "forgedsig", "replay", "expired"]
 
 
 func run(main, r: String, d: String) -> void:
@@ -83,6 +85,7 @@ func _read(name: String, secs: float) -> Dictionary:
 func _go() -> void:
 	match role:
 		"attach": await _attach()
+		"presses": await preload("res://net/voice_press_test.gd").new().run(self)
 		"reattach1": await _reattach1()
 		"reattach2": await _reattach2()
 		"closer": await _closer()
