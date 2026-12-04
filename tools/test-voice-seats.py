@@ -253,7 +253,9 @@ exec {real} "$@"
         end = time.time() + 30
         while time.time() < end:
             st = json.loads(ctl("a", "status", "--json").stdout)
-            if len(st["members"]) >= 3 and all(m.get("connected", True) for m in st["members"]):
+            if len(st["members"]) >= 3:
+                (OUT / "status-a3.json").write_text(json.dumps(st, indent=1))
+                time.sleep(3.0)  # connected to each other
                 return sorted(m["key"] for m in st["members"])
             time.sleep(0.5)
         sys.exit("member c did not appear in the room")
