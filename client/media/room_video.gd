@@ -43,11 +43,14 @@ var last_report := {}
 var cmd_counts := {}
 var cmd_log: Array = []
 var last_age := 0.0
+var last_now := {}
+## Which synchronous mpv property the report reads: audio_pts or time_pos.
+var pos_source := "audio_pts" if OS.get_environment("PRIM_VIDEO_POS_SRC") != "time_pos" else "time_pos"
 ## Faults for the oracles (PRIM_VIDEO_FAULT): "no_correction" turns the drift correction off,
 ## "offset:S" also seeks S seconds past every target (so this screen runs S early, uncorrected),
 ## "ignore_pause" drops pause requests from this client before they reach the machine,
-## "truncate_off" treats every end of stream as a clean finish, PRIM_VIDEO_SAMPLE_AGE=1 (not a fault)
-## brings the reported position up to date with the sample age (experimental, P2b).
+## "truncate_off" treats every end of stream as a clean finish, "stale_sample" reports the
+## position from mpv's frame-drained property queue instead of reading it at report time.
 var fault := OS.get_environment("PRIM_VIDEO_FAULT")
 var fault_offset := 0.0
 
@@ -234,15 +237,20 @@ func _process(dt: float) -> void:
 			_seek_target = -1.0
 	var pos: float = _seek_target if seeking else float(st.get("position", 0.0))
 	last_age = 0.0
-	if not seeking and not bool(st.get("paused", true)):
-		# The position is the value mpv produced `position_age` seconds ago; the report is stamped
-		# now. Bring it up to now so the room compares like with like (a window that renders 5
-		# frames a second sees samples a frame or two old).
-		last_age = clampf(float(st.get("position_age", 0.0)), 0.0, 2.0)
-		# Off by default: the age comes from mpv's wake-up callback, which fires once per batch of
-		# events, so at 2 and 1 frames a second it over-corrects (see p2b-unfocused-audio.md).
-		if OS.get_environment("PRIM_VIDEO_SAMPLE_AGE") == "1":
-			pos += last_age * float(st.get("speed", 1.0))
+	var sample_us := 0 # CLOCK_MONOTONIC stamp of the read; 0 = unknown, no projection
+	if not seeking and not bool(st.get("paused", true)) and st.get("loaded", false):
+		# Read the position from mpv now, with the clock stamp taken in the same call, rather
+		# than from the observed-property queue (drained once per rendered frame, so as old as
+		# the frame period at low frame rates). "stale_sample" brings back the queued read for
+		# the oracle's red run.
+		if fault != "stale_sample" and player.has_method("get_position_now"):
+			last_now = player.get_position_now()
+			var v := float(last_now.get(pos_source, NAN))
+			if is_nan(v):
+				v = float(last_now.get("time_pos", NAN))
+			if not is_nan(v):
+				pos = v
+				sample_us = int(last_now.get("t_us", 0))
 	_last_pos = pos
 	var state := "ready"
 	if _load_pending or st.get("loading", false) and not st.get("loaded", false):
@@ -257,7 +265,7 @@ func _process(dt: float) -> void:
 		state = "buffering"
 	var dur: float = 0.0 if state == "loading" else float(st.get("duration", 0.0))
 	last_report = {"token": token, "state": state, "position": pos, "duration": dur, "paused": bool(st.get("paused", true))}
-	cowatch.report(token, state, pos, dur, bool(st.get("paused", true)))
+	cowatch.report(token, state, pos, dur, bool(st.get("paused", true)), sample_us, float(st.get("speed", 1.0)))
 	_status_timer -= dt
 	if _status_timer <= 0.0:
 		_status_timer = 0.25
