@@ -47,22 +47,22 @@ pub enum SessionRequest {
     Cancel,
     /// Turn the voice client on or off. On starts it muted and hearing.
     Voice { on: bool },
-    /// Microphone on/off. Starts voice if it is wanted but not running.
-    SetMic { on: bool },
-    /// Silence what you hear on/off.
-    SetDeafen { on: bool },
-    /// The person's last press (wiring fix 3): the desired mic and deafen, normally both, and
-    /// the sequence the press was given where it happened ([`press_seq`]). The session keeps
-    /// the highest sequence and ignores a request whose `seq` is not above it, so requests
-    /// may arrive in any order. `seq` left out: the session numbers it on arrival
-    /// (`SetMic`/`SetDeafen` are that, for one field).
-    SetVoice {
-        #[serde(default)]
-        mic: Option<bool>,
-        #[serde(default)]
-        deaf: Option<bool>,
-        #[serde(default)]
-        seq: Option<u64>,
+    /// Mute (`on: false`) or Unmute (`on: true`) the microphone. The session relays it to
+    /// the voice process, which decides (docs/room/VOICE-CONTROL.md): a Mute always
+    /// applies; an Unmute applies only if `ver` is voice's current `mic_ver` (the one the
+    /// sender last saw), else the reply has `voice.refused` and the current state. An Unmute
+    /// without `ver` is refused. Never starts voice.
+    SetMic {
+        on: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ver: Option<u64>,
+    },
+    /// Deafen (`on: true`, always applies) or Undeafen (`on: false`, needs `ver` equal to
+    /// voice's current `deaf_ver`). Never touches the mic.
+    SetDeafen {
+        on: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ver: Option<u64>,
     },
     /// Stop voice, the room daemon and the session itself.
     Quit,
@@ -86,22 +86,23 @@ pub struct VoiceState {
     pub pid: Option<u32>,
     /// How many voice clients this session has started (adoption does not count).
     pub starts: u32,
-    /// A mic/deafen change was asked for and voice has not acknowledged it yet ("applying").
-    /// `mic`/`deaf` above are what voice last reported, never what was asked for.
+    /// Mic/deafen requests the session is relaying to voice right now. `mic`/`deaf` above
+    /// are always what voice last reported, never what was asked for.
     #[serde(default)]
     pub pending: bool,
-    /// The desired state (the last press the session accepted, or its own fail-safe change:
-    /// a start is muted, voice's safety mute) and its sequence. A front end whose own last
-    /// press has a lower sequence shows this instead.
+    /// Voice's versions of `mic` and `deaf` (0: no report yet). An Unmute / Undeafen names
+    /// the one the sender saw; a newer one means voice changed meanwhile.
     #[serde(default)]
-    pub want_mic: bool,
+    pub mic_ver: u64,
     #[serde(default)]
-    pub want_deaf: bool,
+    pub deaf_ver: u64,
+    /// The running voice process's stream incarnation (0: unknown).
     #[serde(default)]
-    pub seq: u64,
-    /// The highest sequence voice has acknowledged applying (or started in).
+    pub incarnation: u32,
+    /// In the reply to a SetMic / SetDeafen: it was refused (stale or missing `ver`, or no
+    /// voice running for an Unmute / Undeafen). The fields above are the current state.
     #[serde(default)]
-    pub applied_seq: u64,
+    pub refused: bool,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
@@ -130,23 +131,22 @@ pub enum SessionReply {
     Error { message: String },
 }
 
-/// The sequence of a press made now: CLOCK_MONOTONIC microseconds, so presses from every
-/// front end on this machine (and the session's own changes) order by when they happened.
-pub fn press_seq() -> u64 {
-    prim_events::mono_us()
-}
-
 impl SessionRequest {
-    /// `SetVoice` from the JSON a front end hands over (`{"mic":..,"deaf":..,"seq":..}`).
-    pub fn set_voice_from_json(s: &str) -> Result<SessionRequest, String> {
+    /// `SetMic` / `SetDeafen` from what a front end hands over: `kind` "mic" or "deafen",
+    /// `arg` JSON `{"on":bool,"ver":int}` (`ver` may be left out for a Mute / Deafen).
+    pub fn voice_from_json(kind: &str, arg: &str) -> Result<SessionRequest, String> {
         #[derive(Deserialize)]
         struct Press {
-            mic: Option<bool>,
-            deaf: Option<bool>,
-            seq: Option<u64>,
+            on: bool,
+            #[serde(default)]
+            ver: Option<u64>,
         }
-        let p: Press = serde_json::from_str(s).map_err(|e| format!("set_voice {s:?}: {e}"))?;
-        Ok(SessionRequest::SetVoice { mic: p.mic, deaf: p.deaf, seq: p.seq })
+        let p: Press = serde_json::from_str(arg).map_err(|e| format!("{kind} {arg:?}: {e}"))?;
+        match kind {
+            "mic" => Ok(SessionRequest::SetMic { on: p.on, ver: p.ver }),
+            "deafen" => Ok(SessionRequest::SetDeafen { on: p.on, ver: p.ver }),
+            _ => Err(format!("unknown voice op {kind:?}")),
+        }
     }
 }
 

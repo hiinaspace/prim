@@ -72,20 +72,20 @@ pub enum Request {
     Close { req: u64 },
     Reopen { req: u64 },
     Leave { req: u64 },
-    /// Change the voice client's state and wait for its acknowledging report. `mic: true`
-    /// is a live microphone, `deaf: true` deafened; fields left out are unchanged.
+    /// One change for the voice client (exactly one of `mic`, `deaf`, `tray_live`), and
+    /// its report. An Unmute (`mic: true`) / Undeafen (`deaf: false`) applies only with
+    /// `ver` equal to voice's current `mic_ver` / `deaf_ver`; otherwise the reply has
+    /// `refused: true`. See docs/room/VOICE-CONTROL.md.
     VoiceControl {
         req: u64,
-        #[serde(default)]
-        mic: Option<bool>,
-        #[serde(default)]
-        deaf: Option<bool>,
-        #[serde(default)]
-        tray_live: Option<bool>,
-        /// Only for this voice process (its stream incarnation); another one holding the
-        /// lease answers `voice_wrong_incarnation` and is not changed.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        incarnation: Option<u32>,
+        mic: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        deaf: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tray_live: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ver: Option<u64>,
     },
     /// The voice client's last reported state.
     VoiceStatus { req: u64 },
@@ -131,6 +131,21 @@ pub struct VoiceStatus {
     pub tray_live: bool,
     pub reported: bool,
     pub tracking_held: bool,
+    /// Voice's version of the mic state: what an Unmute must name.
+    #[serde(default)]
+    pub mic_ver: u64,
+    /// Voice's version of the deafen state: what an Undeafen must name.
+    #[serde(default)]
+    pub deaf_ver: u64,
+    /// In a control reply: voice refused the change (the version was stale).
+    #[serde(default)]
+    pub refused: bool,
+    /// `VoiceOut` frames the daemon accepted from voice so far.
+    #[serde(default)]
+    pub frames: u64,
+    /// Of those, accepted while voice's last report said muted (always 0 when correct).
+    #[serde(default)]
+    pub frames_while_muted: u64,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]

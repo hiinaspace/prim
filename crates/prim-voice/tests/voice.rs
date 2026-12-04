@@ -677,6 +677,7 @@ fn a_tracking_loss_queued_behind_an_unmute_still_mutes() {
     let (mock, conn) = Mock::spawn(key(9), false);
     let cfg = Config {
         start_muted: true,
+        incarnation: Some(77),
         ..Config::default()
     };
     let c = Client::start(conn, cfg).unwrap();
@@ -684,9 +685,10 @@ fn a_tracking_loss_queued_behind_an_unmute_still_mutes() {
     std::thread::sleep(Duration::from_millis(100));
     mock.send(&RtMsg::VoiceControl {
         req: 7,
-        mic: Some(true),
-        deaf: None,
-        tray_live: None,
+        cmd: room_core::rt::VoiceCmd::Mic {
+            live: true,
+            expect: prim_voice::control::version(77, 1),
+        },
     });
     mock.send(&RtMsg::TrackingLease { held: false });
     let t0 = mono_us();
@@ -694,7 +696,7 @@ fn a_tracking_loss_queued_behind_an_unmute_still_mutes() {
     let mut got_ack = false;
     while mono_us() - t0 < 2_000_000 {
         for (_, m) in mock.drain() {
-            if let RtMsg::VoiceReport { ack, state } = m {
+            if let RtMsg::VoiceReport { ack, state, .. } = m {
                 got_ack |= ack == 7;
                 last = Some(state);
             }

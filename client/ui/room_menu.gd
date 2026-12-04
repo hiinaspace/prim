@@ -177,11 +177,14 @@ func refresh() -> void:
 	if invite_edit.text != s.invite:
 		invite_edit.text = s.invite
 		copy_button.text = "Copy"
-	# The switches show the last press (desired state), marked until voice reports it.
-	if mic_button.button_pressed != s.want_mic:
-		mic_button.set_pressed_no_signal(s.want_mic)
-	if deafen_button.button_pressed != s.want_deaf:
-		deafen_button.set_pressed_no_signal(s.want_deaf)
+	# The switches show what voice reports. A pressed switch stays where it was pressed,
+	# marked, until its reply arrives; then (refused or not) it shows voice's state.
+	var rep_mic: bool = s.voice.get("mic", false)
+	var rep_deaf: bool = s.voice.get("deaf", false)
+	if not s.voice_pending("mic") and mic_button.button_pressed != rep_mic:
+		mic_button.set_pressed_no_signal(rep_mic)
+	if not s.voice_pending("deaf") and deafen_button.button_pressed != rep_deaf:
+		deafen_button.set_pressed_no_signal(rep_deaf)
 	mic_button.text = "Microphone on" + ("  (applying…)" if s.voice_pending("mic") else "")
 	deafen_button.text = "Deafen (hear no one)" + ("  (applying…)" if s.voice_pending("deaf") else "")
 	var vr: bool = s.voice.get("running", false)

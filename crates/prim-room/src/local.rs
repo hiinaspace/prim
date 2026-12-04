@@ -22,6 +22,7 @@ use room_core::frame::AckStatus;
 use room_core::grants::Lifecycle;
 use room_core::ids::Key;
 use room_core::record::Kind;
+use room_core::rt::VoiceCmd;
 use room_core::staterec::{Class, Lifetime, Scope};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -138,10 +139,14 @@ pub enum Request {
     Leave {
         req: u64,
     },
-    /// Change the voice client's state and wait for its acknowledging report (the voice
-    /// client owns the truth; the reply is what it reported). `mic: true` = microphone
-    /// live, `deaf: true` = deafened. Fields left out are unchanged. Errors:
-    /// `voice_not_running`, `voice_reconnecting` (retry, do not restart voice), `voice_no_ack` (1 s), `bad_request` (nothing to change).
+    /// One change for the voice client, which is the authority (docs/room/VOICE-CONTROL.md);
+    /// the reply is what it reported. Exactly one of `mic` (`true` = microphone live),
+    /// `deaf` (`true` = deafened) or `tray_live`. A Mute (`mic: false`) and a Deafen always
+    /// apply. An Unmute / Undeafen needs `ver`, the `mic_ver` / `deaf_ver` the sender last
+    /// saw: voice applies it only if that is still current, and otherwise answers with its
+    /// state and `refused: true`; without `ver` it is refused the same way and never sent.
+    /// Errors: `voice_not_running`, `voice_reconnecting` (retrying is safe),
+    /// `voice_no_ack` (1 s), `bad_request` (not exactly one field).
     VoiceControl {
         req: u64,
         #[serde(default)]
@@ -150,10 +155,8 @@ pub enum Request {
         deaf: Option<bool>,
         #[serde(default)]
         tray_live: Option<bool>,
-        /// Only for the voice client with this stream incarnation; another lease holder
-        /// answers `voice_wrong_incarnation` and is not changed.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        incarnation: Option<u32>,
+        ver: Option<u64>,
     },
     /// The voice client's last reported state (never a request to it).
     VoiceStatus {
@@ -919,6 +922,16 @@ async fn handle_request(
     Ok(())
 }
 
+/// An Unmute / Undeafen that names no version: not sent; voice's current state, refused.
+fn refused(rt: &RtShared) -> ReplyJson {
+    let mut voice = rt.voice_status();
+    if !voice.voice_running {
+        return ReplyJson::Error { code: "voice_not_running".into() };
+    }
+    voice.refused = true;
+    ReplyJson::Voice { voice }
+}
+
 /// Answer `VoiceControl` / `VoiceStatus` from the realtime lane. A control request waits
 /// (at most `VOICE_ACK_TIMEOUT`) for the voice client's report, on this connection's task.
 async fn voice_reply(req: &Request, rt: &Option<RtShared>) -> ReplyJson {
@@ -934,13 +947,24 @@ async fn voice_reply(req: &Request, rt: &Option<RtShared>) -> ReplyJson {
             mic,
             deaf,
             tray_live,
-            incarnation,
+            ver,
             ..
         } => {
-            if mic.is_none() && deaf.is_none() && tray_live.is_none() {
-                return err("bad_request");
-            }
-            match rt.voice_control_for(*mic, *deaf, *tray_live, *incarnation).await {
+            let cmd = match (*mic, *deaf, *tray_live) {
+                (Some(false), None, None) => VoiceCmd::Mic { live: false, expect: ver.unwrap_or(0) },
+                (Some(true), None, None) => match ver {
+                    Some(v) => VoiceCmd::Mic { live: true, expect: *v },
+                    None => return refused(rt),
+                },
+                (None, Some(true), None) => VoiceCmd::Deaf { on: true, expect: ver.unwrap_or(0) },
+                (None, Some(false), None) => match ver {
+                    Some(v) => VoiceCmd::Deaf { on: false, expect: *v },
+                    None => return refused(rt),
+                },
+                (None, None, Some(v)) => VoiceCmd::TrayLive(v),
+                _ => return err("bad_request"),
+            };
+            match rt.voice_control(cmd).await {
                 Ok(voice) => ReplyJson::Voice { voice },
                 Err(code) => err(code),
             }

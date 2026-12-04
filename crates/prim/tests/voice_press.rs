@@ -31,11 +31,12 @@ use prim_room::rt::VoiceStatusJson;
 use prim_room::transport::iroh::{IrohConfig, IrohTransport, PeerAddrs, RelaySetting};
 
 /// The requests each front end sends, as built at the commit under test. A front end acts on
-/// what it last saw (`seen`), never on anything newer.
+/// what it last saw (`seen`), never on anything newer. Round 4 (docs/room/VOICE-CONTROL.md):
+/// every writer sends one change and the version it saw; voice decides.
 mod fe {
     use super::*;
 
-    /// CLOCK_MONOTONIC microseconds (where a press happens, a942bf1 numbers it with this).
+    /// CLOCK_MONOTONIC microseconds (kept so the cases read the same on every API).
     pub fn now_seq() -> u64 {
         let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
         // SAFETY: ts is a valid out pointer.
@@ -43,66 +44,65 @@ mod fe {
         ts.tv_sec as u64 * 1_000_000 + ts.tv_nsec as u64 / 1_000
     }
 
-    /// The Godot menu's Microphone switch (room_session.gd `set_mic`): the whole desired state
-    /// it holds, with the press's sequence.
+    /// The Godot menu's Microphone switch (room_session.gd `set_mic`): the change and the
+    /// mic version on screen.
     pub fn godot_mic(on: bool, seen: &VoiceState) -> SessionRequest {
-        godot_mic_at(on, seen, now_seq())
+        SessionRequest::SetMic { on, ver: Some(seen.mic_ver) }
     }
 
-    /// The same press, made at `when` (delivered later).
-    pub fn godot_mic_at(on: bool, seen: &VoiceState, when: u64) -> SessionRequest {
-        SessionRequest::SetVoice { mic: Some(on), deaf: Some(seen.want_deaf), seq: Some(when) }
+    /// The same press, made at `when` (delivered later): the version is what was on screen.
+    pub fn godot_mic_at(on: bool, seen: &VoiceState, _when: u64) -> SessionRequest {
+        godot_mic(on, seen)
     }
 
-    /// The menu's Deafen switch: again the whole desired state the menu holds.
+    /// The menu's Deafen switch: the deafen change only, never the mic.
     pub fn godot_deaf(on: bool, seen: &VoiceState) -> SessionRequest {
-        SessionRequest::SetVoice { mic: Some(seen.want_mic), deaf: Some(on), seq: Some(now_seq()) }
+        SessionRequest::SetDeafen { on, ver: Some(seen.deaf_ver) }
     }
 
-    /// `prim ui`'s Mic button: it flips the mic it shows and sends both fields
-    /// (supervise.rs `restart_with`).
+    /// `prim ui`'s Mic button: it flips the mic it shows (supervise.rs `set_mic`).
     pub fn ui_mic_click(seen: &VoiceState) -> Vec<SessionRequest> {
-        vec![SessionRequest::SetMic { on: !seen.mic }, SessionRequest::SetDeafen { on: seen.deaf }]
+        vec![SessionRequest::SetMic { on: !seen.mic, ver: Some(seen.mic_ver) }]
     }
 
-    /// `prim ctl session mic on|off`.
-    pub fn cli_mic(on: bool, _seen: &VoiceState) -> SessionRequest {
-        SessionRequest::SetVoice { mic: Some(on), deaf: None, seq: Some(now_seq()) }
+    /// `prim ctl session mic on|off` (with no VER it names the version the session shows).
+    pub fn cli_mic(on: bool, seen: &VoiceState) -> SessionRequest {
+        SessionRequest::SetMic { on, ver: Some(seen.mic_ver) }
     }
 
     /// `prim ctl session deafen on|off`.
-    pub fn cli_deaf(on: bool, _seen: &VoiceState) -> SessionRequest {
-        SessionRequest::SetVoice { mic: None, deaf: Some(on), seq: Some(now_seq()) }
+    pub fn cli_deaf(on: bool, seen: &VoiceState) -> SessionRequest {
+        SessionRequest::SetDeafen { on, ver: Some(seen.deaf_ver) }
     }
 
-    /// A CLI Unmute and a Godot Mute made in the same microsecond (astra 2).
+    /// A CLI Unmute and a Godot Mute made at the same instant (astra 2).
     pub fn same_instant(seen: &VoiceState) -> (SessionRequest, SessionRequest) {
-        let s = now_seq();
-        (
-            SessionRequest::SetVoice { mic: Some(true), deaf: None, seq: Some(s) },
-            SessionRequest::SetVoice { mic: Some(false), deaf: Some(seen.want_deaf), seq: Some(s) },
-        )
+        (cli_mic(true, seen), godot_mic(false, seen))
     }
 
-    /// The old unsequenced path, as an Unmute: what a writer that knows nothing sends.
+    /// An Unmute from a writer that names no version.
     pub fn unmute_without_version() -> SessionRequest {
-        SessionRequest::SetMic { on: true }
+        SessionRequest::SetMic { on: true, ver: None }
     }
 
-    /// `prim ctl voice mute|unmute` straight to the daemon, from what it read before.
-    pub fn direct_mic(req: u64, on: bool, _seen: &VoiceStatusJson) -> Request {
-        Request::VoiceControl { req, mic: Some(on), deaf: None, tray_live: None, incarnation: None }
+    /// `prim ctl voice mute|unmute VER` straight to the daemon, from what it read before.
+    pub fn direct_mic(req: u64, on: bool, seen: &VoiceStatusJson) -> Request {
+        Request::VoiceControl { req, mic: Some(on), deaf: None, tray_live: None, ver: Some(seen.mic_ver) }
     }
 
-    /// The session's reply says voice acknowledged the request (a942bf1: the desired state
-    /// it carries was applied).
-    pub fn acked(v: &VoiceState) -> bool {
-        !v.pending && v.applied_seq >= v.seq
+    /// The session's reply to a press is voice's acknowledgement.
+    pub fn acked(_v: &VoiceState) -> bool {
+        true
     }
 
     /// Env for a session whose relay of an Unmute is held this long (test hook).
     pub fn hold_unmute_env(ms: &'static str) -> Vec<(&'static str, &'static str)> {
-        vec![("PRIM_SESSION_TEST_SEND_DELAY_MS", ms), ("PRIM_SESSION_TEST_UNMUTE_DELAY_MS", ms)]
+        vec![("PRIM_SESSION_TEST_UNMUTE_DELAY_MS", ms)]
+    }
+
+    /// The session shows voice's first report (its versions), so a press can name one.
+    pub fn has_report(v: &VoiceState) -> bool {
+        v.mic_ver != 0
     }
 }
 
@@ -318,6 +318,11 @@ impl Room {
         }
         let p = self.wait(20, "voice reporting", |p| p.running).await;
         assert!(!p.live, "voice must start muted: {p:?}");
+        // ... and the session shows that report (what every front end reads).
+        while !fe::has_report(&self.seen()) {
+            assert!(Instant::now() < end, "the session never showed voice's report");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
         p
     }
 
@@ -404,7 +409,9 @@ rt_test!(control_a_mute_is_quiet_from_its_ack, async {
     r.press(&fe::godot_mic(false, &seen));
     let base = acked_mute(&r, "control").await;
     r.quiet_from("control", &base, 2000).await;
-    same_voice("control", pid0, p0.inc, &r, &r.probe().await);
+    let p = r.probe().await;
+    same_voice("control", pid0, p0.inc, &r, &p);
+    assert!(p.report.frames > 0 && p.report.frames_while_muted == 0, "the daemon saw frames while voice said muted: {:?}", p.report);
 });
 
 // hole 2 (wiring-check D2): Unmute pressed first and Mute second, delivered in the other order.
@@ -604,6 +611,12 @@ rt_test!(astra7b_deafen_right_after_a_safety_mute_keeps_the_mic_muted, async {
     let base = r.wait(5, "voice's safety mute", |p| !p.live).await;
     r.call(&fe::cli_deaf(true, &r.seen()));
     r.quiet_from("astra 7b", &base, 2500).await;
+    // What is now on screen: the session shows the safety mute (its once-a-second read).
+    let end = Instant::now() + Duration::from_secs(5);
+    while r.seen().mic {
+        assert!(Instant::now() < end, "the session never showed the safety mute");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     let seen = r.seen();
     r.call(&fe::godot_mic(true, &seen));
     r.wait(5, "an Unmute after the safety mute goes live", |p| p.live).await;
@@ -613,7 +626,8 @@ rt_test!(astra7b_deafen_right_after_a_safety_mute_keeps_the_mic_muted, async {
 rt_test!(an_unmute_without_a_version_is_refused, async {
     let r = Room::start(&[]).await;
     let base = r.ready().await;
-    r.call(&fe::unmute_without_version());
+    let st = r.call(&fe::unmute_without_version());
+    assert!(st.voice.refused && !st.voice.mic, "an unversioned Unmute must be refused: {:?}", st.voice);
     r.quiet_from("unversioned unmute", &base, 2000).await;
 });
 

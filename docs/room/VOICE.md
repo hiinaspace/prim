@@ -183,20 +183,25 @@ Godot PrimClient / prim ctl / supervisor --room.sock--> daemon --rt VoiceControl
 voice --SetState (peers)--> daemon       voice --VoiceReport{ack,state}--> daemon --> the requester
 ```
 
-- **Local API** (`room.sock`, JSON): `voice_control {req, mic?, deaf?, tray_live?}` (`mic: true`
-  = microphone live) and `voice_status {req}`. Both answer `{"kind":"voice","voice":{voice_running,
-  session, incarnation, listening, mic, muted, deaf, tray_live, reported, tracking_held}}`;
-  errors are `voice_not_running`, `voice_reconnecting`, `voice_no_ack` (no `VoiceReport`
-  within 1 s) and `bad_request` (nothing to change). A request with no voice client is **not
-  remembered**. `voice_reconnecting` means a voice lease ended less than 4 s ago, or ended
-  while the request waited (so it may or may not have been applied): the process is
-  reconnecting in place. **Do not restart voice on it** (a second launch would be refused
-  BUSY or fight the first); wait a moment and repeat the command (controls are idempotent) or
-  read `voice_status`. Only `voice_not_running` after the grace means start voice.
-- **rt messages.** `VoiceControl{req u32 != 0, mic, deaf, tray_live}` (0x87, daemon to
-  client; each field is one byte: 0 leave, 1 false, 2 true). `VoiceReport{ack u32, state u8}`
-  (0x06, client to daemon; `state` bits: 1 muted, 2 deaf, 4 tray_live; `ack` is the request it
-  answers, 0 for a change the client made itself). `TrackingLease{held}` (0x88, daemon to
+- **Who decides (wiring round 4): voice.** Mute and Deafen always apply; Unmute and Undeafen
+  are compare-and-set against the version the sender saw. The operation, its versions, the
+  wire formats and every front end are in [VOICE-CONTROL.md](VOICE-CONTROL.md).
+- **Local API** (`room.sock`, JSON): `voice_control {req, mic? | deaf? | tray_live?, ver?}`
+  (exactly one field; `mic: true` = microphone live; `ver` needed to open) and
+  `voice_status {req}`. Both answer `{"kind":"voice","voice":{voice_running, session,
+  incarnation, listening, mic, muted, deaf, tray_live, reported, tracking_held, mic_ver,
+  deaf_ver, refused, frames, frames_while_muted}}`; errors are `voice_not_running`,
+  `voice_reconnecting`, `voice_no_ack` (no `VoiceReport` within 1 s) and `bad_request`. A
+  request with no voice client is **not remembered**. `voice_reconnecting` means a voice
+  lease ended less than 4 s ago, or ended while the request waited (so it may or may not have
+  been applied): the process is reconnecting in place. **Do not restart voice on it**; wait a
+  moment and send the same command again (safe: voice decides it against its version) or read
+  `voice_status`. Only `voice_not_running` after the grace means start voice.
+- **rt messages.** `VoiceControl{req u32 != 0, kind, value, expect u64}` (0x87, daemon to
+  client; one field per message) and `VoiceReport{ack u32, state u8, mic_ver, deaf_ver,
+  refused}` (0x06, client to daemon; `state` bits: 1 muted, 2 deaf, 4 tray_live; `ack` is the
+  request it answers, 0 for a change the client made itself), RT_PROTO 2; see
+  VOICE-CONTROL.md. `TrackingLease{held}` (0x88, daemon to
   client; sent on voice acquire with the current state and on every tracking acquire/release).
   The client sends `SetState` (the `member/<id>/voice` flags) and then `VoiceReport`.
 - **Mute** drops frames before the encoder; capture keeps running (so the OS microphone
@@ -215,7 +220,9 @@ voice --SetState (peers)--> daemon       voice --VoiceReport{ack,state}--> daemo
   audible after about one key propagation, not instantly.
 - **Safety default.** On a *held to released* transition of the tracking lease (seen by voice,
   not on an initial "not held") the client mutes unless `tray_live` is set (`--tray-live` or
-  `voice_control tray_live`). It keeps listening. A later explicit unmute is not undone.
+  `voice_control tray_live`). It keeps listening. It is a Mute like any other (it takes a new
+  mic version), so an Unmute made from a view older than it is refused; a later Unmute made
+  from the current version applies and is not undone.
 - **Listener cleared.** On the same transition the stored head pose is dropped: the mixer falls
   back to the seat/origin pose (default head, identity rotation) at once. The daemon also drops
   its stale forwarded pose.
@@ -224,8 +231,9 @@ voice --SetState (peers)--> daemon       voice --VoiceReport{ack,state}--> daemo
 - **Acknowledgement.** The control thread sets the targets, waits up to 100 ms until the
   encoder and the mixer have each passed a frame boundary under the new version, then reports
   (`control_ack_timeouts` counts a miss). The rt reader never waits for it.
-- **CLI:** `prim ctl voice mute|unmute|deafen|undeafen|tray-live|no-tray|status` prints the
-  client's report as JSON (exit 1 with `voice not running` or `no ack`).
+- **CLI:** `prim ctl voice mute|unmute [VER]|deafen|undeafen [VER]|tray-live|no-tray|status`
+  prints the client's report as JSON (exit 1 with `voice not running` or `no ack`). Without
+  `VER`, unmute/undeafen name the version voice reports at that moment.
 - **Oracles:** `tools/r0/oracles.py vc` (see "Oracles (R0)").
 
 ## `prim-voice`

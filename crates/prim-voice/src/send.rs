@@ -163,6 +163,9 @@ impl MicGate {
 pub struct GateCounts {
     pub muted_frames: u64,
     pub end_markers: u64,
+    /// The last frame through the gate was dropped whole: the talkspurt is over and
+    /// nothing more goes out until the gate opens again.
+    pub quiet: bool,
 }
 
 /// Push `pcm` through the gate into the encoder, handing every packet to `emit`. A muted frame
@@ -184,6 +187,7 @@ pub fn feed_gated<F: FnMut(VoicePacket) -> bool>(
     while let Some(g) = gate.next(live(), fade) {
         match g {
             Gated::Frame => {
+                counts.quiet = false;
                 enc.push_pcm(gate.frame());
                 let budget = poll_budget(gate.frame().len(), gate_rate(gate));
                 if !drain_encoder(enc, budget, stats, &mut emit) {
@@ -209,6 +213,7 @@ pub fn feed_gated<F: FnMut(VoicePacket) -> bool>(
                     }
                 }
                 enc.advance_dropped_frames(1);
+                counts.quiet = true;
             }
         }
     }
@@ -239,6 +244,13 @@ fn send_packet(sh: &Shared, fault: &mut FaultState, p: VoicePacket, sent: &mut u
 }
 
 fn send_now(sh: &Shared, p: &VoicePacket, sent: &mut u64) -> bool {
+    // After a Mute was reported nothing goes out until an Unmute (control.rs): the check
+    // and the send are one step with respect to the report.
+    let _wire = sh.ctl.wire.lock().unwrap();
+    if sh.ctl.sealed.load(Ordering::SeqCst) {
+        sh.stats.bump("drop_sealed");
+        return true;
+    }
     let env = envelope(p, sh.incarnation, *sent);
     let bytes = env.payload.len() as u64;
     let now = mono_us();
@@ -299,7 +311,7 @@ fn encoder_loop(sh: &Shared) {
     let mut tmp = vec![0f32; 4096];
     let mut gate: Option<MicGate> = None;
     let mut gate_gain = if sh.ctl.mic_live.load(Ordering::SeqCst) { 1.0 } else { 0.0 };
-    let mut counts = GateCounts::default();
+    let mut counts = GateCounts { quiet: gate_gain <= 0.0, ..GateCounts::default() };
     let fade = !sh.cfg.test_no_fade;
     while !sh.is_shutdown() {
         // The control version this pass will honour: read before the frame boundaries it
@@ -330,6 +342,10 @@ fn encoder_loop(sh: &Shared) {
         let n = sh.cap_ring.pop(&mut tmp);
         if n == 0 && enc.is_none() {
             sh.ctl.enc_seen.store(ctl_version, Ordering::SeqCst);
+            // Nothing was ever encoded on this encoder: nothing is in flight.
+            if !sh.ctl.mic_live.load(Ordering::SeqCst) {
+                sh.ctl.enc_quiet.store(ctl_version, Ordering::SeqCst);
+            }
             std::thread::sleep(Duration::from_millis(2));
             continue;
         }
@@ -371,6 +387,11 @@ fn encoder_loop(sh: &Shared) {
             sh.stats.add("mic_end_markers", counts.end_markers - before.end_markers);
         }
         sh.ctl.enc_seen.store(ctl_version, Ordering::SeqCst);
+        // Quiet under this version: every frame of the pass was judged after the target
+        // went off (the version was read first), and the last one ended the talkspurt.
+        if counts.quiet && !sh.ctl.mic_live.load(Ordering::SeqCst) {
+            sh.ctl.enc_quiet.store(ctl_version, Ordering::SeqCst);
+        }
         if !ok {
             return;
         }

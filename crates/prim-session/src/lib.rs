@@ -10,8 +10,9 @@
 //! - Everything it spawns gets its own process group and outlives it: quitting Godot or
 //!   even killing the session leaves the room and voice running, and a new session
 //!   adopts both (it finds the daemon on `room.sock` and the voice client in `/proc`).
-//! - Mic and deafen are requests to the running voice client ([`Control::set_voice_state`],
-//!   round VC): nothing restarts, the incarnation stays. Voice starts only when absent.
+//! - Mic and deafen are relayed to the running voice client, which alone decides them
+//!   ([`Control::set_voice`], docs/room/VOICE-CONTROL.md): nothing restarts, the
+//!   incarnation stays, and the session keeps no mic or deafen state of its own.
 
 mod daemon;
 mod procs;
@@ -25,6 +26,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
+use prim_client::client::{VoiceError, VoiceSet};
 use prim_client::paths;
 use prim_client::session::{
     read_request, write_reply, SessionClient, SessionReply, SessionRequest, SessionStatus,
@@ -50,8 +52,7 @@ pub(crate) struct State {
 #[derive(Clone)]
 pub struct Control {
     state: Arc<Mutex<State>>,
-    /// Signalled when a request is written and when voice acknowledges one: the supervisor
-    /// (the only sender to the voice client) wakes on it, request callers wait on it.
+    /// Signalled when a supervisor probe of voice finishes.
     changed: Arc<Condvar>,
 }
 
@@ -119,28 +120,55 @@ impl Control {
         Ok(status_of(&s))
     }
 
-    /// The one place mic and deafen change. It writes the desired state and wakes the
-    /// supervisor, which alone talks to the voice client (always sending the whole desired
-    /// state, so requests cannot overtake each other). The call waits up to 3 s for voice to
-    /// acknowledge; the returned status shows what voice reports, and `voice.pending` says
-    /// whether the change is still being applied. A toggle never starts or replaces voice.
-    /// `seq` is the press's sequence: a request older than the desired state is dropped and
-    /// answered at once with the current status (whose `voice.seq` is newer than it).
-    pub fn set_voice_state(&self, mic: Option<bool>, deaf: Option<bool>, seq: Option<u64>) -> Result<SessionStatus, String> {
-        let mut s = self.lock();
-        if s.voice.set_desired(mic, deaf, seq).is_none() {
-            return Ok(status_of(&s));
-        }
-        self.changed.notify_all();
-        let end = Instant::now() + Duration::from_secs(3);
-        while !s.voice.settled() {
-            let left = end.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                break;
+    /// The one place mic and deafen change: relay `set` to the voice process, which decides
+    /// it (a Mute / Deafen always applies; an Unmute / Undeafen only against the version the
+    /// sender saw), and return voice's report. The session holds no desired state and never
+    /// makes an Unmute itself. An Unmute / Undeafen without a version is refused here. With
+    /// no room up nothing can be sending: a Mute / Deafen is answered at once, an Unmute /
+    /// Undeafen is refused. Never starts or replaces voice. The state lock is not held
+    /// while voice is asked, so status reads and other presses go on meanwhile.
+    pub fn set_voice(&self, set: VoiceSet) -> Result<SessionStatus, String> {
+        let opens = matches!(set, VoiceSet::Mic { live: true, .. } | VoiceSet::Deaf { on: false, .. });
+        let unversioned = matches!(set, VoiceSet::Mic { ver: None, .. } | VoiceSet::Deaf { ver: None, .. });
+        let sock = {
+            let mut s = self.lock();
+            if s.room.phase() != "up" || (opens && unversioned) {
+                let mut st = status_of(&s);
+                st.voice.refused = opens;
+                return Ok(st);
             }
-            s = self.changed.wait_timeout(s, left).unwrap_or_else(|e| e.into_inner()).0;
+            s.voice.relaying += 1;
+            s.room_socket.clone()
+        };
+        // A Mute / Deafen while our voice process is between leases (`voice_not_running`
+        // from the daemon, the process still alive) waits for it to come back: it may come
+        // back live, and the Mute must land. Up to 5 s, then the answer stands.
+        let end = Instant::now() + Duration::from_secs(5);
+        let r = loop {
+            match voice::Link::set(&voice::Daemon, &sock, set) {
+                Err(VoiceError::NotRunning) if !opens && Instant::now() < end && self.lock().voice.running() => {
+                    std::thread::sleep(Duration::from_millis(200))
+                }
+                r => break r,
+            }
+        };
+        let mut s = self.lock();
+        s.voice.relaying -= 1;
+        match r {
+            Ok(v) => {
+                s.voice.fold(&v);
+                let mut st = status_of(&s);
+                st.voice.refused = v.refused;
+                Ok(st)
+            }
+            // No voice holds the lease: nothing is sending, and there is nothing to open.
+            Err(VoiceError::NotRunning) => {
+                let mut st = status_of(&s);
+                st.voice.refused = opens;
+                Ok(st)
+            }
+            Err(e) => Err(format!("voice did not confirm the change ({e}); it is safe to press again")),
         }
-        Ok(status_of(&s))
     }
 
     pub fn quit(&self) -> SessionStatus {
@@ -215,9 +243,10 @@ pub fn run(opts: Options) -> Result<()> {
         std::thread::Builder::new()
             .name("supervise".into())
             .spawn(move || loop {
-                // The only thread that talks to the voice client: plan under the lock,
-                // talk unlocked (status calls, ctl and accept never wait for voice), fold
-                // the answer in, and go round again at once if a newer request arrived.
+                // Lifecycle and a once-a-second read of voice's report: plan under the
+                // lock, read unlocked (status calls, ctl and accept never wait for voice),
+                // fold the report in by version. Mic and deafen are relayed by the request
+                // threads (`set_voice`), never sent from here.
                 let job = {
                     let mut s = c.lock();
                     tick(&mut s);
@@ -322,9 +351,8 @@ fn handle(c: &Control, req: SessionRequest) -> Result<SessionStatus, String> {
         Leave => c.leave(),
         Cancel => c.cancel(),
         Voice { on } => c.set_voice_wanted(on),
-        SetMic { on } => c.set_voice_state(Some(on), None, None),
-        SetDeafen { on } => c.set_voice_state(None, Some(on), None),
-        SetVoice { mic, deaf, seq } => c.set_voice_state(mic, deaf, seq),
+        SetMic { on, ver } => c.set_voice(VoiceSet::Mic { live: on, ver }),
+        SetDeafen { on, ver } => c.set_voice(VoiceSet::Deaf { on, ver }),
         Quit => Ok(c.quit()),
     }
 }

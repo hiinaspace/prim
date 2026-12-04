@@ -943,14 +943,14 @@ async fn controls_during_a_voice_reconnect_are_not_reported_as_not_running() {
 
     // Voice never ran: plain "not running".
     assert_eq!(
-        rt.voice_control(Some(false), None, None).await.unwrap_err(),
+        rt.voice_control(room_core::rt::VoiceCmd::Mic { live: false, expect: 0 }).await.unwrap_err(),
         "voice_not_running"
     );
 
     let c1 = acquire(&path, Role::Voice, 11, LM).await;
     let waiting = {
         let rt = rt.clone();
-        tokio::spawn(async move { rt.voice_control(Some(false), None, None).await })
+        tokio::spawn(async move { rt.voice_control(room_core::rt::VoiceCmd::Mic { live: false, expect: 0 }).await })
     };
     wait_msg(&c1.sock, 2000, |m| matches!(m, RtMsg::VoiceControl { .. })).await;
     // The link drops before the report: the request may have been applied.
@@ -958,22 +958,29 @@ async fn controls_during_a_voice_reconnect_are_not_reported_as_not_running() {
     assert_eq!(waiting.await.unwrap().unwrap_err(), "voice_reconnecting");
     // And a new one right after says the same.
     assert_eq!(
-        rt.voice_control(Some(true), None, None).await.unwrap_err(),
+        rt.voice_control(room_core::rt::VoiceCmd::Mic { live: true, expect: 3 }).await.unwrap_err(),
         "voice_reconnecting"
     );
     // The reconnected client takes controls again.
     let c2 = acquire(&path, Role::Voice, 11, LM).await;
     let again = {
         let rt = rt.clone();
-        tokio::spawn(async move { rt.voice_control(Some(true), None, None).await })
+        tokio::spawn(async move { rt.voice_control(room_core::rt::VoiceCmd::Mic { live: true, expect: 3 }).await })
     };
     let req = match wait_msg(&c2.sock, 2000, |m| matches!(m, RtMsg::VoiceControl { .. })).await {
         RtMsg::VoiceControl { req, .. } => req,
         _ => unreachable!(),
     };
     c2.sock
-        .send_msg(&RtMsg::VoiceReport { ack: req, state: 0 })
+        .send_msg(&RtMsg::VoiceReport {
+            ack: req,
+            state: 0,
+            mic_ver: 4,
+            deaf_ver: 1,
+            refused: false,
+        })
         .await
         .unwrap();
-    assert!(again.await.unwrap().is_ok());
+    let v = again.await.unwrap().unwrap();
+    assert_eq!((v.mic_ver, v.refused), (4, false), "the reply is voice's report");
 }

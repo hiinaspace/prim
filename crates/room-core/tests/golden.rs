@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use room_core::frame::{caps, AckStatus, Datagram, Frame, Hello, Reason, Target};
 use room_core::grants::GrantSet;
 use room_core::record::{build, Kind, Record};
-use room_core::rt::{peer_flags, report_bits, Pose, Role, RtMsg, RT_PROTO};
+use room_core::rt::{peer_flags, report_bits, Pose, Role, RtMsg, VoiceCmd, RT_PROTO};
 use room_core::staterec::{Class, Lifetime, Presence, Scope, StateRecord, Version};
 use room_core::token::InviteToken;
 use room_core::voice::{
@@ -373,15 +373,19 @@ fn vectors() -> BTreeMap<String, String> {
             RtMsg::VoiceReport {
                 ack: 0x0102_0304,
                 state: report_bits::MUTED | report_bits::TRAY_LIVE,
+                mic_ver: (0x8badf00d_u64 << 31) | 2,
+                deaf_ver: (0x8badf00d_u64 << 31) | 1,
+                refused: false,
             },
         ),
         (
             "rt.voice_control",
             RtMsg::VoiceControl {
                 req: 0x0102_0304,
-                mic: Some(false),
-                deaf: None,
-                tray_live: Some(true),
+                cmd: VoiceCmd::Mic {
+                    live: true,
+                    expect: (0x8badf00d_u64 << 31) | 2,
+                },
             },
         ),
         (
@@ -399,12 +403,15 @@ fn vectors() -> BTreeMap<String, String> {
     v
 }
 
-/// `VoiceControl` with req 0; with an unknown tri-state; `VoiceReport` with an unknown bit;
+/// `VoiceControl` with req 0; with an unknown kind; `VoiceReport` with an unknown bit;
 /// `TrackingLease` with held = 2.
 const RT_NEGATIVES: &[(&str, &[u8])] = &[
-    ("rtbad.control_req_0", &[0x87, 0, 0, 0, 0, 1, 0, 0]),
-    ("rtbad.control_tristate_3", &[0x87, 1, 0, 0, 0, 3, 0, 0]),
-    ("rtbad.report_bit_3", &[0x06, 1, 0, 0, 0, 0x08]),
+    ("rtbad.control_req_0", &[0x87, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+    ("rtbad.control_kind_4", &[0x87, 1, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+    (
+        "rtbad.report_bit_3",
+        &[0x06, 1, 0, 0, 0, 0x08, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    ),
     ("rtbad.tracking_held_2", &[0x88, 2]),
 ];
 

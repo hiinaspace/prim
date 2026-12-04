@@ -1,38 +1,26 @@
 //! `prim voice` as a child of the session: kept running while a room is up.
 //!
-//! Mic and deafen are **level-triggered**: a request only writes `desired` (with a
-//! monotonic `gen`); one thread, the supervisor, owns every conversation with the voice
-//! client and always sends the *full* desired state. Nothing is replayed from an older
-//! request, so a late mute cannot be overtaken by an older unmute.
+//! Wiring round 4 (docs/room/VOICE-CONTROL.md): the voice process is the one authority for
+//! mic and deafen. The session keeps no desired mic or deafen state and never makes an
+//! Unmute of its own. It does three things only:
 //!
-//! - `desired` / `gen`: what the person asked for last. Requests never talk to voice.
-//! - `mic` / `deaf` / `reported_gen`: what voice last acknowledged, and for which `gen`.
-//!   `reported_gen < gen` is "applying" (the `pending` flag in the status).
-//! - A reply counts only for the process it was sent to, and a status read counts only if
-//!   no request or ack happened since it was taken.
-//! - Every start the session makes is `--start-muted` and sets `desired.mic = false`;
-//!   `--start-deaf` follows `desired.deaf`. Only an explicit request opens the mic.
-//! - A toggle never starts, replaces or takes over a voice process; only `Voice{on}`
-//!   (`turn_on`) and the room coming up (`poll`) start one.
-//! - The process is never restarted for a toggle, so the stream and incarnation stay. Exit 4
-//!   means another program took the lease over (or policy ended it): not fought.
-//! - No IPC happens while the session state lock is held: the supervisor takes a [`Job`]
-//!   under the lock, talks to voice unlocked, and hands the [`JobResult`] back to `finish`.
-//! - Wiring fix 3: every desired state carries a sequence (`desired_seq`). A front end's
-//!   press brings the one it was given where it happened (CLOCK_MONOTONIC us); a request
-//!   whose sequence is not above the current one is dropped, so requests from Godot's
-//!   per-request threads, `prim ctl` or a tray may arrive in any order. The session's own
-//!   changes (a start is muted, voice's safety mute, adoption, stop) take the next sequence
-//!   at the time they happen.
-//! - A send is for the process it was planned for: it names that process's stream
-//!   incarnation (the session chooses it: `--incarnation`), and the daemon refuses it for any
-//!   other lease holder, so a relaunched voice never receives its predecessor's unmute.
+//! - **Lifecycle.** It starts voice when a room is up (always `--start-muted`, with
+//!   `--start-deaf` if voice last reported deafened, and a fresh `--incarnation`), notices
+//!   exits, and adopts a voice process an earlier session left running.
+//! - **Relay.** A front end's Mute / Unmute / Deafen / Undeafen (with the version it saw) goes
+//!   to voice unchanged, through the daemon ([`Link::set`]); the reply is voice's report. A
+//!   retry is safe: a repeated Unmute names a version voice has moved past and is refused.
+//! - **Report.** What it shows is what voice last reported, folded in version order, so a
+//!   late reply or a stale status read never replaces a newer one.
+//!
+//! A toggle never starts, replaces or takes over a voice process. Exit 4 means another
+//! program took the lease over (or policy ended it): not fought.
 
 use std::path::{Path, PathBuf};
 use std::process::Child;
 use std::time::{Duration, Instant};
 
-use prim_client::client::{Client, VoiceError};
+use prim_client::client::{Client, VoiceError, VoiceSet};
 use prim_client::paths;
 use prim_client::session::VoiceState;
 use prim_client::transport::UnixTransport;
@@ -40,19 +28,11 @@ use prim_client::wire::VoiceStatus;
 
 use crate::procs;
 
-/// What the person wants voice to do. Always sent whole.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct Desired {
-    pub mic: bool,
-    pub deaf: bool,
-}
-
 /// The one way to talk to a running voice client (faked in tests).
 pub trait Link {
     fn status(&self, sock: &Path) -> Result<VoiceStatus, VoiceError>;
-    /// Send the full desired state to the voice process with stream incarnation `inc`
-    /// (`None`: whoever holds the lease, for a process adopted with no known incarnation).
-    fn control(&self, sock: &Path, want: Desired, inc: Option<u32>) -> Result<VoiceStatus, VoiceError>;
+    /// Relay one change to voice and return its report.
+    fn set(&self, sock: &Path, set: VoiceSet) -> Result<VoiceStatus, VoiceError>;
 }
 
 /// The real thing: the room daemon's local API (`voice_control` / `voice_status`).
@@ -63,37 +43,37 @@ impl Link for Daemon {
         connect(sock)?.voice_status()
     }
 
-    fn control(&self, sock: &Path, want: Desired, inc: Option<u32>) -> Result<VoiceStatus, VoiceError> {
-        let tray = crate::tray::live();
+    fn set(&self, sock: &Path, set: VoiceSet) -> Result<VoiceStatus, VoiceError> {
         let c = connect(sock)?;
-        if let Some(d) = test_send_delay() {
+        if let Some(d) = test_delay(set) {
             std::thread::sleep(d);
         }
-        // `voice_reconnecting` is wait-and-retry, never a restart. One short wait here; the
-        // supervisor comes back for more. Every attempt names the planned process, so a
-        // successor that took the lease meanwhile answers `voice_wrong_incarnation`.
-        for _ in 0..3 {
-            match c.voice_control_for(Some(want.mic), Some(want.deaf), Some(tray), inc) {
-                Err(VoiceError::Reconnecting) => std::thread::sleep(Duration::from_millis(300)),
+        // `voice_reconnecting` / no ack: wait and send the same change again (never a
+        // restart). Safe because voice decides each one against its own version.
+        let end = Instant::now() + Duration::from_secs(3);
+        loop {
+            match c.voice_set(set) {
+                Err(VoiceError::Reconnecting | VoiceError::NoAck) if Instant::now() < end => {
+                    std::thread::sleep(Duration::from_millis(200))
+                }
                 r => return r,
             }
         }
-        Err(VoiceError::Reconnecting)
     }
 }
 
-/// Test only: with `PRIM_SESSION_VOICE_TEST` set, `PRIM_SESSION_TEST_SEND_DELAY_MS` holds
-/// every planned send this long before it goes out, so a test can replace the voice process
-/// inside that window deterministically (`crates/prim/tests/voice_press.rs`).
-fn test_send_delay() -> Option<Duration> {
+/// Test only, with `PRIM_SESSION_VOICE_TEST` set: `PRIM_SESSION_TEST_SEND_DELAY_MS` holds
+/// every relay this long before it goes out, `PRIM_SESSION_TEST_UNMUTE_DELAY_MS` holds only
+/// Unmutes, so a test can put other presses or a relaunch inside the window
+/// (`crates/prim/tests/voice_press.rs`).
+fn test_delay(set: VoiceSet) -> Option<Duration> {
     std::env::var_os("PRIM_SESSION_VOICE_TEST")?;
-    let ms: u64 = std::env::var("PRIM_SESSION_TEST_SEND_DELAY_MS").ok()?.parse().ok()?;
-    Some(Duration::from_millis(ms))
-}
-
-/// CLOCK_MONOTONIC microseconds: the clock press sequences come from.
-fn mono_us() -> u64 {
-    prim_client::session::press_seq()
+    let ms = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+    let mut t = ms("PRIM_SESSION_TEST_SEND_DELAY_MS");
+    if matches!(set, VoiceSet::Mic { live: true, .. }) {
+        t += ms("PRIM_SESSION_TEST_UNMUTE_DELAY_MS");
+    }
+    (t > 0).then(|| Duration::from_millis(t))
 }
 
 /// A nonzero stream incarnation for a new voice process, different from `prev`.
@@ -102,7 +82,8 @@ fn fresh_incarnation(prev: Option<u32>) -> u32 {
     let mut n = 0u64;
     loop {
         let mut h = std::collections::hash_map::RandomState::new().build_hasher();
-        h.write_u64(mono_us() ^ n);
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        h.write_u64(now.map(|d| d.as_nanos() as u64).unwrap_or(0) ^ n);
         h.write_u32(std::process::id());
         let i = h.finish() as u32;
         if i != 0 && Some(i) != prev {
@@ -123,18 +104,18 @@ fn connect(sock: &Path) -> Result<Client, VoiceError> {
     Err(VoiceError::Other("room daemon not reachable".into()))
 }
 
-/// One conversation with the voice client, planned under the lock.
+/// What voice last reported, with its versions.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Seen {
+    pub mic: bool,
+    pub deaf: bool,
+    pub mic_ver: u64,
+    pub deaf_ver: u64,
+}
+
+/// A status read, planned under the lock (the supervisor's probe).
 pub struct Job {
     pid: i32,
-    /// The planned process's stream incarnation: the send is for it alone.
-    inc: Option<u32>,
-    gen: u64,
-    /// The sequence of the desired state in `want`.
-    seq: u64,
-    acks: u64,
-    want: Desired,
-    /// Send `want` (true) or only read the status (false).
-    send: bool,
 }
 
 pub struct JobResult {
@@ -142,27 +123,18 @@ pub struct JobResult {
     res: Result<VoiceStatus, VoiceError>,
 }
 
-/// Unlocked: do the conversation.
+/// Unlocked: do the read.
 pub fn run_job(link: &dyn Link, sock: &Path, job: Job) -> JobResult {
-    let res = if job.send { link.control(sock, job.want, job.inc) } else { link.status(sock) };
-    JobResult { job, res }
+    JobResult { res: link.status(sock), job }
 }
 
 pub struct Voice {
     /// The session starts voice by itself once a room is up.
     pub wanted: bool,
     /// What voice last reported (never what was asked for).
-    pub mic: bool,
-    pub deaf: bool,
-    desired: Desired,
-    /// Sequence of `desired`: the press (or the session's own change) it came from.
-    desired_seq: u64,
-    /// The highest sequence voice acknowledged (or was started in).
-    applied_seq: u64,
-    gen: u64,
-    reported_gen: u64,
-    /// Bumped on every acknowledgement and every start: a status read taken before is stale.
-    acks: u64,
+    seen: Seen,
+    /// Relays in flight (the `pending` flag).
+    pub relaying: u32,
     child: Option<Child>,
     /// A voice client left by an earlier session (we have no `Child`, only its pid).
     adopted: Option<i32>,
@@ -172,25 +144,16 @@ pub struct Voice {
     detail: String,
     starts: u32,
     last_probe: Option<Instant>,
-    retry_at: Option<Instant>,
     /// Private-sink mode for tests: a tone "microphone" and a null output, never real devices.
     test: bool,
 }
 
 impl Voice {
     pub fn new(auto: bool) -> Voice {
-        let seq = mono_us();
         Voice {
             wanted: auto,
-            // The mic starts muted: being in the room without talking is the default.
-            mic: false,
-            deaf: false,
-            desired: Desired::default(),
-            desired_seq: seq,
-            applied_seq: seq,
-            gen: 0,
-            reported_gen: 0,
-            acks: 0,
+            seen: Seen::default(),
+            relaying: 0,
             child: None,
             adopted: None,
             inc: None,
@@ -198,7 +161,6 @@ impl Voice {
             detail: String::new(),
             starts: 0,
             last_probe: None,
-            retry_at: None,
             test: std::env::var_os("PRIM_SESSION_VOICE_TEST").is_some()
                 || std::env::var_os("PRIM_UI_VOICE_TEST").is_some(),
         }
@@ -212,46 +174,53 @@ impl Voice {
         self.pid().is_some()
     }
 
-    /// Voice has acknowledged everything asked so far (or there is nothing to apply it to).
-    pub fn settled(&self) -> bool {
-        !self.running() || self.reported_gen >= self.gen
-    }
-
-    pub fn gen(&self) -> u64 {
-        self.gen
+    #[cfg(test)]
+    pub fn seen(&self) -> Seen {
+        self.seen
     }
 
     pub fn view(&self) -> VoiceState {
         VoiceState {
             running: self.running(),
             wanted: self.wanted,
-            mic: self.mic,
-            deaf: self.deaf,
+            mic: self.seen.mic,
+            deaf: self.seen.deaf,
             state: self.state.to_string(),
             detail: self.detail.clone(),
             pid: self.pid().map(|p| p as u32),
             starts: self.starts,
-            pending: self.running() && self.reported_gen < self.gen,
-            want_mic: self.desired.mic,
-            want_deaf: self.desired.deaf,
-            seq: self.desired_seq,
-            applied_seq: self.applied_seq,
+            pending: self.relaying > 0,
+            mic_ver: self.seen.mic_ver,
+            deaf_ver: self.seen.deaf_ver,
+            incarnation: self.inc.unwrap_or(0),
+            refused: false,
         }
     }
 
-    /// The sequence for a change the session makes itself, now.
-    fn own_seq(&mut self) -> u64 {
-        self.desired_seq = (self.desired_seq + 1).max(mono_us());
-        self.desired_seq
+    /// Take in a report from voice (a relay's reply or a status read), in version order: a
+    /// report for another process, or older than what is shown, changes nothing.
+    pub fn fold(&mut self, st: &VoiceStatus) {
+        if !st.voice_running || !st.reported || st.incarnation == 0 {
+            return;
+        }
+        match self.inc {
+            Some(i) if i != st.incarnation => return,
+            Some(_) => {}
+            // Adopted with no incarnation on its command line: the lease holder's.
+            None if self.running() => self.inc = Some(st.incarnation),
+            None => return,
+        }
+        if st.mic_ver >= self.seen.mic_ver {
+            self.seen.mic = st.mic;
+            self.seen.mic_ver = st.mic_ver;
+        }
+        if st.deaf_ver >= self.seen.deaf_ver {
+            self.seen.deaf = st.deaf;
+            self.seen.deaf_ver = st.deaf_ver;
+        }
     }
 
-    /// The desired state is settled as it is (a start, an adoption, voice's own mute).
-    fn settle_desired_here(&mut self) {
-        let s = self.own_seq();
-        self.applied_seq = s;
-    }
-
-    /// Voice starts once, muted, with the wanted deafen state; later changes are requests.
+    /// Voice starts muted, with the deafen state it last reported.
     fn args(&self, sock: &Path, takeover: bool) -> Vec<String> {
         let capture = if self.test { "tone:auto" } else { "device" };
         let output = if self.test { "null" } else { "device" };
@@ -261,10 +230,10 @@ impl Voice {
             format!("--levels={}", paths::voice_levels(sock).display()),
             format!("--capture={capture}"),
             format!("--output={output}"),
-            // Always muted: only an explicit request from an attached client opens the mic.
+            // Always muted: only an Unmute from a front end opens the mic.
             "--start-muted".to_string(),
         ];
-        if self.desired.deaf {
+        if self.seen.deaf {
             a.push("--start-deaf".into());
         }
         if crate::tray::live() {
@@ -279,7 +248,7 @@ impl Voice {
     /// Keep this a single place: how a start is made.
     fn start(&mut self, sock: &Path, takeover: bool) {
         let mut args = self.args(sock, takeover);
-        // The session names the stream, so a send can be addressed to this process alone.
+        // A new incarnation: every version the old process handed out is stale for it.
         let inc = fresh_incarnation(self.inc);
         args.push(format!("--incarnation={inc}"));
         match procs::spawn(&args, "voice.log") {
@@ -290,25 +259,15 @@ impl Voice {
                 self.state = "running";
                 self.detail.clear();
                 self.starts += 1;
-                self.started_as_desired();
+                // Muted, deafened as before, no version yet (its first report brings them).
+                self.seen = Seen { mic: false, deaf: self.seen.deaf, mic_ver: 0, deaf_ver: 0 };
+                self.last_probe = None;
             }
             Err(e) => {
                 self.state = "failed";
                 self.detail = e.to_string();
             }
         }
-    }
-
-    /// A new process starts muted and with `desired.deaf`: that is also what is desired now.
-    fn started_as_desired(&mut self) {
-        self.desired.mic = false;
-        self.settle_desired_here();
-        self.gen += 1;
-        self.reported_gen = self.gen;
-        self.mic = false;
-        self.deaf = self.desired.deaf;
-        self.acks += 1;
-        self.retry_at = None;
     }
 
     fn kill_running(&mut self, sock: &Path) {
@@ -338,15 +297,9 @@ impl Voice {
         self.kill_running(sock);
         self.state = "off";
         self.detail.clear();
-        // Next time voice is turned on it starts muted and hearing, as documented.
-        self.desired = Desired::default();
-        self.settle_desired_here();
         self.inc = None;
-        self.gen += 1;
-        self.reported_gen = self.gen;
-        self.acks += 1;
-        self.mic = false;
-        self.deaf = false;
+        // Next time voice is turned on it starts muted and hearing, as documented.
+        self.seen = Seen::default();
     }
 
     /// Someone turned voice on. If another program held the lease (or voice kept
@@ -362,103 +315,27 @@ impl Voice {
         }
     }
 
-    /// A request for mic and/or deafen: write `desired` and bump `gen`, nothing else. It never
-    /// starts, replaces or takes over a voice process and never talks to voice. `seq` is the
-    /// press's sequence (`None`: numbered on arrival). Returns the new `gen`, or `None` when
-    /// the request is older than the desired state (dropped); the supervisor applies it.
-    pub fn set_desired(&mut self, mic: Option<bool>, deaf: Option<bool>, seq: Option<u64>) -> Option<u64> {
-        match seq {
-            Some(s) if s <= self.desired_seq => return None,
-            Some(s) => self.desired_seq = s,
-            None => {
-                self.own_seq();
-            }
-        }
-        if let Some(m) = mic {
-            self.desired.mic = m;
-        }
-        if let Some(d) = deaf {
-            self.desired.deaf = d;
-        }
-        self.gen += 1;
-        Some(self.gen)
-    }
-
-    /// Under the lock: what should the supervisor say to the voice client next, if anything?
+    /// Under the lock: a status read once a second while voice runs (it is how voice's own
+    /// changes, such as its safety mute, reach the status).
     pub fn next_job(&mut self, room_up: bool) -> Option<Job> {
         let pid = self.pid()?;
         if !room_up {
             return None;
         }
-        let now = Instant::now();
-        if self.reported_gen < self.gen {
-            if self.retry_at.is_some_and(|t| now < t) {
-                return None;
-            }
-            return Some(self.job(pid, true));
-        }
         if self.last_probe.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
-            self.last_probe = Some(now);
-            return Some(self.job(pid, false));
+            self.last_probe = Some(Instant::now());
+            return Some(Job { pid });
         }
         None
     }
 
-    fn job(&self, pid: i32, send: bool) -> Job {
-        Job { pid, inc: self.inc, gen: self.gen, seq: self.desired_seq, acks: self.acks, want: self.desired, send }
-    }
-
-    /// Under the lock again: fold in the outcome of a conversation.
+    /// Under the lock again: fold in the read.
     pub fn finish(&mut self, r: JobResult) {
-        let JobResult { job, res } = r;
-        // A reply for another process (voice was replaced meanwhile) says nothing about this one.
-        if self.pid() != Some(job.pid) {
+        if self.pid() != Some(r.job.pid) {
             return;
         }
-        match (job.send, res) {
-            (true, Ok(st)) => {
-                // Voice applied the full state that was sent for `job.gen`. If a newer request
-                // arrived meanwhile, `reported_gen < gen` and the next job sends that one.
-                self.acks += 1;
-                self.retry_at = None;
-                self.detail.clear();
-                if st.voice_running {
-                    self.mic = st.mic;
-                    self.deaf = st.deaf;
-                }
-                self.reported_gen = self.reported_gen.max(job.gen);
-                self.applied_seq = self.applied_seq.max(job.seq);
-            }
-            (true, Err(e)) => {
-                // Changes nothing but the note and the retry timer.
-                self.retry_at = Some(Instant::now() + Duration::from_millis(250));
-                self.detail = format!("mic/deafen change not applied yet ({e}); retrying");
-            }
-            (false, Ok(st)) => {
-                // Only a read taken with nothing in flight and nothing acked since is current.
-                if st.voice_running && st.reported && job.gen == self.gen && job.acks == self.acks && self.reported_gen >= self.gen {
-                    self.mic = st.mic;
-                    self.deaf = st.deaf;
-                    if st.mic != self.desired.mic {
-                        if !st.mic {
-                            // Voice muted itself (its safety rule): that is now what is wanted,
-                            // or the session would unmute it again. It is a change made now,
-                            // so it outranks every press made before it.
-                            self.desired.mic = false;
-                            self.settle_desired_here();
-                            self.gen += 1;
-                            self.reported_gen = self.gen;
-                        } else {
-                            // A live mic that should be muted: send the desired state again.
-                            self.gen += 1;
-                        }
-                    }
-                    if st.deaf != self.desired.deaf {
-                        self.gen += 1;
-                    }
-                }
-            }
-            (false, Err(_)) => {}
+        if let Ok(st) = r.res {
+            self.fold(&st);
         }
     }
 
@@ -468,30 +345,16 @@ impl Voice {
         let found = procs::find("voice", "rt-socket", &[paths::rt_socket(sock)], false);
         if let Some((pid, argv)) = found.into_iter().next() {
             // Its incarnation: from its command line (session-made starts name it), else
-            // from the lease holder's report.
+            // from the lease holder's report (`fold`).
             self.inc = argv.iter().find_map(|a| a.strip_prefix("--incarnation=")?.parse().ok());
-            match link.status(sock) {
-                Ok(st) if st.voice_running && st.reported => {
-                    self.mic = st.mic;
-                    self.deaf = st.deaf;
-                    if self.inc.is_none() && st.incarnation != 0 {
-                        self.inc = Some(st.incarnation);
-                    }
-                }
-                _ => {
-                    // Unknown: report muted until its own report arrives.
-                    self.mic = false;
-                    self.deaf = argv.iter().any(|a| a == "--start-deaf");
-                }
-            }
-            self.desired = Desired { mic: self.mic, deaf: self.deaf };
-            self.settle_desired_here();
-            self.gen += 1;
-            self.reported_gen = self.gen;
-            self.acks += 1;
             self.adopted = Some(pid);
             self.state = "running";
             self.wanted = true;
+            // Unknown until its report: shown muted, deafened as started.
+            self.seen = Seen { deaf: argv.iter().any(|a| a == "--start-deaf"), ..Seen::default() };
+            if let Ok(st) = link.status(sock) {
+                self.fold(&st);
+            }
         }
     }
 
@@ -537,242 +400,88 @@ impl Voice {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::RefCell;
 
-    fn st(mic: bool, deaf: bool) -> VoiceStatus {
-        VoiceStatus { voice_running: true, reported: true, mic, deaf, ..Default::default() }
+    fn st(inc: u32, mic: bool, mic_ver: u64, deaf: bool, deaf_ver: u64) -> VoiceStatus {
+        VoiceStatus {
+            voice_running: true,
+            reported: true,
+            incarnation: inc,
+            mic,
+            mic_ver,
+            deaf,
+            deaf_ver,
+            ..Default::default()
+        }
     }
 
     /// A voice that is "up": any live pid will do; no process is touched.
-    fn up() -> Voice {
+    fn up(inc: u32) -> Voice {
         let mut v = Voice::new(true);
         v.adopted = Some(std::process::id() as i32);
         v.state = "running";
+        v.inc = Some(inc);
         v
-    }
-
-    struct Fake {
-        sent: RefCell<Vec<Desired>>,
-        status: RefCell<VoiceStatus>,
-    }
-
-    impl Link for Fake {
-        fn status(&self, _: &Path) -> Result<VoiceStatus, VoiceError> {
-            Ok(self.status.borrow().clone())
-        }
-        fn control(&self, _: &Path, want: Desired, _: Option<u32>) -> Result<VoiceStatus, VoiceError> {
-            self.sent.borrow_mut().push(want);
-            *self.status.borrow_mut() = st(want.mic, want.deaf);
-            Ok(self.status.borrow().clone())
-        }
-    }
-
-    fn fake() -> Fake {
-        Fake { sent: RefCell::new(vec![]), status: RefCell::new(st(false, false)) }
     }
 
     const SOCK: &str = "/nonexistent/room.sock";
 
     #[test]
-    fn a_mute_after_an_unmute_while_voice_reconnects_ends_muted_with_nothing_outstanding() {
-        let mut v = up();
-        v.set_desired(Some(true), None, None);
-        let j1 = v.next_job(true).unwrap();
-        // The first send hits a reconnect and fails; the person mutes meanwhile.
-        v.set_desired(Some(false), None, None);
-        v.finish(JobResult { job: j1, res: Err(VoiceError::Reconnecting) });
-        assert!(v.view().pending && v.view().detail.contains("not applied"));
-        v.retry_at = None; // the 250 ms timer elapsed
-        let link = fake();
-        let j2 = v.next_job(true).unwrap();
-        let r2 = run_job(&link, Path::new(SOCK), j2);
-        v.finish(r2);
-        // What voice was last told is the muted state; the old unmute is never replayed.
-        assert_eq!(link.sent.borrow().as_slice(), &[Desired { mic: false, deaf: false }]);
-        assert!(!v.mic && !v.view().pending && v.settled());
-        assert!(v.next_job(true).is_none_or(|j| !j.send), "nothing left to send");
+    fn reports_fold_in_version_order_whatever_the_arrival_order() {
+        let mut v = up(7);
+        // An Unmute's reply (ver 3, live) and a later Mute's reply (ver 4, muted) arrive in
+        // the wrong order; a stale status read (ver 2) comes last.
+        v.fold(&st(7, false, 4, false, 1));
+        v.fold(&st(7, true, 3, false, 1));
+        v.fold(&st(7, false, 2, false, 1));
+        assert_eq!(v.seen(), Seen { mic: false, deaf: false, mic_ver: 4, deaf_ver: 1 });
+        // A safety mute arrives through the probe as a newer version.
+        v.fold(&st(7, true, 5, false, 1));
+        v.fold(&st(7, false, 6, false, 1));
+        assert!(!v.view().mic && v.view().mic_ver == 6);
     }
 
     #[test]
-    fn two_requests_in_either_order_leave_the_last_write_at_voice() {
-        let mut v = up();
-        let link = fake();
-        // Two ctl threads write under the lock; whichever lands last is `desired`.
-        v.set_desired(Some(true), Some(true), None);
-        v.set_desired(Some(false), None, None);
-        let j = v.next_job(true).unwrap();
-        let r = run_job(&link, Path::new(SOCK), j);
-        v.finish(r);
-        assert_eq!(link.sent.borrow().as_slice(), &[Desired { mic: false, deaf: true }], "full state, last write wins");
-        assert!(v.settled());
+    fn a_report_from_another_process_is_ignored() {
+        let mut v = up(7);
+        v.fold(&st(7, false, 2, false, 1));
+        v.fold(&st(8, true, 9, true, 9));
+        assert_eq!(v.seen(), Seen { mic: false, deaf: false, mic_ver: 2, deaf_ver: 1 });
     }
 
     #[test]
-    fn a_request_made_during_a_send_is_sent_next_not_lost_and_not_marked_acked() {
-        let mut v = up();
-        let link = fake();
-        v.set_desired(Some(true), None, None);
-        let j1 = v.next_job(true).unwrap();
-        v.set_desired(Some(false), None, None); // arrives while j1 is in flight
-        let r1 = run_job(&link, Path::new(SOCK), j1);
-        v.finish(r1);
-        assert!(!v.settled(), "the reply was for the older gen");
-        let j2 = v.next_job(true).unwrap();
-        assert!(j2.send);
-        let r2 = run_job(&link, Path::new(SOCK), j2);
-        v.finish(r2);
-        assert_eq!(link.sent.borrow().last(), Some(&Desired { mic: false, deaf: false }));
-        assert!(v.settled() && !v.mic);
+    fn mic_and_deafen_versions_are_separate() {
+        let mut v = up(7);
+        v.fold(&st(7, true, 5, false, 1));
+        // A deafen reply carrying an older mic version leaves the mic as it is.
+        v.fold(&st(7, false, 4, true, 2));
+        assert!(v.view().mic && v.view().deaf);
     }
 
     #[test]
-    fn a_reply_for_an_old_process_is_ignored() {
-        let mut v = up();
-        v.set_desired(Some(true), None, None);
-        let j = v.next_job(true).unwrap();
-        // The process is replaced before the reply arrives.
-        v.adopted = Some(std::process::id() as i32 + 1_000_000);
-        let before = (v.mic, v.reported_gen);
-        v.finish(JobResult { job: j, res: Ok(st(true, false)) });
-        assert_eq!((v.mic, v.reported_gen), before, "the new process was not credited with the old reply");
-    }
-
-    #[test]
-    fn a_stale_status_read_does_not_flip_reported_after_a_newer_ack() {
-        let mut v = up();
-        let link = fake();
-        // A read is taken (voice says muted), then a request is sent and acknowledged.
-        v.reported_gen = v.gen;
-        let probe = v.next_job(true).unwrap();
-        assert!(!probe.send);
-        let stale = run_job(&link, Path::new(SOCK), probe); // reads mic=false
-        v.set_desired(Some(true), None, None);
-        let j = v.next_job(true).unwrap();
-        let r = run_job(&link, Path::new(SOCK), j);
-        v.finish(r); // acked: mic live
-        v.finish(stale); // the old read arrives late
-        assert!(v.mic, "the older read must not report muted while the mic is live");
-        assert!(v.settled());
-    }
-
-    #[test]
-    fn voice_muting_itself_is_not_undone_by_the_session() {
-        let mut v = up();
-        let link = fake();
-        v.set_desired(Some(true), None, None);
-        let j = v.next_job(true).unwrap();
-        let r = run_job(&link, Path::new(SOCK), j);
-        v.finish(r);
-        assert!(v.mic);
-        // Voice's safety rule mutes it with no request outstanding.
-        *link.status.borrow_mut() = st(false, false);
-        v.last_probe = None;
-        let p = v.next_job(true).unwrap();
-        assert!(!p.send);
-        let r = run_job(&link, Path::new(SOCK), p);
-        v.finish(r);
-        assert!(!v.mic && !v.desired.mic && v.settled(), "adopted as the wanted state");
-        v.last_probe = None;
-        assert!(v.next_job(true).is_none_or(|j| !j.send), "nothing is sent to unmute it again");
-    }
-
-    #[test]
-    fn a_live_mic_that_should_be_muted_is_sent_the_desired_state_again() {
-        let mut v = up();
-        let link = fake();
-        *link.status.borrow_mut() = st(true, false); // voice is live, desired is muted
-        v.last_probe = None;
-        let p = v.next_job(true).unwrap();
-        let r = run_job(&link, Path::new(SOCK), p);
-        v.finish(r);
-        let j = v.next_job(true).unwrap();
-        assert!(j.send && !j.want.mic, "resend the muted state");
-    }
-
-    #[test]
-    fn a_deafen_before_the_room_is_up_starts_voice_deaf_and_always_muted() {
+    fn a_start_is_muted_keeps_the_reported_deafen_and_has_no_version() {
         let mut v = Voice::new(true);
-        v.set_desired(Some(true), Some(true), None); // before any voice process exists
+        v.seen = Seen { mic: true, deaf: true, mic_ver: 9, deaf_ver: 9 };
         let a = v.args(Path::new(SOCK), false);
-        assert!(a.iter().any(|x| x == "--start-deaf"), "{a:?}");
         assert!(a.iter().any(|x| x == "--start-muted"), "{a:?}");
-        // The start itself makes "muted" the desired mic and settles what it started with.
-        v.started_as_desired();
-        assert!(!v.desired.mic && v.desired.deaf && v.deaf && !v.mic);
-        assert_eq!(v.reported_gen, v.gen);
+        assert!(a.iter().any(|x| x == "--start-deaf"), "{a:?}");
     }
 
     #[test]
-    fn a_toggle_with_no_voice_process_starts_nothing_and_takes_nothing_over() {
-        let mut v = Voice::new(true);
-        v.state = "busy"; // another program holds the lease
-        let g = v.set_desired(Some(false), Some(true), None);
-        assert_eq!(g, Some(v.gen()));
-        assert!(v.next_job(true).is_none(), "no process: nothing to talk to");
-        assert!(!v.running() && v.starts == 0, "no start");
-        assert_eq!(v.state, "busy", "no takeover");
-    }
-
-    #[test]
-    fn a_press_older_than_the_desired_state_is_dropped_whatever_the_arrival_order() {
-        let mut v = up();
-        let base = v.desired_seq;
-        // Unmute pressed first (seq +1), Mute second (seq +2); Mute arrives first.
-        assert!(v.set_desired(Some(false), None, Some(base + 2)).is_some());
-        assert_eq!(v.set_desired(Some(true), None, Some(base + 1)), None, "the older press is dropped");
-        assert!(!v.desired.mic && v.view().seq == base + 2);
-        // The same press delivered twice changes nothing either.
-        assert_eq!(v.set_desired(Some(false), None, Some(base + 2)), None);
-        // Requests without a sequence are numbered on arrival, after everything before.
-        assert!(v.set_desired(Some(true), None, None).is_some() && v.desired_seq > base + 2);
-    }
-
-    #[test]
-    fn the_session_s_own_changes_outrank_earlier_presses() {
-        let mut v = up();
-        let press = mono_us();
-        // A start (muted) happens after the press was made but before it arrives.
-        std::thread::sleep(Duration::from_millis(2));
-        v.started_as_desired();
-        assert_eq!(v.set_desired(Some(true), None, Some(press)), None, "a stale unmute never opens a fresh start");
-        assert!(!v.desired.mic && v.applied_seq == v.desired_seq);
-    }
-
-    /// The daemon's side, modelled: a send names the incarnation it was planned for.
-    struct Routed {
-        holder: std::cell::Cell<u32>,
-        live: std::cell::Cell<bool>,
-    }
-
-    impl Link for Routed {
-        fn status(&self, _: &Path) -> Result<VoiceStatus, VoiceError> {
-            Ok(st(self.live.get(), false))
-        }
-        fn control(&self, _: &Path, want: Desired, inc: Option<u32>) -> Result<VoiceStatus, VoiceError> {
-            if inc.is_some_and(|i| i != self.holder.get()) {
-                return Err(VoiceError::Other("voice_wrong_incarnation".into()));
-            }
-            self.live.set(want.mic);
-            Ok(st(want.mic, want.deaf))
-        }
-    }
-
-    #[test]
-    fn a_send_planned_for_one_process_never_reaches_its_successor() {
-        let mut v = up();
-        v.inc = Some(11);
-        v.set_desired(Some(true), None, None);
+    fn the_session_has_no_desired_state_to_resend() {
+        // Nothing but a probe is ever planned: no job can carry a mic or deafen change.
+        let mut v = up(7);
         let j = v.next_job(true).unwrap();
-        assert_eq!(j.inc, Some(11));
-        // P dies; Q is started (muted, incarnation 12) and takes the lease before j goes out.
-        v.adopted = Some(std::process::id() as i32 + 1_000_000);
-        v.inc = Some(12);
-        v.started_as_desired();
-        let link = Routed { holder: std::cell::Cell::new(12), live: std::cell::Cell::new(false) };
-        let r = run_job(&link, Path::new(SOCK), j);
-        assert!(r.res.is_err(), "refused for the new holder");
-        assert!(!link.live.get(), "Q never received P's unmute");
-        v.finish(r);
-        assert!(!v.mic && !v.desired.mic && v.settled());
+        let _: Job = j;
+        assert!(v.next_job(true).is_none(), "one probe a second");
+    }
+
+    #[test]
+    fn adopting_takes_the_incarnation_from_the_first_report() {
+        let mut v = Voice::new(true);
+        v.adopted = Some(std::process::id() as i32);
+        v.fold(&st(42, true, 3, false, 1));
+        assert_eq!((v.inc, v.view().mic), (Some(42), true));
+        v.fold(&st(43, false, 9, false, 9));
+        assert!(v.view().mic, "only the adopted process's reports count");
     }
 }

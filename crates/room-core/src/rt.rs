@@ -10,7 +10,8 @@ use crate::ids::Key;
 use crate::voice::VoiceEnvelope;
 use crate::wire::{DecodeError, Reader, Writer};
 
-pub const RT_PROTO: u16 = 1;
+/// 2: versioned voice control (`VoiceCmd`, `VoiceReport` versions), wiring round 4.
+pub const RT_PROTO: u16 = 2;
 /// Largest message either side sends or accepts.
 pub const RT_MAX_MESSAGE: usize = 2048;
 
@@ -107,10 +108,19 @@ pub enum RtMsg {
     /// applied a `VoiceControl` (or changed by itself), sent right after the `SetState`
     /// that carries the wire flags. `ack` is the `req` of the `VoiceControl` it answers,
     /// 0 when unsolicited. The daemon keeps the last one for `voice-status`.
+    ///
+    /// The voice process is the authority for mic and deafen (docs/room/VOICE-CONTROL.md):
+    /// `mic_ver` / `deaf_ver` are its versions of each, which an Unmute / Undeafen must
+    /// name to be applied. Each is `incarnation << 31 | n` with `n` from 1, so a version
+    /// never repeats across voice processes and stays below 2^63.
     VoiceReport {
         ack: u32,
         /// `report_bits`.
         state: u8,
+        mic_ver: u64,
+        deaf_ver: u64,
+        /// The command `ack` answers was refused (stale version): nothing changed.
+        refused: bool,
     },
     // daemon -> client
     Welcome {
@@ -142,15 +152,11 @@ pub enum RtMsg {
     Revoked {
         reason: u8,
     },
-    /// Daemon -> voice client: change mic / deaf / tray_live. `None` leaves a field as
-    /// it is. `req` is nonzero and is echoed in the `VoiceReport` that answers.
+    /// Daemon -> voice client: one change of mic, deafen or tray_live. `req` is nonzero
+    /// and is echoed in the `VoiceReport` that answers.
     VoiceControl {
         req: u32,
-        /// `Some(true)`: microphone live (unmuted).
-        mic: Option<bool>,
-        /// `Some(true)`: deafened.
-        deaf: Option<bool>,
-        tray_live: Option<bool>,
+        cmd: VoiceCmd,
     },
     /// Daemon -> voice client: whether a `tracking_source` lease is held now. Sent when
     /// the voice lease starts and on every change.
@@ -159,20 +165,32 @@ pub enum RtMsg {
     },
 }
 
-fn tri(v: Option<bool>) -> u8 {
-    match v {
-        None => 0,
-        Some(false) => 1,
-        Some(true) => 2,
+/// One voice control command. Mic and deafen are separate commands and never carry the
+/// other field. A Mute (`live: false`) and a Deafen (`on: true`) always apply; an Unmute /
+/// Undeafen applies only when `expect` is the version voice holds now (the one the sender
+/// last saw), and is refused otherwise. `expect` is ignored for a Mute / Deafen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VoiceCmd {
+    Mic { live: bool, expect: u64 },
+    Deaf { on: bool, expect: u64 },
+    TrayLive(bool),
+}
+
+impl VoiceCmd {
+    fn parts(&self) -> (u8, bool, u64) {
+        match *self {
+            VoiceCmd::Mic { live, expect } => (1, live, expect),
+            VoiceCmd::Deaf { on, expect } => (2, on, expect),
+            VoiceCmd::TrayLive(v) => (3, v, 0),
+        }
     }
 }
 
-fn untri(b: u8) -> Result<Option<bool>, DecodeError> {
+fn bool_byte(b: u8, what: &'static str) -> Result<bool, DecodeError> {
     match b {
-        0 => Ok(None),
-        1 => Ok(Some(false)),
-        2 => Ok(Some(true)),
-        _ => Err(DecodeError::Field("tri-state")),
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(DecodeError::Field(what)),
     }
 }
 
@@ -232,8 +250,19 @@ impl RtMsg {
             RtMsg::SetState { flags, incarnation } => {
                 w.u8(0x05).u8(*flags).u32(*incarnation);
             }
-            RtMsg::VoiceReport { ack, state } => {
-                w.u8(0x06).u32(*ack).u8(*state);
+            RtMsg::VoiceReport {
+                ack,
+                state,
+                mic_ver,
+                deaf_ver,
+                refused,
+            } => {
+                w.u8(0x06)
+                    .u32(*ack)
+                    .u8(*state)
+                    .u64(*mic_ver)
+                    .u64(*deaf_ver)
+                    .u8(*refused as u8);
             }
             RtMsg::Welcome {
                 proto,
@@ -280,17 +309,9 @@ impl RtMsg {
             RtMsg::Revoked { reason } => {
                 w.u8(0x86).u8(*reason);
             }
-            RtMsg::VoiceControl {
-                req,
-                mic,
-                deaf,
-                tray_live,
-            } => {
-                w.u8(0x87)
-                    .u32(*req)
-                    .u8(tri(*mic))
-                    .u8(tri(*deaf))
-                    .u8(tri(*tray_live));
+            RtMsg::VoiceControl { req, cmd } => {
+                let (kind, value, expect) = cmd.parts();
+                w.u8(0x87).u32(*req).u8(kind).u8(value as u8).u64(expect);
             }
             RtMsg::TrackingLease { held } => {
                 w.u8(0x88).u8(*held as u8);
@@ -341,7 +362,13 @@ impl RtMsg {
                 if state & !report_bits::ALL != 0 {
                     return Err(DecodeError::Field("voice report bits"));
                 }
-                RtMsg::VoiceReport { ack, state }
+                RtMsg::VoiceReport {
+                    ack,
+                    state,
+                    mic_ver: r.u64()?,
+                    deaf_ver: r.u64()?,
+                    refused: bool_byte(r.u8()?, "refused")?,
+                }
             }
             0x81 => RtMsg::Welcome {
                 proto: r.u16()?,
@@ -372,12 +399,17 @@ impl RtMsg {
                 if req == 0 {
                     return Err(DecodeError::Field("voice control req"));
                 }
-                RtMsg::VoiceControl {
-                    req,
-                    mic: untri(r.u8()?)?,
-                    deaf: untri(r.u8()?)?,
-                    tray_live: untri(r.u8()?)?,
-                }
+                let kind = r.u8()?;
+                let value = bool_byte(r.u8()?, "voice control value")?;
+                let expect = r.u64()?;
+                let cmd = match kind {
+                    1 => VoiceCmd::Mic { live: value, expect },
+                    2 => VoiceCmd::Deaf { on: value, expect },
+                    3 if expect == 0 => VoiceCmd::TrayLive(value),
+                    3 => return Err(DecodeError::Field("tray_live expect")),
+                    _ => return Err(DecodeError::Field("voice control kind")),
+                };
+                RtMsg::VoiceControl { req, cmd }
             }
             0x88 => RtMsg::TrackingLease {
                 held: match r.u8()? {
@@ -462,12 +494,21 @@ mod tests {
             RtMsg::VoiceReport {
                 ack: 7,
                 state: report_bits::MUTED | report_bits::TRAY_LIVE,
+                mic_ver: (5 << 31) | 3,
+                deaf_ver: (5 << 31) | 1,
+                refused: true,
             },
             RtMsg::VoiceControl {
                 req: 9,
-                mic: Some(false),
-                deaf: None,
-                tray_live: Some(true),
+                cmd: VoiceCmd::Mic { live: true, expect: (5 << 31) | 3 },
+            },
+            RtMsg::VoiceControl {
+                req: 9,
+                cmd: VoiceCmd::Deaf { on: false, expect: 1 },
+            },
+            RtMsg::VoiceControl {
+                req: 9,
+                cmd: VoiceCmd::TrayLive(true),
             },
             RtMsg::TrackingLease { held: true },
         ] {
@@ -481,15 +522,32 @@ mod tests {
 
     #[test]
     fn control_messages_are_strict() {
-        // unknown tri-state, req 0, unknown report bits, held other than 0/1
+        // unknown kind, req 0, value other than 0/1, tray_live with an expect, unknown
+        // report bits, refused other than 0/1, held other than 0/1, short messages
+        let z8 = [0u8; 8];
+        let ctl = |req: u8, kind: u8, value: u8, expect: [u8; 8]| {
+            let mut v = vec![0x87, req, 0, 0, 0, kind, value];
+            v.extend_from_slice(&expect);
+            v
+        };
+        let report = |state: u8, refused: u8| {
+            let mut v = vec![0x06, 1, 0, 0, 0, state];
+            v.extend_from_slice(&[0u8; 16]);
+            v.push(refused);
+            v
+        };
         for bad in [
-            vec![0x87, 1, 0, 0, 0, 3, 0, 0],
-            vec![0x87, 0, 0, 0, 0, 1, 0, 0],
-            vec![0x87, 1, 0, 0, 0, 0, 0, 9],
-            vec![0x06, 0, 0, 0, 0, 8],
+            ctl(1, 0, 0, z8),
+            ctl(1, 4, 0, z8),
+            ctl(0, 1, 0, z8),
+            ctl(1, 1, 2, z8),
+            ctl(1, 3, 1, [1, 0, 0, 0, 0, 0, 0, 0]),
+            ctl(1, 1, 1, z8)[..14].to_vec(),
+            report(8, 0),
+            report(0, 2),
+            report(0, 0)[..22].to_vec(),
             vec![0x88, 2],
             vec![0x88],
-            vec![0x87, 1, 0, 0, 0, 1, 1],
         ] {
             assert!(RtMsg::decode(&bad).is_err(), "{bad:?}");
         }
@@ -499,14 +557,12 @@ mod tests {
             incarnation: 4,
         };
         assert_eq!(m.encode(), vec![0x05, 3, 4, 0, 0, 0]);
-        // the three tri-state values and their wire bytes
+        // a versioned Unmute and its wire bytes
         let b = RtMsg::VoiceControl {
             req: 1,
-            mic: Some(true),
-            deaf: Some(false),
-            tray_live: None,
+            cmd: VoiceCmd::Mic { live: true, expect: 0x0102 },
         }
         .encode();
-        assert_eq!(b, vec![0x87, 1, 0, 0, 0, 2, 1, 0]);
+        assert_eq!(b, vec![0x87, 1, 0, 0, 0, 1, 1, 2, 1, 0, 0, 0, 0, 0, 0]);
     }
 }

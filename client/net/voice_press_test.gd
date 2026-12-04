@@ -50,6 +50,8 @@ func run(test) -> void:
 	if not t._check("presses: voice is running and reporting", rep.get("reported", false), rep):
 		return
 	await _wait_s(1.5) # let a session status poll land, so the menu knows voice runs
+	# Round 4: the menu has voice's report (its versions) before the first press.
+	await t._wait(func(): return int(session.voice.get("mic_ver", 0)) != 0, 10.0)
 	await _control()
 	await _double()
 	await _reconnect()
@@ -252,9 +254,22 @@ func _many_on() -> void:
 		_press(i % 2 == 0)
 		await _frames(1 + i % 3)
 	await _wait_s(3.0)
+	# Round 4: an Unmute made while the menu still showed an older version is refused, so a
+	# burst ending on Unmute may end muted. Either way the switch shows voice's state, and
+	# what voice reports is what goes on the wire.
 	var w: Dictionary = await _watch(1.0)
-	w["report_now"] = await _report()
-	t._check("presses many_on: last press Unmute -> voice live and frames flow", _live(w["report_now"]) and w["frames"] >= 20, w)
+	var v: Dictionary = await _report()
+	w["report_now"] = v
+	w["button"] = menu.mic_button.button_pressed
+	var consistent: bool = not _pending_shown() and menu.mic_button.button_pressed == _live(v) \
+		and ((_live(v) and w["frames"] >= 20) or (not _live(v) and w["frames"] == 0))
+	t._check("presses many_on: after a burst ending on Unmute the switch shows voice's state, and the wire matches it", consistent, w)
+	# Liveness: one more Unmute from what is on screen now opens the mic.
+	if not _live(v):
+		_press(true)
+	v = await _report_until(func(x): return _live(x), 6.0)
+	var w2: Dictionary = await _watch(1.0)
+	t._check("presses many_on: an Unmute from the refreshed switch goes live and frames flow", _live(v) and w2["frames"] >= 20, {"report": v, "watch": w2})
 	_press(false)
 	await _quiet("many_on cleanup", 3.0)
 

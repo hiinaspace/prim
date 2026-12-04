@@ -235,8 +235,11 @@ impl Supervised {
 /// The session's voice client as the window sees it: it asks, the session does.
 pub struct Voice {
     pub sup: VoiceView,
+    /// What voice last reported, and its versions (what a click sends back).
     pub mic: bool,
     pub deaf: bool,
+    mic_ver: u64,
+    deaf_ver: u64,
     socket: PathBuf,
     test: bool,
     last: Instant,
@@ -260,6 +263,8 @@ impl Voice {
             sup: VoiceView { state: ProcState::Off, running: false },
             mic: false,
             deaf: false,
+            mic_ver: 0,
+            deaf_ver: 0,
             socket: socket.to_path_buf(),
             test: std::env::var_os("PRIM_UI_VOICE_TEST").is_some()
                 || std::env::var_os("PRIM_SESSION_VOICE_TEST").is_some(),
@@ -284,6 +289,8 @@ impl Voice {
         let v = &st.voice;
         self.mic = v.mic;
         self.deaf = v.deaf;
+        self.mic_ver = v.mic_ver;
+        self.deaf_ver = v.deaf_ver;
         self.sup.running = v.running;
         self.sup.state = match v.state.as_str() {
             "running" => ProcState::Running,
@@ -303,9 +310,22 @@ impl Voice {
         self.ask(SessionRequest::Voice { on: false });
     }
 
-    pub fn restart_with(&mut self, mic: bool, deaf: bool) {
-        self.ask(SessionRequest::SetMic { on: mic });
-        self.ask(SessionRequest::SetDeafen { on: deaf });
+    /// Mute or Unmute, naming the mic version this window shows (docs/room/VOICE-CONTROL.md).
+    /// The reply is voice's report; a refused Unmute just shows what voice is doing now.
+    pub fn set_mic(&mut self, live: bool) {
+        self.ask(SessionRequest::SetMic { on: live, ver: Some(self.mic_ver) });
+    }
+
+    /// Deafen or Undeafen, naming the deafen version this window shows. Never the mic.
+    pub fn set_deaf(&mut self, on: bool) {
+        self.ask(SessionRequest::SetDeafen { on, ver: Some(self.deaf_ver) });
+    }
+
+    /// Read the session's status now (instead of at the next tick).
+    pub fn refresh(&mut self) {
+        if let Ok(st) = SessionClient::new(&self.socket).status() {
+            self.apply(&st);
+        }
     }
 
     /// Refresh from the session about twice a second.

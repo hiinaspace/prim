@@ -26,7 +26,7 @@ use room_core::api::{ConnId, LocalCommand, LocalEvent, Update};
 use room_core::frame::{datagram_kind, dgram_kind, Datagram};
 use room_core::ids::Key;
 use room_core::rt::{
-    peer_flags, refuse, report_bits, revoke, Role, RtMsg, RT_MAX_MESSAGE, RT_PROTO,
+    peer_flags, refuse, report_bits, revoke, Role, RtMsg, VoiceCmd, RT_MAX_MESSAGE, RT_PROTO,
 };
 use room_core::staterec::{Class, Lifetime, Scope};
 use room_core::voice::{
@@ -66,11 +66,7 @@ pub const VOICE_RECONNECT_GRACE: Duration = Duration::from_secs(4);
 /// A request from outside the lane thread.
 enum LaneCmd {
     Control {
-        mic: Option<bool>,
-        deaf: Option<bool>,
-        tray_live: Option<bool>,
-        /// Only for the holder with this stream incarnation.
-        incarnation: Option<u32>,
+        cmd: VoiceCmd,
         reply: oneshot::Sender<Result<VoiceStatusJson, &'static str>>,
     },
 }
@@ -475,6 +471,24 @@ pub struct VoiceStatusJson {
     pub reported: bool,
     /// A `tracking_source` lease is held.
     pub tracking_held: bool,
+    /// Voice's version of the mic state (`incarnation << 31 | n`); an Unmute must name it.
+    /// 0 before the first report. See docs/room/VOICE-CONTROL.md.
+    #[serde(default)]
+    pub mic_ver: u64,
+    /// Voice's version of the deafen state; an Undeafen must name it.
+    #[serde(default)]
+    pub deaf_ver: u64,
+    /// Only in the answer to a control request: voice refused it (stale version) and this
+    /// is its current state.
+    #[serde(default)]
+    pub refused: bool,
+    /// `VoiceOut` accepted from the voice holder so far (`rt.sent`).
+    #[serde(default)]
+    pub frames: u64,
+    /// `VoiceOut` accepted while the holder's last report (or its hello, before one) said
+    /// the mic was muted. Always 0 with a correct voice client.
+    #[serde(default)]
+    pub frames_while_muted: u64,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
@@ -507,6 +521,7 @@ pub struct RtJson {
 #[derive(Default)]
 struct Counters {
     sent: AtomicU64,
+    sent_while_muted: AtomicU64,
     enqueued: AtomicU64,
     received: AtomicU64,
     no_lease: AtomicU64,
@@ -665,41 +680,19 @@ impl RtShared {
         self.0.voice_info.lock().unwrap().clone()
     }
 
-    /// Ask the voice client to change `mic` (`Some(true)` = live), `deaf` and `tray_live`,
-    /// and wait for its acknowledging report. Errors: `"voice_not_running"` (no lease
-    /// holder, or it went away while waiting) `"voice_reconnecting"` (the holder was lost less than [`VOICE_RECONNECT_GRACE`] ago, or while
-    /// the request waited: it may or may not have been applied; retry, do not restart voice)
-    /// and `"voice_no_ack"` (nothing within
-    /// [`VOICE_ACK_TIMEOUT`]). The change is not remembered if nobody is there to take it.
-    pub async fn voice_control(
-        &self,
-        mic: Option<bool>,
-        deaf: Option<bool>,
-        tray_live: Option<bool>,
-    ) -> Result<VoiceStatusJson, &'static str> {
-        self.voice_control_for(mic, deaf, tray_live, None).await
-    }
-
-    /// [`RtShared::voice_control`] for one voice process: with `incarnation`, a lease holder
-    /// with another incarnation (a relaunched client) is not changed, and the answer is
-    /// `"voice_wrong_incarnation"`.
-    pub async fn voice_control_for(
-        &self,
-        mic: Option<bool>,
-        deaf: Option<bool>,
-        tray_live: Option<bool>,
-        incarnation: Option<u32>,
-    ) -> Result<VoiceStatusJson, &'static str> {
+    /// Hand one command to the voice client and wait for its report, which answers it
+    /// (applied, or `refused: true` for a stale Unmute / Undeafen, with voice's current
+    /// state either way). The daemon decides nothing: voice is the authority. Errors:
+    /// `"voice_not_running"` (no lease holder, or it went away while waiting)
+    /// `"voice_reconnecting"` (the holder was lost less than [`VOICE_RECONNECT_GRACE`] ago,
+    /// or while the request waited: it may or may not have been applied; retrying is safe,
+    /// since a stale Unmute is refused) and `"voice_no_ack"` (nothing within
+    /// [`VOICE_ACK_TIMEOUT`]). Nothing is remembered if nobody is there to take it.
+    pub async fn voice_control(&self, cmd: VoiceCmd) -> Result<VoiceStatusJson, &'static str> {
         let (reply, rx) = oneshot::channel();
         self.0
             .lane_tx
-            .send(LaneCmd::Control {
-                mic,
-                deaf,
-                tray_live,
-                incarnation,
-                reply,
-            })
+            .send(LaneCmd::Control { cmd, reply })
             .map_err(|_| "voice_not_running")?;
         match tokio::time::timeout(VOICE_ACK_TIMEOUT, rx).await {
             Ok(Ok(r)) => r,
@@ -1106,7 +1099,9 @@ impl Core {
             };
         };
         let flags = v.flags.get();
-        let report = v.report.get();
+        let full = v.report.get();
+        let report = full.map(|r| r.state);
+        let c = &self.shared.counters;
         VoiceStatusJson {
             voice_running: true,
             session: v.id,
@@ -1124,6 +1119,11 @@ impl Core {
             tray_live: report.is_some_and(|r| r & report_bits::TRAY_LIVE != 0),
             reported: report.is_some(),
             tracking_held,
+            mic_ver: full.map_or(0, |r| r.mic_ver),
+            deaf_ver: full.map_or(0, |r| r.deaf_ver),
+            refused: false,
+            frames: c.sent.load(Ordering::Relaxed),
+            frames_while_muted: c.sent_while_muted.load(Ordering::Relaxed),
         }
     }
 
@@ -1144,13 +1144,7 @@ impl Core {
 
     fn on_lane_cmd(&mut self, cmd: LaneCmd) {
         match cmd {
-            LaneCmd::Control {
-                mic,
-                deaf,
-                tray_live,
-                incarnation,
-                reply,
-            } => {
+            LaneCmd::Control { cmd, reply } => {
                 let Some(v) = self.voice.clone().filter(|v| v.close_by.get().is_none()) else {
                     let recent = self
                         .voice_lost_at
@@ -1162,20 +1156,10 @@ impl Core {
                     }));
                     return;
                 };
-                if incarnation.is_some_and(|i| i != v.incarnation.get()) {
-                    // Meant for a voice process that is gone; this one never gets it.
-                    let _ = reply.send(Err("voice_wrong_incarnation"));
-                    return;
-                }
                 let req = self.next_voice_req;
                 self.next_voice_req = self.next_voice_req.wrapping_add(1).max(1);
                 v.waiters.borrow_mut().insert(req, reply);
-                v.out.borrow_mut().ctl.push_back(RtMsg::VoiceControl {
-                    req,
-                    mic,
-                    deaf,
-                    tray_live,
-                });
+                v.out.borrow_mut().ctl.push_back(RtMsg::VoiceControl { req, cmd });
                 v.wake.notify_one();
             }
         }
@@ -1439,6 +1423,13 @@ impl Core {
             return;
         }
         bump(&c.sent);
+        let muted = match s.report.get() {
+            Some(r) => r.state & report_bits::MUTED != 0,
+            None => s.flags.get() & voice_state::MIC == 0,
+        };
+        if muted {
+            bump(&c.sent_while_muted);
+        }
         let bytes = Datagram::Voice(env).encode();
         let inc = s.incarnation.get();
         let view = self.shared.view.read().unwrap();
@@ -1500,16 +1491,16 @@ impl Core {
 
     /// The voice client's own account of what it is doing, after `SetState` (same socket,
     /// so in order). Answers the control request `ack`, if one waits.
-    fn on_voice_report(&mut self, s: &Rc<Session>, ack: u32, state: u8) {
+    fn on_voice_report(&mut self, s: &Rc<Session>, ack: u32, report: Report, refused: bool) {
         if !self.is_holder(s) || s.role != Role::Voice {
             bump(&self.shared.counters.bad_role);
             return;
         }
-        s.report.set(Some(state));
+        s.report.set(Some(report));
         self.publish_holders();
         if ack != 0 {
             if let Some(w) = s.waiters.borrow_mut().remove(&ack) {
-                let _ = w.send(Ok(self.voice_json()));
+                let _ = w.send(Ok(VoiceStatusJson { refused, ..self.voice_json() }));
             }
         }
     }
@@ -1551,6 +1542,14 @@ struct Out {
     voice: VecDeque<InItem>,
 }
 
+/// What a voice client last reported about itself.
+#[derive(Clone, Copy, Debug)]
+struct Report {
+    state: u8,
+    mic_ver: u64,
+    deaf_ver: u64,
+}
+
 struct Session {
     id: u64,
     role: Role,
@@ -1561,8 +1560,8 @@ struct Session {
     close_by: Cell<Option<Instant>>,
     out: RefCell<Out>,
     wake: Notify,
-    /// Voice: the last `VoiceReport` state, and the control requests waiting for theirs.
-    report: Cell<Option<u8>>,
+    /// Voice: the last `VoiceReport`, and the control requests waiting for theirs.
+    report: Cell<Option<Report>>,
     waiters: RefCell<HashMap<u32, oneshot::Sender<Result<VoiceStatusJson, &'static str>>>>,
 }
 
@@ -1830,7 +1829,22 @@ fn on_client_msg(core: &CoreRef, sess: &Rc<Session>, m: RtMsg) {
             pose,
         } => c.on_pose(sess, source_mono_us, seq, pose),
         RtMsg::SetState { flags, incarnation } => c.on_set_state(sess, flags, incarnation),
-        RtMsg::VoiceReport { ack, state } => c.on_voice_report(sess, ack, state),
+        RtMsg::VoiceReport {
+            ack,
+            state,
+            mic_ver,
+            deaf_ver,
+            refused,
+        } => c.on_voice_report(
+            sess,
+            ack,
+            Report {
+                state,
+                mic_ver,
+                deaf_ver,
+            },
+            refused,
+        ),
         RtMsg::Keepalive => {}
         // A second hello, or a daemon-to-client message: ignored (but it renewed the lease).
         _ => bump(&c.shared.counters.decode),

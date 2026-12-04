@@ -36,16 +36,12 @@ var daemon_pid := -1 # always -1: Godot does not own the daemon (kept for older 
 var max_members_seen := 0
 var removed_members: Array = [] # keys the daemon told us were removed
 var starting_kind := ""
-var voice := {} # last session voice state: running, wanted, mic, deaf, state, detail, pid, starts
-# The person's last press is the desired state (wiring fix 3). Each press gets a sequence here,
-# where it happens (CLOCK_MONOTONIC us, comparable with every other front end and with the
-# session's own changes); every hop keeps the highest one. The menu shows these, marked
-# pending until voice reports them; a newer desired state from the session replaces them.
-var want_mic := false
-var want_deaf := false
-var want_seq := 0
-var _applied_seq := 0 # highest sequence voice has acknowledged
-var _last_press := "" # "mic" or "deaf"
+var voice := {} # voice's last report via the session: running, wanted, mic, deaf, mic_ver, deaf_ver, incarnation, pid, ...
+# Voice decides mic and deafen (docs/room/VOICE-CONTROL.md). The menu shows what voice
+# reported, folded in version order (replies from separate threads may arrive in any order).
+# A press sends the version on screen; an Unmute / Undeafen from a stale view is refused and
+# the switch shows voice's state again. A press is pending until its reply arrives.
+var _inflight := {"mic": 0, "deaf": 0}
 var session_ready := false
 var tray_live := false # the session has a tray icon (round T1); false until then
 var _t := 0.0
@@ -132,33 +128,39 @@ func cancel_start() -> void:
 
 
 func set_mic(on: bool) -> void:
-	want_mic = on
-	_press("mic")
+	_press("mic", on, int(voice.get("mic_ver", 0)), true)
 
 
 func set_deafen(on: bool) -> void:
-	want_deaf = on
-	_press("deaf")
+	_press("deafen", on, int(voice.get("deaf_ver", 0)), true)
 
 
-## Send the whole desired state with this press's sequence. Requests may reach the session in
-## any order (one thread and connection each); it drops any that is older than what it has.
-func _press(what: String) -> void:
-	_last_press = what
-	want_seq = maxi(want_seq + 1, PrimEvents.mono_us())
-	_request("set_voice", '{"mic":%s,"deaf":%s,"seq":%d}' % [str(want_mic), str(want_deaf), want_seq], [], _apply_session)
+## One press: the change and the version it was made against. A Mute / Deafen always applies.
+## If the session is down, bring one back (it adopts the running voice) and send the same
+## press once more: retrying is safe, voice decides it against its own version.
+func _press(op: String, on: bool, ver: int, retry: bool) -> void:
+	var field := "mic" if op == "mic" else "deaf"
+	_inflight[field] += 1
 	_emit()
+	_request(op, JSON.stringify({"on": on, "ver": ver}), [], func(d):
+		if not d.get("ok", false) and retry:
+			_request("ensure", "", [], func(r):
+				session_ready = r.get("ok", false)
+				_press(op, on, ver, false)
+				_inflight[field] -= 1
+				if session_ready:
+					_apply_session(r))
+			return
+		_inflight[field] -= 1
+		_apply_session(d))
 
 
-## Voice has not yet reported the last press for `what` ("mic", "deaf" or "" for either).
+## A press of `what` ("mic", "deaf" or "" for either) has not been answered yet.
 func voice_pending(what := "") -> bool:
-	var mic_off: bool = voice.get("mic", false) != want_mic
-	var deaf_off: bool = voice.get("deaf", false) != want_deaf
-	var unacked := want_seq > _applied_seq
 	match what:
-		"mic": return mic_off or (unacked and _last_press == "mic")
-		"deaf": return deaf_off or (unacked and _last_press == "deaf")
-	return mic_off or deaf_off or unacked
+		"mic": return _inflight["mic"] > 0
+		"deaf": return _inflight["deaf"] > 0
+	return _inflight["mic"] > 0 or _inflight["deaf"] > 0
 
 
 func set_voice(on: bool) -> void:
@@ -248,21 +250,29 @@ func _apply_session(d: Dictionary) -> void:
 				if session_ready:
 					_apply_session(r))
 		return
-	voice = d.get("voice", {})
-	# Keep the highest sequence: a newer desired state (another front end, a muted start,
-	# voice's own safety mute) replaces the last press; an older reply changes nothing.
-	var seq := int(voice.get("seq", 0))
-	if seq > want_seq:
-		want_seq = seq
-		want_mic = voice.get("want_mic", false)
-		want_deaf = voice.get("want_deaf", false)
-	_applied_seq = maxi(_applied_seq, int(voice.get("applied_seq", 0)))
+	_fold_voice(d.get("voice", {}))
 	tray_live = d.get("tray_live", false)
 	_session_room = d.get("room", "none")
 	attached = d.get("kind", "") == "attached"
 	if _session_room == "failed" and error == "":
 		error = str(d.get("error", ""))
 	_emit()
+
+
+## Take a voice report in version order: per field, an older version than the one shown
+## changes nothing; another process (a new incarnation, or none) replaces everything.
+func _fold_voice(v: Dictionary) -> void:
+	var same: bool = voice.get("running", false) and v.get("running", false) \
+		and int(v.get("incarnation", 0)) == int(voice.get("incarnation", 0)) and int(v.get("incarnation", 0)) != 0
+	var old := voice
+	voice = v.duplicate()
+	if same:
+		if int(v.get("mic_ver", 0)) < int(old.get("mic_ver", 0)):
+			voice["mic"] = old.get("mic", false)
+			voice["mic_ver"] = old.get("mic_ver", 0)
+		if int(v.get("deaf_ver", 0)) < int(old.get("deaf_ver", 0)):
+			voice["deaf"] = old.get("deaf", false)
+			voice["deaf_ver"] = old.get("deaf_ver", 0)
 
 
 func _fail(msg: String) -> void:

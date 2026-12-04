@@ -41,7 +41,7 @@ impl Client {
             Some(i) => i,
             None => random_incarnation()?,
         };
-        let ctl = Control::new(&cfg);
+        let ctl = Control::new(&cfg, incarnation);
         let flags = ctl.wire_flags(&cfg);
         let lease = handshake(&conn, Role::Voice, cfg.takeover, incarnation, flags)
             .map_err(anyhow::Error::new)

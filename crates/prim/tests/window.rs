@@ -261,6 +261,24 @@ async fn roster_chat_voice_and_non_members() {
     assert_eq!(st.room, "up");
     assert_eq!(st.kind, "attached", "the session adopts a daemon that is already running");
     let call = |r: SessionRequest| tokio::task::block_in_place(|| sc.call(&r)).unwrap();
+    // A press against what the session shows now (docs/room/VOICE-CONTROL.md). Right after
+    // voice starts its first report may not be in yet (version 0), so a refused Unmute is
+    // pressed again from the refreshed status, as a person would.
+    let press = |mk: &dyn Fn(&prim_client::session::VoiceState) -> SessionRequest| {
+        tokio::task::block_in_place(|| {
+            for _ in 0..50 {
+                let v = sc.call(&SessionRequest::Status).unwrap().voice;
+                let st = sc.call(&mk(&v)).unwrap();
+                if !st.voice.refused {
+                    return st;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            panic!("voice refused the press 50 times");
+        })
+    };
+    let mic = |on: bool| press(&|v| SessionRequest::SetMic { on, ver: Some(v.mic_ver) });
+    let deafen = |on: bool| press(&|v| SessionRequest::SetDeafen { on, ver: Some(v.deaf_ver) });
     let voice_of = |h: &Handle, name: &str| h.lock().members().into_iter().find(|r| r.name == name).and_then(|r| r.voice);
     call(SessionRequest::Voice { on: true });
     b.win.wait_until_a(10, "alice listening, mic muted", || voice_of(&b.win, "alice") == Some((true, false))).await.unwrap();
@@ -277,24 +295,24 @@ async fn roster_chat_voice_and_non_members() {
             st.voice
         );
     };
-    let st = call(SessionRequest::SetMic { on: true });
+    let st = mic(true);
     assert!(st.voice.mic && !st.voice.deaf);
     same("mic on", &st);
     b.win.wait_until_a(10, "alice mic live", || voice_of(&b.win, "alice") == Some((true, true))).await.unwrap();
-    let st = call(SessionRequest::SetDeafen { on: true });
+    let st = deafen(true);
     assert!(st.voice.deaf && st.voice.mic, "{:?}", st.voice);
     same("deafen on", &st);
     b.win.wait_until_a(10, "alice deafened (not listening, mic live)", || voice_of(&b.win, "alice") == Some((false, true))).await.unwrap();
-    let st = call(SessionRequest::SetDeafen { on: false });
+    let st = deafen(false);
     assert!(!st.voice.deaf && st.voice.mic, "{:?}", st.voice);
     same("deafen off", &st);
     b.win.wait_until_a(10, "alice hearing again", || voice_of(&b.win, "alice") == Some((true, true))).await.unwrap();
-    let st = call(SessionRequest::SetMic { on: false });
+    let st = mic(false);
     assert!(!st.voice.mic);
     same("mic off", &st);
     b.win.wait_until_a(10, "alice muted again", || voice_of(&b.win, "alice") == Some((true, false))).await.unwrap();
     for on in [true, false] {
-        let st = call(SessionRequest::SetMic { on });
+        let st = mic(on);
         same("mic toggle", &st);
         b.win.wait_until_a(10, "alice indicator follows", || voice_of(&b.win, "alice") == Some((true, on))).await.unwrap();
     }
@@ -315,8 +333,8 @@ async fn roster_chat_voice_and_non_members() {
     // Unmute then mute straight after turning voice on, while the new client may not have a
     // lease yet (each call waits up to 3 s for voice's acknowledgement). It must end muted.
     // The ordering guarantees themselves are unit-tested in prim-session's voice.rs.
-    call(SessionRequest::SetMic { on: true });
-    call(SessionRequest::SetMic { on: false });
+    mic(true);
+    mic(false);
     b.win.wait_until_a(10, "voice back", || voice_of(&b.win, "alice") == Some((true, false))).await.unwrap();
     tokio::time::sleep(Duration::from_millis(2500)).await;
     let early = call(SessionRequest::Status);
@@ -351,7 +369,7 @@ async fn roster_chat_voice_and_non_members() {
     a.win.wait_until_a(5, "lease held again", || a.win.lock().voice_lease_held()).await.unwrap();
     b.win.wait_until_a(10, "voice listening again", || voice_of(&b.win, "alice") == Some((true, false))).await.unwrap();
     // A voice client that dies with no front end attached comes back muted, never live.
-    call(SessionRequest::SetMic { on: true });
+    mic(true);
     b.win.wait_until_a(10, "alice mic live before the crash", || voice_of(&b.win, "alice") == Some((true, true))).await.unwrap();
     let dying = call(SessionRequest::Status);
     // SAFETY: killing the voice client this test's session started.

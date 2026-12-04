@@ -195,17 +195,7 @@ fn handle(sh: &Shared, m: RtMsg, read_us: u64, matched: &mut bool) -> Flow {
                 sh.seats.lock().unwrap().add(key);
             }
         }
-        RtMsg::VoiceControl {
-            req,
-            mic,
-            deaf,
-            tray_live,
-        } => sh.send_cmd(crate::control::Cmd::Apply {
-            req,
-            mic,
-            deaf,
-            tray_live,
-        }),
+        RtMsg::VoiceControl { req, cmd } => sh.send_cmd(crate::control::Cmd::from_wire(req, cmd)),
         RtMsg::TrackingLease { held } => tracking_lease(sh, held),
         RtMsg::Revoked { reason } => {
             if sh.cfg.rt_socket.is_some() && reconnectable_revoke(reason) {

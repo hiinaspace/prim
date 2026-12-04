@@ -280,9 +280,16 @@ impl App {
                 }
                 if d.contains("voice") {
                     self.voice.start(false);
-                    let (mic, deaf) = (d.contains("mic"), d.contains("deaf"));
-                    if mic || deaf {
-                        self.voice.restart_with(mic, deaf);
+                    // Screenshot runs only: read voice's first report, then press.
+                    for _ in 0..20 {
+                        self.voice.refresh();
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                    }
+                    if d.contains("deaf") {
+                        self.voice.set_deaf(true);
+                    }
+                    if d.contains("mic") {
+                        self.voice.set_mic(true);
                     }
                 }
             }
@@ -402,10 +409,10 @@ impl eframe::App for App {
             _ => self.empty_ui(ui, model_snapshot.is_some()),
         }
         self.dialogs(ctx);
-        if self.audio.open && crate::audio::show(ctx, &mut self.audio) && self.voice.sup.running() {
-            // Voice reads its devices when it starts: replace it, as the mute button does.
-            let (m, d) = (self.voice.mic, self.voice.deaf);
-            self.voice.restart_with(m, d);
+        // Voice reads its devices when it starts; a toggle never restarts it (round VC), so
+        // a device change applies at the next voice start.
+        if self.audio.open {
+            let _ = crate::audio::show(ctx, &mut self.audio);
         }
     }
 }
@@ -696,8 +703,8 @@ impl App {
                     )
                     .clicked()
                     {
-                        let (m, d) = (!self.voice.mic, self.voice.deaf);
-                        self.voice.restart_with(m, d);
+                        let m = !self.voice.mic;
+                        self.voice.set_mic(m);
                     }
                     let deaf = voice_on && self.voice.deaf;
                     if tool_button(
@@ -710,10 +717,13 @@ impl App {
                     )
                     .clicked()
                     {
-                        // Deafening also mutes, as in Mumble and Discord.
+                        // Deafening also mutes, as in Mumble and Discord: two separate
+                        // commands, and the mic one is a Mute, which always applies.
                         let d = !self.voice.deaf;
-                        let m = self.voice.mic && !d;
-                        self.voice.restart_with(m, d);
+                        self.voice.set_deaf(d);
+                        if d && self.voice.mic {
+                            self.voice.set_mic(false);
+                        }
                     }
                     if tool_button(ui, Icon::Mic, "Audio", self.audio.open.then_some(ACCENT), true, "Pick your microphone and speakers, set gain, and test how you sound").clicked() {
                         if self.audio.open {

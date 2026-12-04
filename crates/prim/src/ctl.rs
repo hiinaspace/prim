@@ -7,6 +7,9 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use prim_room::local::{self, b64, unb64, Client, Event, ReplyJson, Request, UpdateJson};
 
+use prim_client::client::VoiceSet;
+use prim_room::rt::VoiceStatusJson as VoiceStatus;
+
 use crate::Args;
 
 const HELP: &str = "\
@@ -356,36 +359,48 @@ fn parse_duration_ms(s: &str) -> Result<u64> {
 #[derive(Debug, PartialEq, Eq)]
 pub enum VoiceOp {
     Status,
-    Control {
-        mic: Option<bool>,
-        deaf: Option<bool>,
-        tray_live: Option<bool>,
-    },
+    /// One change (docs/room/VOICE-CONTROL.md). `ver`: the version the person saw; an
+    /// `unmute` / `undeafen` without one reads voice's current version first.
+    Control(VoiceSet),
 }
 
-/// `mute`, `unmute`, `deafen`, `undeafen`, `tray-live`, `no-tray`, `status`. `mic: true` is a
-/// live microphone.
+/// `mute`, `unmute [VER]`, `deafen`, `undeafen [VER]`, `tray-live`, `no-tray`, `status`.
 pub fn parse_voice_op(p: &[String]) -> Result<VoiceOp, String> {
-    let ctl = |mic, deaf, tray_live| VoiceOp::Control {
-        mic,
-        deaf,
-        tray_live,
+    if p.len() > 3 {
+        return Err(format!("voice: unexpected {:?}", p[3]));
+    }
+    let ver = match p.get(2) {
+        None => None,
+        Some(v) => Some(v.parse::<u64>().map_err(|_| format!("voice: {v:?} is not a version"))?),
     };
-    if p.len() > 2 {
+    let op = match p.get(1).map(String::as_str) {
+        Some("status") => VoiceOp::Status,
+        Some("mute") => VoiceOp::Control(VoiceSet::Mic { live: false, ver }),
+        Some("unmute") => VoiceOp::Control(VoiceSet::Mic { live: true, ver }),
+        Some("deafen") => VoiceOp::Control(VoiceSet::Deaf { on: true, ver }),
+        Some("undeafen") => VoiceOp::Control(VoiceSet::Deaf { on: false, ver }),
+        Some("tray-live") => VoiceOp::Control(VoiceSet::TrayLive(true)),
+        Some("no-tray") => VoiceOp::Control(VoiceSet::TrayLive(false)),
+        Some(other) => {
+            return Err(format!(
+                "voice: unknown subcommand {other:?} (mute, unmute, deafen, undeafen, tray-live, no-tray, status)"
+            ))
+        }
+        None => return Err("voice: missing subcommand (mute, unmute, deafen, undeafen, tray-live, no-tray, status)".into()),
+    };
+    if ver.is_some() && matches!(op, VoiceOp::Status | VoiceOp::Control(VoiceSet::TrayLive(_))) {
         return Err(format!("voice: unexpected {:?}", p[2]));
     }
-    match p.get(1).map(String::as_str) {
-        Some("status") => Ok(VoiceOp::Status),
-        Some("mute") => Ok(ctl(Some(false), None, None)),
-        Some("unmute") => Ok(ctl(Some(true), None, None)),
-        Some("deafen") => Ok(ctl(None, Some(true), None)),
-        Some("undeafen") => Ok(ctl(None, Some(false), None)),
-        Some("tray-live") => Ok(ctl(None, None, Some(true))),
-        Some("no-tray") => Ok(ctl(None, None, Some(false))),
-        Some(other) => Err(format!(
-            "voice: unknown subcommand {other:?} (mute, unmute, deafen, undeafen, tray-live, no-tray, status)"
-        )),
-        None => Err("voice: missing subcommand (mute, unmute, deafen, undeafen, tray-live, no-tray, status)".into()),
+    Ok(op)
+}
+
+/// An `unmute` / `undeafen` typed without a version names the one voice reports now: the
+/// person is acting on what is true at the moment they run the command.
+fn with_current_ver(set: VoiceSet, cur: &VoiceStatus) -> VoiceSet {
+    match set {
+        VoiceSet::Mic { live: true, ver: None } => VoiceSet::Mic { live: true, ver: Some(cur.mic_ver) },
+        VoiceSet::Deaf { on: false, ver: None } => VoiceSet::Deaf { on: false, ver: Some(cur.deaf_ver) },
+        s => s,
     }
 }
 
@@ -400,20 +415,27 @@ async fn voice(socket: &std::path::Path, args: &Args) -> Result<ExitCode> {
     let mut c = Client::connect(socket)
         .await
         .with_context(|| format!("connecting to {}", socket.display()))?;
+    let op = match op {
+        VoiceOp::Control(set @ (VoiceSet::Mic { live: true, ver: None } | VoiceSet::Deaf { on: false, ver: None })) => {
+            match c.call(|req| Request::VoiceStatus { req }).await? {
+                ReplyJson::Voice { voice } => VoiceOp::Control(with_current_ver(set, &voice)),
+                // Not running (or an error): send it as typed and let voice / the daemon say so.
+                _ => VoiceOp::Control(set),
+            }
+        }
+        op => op,
+    };
     let r = c
         .call(|req| match op {
             VoiceOp::Status => Request::VoiceStatus { req },
-            VoiceOp::Control {
-                mic,
-                deaf,
-                tray_live,
-            } => Request::VoiceControl {
-                req,
-                mic,
-                deaf,
-                tray_live,
-                incarnation: None,
-            },
+            VoiceOp::Control(set) => {
+                let (mic, deaf, tray_live, ver) = match set {
+                    VoiceSet::Mic { live, ver } => (Some(live), None, None, ver),
+                    VoiceSet::Deaf { on, ver } => (None, Some(on), None, ver),
+                    VoiceSet::TrayLive(t) => (None, None, Some(t), None),
+                };
+                Request::VoiceControl { req, mic, deaf, tray_live, ver }
+            }
         })
         .await?;
     match r {
@@ -688,9 +710,23 @@ fn session(socket: &std::path::Path, args: &Args) -> Result<ExitCode> {
         Some("leave") => R::Leave,
         Some("cancel") => R::Cancel,
         Some("voice") => R::Voice { on: onoff(2)? },
-        // A press here: sequenced now, so it orders with presses from every other front end.
-        Some("mic") => R::SetVoice { mic: Some(onoff(2)?), deaf: None, seq: Some(prim_client::session::press_seq()) },
-        Some("deafen") => R::SetVoice { mic: None, deaf: Some(onoff(2)?), seq: Some(prim_client::session::press_seq()) },
+        // A press here (docs/room/VOICE-CONTROL.md): `mic on [VER]` / `deafen off [VER]`
+        // name the version the person saw; without one, the version the session shows now.
+        Some(w @ ("mic" | "deafen")) => {
+            let on = onoff(2)?;
+            let ver = match p.get(3) {
+                Some(v) => Some(v.parse::<u64>().with_context(|| format!("session: {v:?} is not a version"))?),
+                None if (w == "mic") == on => {
+                    let v = sc
+                        .status()
+                        .with_context(|| format!("no session on {} (start one: `prim session`)", sc.socket.display()))?
+                        .voice;
+                    Some(if w == "mic" { v.mic_ver } else { v.deaf_ver })
+                }
+                None => None,
+            };
+            if w == "mic" { R::SetMic { on, ver } } else { R::SetDeafen { on, ver } }
+        }
         Some("quit") => R::Quit,
         Some(other) => bail!("session: unknown action {other:?}"),
     };
@@ -712,18 +748,20 @@ mod tests {
     #[test]
     fn voice_words_map_to_requests() {
         use VoiceOp::*;
-        let c = |mic, deaf, tray_live| Control {
-            mic,
-            deaf,
-            tray_live,
-        };
+        let mic = |live, ver| Control(VoiceSet::Mic { live, ver });
+        let deaf = |on, ver| Control(VoiceSet::Deaf { on, ver });
         assert_eq!(parse_voice_op(&p(&["voice", "status"])), Ok(Status));
-        assert_eq!(parse_voice_op(&p(&["voice", "mute"])), Ok(c(Some(false), None, None)));
-        assert_eq!(parse_voice_op(&p(&["voice", "unmute"])), Ok(c(Some(true), None, None)));
-        assert_eq!(parse_voice_op(&p(&["voice", "deafen"])), Ok(c(None, Some(true), None)));
-        assert_eq!(parse_voice_op(&p(&["voice", "undeafen"])), Ok(c(None, Some(false), None)));
-        assert_eq!(parse_voice_op(&p(&["voice", "tray-live"])), Ok(c(None, None, Some(true))));
-        assert_eq!(parse_voice_op(&p(&["voice", "no-tray"])), Ok(c(None, None, Some(false))));
+        assert_eq!(parse_voice_op(&p(&["voice", "mute"])), Ok(mic(false, None)));
+        assert_eq!(parse_voice_op(&p(&["voice", "unmute"])), Ok(mic(true, None)));
+        assert_eq!(parse_voice_op(&p(&["voice", "unmute", "42"])), Ok(mic(true, Some(42))));
+        assert_eq!(parse_voice_op(&p(&["voice", "deafen"])), Ok(deaf(true, None)));
+        assert_eq!(parse_voice_op(&p(&["voice", "undeafen", "7"])), Ok(deaf(false, Some(7))));
+        assert_eq!(parse_voice_op(&p(&["voice", "tray-live"])), Ok(Control(VoiceSet::TrayLive(true))));
+        assert_eq!(parse_voice_op(&p(&["voice", "no-tray"])), Ok(Control(VoiceSet::TrayLive(false))));
+        let cur = VoiceStatus { mic_ver: 9, deaf_ver: 4, ..Default::default() };
+        assert_eq!(with_current_ver(VoiceSet::Mic { live: true, ver: None }, &cur), VoiceSet::Mic { live: true, ver: Some(9) });
+        assert_eq!(with_current_ver(VoiceSet::Mic { live: true, ver: Some(3) }, &cur), VoiceSet::Mic { live: true, ver: Some(3) });
+        assert_eq!(with_current_ver(VoiceSet::Mic { live: false, ver: None }, &cur), VoiceSet::Mic { live: false, ver: None });
     }
 
     #[test]
@@ -731,5 +769,7 @@ mod tests {
         assert!(parse_voice_op(&p(&["voice"])).is_err());
         assert!(parse_voice_op(&p(&["voice", "silence"])).is_err());
         assert!(parse_voice_op(&p(&["voice", "mute", "now"])).is_err());
+        assert!(parse_voice_op(&p(&["voice", "status", "3"])).is_err());
+        assert!(parse_voice_op(&p(&["voice", "unmute", "3", "4"])).is_err());
     }
 }

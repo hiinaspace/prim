@@ -2252,7 +2252,14 @@ def vc_cli(prim, node, *a):
 
 
 def vc_call(node, **kw):
-    """voice_control through the room socket; returns (t_before, t_after, voice-or-None, reply)."""
+    """voice_control through the room socket; returns (t_before, t_after, voice-or-None, reply).
+    An Unmute / Undeafen names a version (docs/room/VOICE-CONTROL.md): unless `ver` is given,
+    the one voice reports just before, as a person acting on the current state would."""
+    opens = kw.get("mic") is True or kw.get("deaf") is False
+    if opens and "ver" not in kw:
+        st = node.local.call("voice_status", timeout=3)
+        if st.get("kind") == "voice":
+            kw["ver"] = st["voice"].get("mic_ver" if "mic" in kw else "deaf_ver", 0)
     t0 = mono()
     r = node.local.call("voice_control", timeout=5, **kw)
     return t0, mono(), (r.get("voice") if r.get("kind") == "voice" else None), r

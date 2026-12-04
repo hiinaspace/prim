@@ -421,8 +421,10 @@ impl PrimClient {
     /// Ask the session to do something, off the main thread: returns an id; the answer
     /// comes as `session_reply(id, data)`. `op`: ensure (start one if none runs), status,
     /// create (arg = room name), join (arg = invite), resume (arg = room id), leave,
-    /// cancel, voice_on, voice_off, mic_on, mic_off, deafen_on, deafen_off, quit, and
-    /// set_voice (arg = `{"mic": bool, "deaf": bool, "seq": int}`, the last press).
+    /// cancel, voice_on, voice_off, quit, and the two voice presses (docs/room/VOICE-CONTROL.md):
+    /// mic and deafen, arg = `{"on": bool, "ver": int}`, `ver` being the `mic_ver` /
+    /// `deaf_ver` on screen when the press was made. A Mute / Deafen always applies; an
+    /// Unmute / Undeafen with a stale (or no) `ver` comes back with `voice.refused`.
     #[func]
     fn session_request(&mut self, op: GString, arg: GString, extra: PackedStringArray) -> i64 {
         let id = self.next_session_req;
@@ -449,13 +451,10 @@ impl PrimClient {
                 "cancel" => SessionRequest::Cancel,
                 "voice_on" => SessionRequest::Voice { on: true },
                 "voice_off" => SessionRequest::Voice { on: false },
-                "mic_on" => SessionRequest::SetMic { on: true },
-                "mic_off" => SessionRequest::SetMic { on: false },
-                "deafen_on" => SessionRequest::SetDeafen { on: true },
-                "deafen_off" => SessionRequest::SetDeafen { on: false },
-                // The menu's last press: arg = {"mic":..,"deaf":..,"seq":..}. Each request still
-                // has its own thread and connection; the session orders them by `seq`.
-                "set_voice" => match SessionRequest::set_voice_from_json(&arg) {
+                // One press, with the version it was made against. Each request has its own
+                // thread and connection; voice decides each against its own version, so
+                // the order they arrive in does not matter.
+                "mic" | "deafen" => match SessionRequest::voice_from_json(&op, &arg) {
                     Ok(r) => r,
                     Err(e) => {
                         let _ = tx.send((id, Err(e)));
@@ -481,28 +480,28 @@ impl PrimClient {
             .map_or(-1, |r| r as i64)
     }
 
-    /// Change the voice client's state without restarting it. `mic`: 1 live (unmute),
-    /// 0 muted, -1 unchanged; `deaf`: 1 deafened, 0 hearing, -1 unchanged; `tray_live`:
-    /// 1 / 0 / -1 (a lost tracking lease mutes the mic unless 1). The answer is a `reply`
-    /// whose data is `{"kind": "voice", "voice": {mic, muted, deaf, listening, tray_live,
-    /// incarnation, voice_running, ...}}`: what the voice process reported after applying
-    /// the change, or `{"kind": "error", "code": "voice_not_running" | "voice_reconnecting" | "voice_no_ack"}`.
-    /// Show that, not what you asked for. Returns the request id (-1: not connected).
+    /// One voice change straight through the room daemon, without restarting voice
+    /// (docs/room/VOICE-CONTROL.md). `kind`: "mic" (`on` = live), "deafen" or "tray_live";
+    /// `ver`: the `mic_ver` / `deaf_ver` the caller saw (-1: none, which refuses an Unmute /
+    /// Undeafen). The answer is a `reply` whose data is `{"kind": "voice", "voice": {mic,
+    /// deaf, mic_ver, deaf_ver, refused, ...}}`, what voice reports after deciding, or
+    /// `{"kind": "error", "code": ...}`. Show that, not what you asked for. Returns the
+    /// request id (-1: not connected or a bad kind).
     #[func]
-    fn voice_control(&mut self, mic: i64, deaf: i64, tray_live: i64) -> i64 {
-        let tri = |v: i64| (v >= 0).then_some(v != 0);
+    fn voice_control(&mut self, kind: GString, on: bool, ver: i64) -> i64 {
+        let ver = (ver >= 0).then_some(ver as u64);
+        let (mic, deaf, tray_live) = match kind.to_string().as_str() {
+            "mic" => (Some(on), None, None),
+            "deafen" => (None, Some(on), None),
+            "tray_live" => (None, None, Some(on)),
+            _ => return -1,
+        };
         self.room
             .as_ref()
             .map(|r| r.client())
             .and_then(|c| {
-                c.request(|req| prim_client::wire::Request::VoiceControl {
-                    req,
-                    mic: tri(mic),
-                    deaf: tri(deaf),
-                    tray_live: tri(tray_live),
-                    incarnation: None,
-                })
-                .ok()
+                c.request(|req| prim_client::wire::Request::VoiceControl { req, mic, deaf, tray_live, ver })
+                    .ok()
             })
             .map_or(-1, |r| r as i64)
     }

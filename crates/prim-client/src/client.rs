@@ -58,6 +58,15 @@ pub struct Client {
     worker: Option<JoinHandle<()>>,
 }
 
+/// One voice control command (`Client::voice_set`). `ver` is the `mic_ver` / `deaf_ver` the
+/// sender last saw; an Unmute / Undeafen without it is refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VoiceSet {
+    Mic { live: bool, ver: Option<u64> },
+    Deaf { on: bool, ver: Option<u64> },
+    TrayLive(bool),
+}
+
 /// Why a voice request failed.
 #[derive(Debug)]
 pub enum VoiceError {
@@ -400,39 +409,24 @@ impl Client {
         }
     }
 
-    /// Set the voice client's mic / deafen / tray_live and wait for its report. `mic:
-    /// Some(true)` is a live microphone (unmute), `Some(false)` mutes; `deaf: Some(true)`
-    /// deafens. `None` leaves a field alone. Returns what the voice client reported after
-    /// applying the change, so the caller shows that and not what it asked for. Blocks for
-    /// the daemon's reply (the daemon waits at most 1 s for the client).
-    pub fn voice_control(
-        &self,
-        mic: Option<bool>,
-        deaf: Option<bool>,
-        tray_live: Option<bool>,
-    ) -> std::result::Result<VoiceStatus, VoiceError> {
-        self.voice_control_for(mic, deaf, tray_live, None)
-    }
-
-    /// [`Client::voice_control`] for one voice process only: `incarnation` is the one it
-    /// was started with. If another process holds the lease by now, nothing changes and
-    /// the error is `Other("voice_wrong_incarnation")`.
-    pub fn voice_control_for(
-        &self,
-        mic: Option<bool>,
-        deaf: Option<bool>,
-        tray_live: Option<bool>,
-        incarnation: Option<u32>,
-    ) -> std::result::Result<VoiceStatus, VoiceError> {
-        self.voice_call(
-            |req| Request::VoiceControl {
-                req,
-                mic,
-                deaf,
-                tray_live,
-                incarnation,
-            },
-        )
+    /// One change for the voice client, which decides it (docs/room/VOICE-CONTROL.md), and
+    /// its report: what voice is doing now, with `refused: true` if it refused a stale
+    /// Unmute / Undeafen. A Mute and a Deafen always apply. The caller shows the report,
+    /// never what it asked for. Retrying after an error is safe. Blocks for the daemon's
+    /// reply (the daemon waits at most 1 s for voice).
+    pub fn voice_set(&self, set: VoiceSet) -> std::result::Result<VoiceStatus, VoiceError> {
+        let (mic, deaf, tray_live, ver) = match set {
+            VoiceSet::Mic { live, ver } => (Some(live), None, None, ver),
+            VoiceSet::Deaf { on, ver } => (None, Some(on), None, ver),
+            VoiceSet::TrayLive(v) => (None, None, Some(v), None),
+        };
+        self.voice_call(|req| Request::VoiceControl {
+            req,
+            mic,
+            deaf,
+            tray_live,
+            ver,
+        })
     }
 
     /// The voice client's last reported state (`voice_running` false: no client holds the
