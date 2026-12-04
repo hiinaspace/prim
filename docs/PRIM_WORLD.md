@@ -2,7 +2,7 @@
 
 A Prim world is a plain glTF 2.0 file (`.glb` or `.gltf`) plus one extension, `PRIM_world`,
 that says which nodes are the screen, the speakers and the spawn point. The loader is
-`client/world/prim_world.gd`; the shipped example is `client/room/theater.glb`. This is
+`client/world/prim_world.gd`; the shipped default is `client/room/greybox.glb` (made by `tools/make-greybox-world.py`). This is
 S's provisional choice (2026-11-18) and is meant to be cheap to change.
 
 Coordinates are glTF's: metres, +Y up, the screen faces +Z (a Godot `QuadMesh` does too).
@@ -17,6 +17,10 @@ On the **glTF root** (`extensions.PRIM_world`):
 | `environment.sky_horizon`, `.ground_horizon` | `[r,g,b]` | procedural sky colours |
 | `environment.tonemap` | string | `linear`, `reinhard`, `filmic`, `aces`, `agx` |
 | `environment.glow` | bool | bloom on or off |
+| `environment.ambient` | `[r,g,b]` | optional: a flat ambient light colour instead of the sky's (a closed room wants this; the default sky tints ambient blue) |
+| `environment.ambient_energy` | number | with `ambient`; default 1 |
+| `environment.shadows` | bool | realtime shadows from directional lights; default `true` (glTF has no flag) |
+| `scale_marks` | object | optional: the client draws metre labels (`x`, `z`: `[min,max]` along the floor axes; `heights`: list of metres up the wall at `wall_x`) |
 
 On a **node** (`nodes[i].extensions.PRIM_world`), one `role` per node:
 
@@ -60,8 +64,45 @@ are relative to the loaded root. The loader adds the nodes to groups `prim_scree
 shadows on for directional lights (glTF has no shadow flag). It does not validate sizes,
 triangle counts or textures yet.
 
+Albedo textures get mipmaps and anisotropic filtering on load, so thin lines fade with distance
+instead of shimmering.
+
+## The default room: greybox.glb
+
+A closed grey box, 8 m wide (X -4..4), 12 m deep (Z -6..6), 3.6 m high. Nothing in it but what the
+test `world/tests/run_greybox.gd` lists. The origin is the spawn point (floor level, facing -Z),
+in the middle of the room; the screen is 4.0 x 2.25 m (16:9) on the -Z wall with its centre 1.8 m up.
+From the spawn that is 5.95 m away and fills 37 degrees of view (53 degrees from 4 m, 31 degrees from the
+back wall); the top edge sits about 12 degrees above eye level. The two speakers are plain dark boxes
+3 m either side of the screen's centre. Standing room: the middle 6 x 6 m of floor is clear.
+
+Lighting is one flat ambient colour plus one directional light, no realtime shadows (cheap in a
+headset). The screen is unlit, so it is the brightest thing in the room whenever the film has white in
+it; a very dark film is dimmer than the walls, which is what a later dim-room setting is for
+(`environment.ambient_energy` and the light's intensity in the file).
+
+### Reading scale from a screenshot
+
+- The floor is a 1 m grid: thin faint lines every 10 cm, a darker line at every whole metre. The walls
+  carry the same grid, fainter, with the lines at whole metres up from the floor.
+- Two coloured lines cross at the origin: red along X (right of the screen is +X), blue along Z (toward the
+  screen is -Z). The pale plate is the origin and the pale triangle points at the screen.
+- Text lies flat on the floor along those lines: `x=2` is 2 m to the right of the origin, `z=-3` is 3 m
+  toward the screen. `y=1`, `y=2`, `y=3` are heights up the left wall. Floor text is upright for someone
+  facing the screen. `PRIM_SCALE_MARKS=0` hides it.
+- To measure: pick two grid lines in the image, count metre lines between them, and divide pixels by
+  metres at that depth (scale shrinks with distance: measure near the thing you care about).
+- Stills of the whole room: `tools/test-greybox-stills.py` (private headless sway; see its header) writes
+  `spawn.png`, `corner.png`, `topdown.png`, `avatars.png` and `greybox.json` with the measurements.
+
+### Is the room a world file?
+
+Yes: `room_view.gd` loads `res://room/greybox.glb` through `PrimWorld.load_file`, the same call any
+other world would use. There is no world list, picker, download or `user://` path yet.
+
 ## Tests
 
     godot --headless --path client --script res://world/tests/run_golden.gd      # markup in, placement out
-    godot --path client --script res://world/tests/render_probe.gd -- --world res://room/theater.glb --out frame.png
-    godot --headless --path client --script res://world/tests/export_theater.gd  # re-make theater.glb
+    godot --headless --path client --script res://world/tests/run_greybox.gd     # the default room holds only what it should
+    godot --path client --script res://world/tests/render_probe.gd -- --world res://room/greybox.glb --out frame.png
+    tools/make-greybox-world.py                                                  # re-make greybox.glb

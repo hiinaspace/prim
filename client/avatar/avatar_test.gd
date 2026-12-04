@@ -6,6 +6,10 @@ extends Node
 ##          the floor, head on the head, left/right on the right sides, fingers curled by the scripted curls;
 ##          then render the front of the head from two cameras that differ only in cull mask (what the owner
 ##          sees and what a mirror or another person sees) and compare. Writes DIR/ik.report.json and stills.
+##   greybox  stills and measurements of the default room (tools/test-greybox-stills.py): the screen shows a
+##          generated test pattern; PNGs from the spawn, the back corner, straight down, and with two Alicias in frame
+##          (the local one posed by the IK probe, a second Body driven the same way); DIR/greybox.report.json holds
+##          the measurements (grid spacing against a 1 m box, screen against room luminance, the node list).
 ##   body   M2/M3: a probe for product-path runs, polling DIR/cmd.txt:
 ##            drive NAME | stop        scripted motion on/off (the --drive motions)
 ##            drawing 0|1              set_drawing (the member record)
@@ -38,6 +42,8 @@ func run(main, m: String, d: String) -> void:
 		_ik.call_deferred()
 	elif mode == "body":
 		_stat_loop.call_deferred()
+	elif mode == "greybox":
+		_greybox.call_deferred()
 
 
 func _check(n: String, ok: bool, detail := {}) -> bool:
@@ -271,7 +277,7 @@ func _palms() -> void:
 
 func _hand_stills() -> void:
 	var lb = app.local_body
-	var s := Motion.sample("roll", 0.0, Vector3(-4.0, 1.7, 0.5), 0.0)
+	var s := Motion.sample("roll", 0.0, Vector3(-3.0, 1.7, 0.5), 0.0)
 	s["curls"] = PackedFloat32Array([0.4, 0.5, 0.5, 0.5, 0.5, 0.4, 0.5, 0.5, 0.5, 0.5])
 	lb.script_override = s
 	app.camera.global_transform = s["head"]
@@ -310,7 +316,7 @@ func _region_diff(a: Image, b: Image, c: Vector2, r: float) -> int:
 func _headhide() -> void:
 	var lb = app.local_body
 	var b = lb.body
-	var s := Motion.sample("pose", 0.0, Vector3(-4.0, 1.7, 0.5), 0.0)
+	var s := Motion.sample("pose", 0.0, Vector3(-3.0, 1.7, 0.5), 0.0)
 	lb.script_override = s
 	app.camera.global_transform = s["head"]
 	await _settle(1.5)
@@ -450,3 +456,199 @@ func _do(line: String) -> void:
 		"quit":
 			_jl(dir.path_join("probe.jsonl"), {"ev": "quit"})
 			get_tree().quit()
+
+
+# ---- greybox stills ------------------------------------------------------------------------------
+
+var _second # Body: the second Alicia in the stills, driven every frame by _process
+var _second_s := {}
+
+
+func _process(_dt: float) -> void:
+	if _second != null and not _second_s.is_empty():
+		_second.drive(_second_s["head"], _second_s["left"], _second_s["right"], 3, _second_s["curls"])
+
+
+## A 1280x720 test pattern, the film's stand-in: colour bars, a grey ramp, a white block (full white
+## is what the room has to stay below), a frame and a centre cross.
+func _pattern() -> ImageTexture:
+	var img := Image.create(1280, 720, false, Image.FORMAT_RGB8)
+	img.fill(Color(0.10, 0.10, 0.10))
+	var bars := [Color(0.75, 0.75, 0.75), Color(0.75, 0.75, 0.0), Color(0.0, 0.75, 0.75), Color(0.0, 0.75, 0.0),
+		Color(0.75, 0.0, 0.75), Color(0.75, 0.0, 0.0), Color(0.0, 0.0, 0.75)]
+	for i in bars.size():
+		img.fill_rect(Rect2i(i * 1280 / 7, 40, 1280 / 7 + 1, 430), bars[i])
+	for x in range(1280):
+		var v := float(x) / 1279.0
+		img.fill_rect(Rect2i(x, 480, 1, 130), Color(v, v, v))
+	img.fill_rect(Rect2i(1040, 620, 200, 80), Color.WHITE)
+	for r in [Rect2i(0, 0, 1280, 8), Rect2i(0, 712, 1280, 8), Rect2i(0, 0, 8, 720), Rect2i(1272, 0, 8, 720)]:
+		img.fill_rect(r, Color.WHITE)
+	img.fill_rect(Rect2i(0, 358, 1280, 4), Color(0.95, 0.95, 0.95))
+	img.fill_rect(Rect2i(638, 0, 4, 720), Color(0.95, 0.95, 0.95))
+	return ImageTexture.create_from_image(img)
+
+
+func _luma(c: Color) -> float:
+	return 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b
+
+
+func _rect_of(cam: Camera3D, corners: Array) -> Rect2:
+	var lo := Vector2(1e9, 1e9)
+	var hi := Vector2(-1e9, -1e9)
+	for p in corners:
+		var q: Vector2 = cam.unproject_position(p)
+		lo = lo.min(q)
+		hi = hi.max(q)
+	return Rect2(lo, hi - lo)
+
+
+func _greybox() -> void:
+	var ready: bool = await _wait(func(): return app.local_body != null and app.local_body.body != null and app.local_body._fitted and app.view != null and app.view.placement.get("screen") != null, 60.0)
+	_check("local Alicia loaded and the world placed", ready)
+	if not ready:
+		_finish()
+		return
+	var old := OS.get_environment("PRIM_STILLS_OLD") != ""
+	var view = app.view
+	var scr: Dictionary = view.placement.screen
+	var screen_node := get_tree().get_first_node_in_group("prim_screen") as MeshInstance3D
+	var mat := StandardMaterial3D.new()
+	mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	mat.albedo_texture = _pattern()
+	screen_node.material_override = mat
+	var sp: Transform3D = view.spawn_transform()
+	var eye := 1.7
+	var cam := Camera3D.new()
+	cam.name = "StillsCamera"
+	cam.cull_mask = 0xFFFFF & ~Body.LOCAL_FIRST
+	add_child(cam)
+	var report := {"old": old, "screen": {"pos": _v(scr.pos), "size": [scr.size.x, scr.size.y]}, "spawn": _v(sp.origin), "views": {}}
+	var names := []
+	for c in app.view.get_children():
+		names.append(str(c.name))
+	report["roomview_children"] = names
+	# ---- 1. the desktop view from the spawn point (the camera the client starts with) ------------------
+	var spawn_xf := sp * Transform3D(Basis.IDENTITY, Vector3(0, eye, 0))
+	if old:
+		spawn_xf = Transform3D(Basis.IDENTITY, Vector3(0, 1.7, 3.5)).looking_at(Vector3(0, 1.1, -1.0), Vector3.UP)
+		spawn_xf.origin = Vector3(0, 1.7, 3.5)
+	app.camera.global_transform = spawn_xf
+	app.mover.setup(app.camera)
+	await _settle(1.0)
+	await _snap_png("spawn")
+	var img := get_viewport().get_texture().get_image()
+	report["views"]["spawn"] = _measure_view(img, app.camera, scr, old)
+	# ---- 2. the back corner ----------------------------------------------------------------------------
+	var corner := Vector3(3.5, 1.7, 5.5) # the back corner of the new room; the old room had no corner this close
+	cam.global_position = corner
+	cam.look_at(Vector3(0, 1.4 if not old else 1.1, scr.pos.z + 1.0), Vector3.UP)
+	cam.current = true
+	await _settle(0.6)
+	await _snap_png("corner")
+	img = get_viewport().get_texture().get_image()
+	report["views"]["corner"] = _measure_view(img, cam, scr, old)
+	if old:
+		cam.queue_free()
+		_check("old-world stills taken", true)
+		_write_report(report)
+		_finish()
+		return
+	# ---- 3. straight down ----------------------------------------------------------------------------
+	cam.fov = 55.0
+	cam.global_position = Vector3(0, 12.0, 0.01)
+	cam.look_at(Vector3(0, 0, 0), Vector3.FORWARD)
+	cam.current = true
+	await _settle(0.6)
+	await _snap_png("topdown")
+	img = get_viewport().get_texture().get_image()
+	report["views"]["topdown"] = _measure_view(img, cam, scr, old)
+	# ---- 4. a 1 m box on the floor: the grid's spacing against a known object --------------------------
+	var ref := MeshInstance3D.new()
+	ref.name = "ReferenceBox"
+	var bm := BoxMesh.new()
+	bm.size = Vector3(1, 1, 1)
+	ref.mesh = bm
+	var rm := StandardMaterial3D.new()
+	rm.albedo_color = Color(0.9, 0.3, 0.2)
+	ref.material_override = rm
+	ref.position = Vector3(-2.0, 0.5, 1.0)
+	add_child(ref)
+	cam.fov = 40.0
+	cam.global_position = Vector3(-2.0, 9.0, 1.0)
+	cam.look_at(Vector3(-2.0, 0.0, 1.0), Vector3.FORWARD)
+	await _settle(0.6)
+	await _snap_png("refbox")
+	# the box's top face (1 m wide) and the floor line spacing are compared offline, on this still
+	var p0 := cam.unproject_position(Vector3(-2.5, 1.0, 1.0))
+	var p1 := cam.unproject_position(Vector3(-1.5, 1.0, 1.0))
+	var f0 := cam.unproject_position(Vector3(-3.0, 0.0, 3.0))
+	var f1 := cam.unproject_position(Vector3(-2.0, 0.0, 3.0))
+	report["refbox"] = {"top_edge_px_per_m": snappedf(p0.distance_to(p1), 0.01), "floor_px_per_m": snappedf(f0.distance_to(f1), 0.01),
+		"camera_height": 9.0, "box_top_height": 1.0}
+	ref.queue_free()
+	# ---- 5. two Alicias ------------------------------------------------------------------------------
+	var lb = app.local_body
+	var s1 := Motion.sample("pose", 0.0, Vector3(-0.9, 1.7, 0.8), deg_to_rad(8.0))
+	lb.script_override = s1
+	app.camera.global_transform = s1["head"]
+	var b2 := Body.new()
+	b2.name = "StillsSecondBody"
+	if b2.setup(false, 1.6):
+		add_child(b2)
+		_second = b2
+		_second_s = Motion.sample("pose", 0.0, Vector3(0.7, 1.6, 0.4), deg_to_rad(-12.0))
+	await _settle(1.8)
+	cam.global_position = Vector3(1.9, 1.75, 3.6)
+	cam.look_at(Vector3(-0.1, 1.45, -0.6), Vector3.UP)
+	cam.current = true
+	await _settle(0.6)
+	await _snap_png("avatars")
+	img = get_viewport().get_texture().get_image()
+	report["views"]["avatars"] = _measure_view(img, cam, scr, old)
+	_check("second Alicia loaded", _second != null)
+	_write_report(report)
+	_finish()
+
+
+## Screen mean luma against the room: the brightest 1% of non-screen pixels and their mean.
+func _measure_view(img: Image, cam: Camera3D, scr: Dictionary, old: bool) -> Dictionary:
+	var half: Vector2 = scr.size / 2.0
+	var c: Vector3 = scr.pos
+	var corners := [c + Vector3(-half.x, -half.y, 0), c + Vector3(half.x, -half.y, 0), c + Vector3(half.x, half.y, 0), c + Vector3(-half.x, half.y, 0)]
+	var behind := cam.is_position_behind(c)
+	var r := _rect_of(cam, corners)
+	var out := {"screen_rect": [snappedf(r.position.x, 0.1), snappedf(r.position.y, 0.1), snappedf(r.size.x, 0.1), snappedf(r.size.y, 0.1)], "screen_in_front": not behind}
+	var w := img.get_width()
+	var h := img.get_height()
+	var rr := Rect2i(Vector2i(r.position), Vector2i(r.size)).grow(2)
+	var room: Array = []
+	var sum_room := 0.0
+	var sum_scr := 0.0
+	var n_scr := 0
+	var n := 0
+	for y in range(0, h, 3):
+		for x in range(0, w, 3):
+			var l := _luma(img.get_pixel(x, y))
+			if rr.has_point(Vector2i(x, y)):
+				if not behind and r.grow(-6).has_point(Vector2(x, y)):
+					sum_scr += l
+					n_scr += 1
+				continue
+			room.append(l)
+			sum_room += l
+			n += 1
+	room.sort()
+	if n > 0:
+		out["room_mean_luma"] = snappedf(sum_room / n, 0.001)
+		out["room_p99_luma"] = snappedf(room[int(n * 0.99)], 0.001)
+		out["room_max_luma"] = snappedf(room[n - 1], 0.001)
+	if n_scr > 0:
+		out["screen_mean_luma"] = snappedf(sum_scr / n_scr, 0.001)
+	return out
+
+
+func _write_report(report: Dictionary) -> void:
+	var f := FileAccess.open(dir.path_join("greybox.json"), FileAccess.WRITE)
+	f.store_string(JSON.stringify(report, "  "))
+	f.close()
