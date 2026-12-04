@@ -582,7 +582,7 @@ def tone_dropouts(rig, who, t0, t1):
     env = env[win:-win]
     med = float(np.median(env))
     low = env < 0.4 * med
-    runs, i = [], 0
+    runs, small, i = [], [], 0
     while i < len(low):
         if low[i]:
             j = i
@@ -590,11 +590,14 @@ def tone_dropouts(rig, who, t0, t1):
                 j += 1
             if (j - i) / rate >= 0.010:  # shorter dips are in the control client too, at the same moments (recorder, resampler); a chop is 190 ms or more
                 runs.append({"at_s": (i + win) / rate, "ms": (j - i) / rate * 1e3})
+            elif (j - i) / rate >= 0.003:
+                small.append({"at_s": (i + win) / rate, "ms": (j - i) / rate * 1e3})
             i = j
         else:
             i += 1
     return {"seconds": n / rate, "tone_median": med, "dropouts": len(runs), "dropout_total_ms": sum(r["ms"] for r in runs),
-            "longest_ms": max([r["ms"] for r in runs], default=0.0), "first": runs[:5]}
+            "longest_ms": max([r["ms"] for r in runs], default=0.0), "first": runs[:5],
+            "dips_3_10ms": len(small), "dips_3_10ms_at": [round(r["at_s"], 1) for r in small[:8]]}
 
 
 def tick_timeline(rig, who, t0, t1):
@@ -699,6 +702,7 @@ def unfocus_analyze(rig, res):
                   "events": [e for e in cmd_events(rows, t0, t1) if e[1] != "set_speed"][:20],
                   "tone": tone_dropouts(rig, w, t0 + 1, t1 - 1), "ticks": tick_timeline(rig, w, t0 + 1, t1 - 1)}
     res.update(out)
+    res["small_dips_3_10ms"] = {w: out[w]["tone"]["dips_3_10ms"] for w in "ab"}  # test (a) beside control (b)
     good = True
     for w in ("a", "b") if res["throttle"].startswith("stall") else ("a",):
         cw = out[w]["cmds"] or {}
