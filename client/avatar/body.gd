@@ -1,0 +1,351 @@
+extends Node3D
+## One Alicia, in one of two ways of being posed:
+##
+##  IK        the sender's mode, and a receiver's fallback while no solved body is arriving: head and
+##            two hand transforms (the same ones `member/<id>/pose` carries) drive RenIK (spine, two
+##            arms, two legs with floor placement from the head's height), and ten finger curls
+##            bend the fingers. `drive()` is the one entry point.
+##  SNAPSHOT  a receiver's normal mode: the solved bones arrive in a datagram (body_wire.gd) and are
+##            applied as they are, nothing is solved. Springs (VRMSecondary) run in both.
+##
+## Why RenIK (the one paragraph the round asked for): it is what the old client already ran on
+## this exact model (project/addons/renik, MIT, Mainspring's port), it solves spine, both arms and
+## both legs with foot placement against a floor collider from only a head and two hand targets,
+## and it needs no engine rebuild. Godot 4.7's own IK modifiers (TwoBoneIK3D and friends) solve
+## limbs but no spine, no foot stepping and no hip placement, so they would have left the part
+## that makes a standing body look right to write. It runs on the sender only; receivers apply bones.
+##
+## Layers, as in the old client: the local copy is split into a first-person and a third-person
+## variant (head-less / complete) on LOCAL_FIRST / LOCAL_THIRD; a remote copy is complete on REMOTE.
+
+const Wire := preload("res://avatar/body_wire.gd")
+const Loader := preload("res://avatar/alicia_loader.gd")
+const Spine := preload("res://addons/renik/renik_spine.gd")
+const Limb := preload("res://addons/renik/renik_limb.gd")
+const Placement := preload("res://addons/renik/renik_placement.gd")
+
+const LOCAL_FIRST := 1 << 17
+const LOCAL_THIRD := 1 << 18
+const REMOTE := 1 << 19
+const CURL_GAIN := 1.2 # radians of bend per unit curl, each joint of a finger
+## Alicia's head-to-view offset (from the old client, Mainspring-style approximation), before scaling.
+const VIEW_OFFSET := Vector3(0, 0.023, -0.015)
+const FINGER_NAMES := ["Thumb", "Index", "Middle", "Ring", "Little"]
+const FINGER_JOINTS := [["Metacarpal", "Proximal", "Distal"], ["Proximal", "Intermediate", "Distal"],
+	["Proximal", "Intermediate", "Distal"], ["Proximal", "Intermediate", "Distal"], ["Proximal", "Intermediate", "Distal"]]
+
+enum Mode { IK, SNAPSHOT }
+
+class FingerMod extends SkeletonModifier3D:
+	## Curl each finger: rest rotation, then a bend about the bone's own X axis per joint.
+	var curls := PackedFloat32Array([0, 0, 0, 0, 0, 0, 0, 0, 0, 0]) # left thumb..little, right thumb..little
+	var bones: Array = [] # [hand 0/1][finger 0..4] -> PackedInt32Array of 3 bone indices
+	var gain := 1.2
+	var mirror_fault := false # oracle fault: left and right curls swapped
+
+	func _process_modification_with_delta(_delta: float) -> void:
+		var sk := get_skeleton()
+		if sk == null:
+			return
+		for h in 2:
+			for f in 5:
+				var c: float = curls[(1 - h if mirror_fault else h) * 5 + f]
+				for b in (bones[h][f] as PackedInt32Array):
+					if b < 0:
+						continue
+					var rest := sk.get_bone_rest(b).basis.get_rotation_quaternion()
+					sk.set_bone_pose_rotation(b, rest * Quaternion(Vector3.RIGHT, c * gain))
+
+var model: Node3D
+var skeleton: Skeleton3D
+var mode := Mode.IK
+var is_local := false
+var model_scale := 1.0
+var eye_height := 1.6
+var bone_idx := PackedInt32Array() # per Wire.BONES; -1 when this model lacks it
+var head_target: Node3D
+var hips_target: Node3D
+var hand_targets: Array[Node3D] = []
+var foot_targets: Array[Node3D] = []
+var spine_mod: Node
+var limbs: Array[Node] = []
+var finger_mod: FingerMod
+var placement
+var spring_nodes: Array[Node] = []
+var ready_pose := false
+var reset_pending := false
+var last_head := Transform3D.IDENTITY
+var resets := 0
+var tracked_mask := 0
+var fault_ik_off := OS.get_environment("PRIM_FAULT") == "ik-off" # oracle fault: the body never follows the targets
+var fault_head_visible := OS.get_environment("PRIM_FAULT") == "head-visible" # oracle fault: own head drawn in first person
+var mirror_lr := false # oracle fault (PRIM_FAULT=mirror-lr): apply left bones to right ones
+var rest_curls := PackedFloat32Array([0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+
+
+## Builds the avatar. `local`: first/third-person layer split for the owner; else complete on REMOTE.
+## Returns false (and `Loader.last_error` says why) when the model will not load.
+func setup(local: bool, height: float, path: String = Loader.ALICIA) -> bool:
+	is_local = local
+	eye_height = height
+	model = Loader.instantiate(path)
+	if model == null:
+		return false
+	skeleton = Loader.find_skeleton(model)
+	if skeleton == null:
+		model.free()
+		model = null
+		return false
+	# The normalised VRM humanoid faces +Z; the room's forward is -Z.
+	model.rotation.y = PI
+	var head_rest := skeleton.get_bone_global_rest(skeleton.find_bone("Head"))
+	model_scale = height / (head_rest.origin.y + VIEW_OFFSET.y)
+	model.scale = Vector3.ONE * model_scale
+	_prepare_meshes(model)
+	add_child(model)
+	bone_idx.resize(Wire.N)
+	for i in Wire.N:
+		bone_idx[i] = skeleton.find_bone(Wire.BONES[i])
+	_build_ik(head_rest)
+	set_mode(Mode.IK)
+	return true
+
+
+func _prepare_meshes(node: Node) -> void:
+	if node is VRMSecondary:
+		spring_nodes.append(node)
+	if node is MeshInstance3D:
+		var first: bool = node.layers & 2 != 0
+		var third: bool = node.layers & 4 != 0
+		if is_local and fault_head_visible:
+			first = true
+			third = true
+		node.layers = ((LOCAL_FIRST if first else 0) | (LOCAL_THIRD if third else 0)) if is_local else (REMOTE if third else 0)
+		if first and not third:
+			node.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	for child in node.get_children():
+		_prepare_meshes(child)
+
+
+func _marker(label: String, rest: Transform3D) -> Node3D:
+	var t := Node3D.new()
+	t.name = label
+	skeleton.add_child(t)
+	t.transform = rest
+	return t
+
+
+func _bone(n: String) -> int:
+	return skeleton.find_bone(n)
+
+
+func _build_ik(head_rest: Transform3D) -> void:
+	head_target = _marker("HeadTarget", head_rest)
+	hips_target = _marker("HipsTarget", skeleton.get_bone_global_rest(_bone("Hips")))
+	for side in ["Left", "Right"]:
+		hand_targets.append(_marker(side + "HandTarget", skeleton.get_bone_global_rest(_bone(side + "Hand"))))
+		foot_targets.append(_marker(side + "FootTarget", skeleton.get_bone_global_rest(_bone(side + "Foot"))))
+	var spine := Spine.new()
+	spine.head_target = head_target
+	spine.hip_target = hips_target
+	skeleton.add_child(spine)
+	spine_mod = spine
+	for i in 2:
+		_add_limb(i, false)
+		_add_limb(i, true)
+	finger_mod = FingerMod.new()
+	finger_mod.gain = CURL_GAIN
+	for h in 2:
+		var per_hand := []
+		for f in 5:
+			var ids := PackedInt32Array()
+			for j in FINGER_JOINTS[f]:
+				ids.append(_bone(("Left" if h == 0 else "Right") + FINGER_NAMES[f] + j))
+			per_hand.append(ids)
+		finger_mod.bones.append(per_hand)
+	skeleton.add_child(finger_mod)
+	placement = Placement.new()
+	placement.armature_skeleton_path = NodePath("..")
+	placement.armature_head_target = NodePath("../HeadTarget")
+	placement.armature_hip_target = NodePath("../HipsTarget")
+	placement.armature_left_foot_target = NodePath("../LeftFootTarget")
+	placement.armature_right_foot_target = NodePath("../RightFootTarget")
+	placement.enable_hip_placement = true
+	placement.collision_mask = 2 # the floor collider lives on layer 2 (avatar_manager.gd)
+	skeleton.add_child(placement)
+	# Scheduled here, once per physics tick; the built-in interpolation stays off so only
+	# legs and hips lag the physics, and head and hands use this render frame's pose.
+	placement.set_process_internal(false)
+	placement.set_physics_process_internal(false)
+
+
+func _add_limb(index: int, leg: bool) -> void:
+	var side := "Left" if index == 0 else "Right"
+	var limb := Limb.new()
+	limb.preset = index + (2 if leg else 0)
+	limb.leaf_bone = side + ("Foot" if leg else "Hand")
+	limb.lower_bone = side + ("LowerLeg" if leg else "LowerArm")
+	limb.upper_bone = side + ("UpperLeg" if leg else "UpperArm")
+	limb.mirror = index == 1
+	limb.target = foot_targets[index] if leg else hand_targets[index]
+	if leg:
+		limb.assign_leg_defaults.call()
+		limb.has_shoulder = false
+	else:
+		limb.dynamic_pole_root_bone = "Hips"
+		limb.dynamic_pole_head_bone = "Head"
+	skeleton.add_child(limb)
+	limbs.append(limb)
+
+
+func set_mode(m: int) -> void:
+	mode = m
+	var on := m == Mode.IK
+	spine_mod.active = on
+	for l in limbs:
+		l.active = on
+	finger_mod.active = on
+	set_physics_process(on)
+	if on:
+		reset_pending = true # placement restarts from the current head
+
+
+## The controller grip transform (the convention `member/<id>/pose` carries) -> the humanoid wrist.
+static func wrist_of(grip: Transform3D, left_hand: bool) -> Transform3D:
+	var side := 1.0 if left_hand else -1.0
+	var t := grip
+	t.origin += t.basis.y * 0.06
+	t.basis = t.basis * Basis(Vector3.BACK * side, Vector3.DOWN, Vector3.RIGHT * side)
+	return t
+
+
+## IK mode: pose the body from a head (the camera: eyes, room frame), two controller-grip
+## transforms (`tracked` bit 0 left, bit 1 right; an untracked hand hangs by the side) and ten
+## finger curls (left thumb..little, right thumb..little; 0 open, 1 closed).
+func drive(head: Transform3D, left_grip: Transform3D, right_grip: Transform3D, tracked: int, curls: PackedFloat32Array) -> void:
+	if skeleton == null or mode != Mode.IK:
+		return
+	if fault_ik_off:
+		ready_pose = true
+		return
+	var reset := not ready_pose
+	if ready_pose and last_head.origin.distance_to(head.origin) > 1.0:
+		reset = true
+	last_head = head
+	global_position = Vector3(head.origin.x, 0.0, head.origin.z)
+	var head_basis := head.basis * Basis(Vector3.UP, PI)
+	head_target.global_transform = Transform3D(head_basis.scaled(Vector3.ONE * model_scale), head.origin - head_basis * (VIEW_OFFSET * model_scale))
+	var grips := [left_grip, right_grip]
+	for i in 2:
+		var target: Transform3D
+		if tracked & (1 << i) != 0:
+			target = wrist_of(grips[i], i == 0)
+		else:
+			var forward := -head.basis.z
+			forward.y = 0.0
+			if forward.length_squared() < 0.01:
+				forward = Vector3.FORWARD
+			var yaw := Basis.looking_at(forward.normalized())
+			var x := -0.22 if i == 0 else 0.22
+			target = Transform3D(yaw * Basis(Vector3.FORWARD, PI / 2 if i == 0 else -PI / 2),
+				Vector3(head.origin.x, eye_height * 0.43, head.origin.z) + yaw * Vector3(x * eye_height / 1.6, 0.0, -0.04))
+		hand_targets[i].global_transform = target
+	tracked_mask = tracked
+	if curls.size() == 10:
+		finger_mod.curls = curls
+	ready_pose = true
+	if reset:
+		reset_pending = true
+
+
+func _physics_process(delta: float) -> void:
+	if mode != Mode.IK or not ready_pose or not is_visible_in_tree():
+		return
+	if reset_pending:
+		placement.foot_place(0.016, head_target.global_transform, get_world_3d(), true)
+		placement.hip_place(0.016, head_target.global_transform, placement.target_left_foot, placement.target_right_foot, 0.0, true)
+		placement.target_foot_is_valid = true
+		placement.target_hip_is_valid = true
+		reset_springs()
+		reset_pending = false
+	else:
+		placement.update_placement(minf(delta, 0.05))
+	placement.interpolate_transforms(1.0)
+
+
+func reset_springs() -> void:
+	resets += 1
+	for secondary in spring_nodes:
+		secondary.update_centers(skeleton.global_transform)
+		for i in range(secondary.spring_bones_internal.size()):
+			var center: int = secondary.springs_centers[i]
+			secondary.spring_bones_internal[i].setup(secondary.center_transforms_inv[center], true)
+
+
+## The solved pose as the datagram body wants it (call after this frame's modifiers have run).
+func read_snapshot(seq: int) -> Dictionary:
+	var rots: Array = []
+	rots.resize(Wire.N)
+	for i in Wire.N:
+		var b := bone_idx[i]
+		rots[i] = skeleton.get_bone_pose_rotation(b) if b >= 0 else Quaternion.IDENTITY
+	var hips := bone_idx[0]
+	return {"seq": seq, "scale": model_scale, "root_pos": global_position,
+		"root_rot": global_transform.basis.get_rotation_quaternion(),
+		"hips_pos": skeleton.get_bone_pose_position(hips) if hips >= 0 else Vector3.ZERO, "rots": rots}
+
+
+## SNAPSHOT mode: put the bones where the sender solved them.
+func apply_snapshot(s: Dictionary, reset: bool = false) -> void:
+	if skeleton == null:
+		return
+	if mode != Mode.SNAPSHOT:
+		set_mode(Mode.SNAPSHOT)
+	model_scale = s["scale"]
+	model.scale = Vector3.ONE * model_scale
+	global_transform = Transform3D(Basis(s["root_rot"] as Quaternion), s["root_pos"])
+	var rots: Array = s["rots"]
+	for i in Wire.N:
+		var b := bone_idx[_mirror_index(i) if mirror_lr else i]
+		if b >= 0:
+			skeleton.set_bone_pose_rotation(b, rots[i])
+	var hips := bone_idx[0]
+	if hips >= 0:
+		skeleton.set_bone_pose_position(hips, s["hips_pos"])
+	if reset:
+		reset_springs()
+	ready_pose = true
+
+
+static func _mirror_index(i: int) -> int:
+	var n: String = Wire.BONES[i]
+	var m := n.replace("Left", "@").replace("Right", "Left").replace("@", "Right")
+	return Wire.BONES.find(m)
+
+
+## The curl a finger shows, 0 to 1: its first joint's bend away from rest, over the gain.
+func shown_curl(hand: int, finger: int) -> float:
+	var b := bone_idx[Wire.BONES.find(("Left" if hand == 0 else "Right") + FINGER_NAMES[finger] + FINGER_JOINTS[finger][1])]
+	if b < 0:
+		return 0.0
+	var rest := skeleton.get_bone_rest(b).basis.get_rotation_quaternion()
+	var cur := skeleton.get_bone_pose_rotation(b)
+	return (rest.inverse() * cur).get_angle() / CURL_GAIN
+
+
+## The head position this body shows (the Head bone), room frame.
+func head_bone_position() -> Vector3:
+	return (skeleton.global_transform * skeleton.get_bone_global_pose(_bone("Head"))).origin
+
+
+func bone_global(bone: String) -> Transform3D:
+	return skeleton.global_transform * skeleton.get_bone_global_pose(_bone(bone))
+
+
+## Refit the model to a different eye height (the person's own): scale only; IK targets follow.
+func refit(height: float) -> void:
+	var head_rest := skeleton.get_bone_global_rest(skeleton.find_bone("Head"))
+	eye_height = height
+	model_scale = height / (head_rest.origin.y + VIEW_OFFSET.y)
+	model.scale = Vector3.ONE * model_scale
+	reset_pending = true

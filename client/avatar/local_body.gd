@@ -1,0 +1,210 @@
+extends Node
+## This client's own body (AV1): samples tracking, poses a local Alicia with IK, and sends the solved
+## body to the peers that draw avatars. `tracking` is also what the head-and-hands record publisher
+## (pose_publisher.gd) reads, so the two streams always agree.
+##
+## Tracking comes from, in order: a scripted motion (--drive NAME, env PRIM_AVATAR_DEMO=NAME[@b],
+## the F2 key), the headset and controllers (XR), the desktop camera (hands hang at the sides).
+## Fingers: XR controller grip/trigger/thumb values; scripted on the desktop.
+##
+## Send path: at SEND_HZ the solved bones are read (this node runs after the skeleton updated: process
+## priority 1000), encoded (body_wire.gd, 248 B) and sent as an app datagram to each member whose
+## `member/<id>/avatars` record says they are drawing avatars (avatar_manager.gd keeps that set).
+## A peer that never said so gets nothing (older clients cannot parse it, and a minimised window does
+## not want it). Datagrams, not state: newest wins, loss is fine, the head-and-hands record is the net.
+##
+## PRIM_FAULT=bone-order: the sender's bone list is rotated by one (the receiver's order is the
+## protocol's); PRIM_FAULT=swap-hands: the scripted/tracked hands are given to the wrong IK targets.
+
+const Wire := preload("res://avatar/body_wire.gd")
+const Body := preload("res://avatar/body.gd")
+const Motion := preload("res://avatar/motion.gd")
+
+const SEND_HZ := 20.0
+const MAX_AGE_MS := 100 # the daemon drops a body datagram that has waited this long to leave
+
+var rig # main.gd: camera, xr_active, hand_nodes
+var client: PrimClient
+var manager # avatar_manager.gd: wants_body(key) -> bool, member keys
+var ready_fn: Callable
+var body # body.gd, local
+var tracking := {}
+var drive_name := ""
+var drive_t0 := 0.0
+var drive_base := Vector3.ZERO
+var drive_yaw := 0.0
+var seq := 0
+var sent := 0 # datagrams handed to the daemon
+var sent_to := {} # member key -> count
+var log_path := "" # test hook: one JSON line per datagram sent (the snapshot it carried)
+var fault_bone_order := OS.get_environment("PRIM_FAULT") == "bone-order"
+var fault_swap_hands := OS.get_environment("PRIM_FAULT") == "swap-hands"
+var _acc := 0.0
+var _fitted := false
+var chase: Camera3D # F3: a camera in front of me, looking back, to see my own body
+var script_override := {} # test hook: a fixed tracking dictionary (the IK oracle), wins over everything
+
+
+func setup(r, c: PrimClient, mgr, ready_callable: Callable) -> void:
+	rig = r
+	client = c
+	manager = mgr
+	ready_fn = ready_callable
+	name = "LocalBody"
+	process_priority = 1000
+	body = Body.new()
+	body.name = "Body"
+	if body.setup(true, 1.6):
+		add_child(body)
+	else:
+		push_error("local body: Alicia did not load: %s" % preload("res://avatar/alicia_loader.gd").last_error)
+		body.free()
+		body = null
+	chase = Camera3D.new()
+	chase.name = "ChaseCamera"
+	chase.cull_mask = 0xFFFFF & ~Body.LOCAL_FIRST
+	rig.add_child(chase)
+	var demo := OS.get_environment("PRIM_AVATAR_DEMO")
+	if demo != "":
+		var parts := demo.split("@")
+		var who := OS.get_environment("PRIM_NAME")
+		if parts.size() == 1 or who.ends_with("-" + parts[1]):
+			start_drive(parts[0])
+
+
+func start_drive(motion: String) -> void:
+	drive_name = motion
+	drive_t0 = Time.get_ticks_usec() / 1e6
+	drive_base = rig.camera.global_position
+	drive_yaw = rig.camera.global_transform.basis.get_euler().y
+
+
+func stop_drive() -> void:
+	drive_name = ""
+
+
+func toggle_drive() -> void:
+	if drive_name == "":
+		start_drive("wave")
+	else:
+		stop_drive()
+
+
+func toggle_chase() -> void:
+	chase.current = not chase.current
+	if not chase.current:
+		rig.camera.current = true
+
+
+func _unhandled_key_input(ev: InputEvent) -> void:
+	if ev is InputEventKey and ev.pressed and not ev.echo:
+		if ev.keycode == KEY_F2:
+			toggle_drive()
+		elif ev.keycode == KEY_F3:
+			toggle_chase()
+
+
+## What the tracking layer reports now (also read by the head-and-hands publisher).
+func sample() -> Dictionary:
+	if not script_override.is_empty():
+		return script_override
+	var cam: Camera3D = rig.camera
+	if drive_name != "":
+		var t := Time.get_ticks_usec() / 1e6 - drive_t0
+		var s := Motion.sample(drive_name, t, drive_base, drive_yaw)
+		cam.global_transform = s["head"]
+		return s
+	var head := cam.global_transform
+	var flags := PrimPose.FLAG_VR if rig.xr_active else 0
+	var l := head * Transform3D(Basis.IDENTITY, Vector3(-0.3, -0.5, -0.2))
+	var r := head * Transform3D(Basis.IDENTITY, Vector3(0.3, -0.5, -0.2))
+	var curls := PackedFloat32Array([0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+	for side in ["left", "right"]:
+		var node: XRController3D = rig.hand_nodes.get(side)
+		if node != null and node.get_has_tracking_data():
+			var o := 0 if side == "left" else 5
+			var grip := clampf(node.get_float("grip"), 0.0, 1.0)
+			var trig := clampf(node.get_float("trigger"), 0.0, 1.0)
+			var thumb := node.is_button_pressed("ax_button") or node.is_button_pressed("by_button") or node.is_button_pressed("primary_touch")
+			curls[o] = 0.7 if thumb else 0.0
+			curls[o + 1] = trig
+			curls[o + 2] = grip
+			curls[o + 3] = grip
+			curls[o + 4] = grip
+			if side == "left":
+				l = node.global_transform
+				flags |= PrimPose.FLAG_LEFT
+			else:
+				r = node.global_transform
+				flags |= PrimPose.FLAG_RIGHT
+	return {"head": head, "left": l, "right": r, "flags": flags, "curls": curls}
+
+
+func _process(dt: float) -> void:
+	tracking = sample()
+	if body == null:
+		return
+	if not _fitted:
+		# Fit the body to the eye height this person actually has (desktop 1.7 m; a headset, its
+		# first valid head), once; a crouch later must not shrink them.
+		var y: float = (tracking["head"] as Transform3D).origin.y
+		if y > 0.8:
+			body.refit(clampf(y, 1.0, 2.2))
+			_fitted = true
+	var flags: int = tracking["flags"]
+	var tracked := (1 if flags & PrimPose.FLAG_LEFT != 0 else 0) | (2 if flags & PrimPose.FLAG_RIGHT != 0 else 0)
+	var lg: Transform3D = tracking["left"]
+	var rg: Transform3D = tracking["right"]
+	if fault_swap_hands:
+		var tmp := lg
+		lg = rg
+		rg = tmp
+	body.drive(tracking["head"], lg, rg, tracked, tracking["curls"])
+	if chase != null and chase.current:
+		var h: Transform3D = tracking["head"]
+		var fwd := -h.basis.z
+		fwd.y = 0.0
+		fwd = fwd.normalized() if fwd.length_squared() > 0.01 else Vector3.FORWARD
+		chase.global_position = Vector3(h.origin.x, h.origin.y - 0.1, h.origin.z) + fwd * 2.2
+		chase.look_at(Vector3(h.origin.x, h.origin.y - 0.35, h.origin.z), Vector3.UP)
+	_acc += dt
+	if _acc >= 1.0 / SEND_HZ:
+		_acc = fmod(_acc, 1.0 / SEND_HZ)
+		_send()
+
+
+func _send() -> void:
+	if client == null or not ready_fn.call() or not body.ready_pose:
+		return
+	var snap: Dictionary = body.read_snapshot(seq)
+	if fault_bone_order:
+		var rots: Array = snap["rots"]
+		rots.push_back(rots.pop_front())
+	var bytes := Wire.encode(snap)
+	seq = (seq + 1) & 0xffff
+	var any := false
+	for key in manager.body_targets():
+		if client.send_datagram(key, Wire.CHANNEL, bytes, MAX_AGE_MS):
+			sent_to[key] = int(sent_to.get(key, 0)) + 1
+			any = true
+	if any:
+		sent += 1
+	if log_path != "":
+		_log(snap, bytes.size())
+
+
+func _log(snap: Dictionary, size: int) -> void:
+	var f := FileAccess.open(log_path, FileAccess.READ_WRITE if FileAccess.file_exists(log_path) else FileAccess.WRITE)
+	f.seek_end()
+	var bones := {}
+	for n in ["Hips", "Head", "LeftHand", "RightHand", "LeftLowerArm", "RightLowerArm", "LeftFoot", "RightFoot"]:
+		var tf: Transform3D = body.bone_global(n)
+		bones[n] = [tf.origin.x, tf.origin.y, tf.origin.z]
+	var rots_out := []
+	for q in (snap["rots"] as Array):
+		rots_out.append([q.x, q.y, q.z, q.w])
+	f.store_line(JSON.stringify({"mono_us": PrimRt.mono_us(), "seq": snap["seq"], "size": size, "bones": bones,
+		"curls": [body.shown_curl(0, 0), body.shown_curl(0, 1), body.shown_curl(0, 2), body.shown_curl(0, 3), body.shown_curl(0, 4),
+			body.shown_curl(1, 0), body.shown_curl(1, 1), body.shown_curl(1, 2), body.shown_curl(1, 3), body.shown_curl(1, 4)],
+		"want_curls": Array(tracking["curls"]), "rots": rots_out}))
+	f.close()
