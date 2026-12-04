@@ -12,7 +12,8 @@ geometry has the quality the mood pictures promise. No rock, lichen, materials o
 
 Open one in the client (local dev option, falls back to the default room with a message if the file is absent or invalid):
 
-    ./run.sh --desktop --world worlds/grown-theater/glb/F-hybrid.glb      # or PRIM_WORLD=/path/to/world.glb
+    PRIM_WORLD=$PWD/worlds/grown-theater/glb/F-hybrid.glb ./run.sh --desktop      # run.sh appends its own `--`, so use the env var there
+    godot --path project -- --desktop --world /abs/path/F-hybrid.glb                  # or the flag, as a Godot user arg
 
 Files: `quasicrystal.py` (cut-and-project scaffold and checks), `grow.py` (fields, growth, cellular automaton, thickness, tubes,
 variants), `glb_out.py` (the PRIM_world room plus the rib mesh), `render.py`, `sheet.py`. `glb/*.glb` are the generated variants
