@@ -65,6 +65,8 @@ ap.add_argument("--out", default=None)
 ap.add_argument("--display", default="sway", choices=["sway", "current"])
 ap.add_argument("--product", action="store_true",
                 help="launch it the way a person does: `prim session` per member (its own daemon and voice), the client attached by PRIM_SOCKET")
+ap.add_argument("--offline", action="store_true",
+                help="with --product: sessions use no relay, bind 127.0.0.1 and join by explicit peer address (no internet, no LAN: a cluster pod)")
 ap.add_argument("--short", action="store_true", help="product path only to the first screenshot (teardown oracle's case)")
 ap.add_argument("--short-fail", action="store_true", help="with --short: raise after the first screenshot (teardown oracle's forced failure)")
 a = ap.parse_args()
@@ -187,6 +189,18 @@ exec {real} "$@"
 
     for n in ("a", "b"):
         make_env(n)
+    def peer_addr_of(n):
+        """--offline: the member's key and 127.0.0.1 listen address, as `prim room` printed them in the session's room.log."""
+        log = RT / f"{n}-state/prim/session/room.log"
+        end = time.time() + 20
+        while time.time() < end:
+            txt = log.read_text(errors="replace") if log.exists() else ""
+            k, l = re.search(r"^member (\w+)$", txt, re.M), re.search(r"^listen (127\.\S+)$", txt, re.M)
+            if k and l:
+                return [f"--peer-addr={k.group(1)}={l.group(1)}"]
+            time.sleep(0.2)
+        sys.exit(f"{n}: no member/listen line in {log}")
+
     def ctl(n, *args, timeout=40):
         return subprocess.run([prim, "ctl", "--socket", envs[n]["PRIM_SOCKET"], *args], env=envs[n], text=True, capture_output=True, timeout=timeout)
     def ctl_json(n, *args):
@@ -210,10 +224,14 @@ exec {real} "$@"
     for n in ("a", "b"):
         ctl_json(n, "session", "ensure")
         ctl_json(n, "session", "voice", "on")
-    ctl_json("a", "session", "create", "pair")
+    off = ["--relay=none", "--bind=127.0.0.1:0"] if a.offline else []
+    peer = []
+    ctl_json("a", "session", "create", "pair", *off)
+    if a.offline:
+        peer = peer_addr_of("a")
     sta = wait_open("a")
     tok = ctl("a", "invite").stdout.strip()
-    ctl_json("b", "session", "join", tok)
+    ctl_json("b", "session", "join", tok, *off, *peer)
     stb = wait_open("b")
     ctl("b", "voice", "unmute")
     keys = sorted(m["key"] for m in stb["members"])
@@ -228,7 +246,7 @@ exec {real} "$@"
         ctl_json("c", "session", "ensure")
         ctl_json("c", "session", "voice", "on")
         tok2 = ctl("a", "invite").stdout.strip()
-        ctl_json("c", "session", "join", tok2)
+        ctl_json("c", "session", "join", tok2, *off, *peer)
         wait_open("c")
         ctl("c", "voice", "unmute")
         end = time.time() + 30
@@ -284,8 +302,13 @@ def probe_rows():
     return rows
 
 
+SLOW = float(os.environ.get("VSEAT_SLOW", "1"))  # stretch the probe waits on a machine that renders slowly (software GL in a pod)
+RES = os.environ.get("VSEAT_RES", "1280x720")
+GODOT_EXTRA = os.environ.get("VSEAT_GODOT_ARGS", "").split()  # e.g. "--rendering-driver opengl3" in a pod
+
+
 def wait_probe(pred, timeout, what):
-    end = time.time() + timeout
+    end = time.time() + timeout * SLOW
     while time.time() < end:
         for r in probe_rows():
             if pred(r):
@@ -404,12 +427,12 @@ def main():
         gargs = ["--desktop", "--name", "viewer", "--socket", da / "room.sock", "--rt-socket", da / "rt.sock", "--voice-test", "main", "--test-dir", OUT]
     gdt = godot_bin()
     spawn("godot-a", [gdt, "--display-driver", "wayland", "--audio-driver", "Dummy", "--path", BUNDLE / "client", "--xr-mode", "off", "--max-fps", "60",
-                      "--resolution", "1280x720", "--", *gargs], env=genv)
+                      "--resolution", RES, *GODOT_EXTRA, "--", *gargs], env=genv)
     wait_probe(lambda r: r.get("ev") == "ready", 60, "godot ready")
     cmd("cmd.txt", "view %g %g %g 0" % V)
     wait_probe(lambda r: r.get("ev") == "view", 10, "first view")
     # warm up: the avatar is drawn and the voice has the friend
-    end = time.time() + 40
+    end = time.time() + 40 * SLOW
     while time.time() < end:
         cmd("cmd.txt", "trace 0.3")
         time.sleep(0.8)

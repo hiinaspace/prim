@@ -195,7 +195,18 @@ class Rig:
         stragglers = [pid for pid, _ in _carriers(self.token)]
         killed = _kill_all(stragglers, grace) if stragglers else []
         survivors = [pid for pid, _ in _carriers(self.token) if _alive(pid)]
-        # 4. directories
+        # 4. keep the sessions' own logs (they live under the runtime dir, which goes next)
+        if self.out:
+            for f in self.rt.glob("*-state/prim/session*"):
+                try:
+                    dst = self.out / f"session-{f.parent.parent.name}-{f.name}"
+                    if f.is_file():
+                        shutil.copy2(f, dst)
+                    elif f.is_dir():
+                        shutil.copytree(f, dst, dirs_exist_ok=True, ignore_dangling_symlinks=True, ignore=shutil.ignore_patterns("*.sock"))
+                except OSError:
+                    pass
+        # 5. directories
         for d in [self.rt, *self.extra_dirs]:
             shutil.rmtree(d, ignore_errors=True)
         leftover_dirs = [str(d) for d in [self.rt, *self.extra_dirs] if d.exists()]
