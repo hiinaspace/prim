@@ -41,9 +41,11 @@ class Glb:
         self.meshes.append({"name": name, "primitives": [{"attributes": attrs, "indices": ia, "material": mat}]})
         return len(self.meshes) - 1
 
-    def material(self, name, grey, unlit=False):
+    def material(self, name, grey, unlit=False, double=False):
         g = lin(grey)
         m = {"name": name, "pbrMetallicRoughness": {"baseColorFactor": [g, g, g, 1.0], "metallicFactor": 0.0, "roughnessFactor": 1.0}}
+        if double:
+            m["doubleSided"] = True
         if unlit:
             m["extensions"] = {"KHR_materials_unlit": {}}
         self.mats.append(m)
@@ -96,13 +98,38 @@ class Glb:
         ch.append(self.node("Sun", rotation=[float(v) for v in q], extensions={"KHR_lights_punctual": {"light": 0}}))
         self.root = ch
 
+
+    def build_chamber(self, parts, extras=None):
+        """The PRIM_world room for a grown chamber: `parts` is a list of (name, (pos, nrm, idx), grey, double_sided) meshes (shell floor,
+        rock, ribs, leaves ...), plus the same screen, frame, speakers, spawn and light as build_room."""
+        screen, dark = self.material("Screen", 0.10, unlit=True), self.material("Dark", 0.17)
+        ch = []
+        for name, (pos, nrm, idx), grey, dbl in parts:
+            if len(idx) == 0:
+                continue
+            m = self.material(name, grey, double=dbl)
+            ch.append(self.node(name, mesh=self.mesh(name, pos, nrm, idx, m)))
+        ch.append(self.node("Screen", mesh=self.quad("Screen", [(-SCREEN_W / 2, -SCREEN_H / 2, 0), (SCREEN_W / 2, -SCREEN_H / 2, 0), (SCREEN_W / 2, SCREEN_H / 2, 0), (-SCREEN_W / 2, SCREEN_H / 2, 0)], screen),
+                            translation=[0, SCREEN_Y, SCREEN_Z], extensions={"PRIM_world": {"role": "screen", "width": SCREEN_W, "height": SCREEN_H}}))
+        ch.append(self.node("ScreenFrame", mesh=self.box("ScreenFrame", (SCREEN_W + 0.16, SCREEN_H + 0.16, 0.04), dark), translation=[0, SCREEN_Y, SCREEN_Z - 0.021]))
+        for nm, c, x in (("LeftSpeaker", "left", -3.0), ("RightSpeaker", "right", 3.0)):
+            ch.append(self.node(nm, mesh=self.box(nm, (0.34, 0.6, 0.3), dark), translation=[x, SCREEN_Y, Z0 + 0.15], extensions={"PRIM_world": {"role": "speaker", "channel": c}}))
+        ch.append(self.node("Spawn", translation=[0, 0, 0], extensions={"PRIM_world": {"role": "spawn"}}))
+        d = np.array([0.05, -1.0, -0.30]); d /= np.linalg.norm(d)
+        f = np.array([0.0, 0.0, -1.0]); ax = np.cross(f, d); s = np.linalg.norm(ax); half = np.arctan2(s, float(f @ d)) / 2
+        q = [*(ax / s * np.sin(half)), float(np.cos(half))]
+        ch.append(self.node("Sun", rotation=[float(v) for v in q], extensions={"KHR_lights_punctual": {"light": 0}}))
+        if extras:
+            self.nodes[ch[0]]["extras"] = extras
+        self.root = ch
+
     def write(self, path, scene_name):
         gltf = {"asset": {"version": "2.0", "generator": self.generator},
                 "extensionsUsed": ["PRIM_world", "KHR_lights_punctual", "KHR_materials_unlit"],
                 "extensions": {"KHR_lights_punctual": {"lights": [{"type": "directional", "color": [1, 1, 1], "intensity": 0.3, "name": "Sun"}]},
                                "PRIM_world": {"version": 1, "environment": {"sky_horizon": [0.5, 0.5, 0.5], "ground_horizon": [0.5, 0.5, 0.5], "ambient": [0.5, 0.5, 0.5],
                                                                               "ambient_energy": 1.0, "tonemap": "linear", "glow": False, "shadows": False},
-                                              "scale_marks": {"x": [-3, 3], "z": [-5, 5], "heights": [1, 2, 3], "wall_x": X0 + 0.02}}},
+                                              **({} if getattr(self, "no_marks", False) else {"scale_marks": {"x": [-3, 3], "z": [-5, 5], "heights": [1, 2, 3], "wall_x": X0 + 0.02}})}},
                 "scene": 0, "scenes": [{"name": scene_name, "nodes": self.root}],
                 "nodes": [{k: v for k, v in n.items() if v is not None} for n in self.nodes], "meshes": self.meshes, "materials": self.mats,
                 "accessors": self.acc, "bufferViews": self.views, "buffers": [{"byteLength": len(self.buf)}]}

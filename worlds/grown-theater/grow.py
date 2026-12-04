@@ -333,6 +333,8 @@ def sweep(G, P):
         cum = np.cumsum([0] + [np.linalg.norm(pts[i + 1] - pts[i]) for i in range(len(pts) - 1)]); rs = ra + (rb - ra) * cum / cum[-1]
         for i in range(len(pts) - 1):
             S.append((pts[i], pts[i + 1], rs[i], rs[i + 1]))
+    for st in G.get("stubs", []):  # extra tubes (roots sunk into the rock): (p0, p1, r0, r1)
+        S.append(tuple(st))
     P0 = np.array([s[0] for s in S]); P1 = np.array([s[1] for s in S]); R0 = np.array([s[2] for s in S]); R1 = np.array([s[3] for s in S])
     d = P1 - P0; d /= np.linalg.norm(d, axis=1)[:, None]
     h = np.where(np.abs(d[:, 1:2]) < 0.9, [[0, 1, 0]], [[1, 0, 0]])

@@ -44,6 +44,10 @@ func run(main, m: String, d: String) -> void:
 		_stat_loop.call_deferred()
 	elif mode == "greybox":
 		_greybox.call_deferred()
+	elif mode == "worldstills":
+		var ws := preload("res://world/tests/world_stills.gd").new()
+		add_child(ws)
+		ws.run(main, d)
 
 
 func _check(n: String, ok: bool, detail := {}) -> bool:
