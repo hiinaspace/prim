@@ -14,6 +14,8 @@ pub enum Role {
     Toggle,
     Slider,
     Meter,
+    /// A tab header: `value` is Bool(selected).
+    Tab,
     /// One of several options. Renderers choose the idiom (radios, stepper); VR has no dropdowns.
     Select,
 }
@@ -65,6 +67,25 @@ pub struct OptionItem {
     pub label: String,
 }
 
+/// Where a node sits in the panel, in panel units (the top left is 0,0). The renderer puts the
+/// control exactly here: nothing is laid out by the renderer, so nothing reflows.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct Rect {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+impl Rect {
+    pub fn contains(&self, o: &Rect) -> bool {
+        o.x >= self.x && o.y >= self.y && o.x + o.w <= self.x + self.w && o.y + o.h <= self.y + self.h
+    }
+    pub fn overlaps(&self, o: &Rect) -> bool {
+        self.x < o.x + o.w && o.x < self.x + self.w && self.y < o.y + o.h && o.y < self.y + self.h
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Node {
     /// Stable across states and renders: the key for events, tests and the Godot binding.
@@ -89,6 +110,9 @@ pub struct Node {
     pub reserved_lines: u8,
     /// Meter peak, test progress 0..1.
     pub secondary: Option<f64>,
+    /// Share of its row's width, among siblings laid side by side.
+    pub weight: u8,
+    pub rect: Rect,
     pub children: Vec<Node>,
 }
 
@@ -110,6 +134,8 @@ impl Node {
             tone: Tone::Normal,
             reserved_lines: 0,
             secondary: None,
+            weight: 1,
+            rect: Rect::default(),
             children: vec![],
         }
     }
@@ -134,6 +160,16 @@ pub struct UiTree {
     pub schema: u32,
     /// "ready", "starting", "device_error", "restarting", "off" or "unavailable".
     pub phase: String,
+    /// Which tab is showing ("own" or "volumes"), which page of it (0-based) and how many
+    /// pages it has. Pages are what replaces scrolling: no state needs more than one screen.
+    pub tab: String,
+    pub page: u32,
+    pub pages: u32,
+    /// The panel wants the microphone held open for its meter (it is showing, on the page
+    /// with the meter, and the devices are open). The host renews a lease while this is true.
+    pub monitor: bool,
+    pub width: i32,
+    pub height: i32,
     pub root: Node,
 }
 
@@ -142,13 +178,14 @@ impl UiTree {
         self.root.find(id)
     }
 
-    /// The layout: every node id in order, except the per-person rows (the room's membership
-    /// changes those, never the voice state). Identical across all states by rule.
+    /// The layout of this tab and page: every node id with its role and rectangle, in order,
+    /// except the per-person content (the room's membership changes those, never the voice
+    /// state). Identical across all owner states by rule.
     pub fn slot_signature(&self) -> Vec<String> {
         let mut out = vec![];
         self.root.walk(&mut |n| {
-            if !n.id.starts_with("person.") {
-                out.push(format!("{}:{:?}", n.id, n.role));
+            if !n.id.starts_with("person.") && !n.id.starts_with("people.") {
+                out.push(format!("{}:{:?}:{},{},{},{}", n.id, n.role, n.rect.x, n.rect.y, n.rect.w, n.rect.h));
             }
         });
         out

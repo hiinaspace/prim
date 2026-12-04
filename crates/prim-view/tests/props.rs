@@ -19,8 +19,8 @@ enum Op {
     Level(bool),
 }
 
-const CLICKS: [&str; 6] = ["voice.mic", "voice.deaf", "voice.test", "person.a.mute", "person.b.mute", "voice.mic"];
-const SLIDERS: [&str; 4] = ["volume.film", "volume.voice", "person.a.volume", "person.b.volume"];
+const CLICKS: [&str; 10] = ["voice.mic", "voice.deaf", "voice.test", "person.a.mute", "person.b.mute", "voice.mic", "tab.own", "tab.volumes", "pager.next", "pager.prev"];
+const SLIDERS: [&str; 4] = ["volume.media", "volume.voice", "person.a.volume", "person.b.volume"];
 const CONTROLS: [Control; 4] = [Control::Mic, Control::Deaf, Control::Input, Control::Output];
 
 fn op() -> impl Strategy<Value = Op> {
@@ -40,12 +40,12 @@ fn voice_scenario(i: usize, mic: bool, deaf: bool) -> VoiceState {
     let v = voice(mic, deaf);
     match i {
         0 | 1 => v,
-        2 => VoiceState { audio_open: false, audio_error: "starting voice".into(), ..v },
-        3 => VoiceState { audio_open: false, audio_error: "no input device".into(), ..v },
-        4 => VoiceState { running: false, state: "restarting".into(), detail: "restarting".into(), ..v },
-        5 => VoiceState { running: false, state: "failed".into(), detail: "voice stopped".into(), ..v },
-        6 => VoiceState { audio_open: false, audio_error: "voice is not answering".into(), ..v },
-        _ => VoiceState { running: false, state: "busy".into(), ..v },
+        2 => VoiceState { audio_open: false, audio_error: "starting voice".into(), phase: "starting".into(), ..v },
+        3 => VoiceState { audio_open: false, audio_error: "no input device".into(), phase: "device_error".into(), ..v },
+        4 => VoiceState { running: false, state: "restarting".into(), detail: "restarting".into(), phase: "restarting".into(), ..v },
+        5 => VoiceState { running: false, state: "failed".into(), detail: "voice stopped".into(), phase: "off".into(), ..v },
+        6 => VoiceState { audio_open: false, audio_error: "voice is not answering".into(), phase: "unavailable".into(), ..v },
+        _ => VoiceState { running: false, state: "busy".into(), phase: "busy".into(), ..v },
     }
 }
 
@@ -55,7 +55,8 @@ proptest! {
     #[test]
     fn invariants_hold_over_any_event_sequence(ops in proptest::collection::vec(op(), 1..60)) {
         let mut r = ready();
-        let base = tree(&r, &UiState::default()).slot_signature();
+        let base_own = tree(&r, &UiState::default()).slot_signature();
+        let base_vol = tree(&r, &UiState { tab: Tab::Volumes, ..Default::default() }).slot_signature();
         let mut ui = UiState::default();
         let mut sent: BTreeMap<Control, u64> = BTreeMap::new();
         for o in ops {
@@ -91,11 +92,13 @@ proptest! {
                     ui = u; intents = out;
                 }
                 Op::Test(k) => {
-                    r.mic_test = match k { 0 => MicTest::Idle, 1 => MicTest::Recording { elapsed_ms: 500, total_ms: 3000 }, 2 => MicTest::Playing { elapsed_ms: 500, total_ms: 3000 }, _ => MicTest::Failed { reason: "busy".into() } };
+                    if let Some(v) = r.voice.as_mut() {
+                        v.loopback = match k { 0 => Loopback::default(), 1 => Loopback { state: "recording".into(), t: 0.5, of: 3.0, ..Default::default() }, 2 => Loopback { state: "playing".into(), t: 0.5, of: 3.0, ..Default::default() }, _ => Loopback { state: "failed".into(), reason: "busy".into(), ..Default::default() } };
+                    }
                 }
                 Op::Level(on) => {
-                    r.mic_level = on.then_some(MicLevel { rms_db: -30.0, peak_db: -12.0 });
-                    r.mic_level_at_ms = on.then_some(r.now_ms);
+                    r.level = on.then_some(MicLevel { rms_db: -30.0, peak_db: -12.0 });
+                    r.level_at_ms = on.then_some(r.now_ms);
                 }
             }
 
@@ -121,16 +124,21 @@ proptest! {
             // and never shows anything but "unknown" when the report is too old to trust.
             let v = r.voice.clone().unwrap();
             let fresh = r.now_ms.saturating_sub(r.voice_at_ms.unwrap_or(0)) <= 2000;
-            if node(&t, "voice.mic").value == Value::Bool(true) { prop_assert!(v.mic && fresh, "mic shown live but report says muted/stale"); }
-            if node(&t, "voice.deaf").value == Value::Bool(true) { prop_assert!(v.deaf && fresh); }
-            if !fresh { prop_assert_eq!(&node(&t, "voice.mic").value, &Value::Unknown); }
+            let own = tree(&r, &UiState { tab: Tab::Own, ..ui.clone() });
+            if node(&own, "voice.mic").value == Value::Bool(true) { prop_assert!(v.mic && fresh, "mic shown live but report says muted/stale"); }
+            if node(&own, "voice.deaf").value == Value::Bool(true) { prop_assert!(v.deaf && fresh); }
+            if !fresh { prop_assert_eq!(&node(&own, "voice.mic").value, &Value::Unknown); }
             // Every disabled control has a reason; every enabled one has none.
             for n in t.nodes() {
                 prop_assert_eq!(n.enabled, n.disabled_reason.as_deref().is_none_or(|_| false) , "{}: enabled/reason mismatch", n.id);
                 if let Some(w) = &n.disabled_reason { prop_assert!(!w.is_empty()); }
             }
             // The layout does not move.
-            prop_assert_eq!(&t.slot_signature(), &base);
+            prop_assert_eq!(&t.slot_signature(), if t.tab == "own" { &base_own } else { &base_vol });
+            // Every page is within the slot budget and the panel never changes size.
+            let page = t.find("voice.page").unwrap();
+            prop_assert_eq!(page.children.len(), 6);
+            prop_assert!(t.page < t.pages);
             // The tree is data: it survives JSON.
             let back: UiTree = serde_json::from_str(&serde_json::to_string(&t).unwrap()).unwrap();
             prop_assert_eq!(back, t);

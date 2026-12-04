@@ -15,6 +15,9 @@ fn voice_state_matches_the_sessions() {
         starts: 3,
         audio_open: true,
         audio_error: "e".into(),
+        phase: "ready".into(),
+        mic_level: Some(prim_client::wire::MicLevel { rms_db: -20.5, peak_db: -6.0 }),
+        loopback: prim_client::wire::Loopback { state: "done".into(), t: 1.5, of: 4.0, reason: "r".into(), refused: String::new() },
     };
     let json = serde_json::to_value(&theirs).unwrap();
     let mine: VoiceState = serde_json::from_value(json.clone()).unwrap();

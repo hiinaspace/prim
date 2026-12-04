@@ -1,7 +1,7 @@
 {
  "name": "live",
  "title": "Microphone live",
- "source": "captured from a real prim session (CI bundle) on a private sound-server graph by tools/record-voice-states.py",
+ "source": "captured from a real prim session (CI bundle) on a private sound-server graph by tools/record-voice-states.py; `phase` added offline by the session's phase_of rule (re-record with tools/record-voice-states.py once the session emits it)",
  "frames": [
   {
    "t_ms": 0,
@@ -16,7 +16,8 @@
     "pid": 2393273,
     "starts": 1,
     "audio_open": true,
-    "audio_error": ""
+    "audio_error": "",
+    "phase": "ready"
    }
   },
   {
@@ -32,7 +33,8 @@
     "pid": 2393273,
     "starts": 1,
     "audio_open": false,
-    "audio_error": "opening the audio devices"
+    "audio_error": "opening the audio devices",
+    "phase": "starting"
    }
   },
   {
@@ -48,7 +50,8 @@
     "pid": 2393273,
     "starts": 1,
     "audio_open": true,
-    "audio_error": ""
+    "audio_error": "",
+    "phase": "ready"
    }
   },
   {
@@ -64,7 +67,8 @@
     "pid": 2393273,
     "starts": 1,
     "audio_open": true,
-    "audio_error": ""
+    "audio_error": "",
+    "phase": "ready"
    }
   },
   {
@@ -80,7 +84,8 @@
     "pid": 2393273,
     "starts": 1,
     "audio_open": true,
-    "audio_error": ""
+    "audio_error": "",
+    "phase": "ready"
    }
   }
  ],

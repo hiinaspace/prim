@@ -4,6 +4,7 @@
 //! nothing to say, and say it in the space they already own.
 
 use crate::model::*;
+use crate::layout::*;
 use crate::rule;
 use crate::rules::*;
 use crate::tree::*;
@@ -35,8 +36,9 @@ impl Phase {
     }
 }
 
-/// Classify the owner's answer. The strings are what `prim-session` writes into `audio_error`
-/// when it has no fresh answer (see the Godot binding notes in the round report).
+/// Classify the owner's answer. The session decides (`VoiceState::phase`, see `prim-session`'s
+/// `phase_of`); this reads that word and adds only what the session cannot know: that its own
+/// answer is old.
 pub fn phase(r: &Reports) -> Phase {
     let Some(v) = &r.voice else {
         return Phase::Unavailable("waiting for the session".into());
@@ -45,21 +47,33 @@ pub fn phase(r: &Reports) -> Phase {
     if rule!(stale_snapshot) && (r.voice_at_ms.is_none() || r.now_ms.saturating_sub(at) > STALE_AFTER_MS) {
         return Phase::Unavailable("voice is not answering".into());
     }
+    let why = [&v.detail, &v.audio_error]
+        .into_iter()
+        .find(|s| !s.is_empty())
+        .cloned()
+        .unwrap_or_else(|| "not running".into());
+    if !rule!(phase_field) {
+        return legacy_phase(v, &why);
+    }
+    match v.phase.as_str() {
+        "ready" => Phase::Ready,
+        "starting" => Phase::Starting,
+        "device_error" => Phase::DeviceError(short_reason(&why)),
+        "unavailable" => Phase::Unavailable("voice is not answering".into()),
+        "restarting" => Phase::Restarting(why),
+        "busy" => Phase::Off("another program holds the voice lease".into()),
+        "off" => Phase::Off(why),
+        _ => Phase::Unavailable("this session does not say what voice is doing".into()),
+    }
+}
+
+/// What round 1 did: read the words in `audio_error`. Only the red check builds this.
+fn legacy_phase(v: &VoiceState, why: &str) -> Phase {
     if !v.running {
-        let why = [&v.detail, &v.audio_error]
-            .into_iter()
-            .find(|s| !s.is_empty())
-            .cloned()
-            .unwrap_or_else(|| "not running".into());
-        // A voice process that died because no device would open is a device problem, and the
-        // fix (another device) is in this panel.
-        if why.starts_with("no usable audio") || why.starts_with("the audio device") {
-            return Phase::DeviceError(short_reason(&why));
-        }
         return match v.state.as_str() {
-            "restarting" => Phase::Restarting(why),
+            "restarting" => Phase::Restarting(why.into()),
             "busy" => Phase::Off("another program holds the voice lease".into()),
-            _ => Phase::Off(why),
+            _ => Phase::Off(why.into()),
         };
     }
     if v.audio_open {
@@ -183,17 +197,96 @@ fn notice(id: &str, text: &str, tone: Tone, lines: u8) -> Node {
     n
 }
 
+/// The loopback test as the panel shows it: button label, the note under it, progress, whether it
+/// is running (so the button stops it) and whether it failed.
+struct TestView {
+    label: &'static str,
+    note: String,
+    progress: Option<f64>,
+    active: bool,
+    failed: bool,
+}
+
+fn test_view(v: &VoiceState) -> TestView {
+    let lb = &v.loopback;
+    let frac = |t: f32, of: f32| (t as f64 / (of as f64).max(0.1)).clamp(0.0, 1.0);
+    match lb.state.as_str() {
+        "recording" => TestView {
+            label: "Stop test",
+            note: format!("Recording... {:.1} of {:.0} s", lb.t, lb.of),
+            progress: Some(frac(lb.t, lb.of) / 2.0),
+            active: true,
+            failed: false,
+        },
+        "playing" => TestView {
+            label: "Stop test",
+            note: "Playing it back...".into(),
+            progress: Some(0.5 + frac(lb.t, lb.of) / 2.0),
+            active: true,
+            failed: false,
+        },
+        "done" => TestView { label: "Test mic", note: "Done. Press again to repeat.".into(), progress: None, active: false, failed: false },
+        "failed" => TestView {
+            label: "Test mic",
+            note: format!("Test failed: {}.", lb.reason.trim_end_matches('.')),
+            progress: None,
+            active: false,
+            failed: true,
+        },
+        _ => TestView { label: "Test mic", note: "Records a few seconds, then plays them back.".into(), progress: None, active: false, failed: false },
+    }
+}
+
+fn empty_row(i: usize) -> Node {
+    group(&format!("row.{i}"), "", vec![])
+}
+
+fn row(i: usize, kids: Vec<(Node, u8)>) -> Node {
+    let mut g = empty_row(i);
+    g.children = kids
+        .into_iter()
+        .map(|(mut n, w)| {
+            n.weight = w;
+            n
+        })
+        .collect();
+    g
+}
+
+fn unwired(r: &Reports, what: &str) -> Option<String> {
+    (rule!(unwired) && r.unwired.iter().any(|u| u == what)).then(|| "Not available in this version yet.".to_string())
+}
+
+/// How many pages the volumes tab needs for this many people.
+pub fn volume_pages(people: usize) -> usize {
+    if !rule!(paging) || people <= PEOPLE_FIRST_PAGE {
+        1
+    } else {
+        1 + (people - PEOPLE_FIRST_PAGE).div_ceil(PEOPLE_PER_PAGE)
+    }
+}
+
+pub fn pages_of(tab: Tab, r: &Reports) -> usize {
+    match tab {
+        Tab::Own => 1,
+        Tab::Volumes => volume_pages(r.people.len()),
+    }
+}
+
 pub fn view(r: &Reports, ui: &UiState) -> UiTree {
     let ph = phase(r);
     let unavailable = matches!(ph, Phase::Unavailable(_));
     let v = r.voice.clone().unwrap_or_default();
+    let tab = ui.tab;
+    let pages = pages_of(tab, r);
+    let page = (ui.page as usize).min(pages - 1);
 
-    // status
+    // status: two notices, always there
     let (text, tone) = match &ph {
         Phase::Ready => (String::new(), Tone::Normal),
         Phase::Starting => ("Opening audio devices...".into(), Tone::Info),
         Phase::DeviceError(e) => (format!("Audio device problem: {}.", e.trim_end_matches('.')), Tone::Error),
-        Phase::Unavailable(_) => ("Voice unavailable: it is not answering. Controls are off until it does.".into(), Tone::Warn),
+        Phase::Unavailable(_) => ("Voice unavailable: it is not answering. You can still mute.".into(), Tone::Warn),
         Phase::Off(w) => (format!("Voice is off: {}.", w.trim_end_matches('.')), Tone::Warn),
         Phase::Restarting(_) => ("Voice is restarting...".into(), Tone::Info),
     };
@@ -210,135 +303,202 @@ pub fn view(r: &Reports, ui: &UiState) -> UiTree {
         ],
     );
 
-    // toggles
-    let mic_slot = ui.slot(Control::Mic);
-    let deaf_slot = ui.slot(Control::Deaf);
-    let mic_value = if unavailable { Value::Unknown } else { Value::Bool(v.mic) };
-    let mut mic = toggle("voice.mic", "Microphone", mic_value, ("Live", "Muted"), &mic_slot, true);
-    if matches!(mic.value, Value::Bool(true)) {
-        mic.tone = Tone::Live;
-    }
-    // Mute stays offered while the microphone is live, whatever the devices are doing;
-    // unmuting needs the devices open.
-    let mic_block = if v.mic && !unavailable && ph != Phase::Ready && !matches!(ph, Phase::Off(_) | Phase::Restarting(_)) {
-        None
-    } else {
-        blocked(&ph, true, "The microphone")
+    // tabs
+    let tab_node = |id: &str, label: &str, me: Tab| {
+        let mut n = Node::new(id, Role::Tab, label);
+        n.actions = vec![Action::Activate];
+        n.value = Value::Bool(tab == me);
+        n.tone = if tab == me { Tone::Info } else { Tone::Normal };
+        n
     };
-    disable(&mut mic, mic_block);
-    let deaf_value = if unavailable { Value::Unknown } else { Value::Bool(v.deaf) };
-    let mut deaf = toggle("voice.deaf", "Deafen", deaf_value, ("Deafened", "Hearing"), &deaf_slot, true);
-    disable(&mut deaf, blocked(&ph, true, "Hearing people"));
-    let toggles = group("voice.toggles", "Mute and deafen", vec![mic, deaf]);
+    let tabs = group("voice.tabs", "Tabs", vec![tab_node("tab.own", "Your voice", Tab::Own), tab_node("tab.volumes", "Volumes", Tab::Volumes)]);
 
-    // level and test
-    let mut meter = Node::new("voice.meter", Role::Meter, "Microphone level");
-    meter.range = Some(Range { min: -60.0, max: 0.0, step: 1.0, unit: "dB".into(), notches: vec![-18.0, -6.0] });
-    let level = match (&r.mic_level, r.mic_level_at_ms) {
-        (Some(l), Some(at)) if r.now_ms.saturating_sub(at) <= LEVEL_FRESH_MS && !unavailable => Some(*l),
-        _ => None,
-    };
-    match level {
-        Some(l) => {
-            meter.value = Value::Number(l.rms_db);
-            meter.secondary = Some(l.peak_db);
-            meter.text = format!("{:.0} dB", l.rms_db);
-            meter.tone = if l.peak_db > -3.0 { Tone::Warn } else { Tone::Live };
-            disable(&mut meter, None);
-        }
-        None => {
-            meter.value = Value::None;
-            let why = if unavailable {
-                "Voice isn't answering right now."
-            } else if matches!(ph, Phase::Ready) && !v.mic && matches!(r.mic_test, MicTest::Idle | MicTest::Failed { .. }) {
-                "Muted, so the microphone is closed. Test mic shows your level."
-            } else {
-                "No level yet."
-            };
-            disable(&mut meter, Some(why.into()));
-        }
-    }
-    let mut test = Node::new("voice.test", Role::Button, "Test mic");
-    test.actions = vec![Action::Activate];
-    let (label, note, prog, active) = match &r.mic_test {
-        MicTest::Idle => ("Test mic", "Records a few seconds, then plays them back.".to_string(), None, false),
-        MicTest::Recording { elapsed_ms, total_ms } => (
-            "Stop test",
-            format!("Recording... {:.1} of {:.0} s", *elapsed_ms as f64 / 1000.0, *total_ms as f64 / 1000.0),
-            Some(*elapsed_ms as f64 / (*total_ms).max(1) as f64 / 2.0),
-            true,
-        ),
-        MicTest::Playing { elapsed_ms, total_ms } => (
-            "Stop test",
-            "Playing it back...".to_string(),
-            Some(0.5 + *elapsed_ms as f64 / (*total_ms).max(1) as f64 / 2.0),
-            true,
-        ),
-        MicTest::Failed { reason } => ("Test mic", format!("Test failed: {}.", reason.trim_end_matches('.')), None, false),
-    };
-    test.label = label.into();
-    test.value = Value::Bool(active);
-    test.secondary = prog;
-    test.tone = if matches!(r.mic_test, MicTest::Failed { .. }) { Tone::Error } else if active { Tone::Live } else { Tone::Normal };
-    let test_block = if active && !unavailable { None } else { blocked(&ph, true, "The test") };
-    disable(&mut test, test_block);
-    let mut test_note = notice("voice.test.note", &note, test.tone, 2);
-    if test_note.tone == Tone::Live {
-        test_note.tone = Tone::Info;
-    }
-    let levelg = group("voice.level", "Level and test", vec![meter, test, test_note]);
-
-    // devices
-    let in_slot = ui.slot(Control::Input);
-    let out_slot = ui.slot(Control::Output);
+    // the dev block shared by the volume and device controls
     let dev_block = match &ph {
         Phase::Ready | Phase::Starting | Phase::DeviceError(_) => None,
         other => blocked(other, false, "Devices"),
     };
-    let mut input = select("voice.input", "Microphone device", &r.devices.inputs, &r.devices.input, &in_slot);
-    let mut output = select("voice.output", "Speakers", &r.devices.outputs, &r.devices.output, &out_slot);
-    disable(&mut input, dev_block.clone().or_else(|| r.devices.inputs.is_empty().then(|| "No microphones found.".to_string())));
-    disable(&mut output, dev_block.clone().or_else(|| r.devices.outputs.is_empty().then(|| "No speakers found.".to_string())));
-    let devices = group("voice.devices", "Devices", vec![input, output]);
 
-    // volumes
-    let mut film = slider("volume.film", "Film volume", ui.settings.film, 100.0, vec![]);
-    disable(&mut film, None);
-    let mut voice_vol = slider("volume.voice", "Voices volume", ui.settings.voice, 100.0, vec![]);
-    disable(&mut voice_vol, dev_block.clone());
-    let volumes = group("voice.volumes", "Volume", vec![film, voice_vol]);
+    // rows
+    let mut rows: Vec<Node> = vec![];
+    match tab {
+        Tab::Own => {
+            // mic
+            let mic_slot = ui.slot(Control::Mic);
+            let deaf_slot = ui.slot(Control::Deaf);
+            let mic_value = if unavailable { Value::Unknown } else { Value::Bool(v.mic) };
+            let mut mic = toggle("voice.mic", "Microphone", mic_value, ("Live", "Muted"), &mic_slot, true);
+            if matches!(mic.value, Value::Bool(true)) {
+                mic.tone = Tone::Live;
+            }
+            // A live microphone can always be closed, and one whose state is not known may be
+            // live: muting stays offered then. Opening it needs the devices.
+            let mic_block = if rule!(mute_unavailable) && unavailable {
+                None
+            } else if v.mic && !unavailable && ph != Phase::Ready && !matches!(ph, Phase::Off(_) | Phase::Restarting(_)) {
+                None
+            } else {
+                blocked(&ph, true, "The microphone")
+            };
+            disable(&mut mic, mic_block);
+            let deaf_value = if unavailable { Value::Unknown } else { Value::Bool(v.deaf) };
+            let mut deaf = toggle("voice.deaf", "Deafen", deaf_value, ("Deafened", "Hearing"), &deaf_slot, true);
+            disable(&mut deaf, blocked(&ph, true, "Hearing people"));
 
-    // people
-    let mut rows = vec![];
-    for p in &r.people {
-        let pv = ui.settings.people.get(&p.id).cloned().unwrap_or(PersonVol { vol: 100.0, premute: None });
-        let mut vs = slider(&format!("person.{}.volume", p.id), &format!("{} volume", p.name), pv.vol, 200.0, vec![100.0]);
-        disable(&mut vs, dev_block.clone());
-        let mut m = Node::new(&format!("person.{}.mute", p.id), Role::Toggle, &format!("Mute {}", p.name));
-        m.actions = vec![Action::Activate];
-        m.value = Value::Bool(pv.vol == 0.0);
-        m.text = if pv.vol == 0.0 { "Muted".into() } else { "Heard".into() };
-        disable(&mut m, dev_block.clone());
-        let mut row = group(&format!("person.{}", p.id), &p.name, vec![vs, m]);
-        if p.speaking {
-            row.tone = Tone::Live;
-            row.text = "Speaking".into();
+            // meter
+            let mut meter = Node::new("voice.meter", Role::Meter, "Microphone level");
+            meter.range = Some(Range { min: -60.0, max: 0.0, step: 1.0, unit: "dB".into(), notches: vec![-18.0, -6.0] });
+            let smooth = match (&r.level, r.level_at_ms) {
+                (Some(l), Some(at)) if r.now_ms.saturating_sub(at) <= LEVEL_FRESH_MS => Some(*l),
+                _ => None,
+            };
+            let level = if unavailable { None } else { smooth.or(v.mic_level) };
+            let tv = test_view(&v);
+            match level {
+                Some(l) => {
+                    meter.value = Value::Number(l.rms_db as f64);
+                    meter.secondary = Some(l.peak_db as f64);
+                    meter.text = format!("{:.0} dB", l.rms_db);
+                    meter.tone = if l.peak_db > -3.0 { Tone::Warn } else { Tone::Live };
+                    disable(&mut meter, None);
+                }
+                None => {
+                    meter.value = Value::None;
+                    let why = if unavailable {
+                        "Voice isn't answering right now."
+                    } else if matches!(ph, Phase::Ready) {
+                        "No level yet."
+                    } else {
+                        "No microphone is open."
+                    };
+                    disable(&mut meter, Some(why.into()));
+                }
+            }
+
+            // test
+            let mut test = Node::new("voice.test", Role::Button, "Test mic");
+            test.actions = vec![Action::Activate];
+            test.label = tv.label.into();
+            test.value = Value::Bool(tv.active);
+            test.secondary = tv.progress;
+            test.tone = if tv.failed { Tone::Error } else if tv.active { Tone::Live } else { Tone::Normal };
+            let test_block = if tv.active && !unavailable { None } else { blocked(&ph, true, "The test") };
+            disable(&mut test, test_block);
+            let mut test_note = notice("voice.test.note", &tv.note, test.tone, 2);
+            if test_note.tone == Tone::Live {
+                test_note.tone = Tone::Info;
+            }
+
+            // devices
+            let in_slot = ui.slot(Control::Input);
+            let out_slot = ui.slot(Control::Output);
+            let mut input = select("voice.input", "Microphone device", &r.devices.inputs, &r.devices.input, &in_slot);
+            let mut output = select("voice.output", "Speakers", &r.devices.outputs, &r.devices.output, &out_slot);
+            let unw = unwired(r, "devices");
+            disable(&mut input, unw.clone().or(dev_block.clone()).or_else(|| r.devices.inputs.is_empty().then(|| "No microphones found.".to_string())));
+            disable(&mut output, unw.or(dev_block.clone()).or_else(|| r.devices.outputs.is_empty().then(|| "No speakers found.".to_string())));
+
+            rows.push(row(0, vec![(mic, 1)]));
+            rows.push(row(1, vec![(deaf, 1)]));
+            rows.push(row(2, vec![(meter, 1)]));
+            rows.push(row(3, vec![(test, 2), (test_note, 3)]));
+            rows.push(row(4, vec![(input, 1)]));
+            rows.push(row(5, vec![(output, 1)]));
         }
-        rows.push(row);
+        Tab::Volumes => {
+            let mut people_slice: &[Person] = &r.people;
+            if rule!(paging) {
+                let (from, to) = if page == 0 {
+                    (0, PEOPLE_FIRST_PAGE.min(r.people.len()))
+                } else {
+                    let from = PEOPLE_FIRST_PAGE + (page - 1) * PEOPLE_PER_PAGE;
+                    (from, (from + PEOPLE_PER_PAGE).min(r.people.len()))
+                };
+                people_slice = &r.people[from.min(r.people.len())..to];
+            }
+            if page == 0 {
+                let mut media = slider("volume.media", "Media volume", ui.settings.media, 100.0, vec![]);
+                disable(&mut media, unwired(r, "media_volume"));
+                let mut voice_vol = slider("volume.voice", "Voices volume", ui.settings.voice, 100.0, vec![]);
+                disable(&mut voice_vol, unwired(r, "voice_volume").or(dev_block.clone()));
+                rows.push(row(0, vec![(media, 1)]));
+                rows.push(row(1, vec![(voice_vol, 1)]));
+            }
+            if page == 0 && r.people.is_empty() {
+                let mut note = Node::new("people.note", Role::Label, "");
+                note.text = "Nobody else is here yet.".into();
+                rows.push(row(rows.len(), vec![(note, 1)]));
+            }
+            for p in people_slice {
+                let pv = ui.settings.people.get(&p.id).cloned().unwrap_or(PersonVol { vol: 100.0, premute: None });
+                let block = unwired(r, "person_volume").or(dev_block.clone());
+                let mut name = Node::new(&format!("person.{}.name", p.id), Role::Label, &p.name);
+                name.text = p.name.clone();
+                if p.speaking {
+                    name.tone = Tone::Live;
+                }
+                let mut vs = slider(&format!("person.{}.volume", p.id), &format!("{} volume", p.name), pv.vol, 200.0, vec![100.0]);
+                disable(&mut vs, block.clone());
+                vs.label = "Volume".into();
+                let mut m = Node::new(&format!("person.{}.mute", p.id), Role::Toggle, &format!("Mute {}", p.name));
+                m.actions = vec![Action::Activate];
+                m.value = Value::Bool(pv.vol == 0.0);
+                m.text = if pv.vol == 0.0 { "Muted".into() } else { "Heard".into() };
+                m.label = "Mute".into();
+                disable(&mut m, block);
+                rows.push(row(rows.len(), vec![(name, 3), (vs, 5), (m, 3)]));
+            }
+        }
     }
-    let people_note = if r.people.is_empty() { "Nobody else is here yet." } else { "" };
-    let mut pchildren = vec![notice("people.note", people_note, Tone::Normal, 1)];
-    pchildren.extend(rows);
-    let people = group("voice.people", "People", pchildren);
+    // Every page has exactly the slot budget: unused slots are empty, never absent.
+    let mut i = rows.len();
+    while rule!(paging) && i < ROWS {
+        rows.push(empty_row(i));
+        i += 1;
+    }
+    let mut pg = group("voice.page", "Page", rows);
+    pg.value = Value::Number(page as f64);
+    pg.text = format!("Page {} of {}", page + 1, pages);
 
-    let mut slots = vec![status, toggles, levelg, devices, volumes, people];
+    // pager
+    let mut prev = Node::new("pager.prev", Role::Button, "Previous page");
+    prev.actions = vec![Action::Activate];
+    disable(&mut prev, (page == 0).then(|| "This is the first page.".to_string()));
+    let mut lab = Node::new("pager.label", Role::Label, "Page");
+    lab.text = format!("Page {} of {}", page + 1, pages);
+    let mut next = Node::new("pager.next", Role::Button, "Next page");
+    next.actions = vec![Action::Activate];
+    disable(&mut next, (page + 1 >= pages).then(|| "This is the last page.".to_string()));
+    let mut pager = group("voice.pager", "Pages", vec![]);
+    pager.children = vec![prev, lab, next];
+    pager.children[0].weight = 2;
+    pager.children[1].weight = 3;
+    pager.children[2].weight = 2;
+
+    let mut slots = vec![status, tabs, pg, pager];
     if !rule!(slots) {
-        // The mutant drops empty notices, so the layout moves with the state.
+        // The mutant drops what is empty, so the layout moves with the state.
         for s in &mut slots {
             s.children.retain(|c| !(c.role == Role::Notice && c.text.is_empty()));
         }
+        if pages == 1 {
+            slots.pop();
+        }
     }
-    UiTree { schema: 1, phase: ph.name().into(), root: group("voice", "Voice and audio", slots) }
+    let monitor = !rule!(monitor) || (tab == Tab::Own && matches!(ph, Phase::Ready));
+    let mut t = UiTree {
+        schema: 2,
+        phase: ph.name().into(),
+        tab: tab.name().into(),
+        page: page as u32,
+        pages: pages as u32,
+        monitor,
+        width: 0,
+        height: 0,
+        root: group("voice", "Voice and audio", slots),
+    };
+    crate::layout::apply(&mut t);
+    t
 }
 
 /// For callers that want a sentence for the notice text of a phase.

@@ -17,8 +17,18 @@ pub fn voice(mic: bool, deaf: bool) -> VoiceState {
         pid: Some(4242),
         starts: 1,
         audio_open: true,
+        phase: "ready".into(),
         ..Default::default()
     }
+}
+
+/// A voice that answers, with the devices not open: `phase` and `audio_error` as the session writes them.
+pub fn not_open(mic: bool, phase: &str, why: &str) -> VoiceState {
+    VoiceState { audio_open: false, audio_error: why.into(), phase: phase.into(), ..voice(mic, false) }
+}
+
+pub fn testing(v: &mut VoiceState, state: &str, t: f32, of: f32) {
+    v.loopback = Loopback { state: state.into(), t, of, ..Default::default() };
 }
 
 /// A healthy muted room with two people, fresh at T0.
@@ -27,15 +37,15 @@ pub fn ready() -> Reports {
         now_ms: T0,
         voice: Some(voice(false, false)),
         voice_at_ms: Some(T0),
-        mic_level: None,
-        mic_level_at_ms: None,
-        mic_test: MicTest::Idle,
+        level: None,
+        level_at_ms: None,
         devices: Devices {
             inputs: vec![dev("usb", "USB microphone"), dev("built-in", "Built-in microphone")],
             outputs: vec![dev("hp", "Headphones"), dev("spk", "Speakers")],
             input: Some("usb".into()),
             output: Some("hp".into()),
         },
+        unwired: vec![],
         people: vec![
             Person { id: "a".into(), name: "Ana".into(), speaking: false },
             Person { id: "b".into(), name: "Bo".into(), speaking: true },
@@ -65,24 +75,24 @@ pub fn all_states() -> Vec<Reports> {
     let mut v = vec![ready()];
     let mut live = ready();
     live.voice = Some(voice(true, false));
-    live.mic_level = Some(MicLevel { rms_db: -24.0, peak_db: -9.0 });
-    live.mic_level_at_ms = Some(T0);
+    live.level = Some(MicLevel { rms_db: -24.0, peak_db: -9.0 });
+    live.level_at_ms = Some(T0);
     v.push(live);
     let mut deaf = ready();
     deaf.voice = Some(voice(false, true));
     v.push(deaf);
     let mut starting = ready();
-    starting.voice = Some(VoiceState { audio_open: false, audio_error: "starting voice".into(), ..voice(false, false) });
+    starting.voice = Some(not_open(false, "starting", "starting voice"));
     v.push(starting);
     let mut nodev = ready();
-    nodev.voice = Some(VoiceState { audio_open: false, audio_error: "no input device".into(), ..voice(true, false) });
+    nodev.voice = Some(not_open(true, "device_error", "no input device"));
     nodev.devices.inputs.clear();
     v.push(nodev);
     let mut restarting = ready();
-    restarting.voice = Some(VoiceState { running: false, state: "restarting".into(), detail: "voice exited, restarting".into(), ..voice(false, false) });
+    restarting.voice = Some(VoiceState { running: false, state: "restarting".into(), detail: "voice exited, restarting".into(), phase: "restarting".into(), ..voice(false, false) });
     v.push(restarting);
     let mut off = ready();
-    off.voice = Some(VoiceState { running: false, state: "failed".into(), detail: "could not start voice".into(), ..voice(false, false) });
+    off.voice = Some(VoiceState { running: false, state: "failed".into(), detail: "could not start voice".into(), phase: "off".into(), ..voice(false, false) });
     v.push(off);
     let mut stale = ready();
     stale.now_ms = T0 + 5000;
@@ -91,15 +101,19 @@ pub fn all_states() -> Vec<Reports> {
     none.voice = None;
     none.voice_at_ms = None;
     v.push(none);
-    for t in [
-        MicTest::Recording { elapsed_ms: 1200, total_ms: 3000 },
-        MicTest::Playing { elapsed_ms: 900, total_ms: 3000 },
-        MicTest::Failed { reason: "the input device is busy".into() },
-    ] {
+    for (st, t, of, why) in [("recording", 1.2, 3.0, ""), ("playing", 0.9, 3.0, ""), ("failed", 0.0, 0.0, "the input device is busy"), ("done", 3.0, 3.0, ""), ("unknown", 0.0, 0.0, "")] {
         let mut x = ready();
-        x.mic_test = t;
+        let mut vv = voice(false, false);
+        vv.loopback = Loopback { state: st.into(), t, of, reason: why.into(), refused: String::new() };
+        x.voice = Some(vv);
         v.push(x);
     }
+    let mut busy = ready();
+    busy.voice = Some(VoiceState { running: false, state: "busy".into(), phase: "busy".into(), ..voice(false, false) });
+    v.push(busy);
+    let mut unav = ready();
+    unav.voice = Some(VoiceState { phase: "unavailable".into(), audio_open: false, audio_error: "voice is not answering".into(), ..voice(true, false) });
+    v.push(unav);
     let mut empty = ready();
     empty.people.clear();
     v.push(empty);

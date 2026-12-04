@@ -13,12 +13,13 @@
 //! - Call `Event::Tick` at about 10 Hz and rebuild `Reports` from `session status` at its 2 Hz
 //!   poll plus the level stream at 20 Hz; set `voice_at_ms` to the host clock when a poll
 //!   succeeded, leave it unchanged when it failed.
-//! - `phase()` reads `audio_error` strings the session writes ("starting voice", "voice is not
-//!   answering"); a structured `phase` field from the session would be sturdier.
+//! - `phase()` reads the session's structured `voice.phase` (never `audio_error` text).
 //! - A disabled node still gets `Activate`: it answers by filling `notice.action`, so a laser
 //!   pointer needs no hover to learn why.
 //! - The wasm build (`ffi.rs`) is what tools/ui-mockup runs; the extension links the rlib.
 
+pub mod dump;
+pub mod layout;
 pub mod model;
 pub mod rules;
 pub mod tree;

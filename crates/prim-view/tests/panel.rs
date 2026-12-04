@@ -1,0 +1,256 @@
+//! Round 2 rules: two tabs, pages instead of scrolling, a fixed panel, the mute that always
+//! works, the meter's lease, the session's own phase. Each is red without its rule
+//! (tools/ui-mockup/red-check.sh builds the mutant and requires the failure).
+
+mod common;
+use common::*;
+use prim_view::layout::*;
+use prim_view::*;
+
+fn people(n: usize) -> Vec<Person> {
+    (0..n).map(|i| Person { id: format!("p{i}"), name: format!("Person {i}"), speaking: i % 3 == 0 }).collect()
+}
+
+fn on(tab: Tab, page: u32) -> UiState {
+    UiState { tab, page, ..Default::default() }
+}
+
+#[test]
+fn rule_paging_no_state_needs_scrolling() {
+    for n in 0..=25 {
+        let mut r = ready();
+        r.people = people(n);
+        for tab in [Tab::Own, Tab::Volumes] {
+            let pages = tree(&r, &on(tab, 0)).pages;
+            assert!(pages >= 1);
+            let mut seen: Vec<String> = vec![];
+            for page in 0..pages {
+                let t = tree(&r, &on(tab, page));
+                assert_eq!((t.page, t.pages), (page, pages));
+                let pg = node(&t, "voice.page");
+                // The slot budget: exactly ROWS rows, no more, and every row inside the panel.
+                assert_eq!(pg.children.len(), ROWS, "{n} people, {tab:?} page {page}: rows");
+                let panel = t.root.rect;
+                assert_eq!((panel.w, panel.h), (WIDTH, height()));
+                for (i, row) in pg.children.iter().enumerate() {
+                    assert_eq!(row.id, format!("row.{i}"));
+                    assert!(panel.contains(&row.rect), "{n} people: row {i} leaves the panel: {:?}", row.rect);
+                    for c in &row.children {
+                        assert!(row.rect.contains(&c.rect), "{}: outside its row", c.id);
+                    }
+                    for (j, c) in row.children.iter().enumerate() {
+                        for d in &row.children[j + 1..] {
+                            assert!(!c.rect.overlaps(&d.rect), "{} overlaps {}", c.id, d.id);
+                        }
+                    }
+                }
+                t.root.walk(&mut |x| {
+                    if let Some(p) = x.id.strip_prefix("person.").and_then(|s| s.strip_suffix(".name")) {
+                        seen.push(p.to_string());
+                    }
+                });
+            }
+            if tab == Tab::Volumes {
+                let mut want: Vec<String> = r.people.iter().map(|p| p.id.clone()).collect();
+                seen.sort();
+                want.sort();
+                assert_eq!(seen, want, "{n} people: every person is on exactly one page");
+            } else {
+                assert_eq!(pages, 1, "your own voice fits one page whatever the room holds");
+            }
+        }
+    }
+}
+
+#[test]
+fn pages_hold_four_then_six_people() {
+    assert_eq!(view::volume_pages(0), 1);
+    assert_eq!(view::volume_pages(4), 1);
+    assert_eq!(view::volume_pages(5), 2);
+    assert_eq!(view::volume_pages(10), 2);
+    assert_eq!(view::volume_pages(11), 3);
+}
+
+#[test]
+fn the_pager_walks_pages_and_a_shrinking_room_clamps_it() {
+    let mut r = ready();
+    r.people = people(9); // 4 + 5: two pages
+    let (ui, _) = click(UiState::default(), &r, "tab.volumes");
+    assert_eq!((ui.tab, ui.page), (Tab::Volumes, 0));
+    let t = tree(&r, &ui);
+    assert!(!node(&t, "pager.prev").enabled && node(&t, "pager.next").enabled);
+    assert_eq!(node(&t, "pager.prev").disabled_reason.as_deref(), Some("This is the first page."));
+    let (ui, out) = click(ui, &r, "pager.next");
+    assert!(out.is_empty(), "paging sends nothing to any owner");
+    let t = tree(&r, &ui);
+    assert_eq!((t.page, t.pages), (1, 2));
+    assert_eq!(node(&t, "pager.label").text, "Page 2 of 2");
+    assert!(node(&t, "pager.next").disabled_reason.is_some());
+    // Pressing the disabled next does not run off the end.
+    let (ui, _) = click(ui, &r, "pager.next");
+    assert_eq!(tree(&r, &ui).page, 1);
+    // Two people leave: the same ui state now shows page 1 of 1, nothing out of range.
+    r.people = people(3);
+    let t = tree(&r, &ui);
+    assert_eq!((t.page, t.pages), (0, 1));
+    assert!(t.find("person.p0.name").is_some());
+    // Changing tab starts at the first page.
+    r.people = people(9);
+    let (ui, _) = click(ui, &r, "pager.next");
+    let (ui, _) = click(ui, &r, "tab.own");
+    assert_eq!((ui.tab, ui.page), (Tab::Own, 0));
+}
+
+#[test]
+fn the_tab_is_in_the_tree_and_exactly_one_is_selected() {
+    for tab in [Tab::Own, Tab::Volumes] {
+        let t = tree(&ready(), &on(tab, 0));
+        assert_eq!(t.tab, tab.name());
+        let sel: Vec<_> = ["tab.own", "tab.volumes"].into_iter().filter(|id| node(&t, id).value == Value::Bool(true)).collect();
+        assert_eq!(sel.len(), 1);
+    }
+    let own = tree(&ready(), &on(Tab::Own, 0));
+    for id in ["voice.mic", "voice.deaf", "voice.meter", "voice.test", "voice.input", "voice.output"] {
+        assert!(own.find(id).is_some(), "{id} lives on the first tab");
+    }
+    let vol = tree(&ready(), &on(Tab::Volumes, 0));
+    for id in ["volume.media", "volume.voice"] {
+        assert!(vol.find(id).is_some(), "{id} lives on the second tab");
+    }
+    assert_eq!(node(&vol, "volume.media").label, "Media volume");
+    assert!(vol.nodes().iter().all(|n| !n.label.contains("Film") && !n.text.contains("Film")), "it is Media volume now");
+}
+
+#[test]
+fn rule_mute_stays_usable_while_voice_is_unavailable() {
+    // The session says voice is not answering (and it did answer before): the microphone may be live.
+    let mut r = ready();
+    r.voice = Some(VoiceState { phase: "unavailable".into(), audio_open: false, audio_error: "voice is not answering".into(), ..voice(true, false) });
+    let t = tree(&r, &UiState::default());
+    assert_eq!(t.phase, "unavailable");
+    let mic = node(&t, "voice.mic");
+    assert!(mic.enabled, "a live microphone can always be closed");
+    assert_eq!(mic.value, Value::Unknown, "but its state is not claimed");
+    assert!(!node(&t, "voice.deaf").enabled && !node(&t, "voice.test").enabled);
+    // A press asks for mute, never for unmute, however often it is pressed.
+    let (ui, out) = click(UiState::default(), &r, "voice.mic");
+    assert!(matches!(out.as_slice(), [Intent::SetMic { on: false, .. }]), "{out:?}");
+    let (ui, out) = click(ui, &r, "voice.mic");
+    assert!(out.is_empty(), "the second press waits behind the first");
+    let (_, out) = update(ui, &r, Event::Reply { control: Control::Mic, seq: 1, outcome: Outcome::Confirmed, reason: None });
+    assert!(out.iter().all(|i| !matches!(i, Intent::SetMic { on: true, .. })), "never an unmute: {out:?}");
+    // The same holds when the session itself is stale (our own staleness rule).
+    let stale = at(ready(), T0 + 5000);
+    assert!(node(&tree(&stale, &UiState::default()), "voice.mic").enabled);
+    // No session answer at all: nothing to mute, so nothing offered.
+    let mut none = ready();
+    none.voice = None;
+    none.voice_at_ms = None;
+    assert!(node(&tree(&none, &UiState::default()), "voice.mic").enabled, "an unknown microphone may be live");
+}
+
+#[test]
+fn a_dead_voice_has_no_live_microphone_to_close() {
+    let mut r = ready();
+    r.voice = Some(VoiceState { running: false, state: "failed".into(), detail: "could not start voice".into(), phase: "off".into(), ..voice(false, false) });
+    let n = tree(&r, &UiState::default());
+    assert!(!node(&n, "voice.mic").enabled, "nothing runs: nothing to mute or unmute");
+}
+
+#[test]
+fn rule_monitor_only_where_the_meter_shows() {
+    let r = ready();
+    assert!(tree(&r, &on(Tab::Own, 0)).monitor, "the meter is showing and the devices are open");
+    assert!(!tree(&r, &on(Tab::Volumes, 0)).monitor, "no meter on the volumes tab: the microphone is not held open");
+    let mut starting = ready();
+    starting.voice = Some(not_open(false, "starting", "starting voice"));
+    assert!(!tree(&starting, &on(Tab::Own, 0)).monitor, "no devices open, nothing to hold");
+    let stale = at(ready(), T0 + 5000);
+    assert!(!tree(&stale, &on(Tab::Own, 0)).monitor, "voice is not answering");
+}
+
+#[test]
+fn rule_unwired_controls_say_so() {
+    let mut r = ready();
+    r.unwired = vec!["devices".into(), "voice_volume".into(), "person_volume".into()];
+    let own = tree(&r, &on(Tab::Own, 0));
+    for id in ["voice.input", "voice.output"] {
+        let n = node(&own, id);
+        assert!(!n.enabled, "{id}");
+        assert_eq!(n.disabled_reason.as_deref(), Some("Not available in this version yet."));
+    }
+    assert!(node(&own, "voice.mic").enabled, "what is wired still works");
+    let vol = tree(&r, &on(Tab::Volumes, 0));
+    assert!(node(&vol, "volume.media").enabled, "media volume is wired here");
+    assert!(!node(&vol, "volume.voice").enabled && !node(&vol, "person.a.volume").enabled && !node(&vol, "person.a.mute").enabled);
+}
+
+#[test]
+fn rule_phase_is_the_sessions_word_not_the_text_of_an_error() {
+    // The session says ready; a stray audio_error text must not argue with it.
+    let mut r = ready();
+    r.voice = Some(VoiceState { audio_open: false, audio_error: "something odd".into(), phase: "ready".into(), ..voice(false, false) });
+    assert_eq!(tree(&r, &UiState::default()).phase, "ready");
+    // And the session says device_error whatever the text.
+    r.voice = Some(VoiceState { audio_open: true, audio_error: "starting voice".into(), phase: "device_error".into(), detail: "no usable audio output (speakers): x".into(), ..voice(false, false) });
+    let t = tree(&r, &UiState::default());
+    assert_eq!(t.phase, "device_error");
+    assert!(node(&t, "notice.voice").text.contains("no usable audio output"), "{:?}", node(&t, "notice.voice").text);
+    // A session that predates the field says nothing: the panel does not guess.
+    r.voice = Some(VoiceState { phase: String::new(), ..voice(false, false) });
+    assert_eq!(tree(&r, &UiState::default()).phase, "unavailable");
+}
+
+#[test]
+fn the_real_reply_shapes_parse_and_show() {
+    // `prim ctl session status --json` under `voice`, as the meter backend writes it.
+    let j = r#"{"running":true,"wanted":true,"mic":false,"deaf":false,"state":"running","detail":"","pid":1,"starts":1,
+        "audio_open":true,"audio_error":"","phase":"ready","mic_level":{"rms_db":-31.5,"peak_db":-12.25},
+        "loopback":{"state":"playing","t":1.5,"of":4.0,"reason":"","refused":""}}"#;
+    let v: VoiceState = serde_json::from_str(j).unwrap();
+    let mut r = ready();
+    r.voice = Some(v);
+    let t = tree(&r, &UiState::default());
+    assert_eq!(node(&t, "voice.meter").value, Value::Number(-31.5), "the coarse level shows when no smooth one is fresh");
+    let test = node(&t, "voice.test");
+    assert_eq!(test.label, "Stop test");
+    assert!((test.secondary.unwrap() - (0.5 + 1.5 / 4.0 / 2.0)).abs() < 1e-9);
+    for (state, label, note) in [("done", "Test mic", "Done."), ("unknown", "Test mic", "Records"), ("failed", "Test mic", "Test failed")] {
+        let mut v = voice(false, false);
+        v.loopback = Loopback { state: state.into(), reason: "r".into(), ..Default::default() };
+        r.voice = Some(v);
+        let t = tree(&r, &UiState::default());
+        assert_eq!(node(&t, "voice.test").label, label);
+        assert!(node(&t, "voice.test.note").text.starts_with(note), "{state}: {:?}", node(&t, "voice.test.note").text);
+    }
+    // The smooth level wins while fresh.
+    let mut v = voice(false, false);
+    v.mic_level = Some(MicLevel { rms_db: -40.0, peak_db: -30.0 });
+    r.voice = Some(v);
+    r.level = Some(MicLevel { rms_db: -20.0, peak_db: -10.0 });
+    r.level_at_ms = Some(T0);
+    assert_eq!(node(&tree(&r, &UiState::default()), "voice.meter").value, Value::Number(-20.0));
+}
+
+#[test]
+fn the_dump_is_one_stable_line_per_node() {
+    let t = tree(&ready(), &UiState::default());
+    let d = dump::dump(&t);
+    assert_eq!(d[0], format!("panel|{}x{}|own|1/1", WIDTH, height()));
+    assert_eq!(d.len(), 1 + t.nodes().len());
+    assert!(d.iter().any(|l| l.starts_with("voice.mic|toggle|1|off|Microphone: Muted|")), "{d:#?}");
+    assert!(d.iter().any(|l| l.starts_with("voice.meter|meter|0|none|Microphone level|")), "{d:#?}");
+    assert!(d.iter().any(|l| l.starts_with("tab.own|tab|1|selected|Your voice|")));
+    // Every line has the same six fields.
+    for l in &d[1..] {
+        assert_eq!(l.split('|').count(), 6, "{l}");
+    }
+}
+
+#[test]
+fn a_note_from_the_host_shows_in_the_notice_slot_and_goes() {
+    let r = ready();
+    let (ui, _) = update(UiState::default(), &r, Event::Note { text: "Test not started: a test is already running.".into() });
+    assert!(node(&tree(&r, &ui), "notice.action").text.starts_with("Test not started"));
+    assert!(node(&tree(&at(r, T0 + 4001), &ui), "notice.action").text.is_empty());
+}

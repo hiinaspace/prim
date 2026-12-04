@@ -104,7 +104,8 @@ fn rule_stale_snapshot_means_voice_unavailable() {
     let t = tree(&stale, &UiState::default());
     assert_eq!(t.phase, "unavailable");
     assert!(node(&t, "notice.voice").text.starts_with("Voice unavailable"));
-    for id in ["voice.mic", "voice.deaf", "voice.test", "voice.input", "voice.output"] {
+    // Round 1 also turned the mute off here; S decided it stays usable (see rule_mute_stays_usable...).
+    for id in ["voice.deaf", "voice.test", "voice.input", "voice.output"] {
         let n = node(&t, id);
         assert!(!n.enabled, "{id} must be disabled");
         assert!(n.disabled_reason.as_deref().is_some_and(|s| !s.is_empty()), "{id} needs a reason");
@@ -115,22 +116,28 @@ fn rule_stale_snapshot_means_voice_unavailable() {
 #[test]
 fn rule_disabled_reason_every_disabled_node_has_one() {
     for r in all_states() {
-        let t = tree(&r, &UiState::default());
+      for ui in [UiState::default(), UiState { tab: Tab::Volumes, ..Default::default() }] {
+        let t = tree(&r, &ui);
         for n in t.nodes() {
             assert_eq!(n.enabled, n.disabled_reason.is_none(), "{} in {}", n.id, t.phase);
             if let Some(why) = &n.disabled_reason {
                 assert!(!why.is_empty(), "{}", n.id);
             }
         }
+      }
     }
 }
 
 #[test]
 fn rule_slots_layout_is_identical_in_every_state() {
-    let base = tree(&ready(), &UiState::default()).slot_signature();
-    for r in all_states() {
-        let t = tree(&r, &UiState::default());
-        assert_eq!(t.slot_signature(), base, "layout moved in phase {}", t.phase);
+    for tab in [Tab::Own, Tab::Volumes] {
+        let ui = UiState { tab, ..Default::default() };
+        let base = tree(&ready(), &ui).slot_signature();
+        for r in all_states() {
+            let t = tree(&r, &ui);
+            assert_eq!(t.slot_signature(), base, "layout moved in phase {} on tab {:?}", t.phase, tab);
+            assert_eq!((t.width, t.height), (tree(&ready(), &ui).width, tree(&ready(), &ui).height), "panel size moved");
+        }
     }
     for id in ["notice.voice", "notice.action", "voice.test.note"] {
         let t = tree(&ready(), &UiState::default());
@@ -141,7 +148,7 @@ fn rule_slots_layout_is_identical_in_every_state() {
 #[test]
 fn pressing_a_disabled_control_explains_why() {
     let mut r = ready();
-    r.voice = Some(VoiceState { audio_open: false, audio_error: "starting voice".into(), ..voice(false, false) });
+    r.voice = Some(not_open(false, "starting", "starting voice"));
     let (ui, out) = click(UiState::default(), &r, "voice.mic");
     assert!(out.is_empty());
     let t = tree(&r, &ui);
@@ -152,11 +159,11 @@ fn pressing_a_disabled_control_explains_why() {
 #[test]
 fn no_device_keeps_mute_offered_but_not_unmute() {
     let mut r = ready();
-    r.voice = Some(VoiceState { audio_open: false, audio_error: "no input device".into(), ..voice(true, false) });
+    r.voice = Some(not_open(true, "device_error", "no input device"));
     let t = tree(&r, &UiState::default());
     assert!(node(&t, "voice.mic").enabled, "a live microphone can always be muted");
     assert!(!node(&t, "voice.deaf").enabled);
-    r.voice = Some(VoiceState { audio_open: false, audio_error: "no input device".into(), ..voice(false, false) });
+    r.voice = Some(not_open(false, "device_error", "no input device"));
     assert!(!node(&tree(&r, &UiState::default()), "voice.mic").enabled, "nothing to unmute onto");
     assert!(node(&tree(&r, &UiState::default()), "voice.input").enabled, "picking another device is the fix");
 }
@@ -164,7 +171,7 @@ fn no_device_keeps_mute_offered_but_not_unmute() {
 #[test]
 fn person_volume_boosts_and_remembers_the_pre_mute_value() {
     let r = ready();
-    let (ui, out) = update(UiState::default(), &r, Event::SetValue { id: "person.a.volume".into(), value: 170.0 });
+    let (ui, out) = update(vol_tab(), &r, Event::SetValue { id: "person.a.volume".into(), value: 170.0 });
     assert_eq!(out, vec![Intent::SetPersonVolume { id: "a".into(), percent: 170.0 }]);
     let t = tree(&r, &ui);
     assert!(node(&t, "person.a.volume").text.contains("boosted"));
@@ -178,7 +185,7 @@ fn person_volume_boosts_and_remembers_the_pre_mute_value() {
     let (ui, _) = update(ui, &r, Event::SetValue { id: "person.a.volume".into(), value: 60.0 });
     let (_ui, out) = click(ui, &r, "person.a.mute");
     assert_eq!(out, vec![Intent::SetPersonVolume { id: "a".into(), percent: 0.0 }]);
-    let (_, out) = update(UiState::default(), &r, Event::SetValue { id: "person.a.volume".into(), value: 999.0 });
+    let (_, out) = update(vol_tab(), &r, Event::SetValue { id: "person.a.volume".into(), value: 999.0 });
     assert_eq!(out, vec![Intent::SetPersonVolume { id: "a".into(), percent: 200.0 }], "capped at 200");
 }
 
@@ -186,8 +193,8 @@ fn person_volume_boosts_and_remembers_the_pre_mute_value() {
 fn level_is_shown_only_while_fresh() {
     let mut r = ready();
     r.voice = Some(voice(true, false));
-    r.mic_level = Some(MicLevel { rms_db: -20.0, peak_db: -6.0 });
-    r.mic_level_at_ms = Some(T0);
+    r.level = Some(MicLevel { rms_db: -20.0, peak_db: -6.0 });
+    r.level_at_ms = Some(T0);
     let t = tree(&r, &UiState::default());
     assert!(node(&t, "voice.meter").enabled);
     assert_eq!(node(&t, "voice.meter").value, Value::Number(-20.0));
@@ -201,9 +208,15 @@ fn mic_test_starts_and_cancels() {
     let (_, out) = click(UiState::default(), &r, "voice.test");
     assert_eq!(out, vec![Intent::MicTest { action: TestAction::Start }]);
     let mut run = ready();
-    run.mic_test = MicTest::Recording { elapsed_ms: 500, total_ms: 3000 };
+    let mut vv = voice(false, false);
+    testing(&mut vv, "recording", 0.5, 3.0);
+    run.voice = Some(vv);
     let t = tree(&run, &UiState::default());
     assert_eq!(node(&t, "voice.test").label, "Stop test");
     let (_, out) = click(UiState::default(), &run, "voice.test");
     assert_eq!(out, vec![Intent::MicTest { action: TestAction::Cancel }]);
+}
+
+fn vol_tab() -> UiState {
+    UiState { tab: Tab::Volumes, ..Default::default() }
 }

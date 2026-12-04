@@ -5,6 +5,8 @@
 //! - the latest wish wins: it goes out when the answer to the one in flight arrives;
 //! - an answer for any request but the one in flight is dropped (stale);
 //! - an unconfirmed unmute (and un-deafen) is withdrawn after 1.5 s, and the panel says so;
+//! - a press on a microphone whose state is unknown (voice is not answering) only ever mutes;
+//! - tabs and pager buttons are local: they change which page shows and send nothing;
 //! - a disabled control, when pressed, explains itself in the notice slot instead of doing nothing.
 //!
 //! The shown value never moves on a click: only the owner's report moves it.
@@ -12,6 +14,7 @@
 use crate::model::*;
 use crate::rule;
 use crate::rules::*;
+use crate::tree::Value;
 use crate::view::view;
 
 pub fn update(mut ui: UiState, r: &Reports, ev: Event) -> (UiState, Vec<Intent>) {
@@ -22,6 +25,7 @@ pub fn update(mut ui: UiState, r: &Reports, ev: Event) -> (UiState, Vec<Intent>)
         Event::Select { id, option } => select(&mut ui, r, &id, option, &mut out),
         Event::Reply { control, seq, outcome, reason } => reply(&mut ui, r, control, seq, outcome, reason, &mut out),
         Event::Tick { now_ms } => tick(&mut ui, r, now_ms, &mut out),
+        Event::Note { text } => explain(&mut ui, r, text),
     }
     (ui, out)
 }
@@ -70,7 +74,27 @@ fn send(ui: &mut UiState, r: &Reports, c: Control, want: Want, out: &mut Vec<Int
     out.push(intent_for(c, seq, &want));
 }
 
+fn go_tab(ui: &mut UiState, tab: Tab) {
+    if ui.tab != tab {
+        ui.tab = tab;
+        ui.page = 0;
+    }
+}
+
 fn activate(ui: &mut UiState, r: &Reports, id: &str, out: &mut Vec<Intent>) {
+    match id {
+        "tab.own" => return go_tab(ui, Tab::Own),
+        "tab.volumes" => return go_tab(ui, Tab::Volumes),
+        "pager.prev" | "pager.next" => {
+            let t = view(r, ui);
+            let node = t.find(id);
+            if node.is_some_and(|n| n.enabled) {
+                ui.page = if id == "pager.prev" { t.page.saturating_sub(1) } else { (t.page + 1).min(t.pages - 1) };
+            }
+            return;
+        }
+        _ => {}
+    }
     let tree = view(r, ui);
     let Some(node) = tree.find(id) else { return };
     if !node.enabled {
@@ -81,6 +105,12 @@ fn activate(ui: &mut UiState, r: &Reports, id: &str, out: &mut Vec<Intent>) {
     match id {
         "voice.mic" | "voice.deaf" => {
             let c = if id == "voice.mic" { Control::Mic } else { Control::Deaf };
+            // When the owner's state is not known (it is not answering) the microphone may be
+            // live: a press means mute, the safe way, never unmute.
+            if c == Control::Mic && matches!(node.value, Value::Unknown) {
+                request(ui, r, c, Want::Bool(false), out);
+                return;
+            }
             let base = match ui.slot(c).target() {
                 Some(Want::Bool(b)) => *b,
                 _ => shown_bool(r, c),
@@ -88,7 +118,7 @@ fn activate(ui: &mut UiState, r: &Reports, id: &str, out: &mut Vec<Intent>) {
             request(ui, r, c, Want::Bool(!base), out);
         }
         "voice.test" => {
-            let active = matches!(r.mic_test, MicTest::Recording { .. } | MicTest::Playing { .. });
+            let active = r.voice.as_ref().is_some_and(|v| matches!(v.loopback.state.as_str(), "recording" | "playing"));
             out.push(Intent::MicTest { action: if active { TestAction::Cancel } else { TestAction::Start } });
         }
         _ => {
@@ -117,9 +147,9 @@ fn set_value(ui: &mut UiState, r: &Reports, id: &str, value: f64, out: &mut Vec<
     let max = node.range.as_ref().map_or(100.0, |g| g.max);
     let v = (value.clamp(0.0, max) / 5.0).round() * 5.0;
     match id {
-        "volume.film" => {
-            ui.settings.film = v;
-            out.push(Intent::SetFilmVolume { percent: v });
+        "volume.media" => {
+            ui.settings.media = v;
+            out.push(Intent::SetMediaVolume { percent: v });
         }
         "volume.voice" => {
             ui.settings.voice = v;

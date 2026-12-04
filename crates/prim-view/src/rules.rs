@@ -22,4 +22,9 @@ macro_rules! rule {
     (stale_snapshot) => { !cfg!(feature = "mutant-stale-snapshot") };
     (reason) => { !cfg!(feature = "mutant-reason") };
     (slots) => { !cfg!(feature = "mutant-slots") };
+    (paging) => { !cfg!(feature = "mutant-paging") };
+    (mute_unavailable) => { !cfg!(feature = "mutant-mute-unavailable") };
+    (monitor) => { !cfg!(feature = "mutant-monitor") };
+    (unwired) => { !cfg!(feature = "mutant-unwired") };
+    (phase_field) => { !cfg!(feature = "mutant-phase-field") };
 }

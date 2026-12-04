@@ -2,8 +2,9 @@
 //!
 //! The report types mirror the real ones field for field (see `tests/drift.rs`): `VoiceState`
 //! is `prim_client::session::VoiceState`, which the session builds from voice's own answer.
-//! `MicLevel` and `MicTest` are the assumed shape of the meter and loopback backend (branch
-//! `claude/voice-meter`); adjust them here only.
+//! `MicLevel` and `Loopback` mirror `prim_client::wire` (the voice meter backend), and
+//! `VoiceState::phase` is the structured phase the session decides (`prim-session`'s `phase_of`);
+//! adjust them here only.
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -24,24 +25,39 @@ pub struct VoiceState {
     pub starts: u32,
     pub audio_open: bool,
     pub audio_error: String,
+    /// "ready", "starting", "device_error", "unavailable", "restarting", "busy" or "off":
+    /// the session's decision. Empty: a session that predates it (the panel then says so).
+    pub phase: String,
+    /// The microphone level over voice's last ~50 ms, null (never zero) with no stream; the
+    /// coarse copy at the 0.5 s poll (`Reports::level` is the smooth one).
+    pub mic_level: Option<MicLevel>,
+    pub loopback: Loopback,
 }
 
-/// About 20 Hz while the capture stream is open.
+/// `prim_client::wire::MicLevel`: dBFS, floor -100. About 20 Hz from the levels file.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
 pub struct MicLevel {
-    pub rms_db: f64,
-    pub peak_db: f64,
+    pub rms_db: f32,
+    pub peak_db: f32,
 }
 
-/// The loopback test: record a few seconds, play them back through the system output.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
-#[serde(tag = "state", rename_all = "snake_case")]
-pub enum MicTest {
-    #[default]
-    Idle,
-    Recording { elapsed_ms: u32, total_ms: u32 },
-    Playing { elapsed_ms: u32, total_ms: u32 },
-    Failed { reason: String },
+/// `prim_client::wire::Loopback`: the test as voice reports it. `state` is "idle",
+/// "recording", "playing", "done" (played to its end), "failed" or "unknown" (voice's report
+/// is stale); `t` and `of` are seconds into the phase and its length.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct Loopback {
+    pub state: String,
+    pub t: f32,
+    pub of: f32,
+    pub reason: String,
+    pub refused: String,
+}
+
+impl Default for Loopback {
+    fn default() -> Self {
+        Loopback { state: "idle".into(), t: 0.0, of: 0.0, reason: String::new(), refused: String::new() }
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -76,11 +92,15 @@ pub struct Reports {
     /// None: the session never answered (or is gone).
     pub voice: Option<VoiceState>,
     pub voice_at_ms: Option<u64>,
-    pub mic_level: Option<MicLevel>,
-    pub mic_level_at_ms: Option<u64>,
-    pub mic_test: MicTest,
+    /// The smooth meter (`prim_client::levels`, 20 Hz) and when it was read. Falls back to
+    /// `voice.mic_level` (0.5 s poll) when absent or older than `LEVEL_FRESH_MS`.
+    pub level: Option<MicLevel>,
+    pub level_at_ms: Option<u64>,
     pub devices: Devices,
     pub people: Vec<Person>,
+    /// What this host cannot do yet, by name: "devices", "media_volume", "voice_volume",
+    /// "person_volume". Those controls are shown off, with the reason.
+    pub unwired: Vec<String>,
 }
 
 /// Which request-and-confirm control. Volumes are not here: they are local settings.
@@ -142,21 +162,43 @@ pub struct PersonVol {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
 pub struct Settings {
-    pub film: f64,
+    #[serde(alias = "film")]
+    pub media: f64,
     pub voice: f64,
     pub people: BTreeMap<String, PersonVol>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { film: 100.0, voice: 100.0, people: BTreeMap::new() }
+        Settings { media: 100.0, voice: 100.0, people: BTreeMap::new() }
     }
 }
 
-/// Local UI state: requests in flight, what to say once, volumes.
+/// The two tabs: your own voice, and volumes.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Tab {
+    #[default]
+    Own,
+    Volumes,
+}
+
+impl Tab {
+    pub fn name(self) -> &'static str {
+        match self {
+            Tab::Own => "own",
+            Tab::Volumes => "volumes",
+        }
+    }
+}
+
+/// Local UI state: which tab and page, requests in flight, what to say once, volumes.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
 #[serde(default)]
 pub struct UiState {
+    pub tab: Tab,
+    /// The page within the tab (0-based); clamped to the pages that exist.
+    pub page: u32,
     pub seq: u64,
     pub slots: BTreeMap<Control, Slot>,
     pub notice: Option<Transient>,
@@ -183,6 +225,8 @@ pub enum Event {
     Activate { id: String },
     SetValue { id: String, value: f64 },
     Select { id: String, option: String },
+    /// Something the host wants said in the notice slot (a refused test, a failed request).
+    Note { text: String },
     /// The owner answered request `seq` (stale answers are dropped).
     Reply { control: Control, seq: u64, outcome: Outcome, reason: Option<String> },
     Tick { now_ms: u64 },
@@ -204,7 +248,7 @@ pub enum Intent {
     SetInput { seq: u64, id: String },
     SetOutput { seq: u64, id: String },
     MicTest { action: TestAction },
-    SetFilmVolume { percent: f64 },
+    SetMediaVolume { percent: f64 },
     SetVoiceVolume { percent: f64 },
     SetPersonVolume { id: String, percent: f64 },
 }

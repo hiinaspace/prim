@@ -1,0 +1,77 @@
+//! A plain-text dump of a `UiTree`, one line per node: what a person would see and could press.
+//!
+//! The Godot binder dumps the real Control tree in the same format (`client/ui/voice_panel.gd`,
+//! `dump()`), and the headless test requires the two to be equal. The rules here are the
+//! contract between the two: each side computes them on its own from its own data (the tree's
+//! fields here, the Controls' own text, state and rectangle there).
+//!
+//!   id | role | enabled(1/0) | value | text | x,y,w,h
+//!
+//! `value` is the state word or number a Control holds; `text` is the text it shows.
+
+use crate::tree::*;
+
+pub fn role_name(r: Role) -> &'static str {
+    match r {
+        Role::Group => "group",
+        Role::Label => "label",
+        Role::Notice => "notice",
+        Role::Button => "button",
+        Role::Toggle => "toggle",
+        Role::Slider => "slider",
+        Role::Meter => "meter",
+        Role::Tab => "tab",
+        Role::Select => "select",
+    }
+}
+
+fn clean(s: &str) -> String {
+    s.replace(['|', '\n'], " ")
+}
+
+pub fn value_of(n: &Node) -> String {
+    match (n.role, &n.value) {
+        (Role::Toggle, Value::Bool(true)) => "on".into(),
+        (Role::Toggle, Value::Bool(false)) => "off".into(),
+        (Role::Toggle, Value::Unknown) => "unknown".into(),
+        (Role::Tab, Value::Bool(true)) => "selected".into(),
+        (Role::Slider, Value::Number(v)) => format!("{}", v.round() as i64),
+        (Role::Meter, Value::Number(v)) => format!("{v:.1}"),
+        (Role::Meter, _) => "none".into(),
+        (Role::Select, Value::Text(s)) => s.clone(),
+        _ => String::new(),
+    }
+}
+
+pub fn text_of(n: &Node) -> String {
+    match n.role {
+        Role::Notice | Role::Label => n.text.clone(),
+        Role::Toggle | Role::Select => format!("{}: {}", n.label, n.text),
+        Role::Button | Role::Tab => n.label.clone(),
+        Role::Slider => format!("{} {}", n.label, n.text),
+        Role::Meter => format!("{} {}", n.label, n.text).trim().to_string(),
+        Role::Group => String::new(),
+    }
+}
+
+pub fn line(n: &Node) -> String {
+    format!(
+        "{}|{}|{}|{}|{}|{},{},{},{}",
+        n.id,
+        role_name(n.role),
+        n.enabled as u8,
+        clean(&value_of(n)),
+        clean(&text_of(n)),
+        n.rect.x,
+        n.rect.y,
+        n.rect.w,
+        n.rect.h
+    )
+}
+
+/// The first line is the panel: size, tab, page and page count.
+pub fn dump(t: &UiTree) -> Vec<String> {
+    let mut out = vec![format!("panel|{}x{}|{}|{}/{}", t.width, t.height, t.tab, t.page + 1, t.pages)];
+    t.root.walk(&mut |n| out.push(line(n)));
+    out
+}
