@@ -57,6 +57,7 @@ var probe_vp: SubViewport
 var session # RoomSession (net/room_session.gd): host/join/invite/identity/profile
 var menu # RoomMenu (ui/room_menu.gd)
 var avatars # AvatarManager (avatar/avatar_manager.gd): remote members' heads and hands
+var local_body # LocalBody (avatar/local_body.gd): my own Alicia, its IK, the solved-body sender, tracking
 var publisher # PosePublisher (avatar/pose_publisher.gd): my head and hands, 20 Hz
 var listener_sender # ListenerSender (avatar/listener_sender.gd): my head to voice, every frame
 var hand_nodes := {} # "left"/"right" -> XRController3D when in VR
@@ -102,6 +103,17 @@ func _ready() -> void:
 	add_child(avatars)
 	avatars.setup(client, func(): return session.me, func(k): return session.names.get(k, ""))
 	avatars.sample.connect(_on_avatar_sample)
+	local_body = preload("res://avatar/local_body.gd").new()
+	add_child(local_body)
+	local_body.setup(self, client, avatars, func(): return session.lifecycle == "open" and session.me != "")
+	if args.has("drive"):
+		local_body.start_drive(str(args["drive"]))
+	if args.has("no-avatars"):
+		avatars.set_drawing(false)
+	if args.has("sent-log"):
+		local_body.log_path = str(args["sent-log"])
+	if args.has("body-log"):
+		avatars.body_log_path = str(args["body-log"])
 	publisher = preload("res://avatar/pose_publisher.gd").new()
 	add_child(publisher)
 	publisher.setup(client, self, func(): return session.lifecycle == "open" and session.me != "")
@@ -120,6 +132,11 @@ func _ready() -> void:
 		vt.name = "VoiceSeatTest"
 		add_child(vt)
 		vt.run(self, args["voice-test"], args.get("test-dir", ""))
+	if args.has("avatar-test"):
+		var at = preload("res://avatar/avatar_test.gd").new()
+		at.name = "AvatarTest"
+		add_child(at)
+		at.run(self, args["avatar-test"], args.get("test-dir", ""))
 	if args.has("role"):
 		var t = preload("res://net/room_test.gd").new()
 		t.name = "RoomTest"
@@ -161,7 +178,7 @@ func _parse_args() -> void:
 	var i := 0
 	while i < a.size():
 		var k: String = a[i]
-		if k in ["--socket", "--hold", "--report", "--screenshot", "--name", "--walk", "--role", "--test-dir", "--pose-test", "--rt-socket", "--voice-test"]:
+		if k in ["--socket", "--hold", "--report", "--screenshot", "--name", "--walk", "--role", "--test-dir", "--pose-test", "--rt-socket", "--voice-test", "--drive", "--sent-log", "--body-log", "--avatar-test"]:
 			args[k.substr(2)] = a[i + 1]
 			i += 2
 		else:
@@ -181,6 +198,7 @@ func _setup_camera() -> void:
 	add_child(origin)
 	if xr_active:
 		xr_camera = XRCamera3D.new()
+		xr_camera.cull_mask = 0xFFFFF & ~(1 << 18)
 		xr_camera.position = Vector3(0, 1.6, 0)
 		origin.add_child(xr_camera)
 		camera = xr_camera
@@ -191,6 +209,7 @@ func _setup_camera() -> void:
 			hand_nodes[hand.trim_suffix("_hand")] = c
 	else:
 		camera = Camera3D.new()
+		camera.cull_mask = 0xFFFFF & ~(1 << 18) # not the third-person variant of my own body (see avatar/body.gd)
 		# Spread desktop clients along the back row so two on one machine do not start
 		# inside each other: $PRIM_SPAWN_X (prim-try --pair sets it), else a stable hash
 		# of this client's room socket.
