@@ -4094,6 +4094,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "prim-movie"
+version = "0.1.0"
+dependencies = [
+ "prim-hrtf",
+ "prim-voice",
+ "realfft",
+]
+
+[[package]]
 name = "prim-room"
 version = "0.1.0"
 dependencies = [
@@ -4184,6 +4193,7 @@ dependencies = [
  "prim-client",
  "prim-cowatch",
  "prim-events",
+ "prim-movie",
  "prim-watch",
  "rustfft",
  "serde",
