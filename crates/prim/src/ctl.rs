@@ -15,7 +15,7 @@ prim ctl [--socket PATH] <subcommand>
   status [--json]                      room, members, per-peer route (path, datagram size)
   invite [--expiry 1h]                 print an invite token
   grant member KEY [--expiry 1h]
-  grant keyholder|inviter KEY --experimental-delegation   (delegated authority is unfinished: docs/room/CONTRACTS.md, "Known gaps (delegation)")
+  grant keyholder|inviter KEY --experimental-delegation   (delegated authority is unfinished: docs/room/CONTRACTS.md, section Known gaps (delegation))
   revoke KEY | retire KEY [--keep-all]
   close | reopen | leave
   write SCOPE NAME VALUE [--live] [--persistent]   scope: member or room
