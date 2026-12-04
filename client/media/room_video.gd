@@ -5,7 +5,8 @@ extends Node
 ## connection; this node is its player: it turns the machine's commands (load, seek, pause,
 ## speed) into calls on libmpv-zero's `MPVPlayer`, and tells it every frame what the player
 ## is doing (`report`). The screen mesh found through the world's "prim_screen" group shows
-## the `MPVTexture`; audio is plain stereo (Steam Audio speakers are a later round).
+## the `MPVTexture`; the film's sound comes from the world's two speakers (movie_speakers.gd), or
+## plain stereo when the person turns that off.
 ## Person commands (`load_source`, `toggle`, `seek_to`, ...) go to the machine, never straight
 ## to the player, so a pause or seek from here reaches everyone including this player.
 ##
@@ -19,6 +20,7 @@ var session
 var cowatch # PrimCowatch
 var player # MPVPlayer
 var tex # MPVTexture
+var movie # MovieSpeakers (media/movie_speakers.gd): where the film's sound comes from
 var available := false
 var why_not := ""
 var token := 0
@@ -79,6 +81,11 @@ func setup(s) -> void:
 	add_child(out)
 	player.set_stereo_audio_target(player.get_path_to(out))
 	player.set_direct_stereo(true)
+	movie = preload("res://media/movie_speakers.gd").new()
+	movie.name = "MovieSpeakers"
+	add_child(movie)
+	movie.setup(player, out)
+	movie.changed.connect(func(): changed.emit())
 	player.file_loaded.connect(_on_file_loaded)
 	player.playback_error.connect(_on_error)
 	player.playback_finished.connect(func(): _finished = true)
@@ -142,6 +149,16 @@ func seek_to(t: float) -> void:
 func seek_by(dt: float) -> void:
 	if available:
 		cowatch.user_seek_by(dt)
+
+
+## Film sound from the room's speakers (true) or plain stereo (false); saved for next time.
+func set_spatial(on: bool) -> void:
+	if available:
+		movie.set_spatial(on)
+
+
+func is_spatial() -> bool:
+	return available and movie.spatial
 
 
 func position_s() -> float:

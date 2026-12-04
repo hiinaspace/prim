@@ -1,0 +1,15 @@
+[package]
+name = "prim-movie"
+version = "0.1.0"
+edition = "2021"
+license = "Unlicense AND Apache-2.0"
+publish = false
+description = "Movie sound from the theater speakers: two channels as point sources through prim-hrtf (no Godot)"
+
+[dependencies]
+prim-hrtf = { git = "https://github.com/hiinaspace/prim-hrtf", rev = "e38fa7d" }
+
+[dev-dependencies]
+# The level report renders a voice talker with the voice client's own gain law.
+prim-voice = { path = "../prim-voice", default-features = false }
+realfft = "3"

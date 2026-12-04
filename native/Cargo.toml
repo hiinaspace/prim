@@ -20,6 +20,7 @@ prim-client = { path = "../crates/prim-client" }
 prim-cowatch = { path = "../crates/prim-cowatch" }
 prim-watch = { path = "../crates/prim-watch" }
 prim-events = { path = "../crates/prim-events" }
+prim-movie = { path = "../crates/prim-movie" }
 iroh-base.workspace = true
 pkarr = { version = "9", default-features = false, features = ["dht"] }
 serde = { version = "1", features = ["derive"] }

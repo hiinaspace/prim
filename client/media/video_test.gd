@@ -3,6 +3,8 @@ extends Node
 ## to DIR/cmd.txt; this node runs them through the same calls the menu buttons use, points the
 ## camera at the screen, and records what the screen shows:
 ##   load SRC | play | pause | toggle | seekto T | seekby DT | cap MS|off | menu on|off | shot NAME | quit
+##   aim on|off (off: stop placing the camera or XR origin; the head's own pose then decides what it faces)
+##   turn DEG (head turned DEG counter-clockwise from facing the screen) | audio spatial|direct
 ##   DIR/cap-<unix_ms>.png   crop of the rendered screen at that wall-clock moment
 ##   DIR/state.jsonl         position / paused / state / view every 100 ms
 ## Decoding the crops (tools/blockclock_decode.py) is the oracle; nothing here judges.
@@ -12,6 +14,8 @@ var video
 var dir := ""
 var _lines_done := 0
 var _cap_ms := 0
+var _turn_deg := 0.0
+var _aim_on := true
 var _cap_busy := false
 var _next_cap := 0.0
 var _state_t := 0.0
@@ -43,7 +47,7 @@ func _process(dt: float) -> void:
 		var ad: Dictionary = video.player.get_audio_diagnostics()
 		_file.store_line(JSON.stringify({"t": Time.get_unix_time_from_system(), "pos": video.position_s(), "paused": video.is_paused(),
 			"state": r.get("state", ""), "view": v, "src": video.current_source, "token": video.token, "notice": video.notice_text,
-			"frames": Engine.get_process_frames(), "pn": video.last_now, "pn_max_us": video.pn_dur_max_us, "cmds": video.cmd_counts,
+			"frames": Engine.get_process_frames(), "pn": video.last_now, "pn_max_us": video.pn_dur_max_us, "cmds": video.cmd_counts, "age": video.last_age, "movie": video.movie.stats(),
 			"audio": {"underruns": ad.get("underrun_count", -1), "queued": ad.get("max_queued_frames", -1),
 				"pulls": ad.get("pull_calls_per_channel", []), "gen": ad.get("generation", -1)}}))
 		_file.flush()
@@ -76,6 +80,9 @@ func _run(line: String) -> void:
 		"seekby": video.seek_by(float(arg))
 		"fps": Engine.max_fps = int(arg)
 		"stall": OS.delay_msec(int(arg)) # block the main thread, as a compositor that withholds frame callbacks does
+		"turn": _turn_deg = float(arg)
+		"aim": _aim_on = arg != "off"
+		"audio": video.set_spatial(arg != "direct")
 		"cap": _cap_ms = 0 if arg == "off" else int(arg)
 		"menu": _clean(arg != "off")
 		"shot": _shot.call_deferred(arg)
@@ -91,6 +98,8 @@ func _run(line: String) -> void:
 
 ## Camera straight in front of the screen so it fills about 60% of the window width.
 func _aim() -> void:
+	if not _aim_on:
+		return
 	var s := get_tree().get_first_node_in_group("prim_screen")
 	if s == null or not (s is MeshInstance3D) or main.camera == null:
 		return
@@ -104,12 +113,17 @@ func _aim() -> void:
 	if main.xr_active:
 		# The headset pose is not ours to set: move the origin so the tracked head ends up in front of the screen.
 		var pos := c + n * d
-		var want := Transform3D(Basis.looking_at(c - pos, Vector3.UP), pos)
+		var want := Transform3D(Basis.looking_at(c - pos, Vector3.UP) * Basis(Vector3.UP, deg_to_rad(_turn_deg)), pos)
 		var origin: Node3D = main.xr_camera.get_parent()
 		origin.global_transform = want * main.xr_camera.transform.affine_inverse()
 		return
 	main.camera.global_position = c + n * d
 	main.camera.look_at(c)
+	main.camera.rotate_y(deg_to_rad(_turn_deg))
+	# desktop_move.gd rebuilds the camera basis from its own yaw and pitch every frame: hand it the aim.
+	if main.mover != null:
+		main.mover.yaw = main.camera.rotation.y
+		main.mover.pitch = main.camera.rotation.x
 
 
 ## "menu off": nothing but the screen in the capture (menu, roster text, peers' avatars hidden).
