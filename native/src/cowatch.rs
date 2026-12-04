@@ -48,6 +48,7 @@ pub struct PrimCowatch {
     /// `report` was set since it was last fed to the machine.
     report_fresh: bool,
     trace: bool,
+    seek_why_seen: String,
     last_tick_us: u64,
     fault_no_correction: bool,
     fault_truncate_off: bool,
@@ -56,7 +57,7 @@ pub struct PrimCowatch {
 #[godot_api]
 impl INode for PrimCowatch {
     fn init(base: Base<Node>) -> Self {
-        Self { base, pre: None, host: None, has_src: false, report: None, report_fresh: false, trace: std::env::var_os("PRIM_COWATCH_TRACE").is_some(), last_tick_us: 0, fault_no_correction: false, fault_truncate_off: false }
+        Self { base, pre: None, host: None, has_src: false, report: None, report_fresh: false, trace: std::env::var_os("PRIM_COWATCH_TRACE").is_some(), seek_why_seen: String::new(), last_tick_us: 0, fault_no_correction: false, fault_truncate_off: false }
     }
 
     fn process(&mut self, _: f64) {
@@ -156,6 +157,10 @@ impl PrimCowatch {
                     }
                 }
                 h.feed(Event::Tick);
+                if self.trace && h.cw.last_seek_why != self.seek_why_seen {
+                    self.seek_why_seen = h.cw.last_seek_why.clone();
+                    eprintln!("cowatch-trace seek {}", self.seek_why_seen);
+                }
             }
         }
         self.drain();

@@ -401,6 +401,8 @@ pub struct Cowatch {
     /// Where the last seek command aimed, and when it was issued (to tell a pre-seek sample from a landed one).
     seek_target_s: f64,
     last_seek_cmd_us: u64,
+    /// What the last seek was decided from (a trace aid).
+    pub last_seek_why: String,
     drift_over_since_us: Option<u64>,
     now_us: u64,
     probe_since_us: u64,
@@ -483,6 +485,7 @@ impl Cowatch {
             seek_lead_s: 0.0,
             seek_target_s: 0.0,
             last_seek_cmd_us: 0,
+            last_seek_why: String::new(),
             drift_over_since_us: None,
             now_us,
             probe_since_us: now_us,
@@ -1799,6 +1802,7 @@ impl Cowatch {
             self.seek_started_us = Some(now_us);
             self.seek_target_s = to;
             self.last_seek_cmd_us = now_us;
+            self.last_seek_why = format!("now={now_us} target={tpos:.3} pos={:.3} sample={:?} to={to:.3} lead={lead:.3} force={force} rate={rate:.3}", p.position_s, p.sample_us);
             self.seen_seeking = false;
             self.drift_over_since_us = None;
             self.awaiting_seek = false;
