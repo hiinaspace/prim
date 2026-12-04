@@ -1065,19 +1065,18 @@ fn projection_stops_at_the_longest_age_and_unstamped_reports_are_as_they_were() 
 /// report one frame after the command, a Ready report one frame later. Returns how far past
 /// the room's position the seek aimed (the lead).
 fn one_seek(a: &mut Cowatch, token: u32, t: u64, play_at: u64, behind: f64, frame: u64, took: f64) -> f64 {
-    let mut log: Vec<String> = vec![];
-    let mut feed = |a: &mut Cowatch, at: u64, ev: Event| -> Vec<f64> {
+    let feed = |a: &mut Cowatch, at: u64, ev: Event| -> Vec<f64> {
         let acts = a.handle(at, ev);
         let v: Vec<f64> = acts.iter().filter_map(|x| if let Action::Player(PlayerCmd::Seek(to)) = x { Some(*to) } else { None }).collect();
         for to in &v {
-            log.push(format!("seek at +{:.2}s to {:.3} (room {:.3})", (at - t) as f64 / 1e6, to, (at - play_at) as f64 / 1e6));
+            eprintln!("seek at +{:.2}s to {:.3} (room {:.3})", (at - t) as f64 / 1e6, to, (at - play_at) as f64 / 1e6);
         }
         v
     };
     let now_pos = (t - play_at) as f64 / 1e6;
     let mut seeks = feed(a, t, Event::Player(sampled_tok(token, PlayerState::Ready, (now_pos - behind).max(0.0), false, Some(t))));
     seeks.extend(feed(a, t + 100_000, Event::Tick));
-    let to = *seeks.first().unwrap_or_else(|| panic!("a seek; {log:?}"));
+    let to = *seeks.first().unwrap_or_else(|| panic!("a seek"));
     let lead = to - ((t + 100_000 - play_at) as f64 / 1e6);
     // the host reports once per frame: Seeking while mpv has no position, then Ready
     let mut u = t + frame;
@@ -1087,7 +1086,7 @@ fn one_seek(a: &mut Cowatch, token: u32, t: u64, play_at: u64, behind: f64, fram
     let played = ((u - t) as f64 / 1e6 - took).max(0.0);
     seeks.extend(feed(a, u, Event::Player(sampled_tok(token, PlayerState::Ready, to + played, false, Some(u)))));
     seeks.extend(feed(a, u + 100_000, Event::Tick));
-    assert_eq!(seeks.len(), 1, "one seek per exchange: {log:?}");
+    assert_eq!(seeks.len(), 1, "one seek per exchange");
     lead
 }
 
