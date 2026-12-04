@@ -606,14 +606,29 @@ def sc_unfocus(rig, srv, a):
     for w in "ab":
         rig.cmd(w, "menu off")
     time.sleep(4)
-    rig.throttle("a", a.throttle)
+    stall = a.throttle.startswith("stall")
+    if not stall:
+        rig.throttle("a", a.throttle)
     time.sleep(2)
     if a.throttle == "hidden":
         (rig.out / "sway-after-hide.json").write_text(rig.swaymsg("a", "-t", "get_workspaces").stdout + rig.swaymsg("a", "-t", "get_tree").stdout)
     t0 = time.time()
-    time.sleep(a.window)
+    if stall:
+        # Main-thread stalls (the window's frame callbacks withheld): 3 s and 8 s gaps with
+        # 60 fps between. stall-a stalls A alone; stall-both stalls both at once.
+        who = "ab" if a.throttle == "stall-both" else "a"
+        for i, gap in enumerate(__import__("itertools").cycle([3000, 8000])):
+            if time.time() - t0 + gap / 1000 + 4 > a.window:
+                break
+            for w in who:
+                rig.cmd(w, f"stall {gap}")
+            time.sleep(gap / 1000 + 4)
+        time.sleep(max(0, a.window - (time.time() - t0)))
+    else:
+        time.sleep(a.window)
     t1 = time.time()
-    rig.unthrottle("a", a.throttle)
+    if not stall:
+        rig.unthrottle("a", a.throttle)
     time.sleep(1.5)
     for w in "ab":
         rig.cmd(w, "menu on")
@@ -633,9 +648,11 @@ def unfocus_analyze(rig, res):
                   "events": [e for e in cmd_events(rows, t0, t1) if e[1] != "set_speed"][:20],
                   "tone": tone_dropouts(rig, w, t0 + 1, t1 - 1), "ticks": tick_timeline(rig, w, t0 + 1, t1 - 1)}
     res.update(out)
-    ca = out["a"]["cmds"] or {}
-    good = (out["a"]["tone"]["dropouts"] == 0 and out["a"]["underruns"] == 0 and out["a"]["ticks"]["missing"] == 0
-            and out["a"]["ticks"]["max_dev_ms"] < 60 and not any(ca.get(k, 0) for k in ("seek", "load")))
+    good = True
+    for w in ("a", "b") if res["throttle"].startswith("stall") else ("a",):
+        cw = out[w]["cmds"] or {}
+        good = good and (out[w]["tone"]["dropouts"] == 0 and out[w]["underruns"] == 0 and out[w]["ticks"]["missing"] == 0
+                         and out[w]["ticks"]["max_dev_ms"] < 60 and not any(cw.get(k, 0) for k in ("seek", "load")))
     res["pass"] = bool(res["loaded"] and res["playing"] and good)
     return res
 

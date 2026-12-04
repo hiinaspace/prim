@@ -76,6 +76,8 @@ var _verify_started := false
 ## so a run's event log shows whether an unfocused or covered window really slows down.
 var _fps_last_frames := 0
 var _fps_last_ms := 0
+var _fps_max_gap_ms := 0
+var _fps_prev_us := 0
 
 
 func _start_fps_log() -> void:
@@ -88,7 +90,10 @@ func _start_fps_log() -> void:
 		var frames := Engine.get_process_frames()
 		var dt := maxf(0.001, (now - _fps_last_ms) / 1000.0)
 		PrimEvents.emit("fps", JSON.stringify({"fps": snappedf((frames - _fps_last_frames) / dt, 0.1),
-			"focused": get_window().has_focus(), "seconds": snappedf(dt, 0.1)}))
+			"focused": get_window().has_focus(), "seconds": snappedf(dt, 0.1),
+			"max_gap_ms": _fps_max_gap_ms,
+			"visible": get_window().visible and get_window().mode != Window.MODE_MINIMIZED}))
+		_fps_max_gap_ms = 0
 		_fps_last_frames = frames
 		_fps_last_ms = now)
 	add_child(t)
@@ -235,6 +240,10 @@ func _snapshot_mtimes() -> bool:
 
 
 func _process(dt: float) -> void:
+	var us := Time.get_ticks_usec()
+	if _fps_prev_us != 0:
+		_fps_max_gap_ms = maxi(_fps_max_gap_ms, int((us - _fps_prev_us) / 1000))
+	_fps_prev_us = us
 	_status_timer -= dt
 	if _status_timer <= 0.0:
 		_status_timer = 0.5

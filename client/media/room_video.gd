@@ -238,6 +238,7 @@ func _process(dt: float) -> void:
 	var pos: float = _seek_target if seeking else float(st.get("position", 0.0))
 	last_age = 0.0
 	var sample_us := 0 # CLOCK_MONOTONIC stamp of the read; 0 = unknown, no projection
+	var unreadable := false # mpv has no position between a seek/load and the playback restart
 	if not seeking and not bool(st.get("paused", true)) and st.get("loaded", false):
 		# Read the position from mpv now, with the clock stamp taken in the same call, rather
 		# than from the observed-property queue (drained once per rendered frame, so as old as
@@ -251,6 +252,8 @@ func _process(dt: float) -> void:
 			if not is_nan(v):
 				pos = v
 				sample_us = int(last_now.get("t_us", 0))
+			else:
+				unreadable = true
 	_last_pos = pos
 	var state := "ready"
 	if _load_pending or st.get("loading", false) and not st.get("loaded", false):
@@ -259,7 +262,9 @@ func _process(dt: float) -> void:
 		state = "error"
 	elif st.get("eof", false) or _finished:
 		state = "ended"
-	elif seeking:
+	elif seeking or unreadable:
+		# No position to report yet (a seek or load is in flight): say so rather than repeat the
+		# stale pre-seek value, which the machine would read as drift and seek again.
 		state = "seeking"
 	elif st.get("buffering", false):
 		state = "buffering"

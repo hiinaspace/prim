@@ -75,6 +75,7 @@ func _run(line: String) -> void:
 		"seekto": video.seek_to(float(arg))
 		"seekby": video.seek_by(float(arg))
 		"fps": Engine.max_fps = int(arg)
+		"stall": OS.delay_msec(int(arg)) # block the main thread, as a compositor that withholds frame callbacks does
 		"cap": _cap_ms = 0 if arg == "off" else int(arg)
 		"menu": _clean(arg != "off")
 		"shot": _shot.call_deferred(arg)
