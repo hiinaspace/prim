@@ -37,6 +37,11 @@ C90 see it, since 0 and 180 degrees are their own inverse), keep-last-pose (a st
 cannot because E posed the friend on the seat first), seat-shift (a pose-less talker is put on the next seat: H and I).
 A faulted run must exit non-zero.
 
+Teardown: every process the run starts (and every daemon a `prim session` starts) carries PRIM_HARNESS_TOKEN
+and is stopped on exit, failure and SIGINT/SIGTERM by tools/harness_teardown.py; the run's runtime dir is
+removed; teardown exits 3 if anything survived. --short runs the product path only as far as the first
+screenshot (about 30 s) and --short-fail raises there: the cases tools/test-harness-teardown.py drives.
+
   C90  quarter turns each way: yaw +90 puts the talker on the right, yaw -90 on the left (derived by hand from the geometry here)
   H    the friend publishes far from the seat (RIGHT), then stops: after the record goes stale they are heard from the seat (E's ears)
   I    (--product) a third member who never published a pose: heard from their table seat; the viewer is turned so it is on the right
@@ -48,6 +53,8 @@ Outputs: OUT/result.json, OUT/probe.jsonl, OUT/bot.log.jsonl, OUT/a.wav, stills,
 import argparse, glob, json, math, os, re, shutil, signal, subprocess, sys, time, wave
 from pathlib import Path
 import numpy as np
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import harness_teardown as ht
 
 ROOT = Path(__file__).resolve().parents[1]
 ap = argparse.ArgumentParser()
@@ -58,15 +65,16 @@ ap.add_argument("--out", default=None)
 ap.add_argument("--display", default="sway", choices=["sway", "current"])
 ap.add_argument("--product", action="store_true",
                 help="launch it the way a person does: `prim session` per member (its own daemon and voice), the client attached by PRIM_SOCKET")
+ap.add_argument("--short", action="store_true", help="product path only to the first screenshot (teardown oracle's case)")
+ap.add_argument("--short-fail", action="store_true", help="with --short: raise after the first screenshot (teardown oracle's forced failure)")
 a = ap.parse_args()
 BUNDLE = Path(a.bundle).resolve()
 OUT = Path(a.out or f"/tmp/prim-voice-seats-{os.getuid()}").resolve()
 shutil.rmtree(OUT, ignore_errors=True)
 OUT.mkdir(parents=True)
 (OUT / "CACHEDIR.TAG").write_text("Signature: 8a477f597d28d172789f06886806bc55\n")
-RT = Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp")) / f"vseat-{os.getpid()}"
-RT.mkdir(parents=True)
-RT.chmod(0o700)
+rig = ht.Rig("vseat", out_dir=OUT)  # marks everything we start; RT is its private runtime dir (sockets, sway, state)
+RT = rig.rt
 prim = BUNDLE / "target/debug/prim"
 bot = BUNDLE / "target/debug/prim-bot"
 FREQ = 2000.0
@@ -75,7 +83,6 @@ THR_DB = 1.5  # an ear difference we call a side
 V = (1.0, 1.7, 0.0)  # the viewer's head, facing -Z (yaw 0)
 LEFT = (-0.5, 1.7, -2.5)
 RIGHT = (2.5, 1.7, -2.5)
-procs = []
 
 
 VOICE_FAULT = {"flip-azimuth": "--test-flip-azimuth", "keep-last-pose": "--test-keep-last-pose", "seat-shift": "--test-seat-shift"}.get(a.fault, "")
@@ -98,12 +105,7 @@ def godot_bin():
 
 
 def spawn(name, argv, env=None):
-    lf = open(OUT / f"{name}.log", "w")
-    p = subprocess.Popen([str(x) for x in argv], env=env or os.environ.copy(), stdout=lf, stderr=subprocess.STDOUT,
-                         stdin=subprocess.DEVNULL, start_new_session=True, cwd=BUNDLE)
-    p.pname = name
-    procs.append(p)
-    return p
+    return rig.spawn(name, argv, env=env, cwd=BUNDLE)
 
 
 def wait_line(p, pat, timeout=30):
@@ -125,29 +127,7 @@ def mono_us():
 
 
 def cleanup():
-    if a.product:
-        for n in ("a", "b", "c"):
-            sock = RT / n / "room.sock"
-            if sock.exists():
-                try:
-                    subprocess.run([prim, "ctl", "--socket", sock, "session", "quit"], capture_output=True, timeout=20, env=dict(os.environ, PRIM_BIN=str(prim)))
-                except Exception:
-                    pass
-    for p in reversed(procs):
-        if p.poll() is None:
-            try:
-                os.killpg(p.pid, signal.SIGTERM)
-            except Exception:
-                pass
-    for p in procs:
-        try:
-            p.wait(8)
-        except Exception:
-            try:
-                os.killpg(p.pid, signal.SIGKILL)
-            except Exception:
-                pass
-    shutil.rmtree(RT, ignore_errors=True)
+    rig.teardown(prim=prim)
 
 
 # ---- the rig ---------------------------------------------------------------------------------
@@ -203,6 +183,7 @@ exec {real} "$@"
         if n == "a" and VOICE_FAULT:
             e["VSEAT_A_EXTRA"] = VOICE_FAULT
         envs[n] = e
+        rig.add_session(d / "room.sock", e)
 
     for n in ("a", "b"):
         make_env(n)
@@ -439,6 +420,12 @@ def main():
         check("the friend's avatar appears", False, "never visible; see godot-a.log")
         return
     time.sleep(2.0)
+    if a.short:
+        sa = shot("A")
+        check("short: the friend's avatar is drawn and the viewer hears the room", sa.get("visible", 0) >= 1, f"visible {sa.get('visible')}")
+        if a.short_fail:
+            raise RuntimeError("forced failure (--short-fail)")
+        return
 
     # A: left ------------------------------------------------------------------------------
     st_p0 = json.load(open(OUT / "voice-a.stats.json"))
