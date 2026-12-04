@@ -31,7 +31,7 @@ import chamber as chm
 from glb_out import Glb, SCREEN_W, SCREEN_H, SCREEN_Y, SCREEN_Z
 
 BASE = dict(grow.BASE)
-BASE.update(chamber="mixed", edge=0.45, tilt=0.0, azimuth=0.0, center=(0.0, 3.0, 0.5), bmin=1, bmax=0.75, fmin=0.12, depthk=1.5,
+BASE.update(chamber="mixed", edge=0.45, tilt=0.0, azimuth=0.0, center=(0.0, 3.0, 0.5), bmin=1, bmax=1.1, fmin=0.12, depthk=2.5,
             n_roots=12, n_attr=900, attr_pow=1.0, wobble=0.4, beta=0.55, dir_vert=0.9, infill=0.9, loop=1.0, gens=5, decay=0.3,
             r0=0.012, murray=2.5, rmax=0.11, smooth=0.95, organic=0.0, bend=0.0, nucleus=0.0,
             maturity_thr=0.5, maturity_lo=0.0, mat_lambda=(4.0, 8.0), keep_margin=0.3, rho_min=0.05,
@@ -81,8 +81,9 @@ def build(P, ch, log=print):
     # surface role: ceiling (rock above), wall, floor (rock below)
     ny = nrm_in[:, 1]
     role_w = np.where(ny > 0.45, 1.0, np.where(ny < -0.6, 0.0, 0.9))
-    rho = smoothstep(0.1, 0.9, amask) * role_w * mfac * smoothstep(0.35, 1.5, pos[:, 1])
-    allowed = cand & (fv < -P["fmin"]) & (fv > -P["bmax"]) & ~inkeep & (rho > P["rho_min"])
+    zw = 0.2 + 0.8 * smoothstep(-4.5, 1.0, pos[:, 2])  # thinner toward the screen wall
+    rho = smoothstep(0.1, 0.9, amask) * role_w * mfac * zw * smoothstep(0.35, 1.5, pos[:, 1])
+    allowed = cand & (fv < -P["fmin"]) & (fv > -P["bmax"]) & ~inkeep & (amask > 0.12) & (role_w > 0) & (pos[:, 1] > 0.5)  # paths may cross bare regions; rho only steers attractors and infill
     E = q["edges"]; ED = q["edge_dir"]
     ok = allowed[E[:, 0]] & allowed[E[:, 1]]
     E, ED = E[ok], ED[ok]
@@ -106,19 +107,25 @@ def build(P, ch, log=print):
     inmain = np.isin(lab, good) & allowed
     log(f"  components with growth: {len(good)} of {ncomp} (sizes {[int(csize[c]) for c in good[:8]]})")
     # roots: ledge tops (rock surface facing up: gradient points down), spread out, shared among components by density mass
-    ledge = inmain & (ny < -0.45) & (pos[:, 1] > 0.5) & (pos[:, 1] < 3.4) & (rho > 0.35)
+    ledge = inmain & (ny < -0.25) & (pos[:, 1] > 0.5) & (pos[:, 1] < 3.6) & (rho > 0.15)
     lid = np.where(ledge)[0]
-    if len(lid) < 4:
-        lid = np.where(inmain & (pos[:, 1] < 2.2) & (rho > 0.2))[0]
     roots = []
     if len(lid):
         order = rng.permutation(lid)
         for v in order:
             if len(roots) >= P["n_roots"]:
                 break
-            if all(np.linalg.norm(pos[v] - pos[r]) > 1.8 for r in roots):
+            if all(np.linalg.norm(pos[v] - pos[r]) > 1.6 for r in roots):
                 roots.append(int(v))
-    cn = np.where(inmain & (pos[:, 1] > 1.8))[0]
+    for c in good:  # every component that can grow gets at least one root (its lowest well-lit node)
+        if any(lab[r] == c for r in roots):
+            continue
+        mem = np.where((lab == c) & allowed & (rho > 0.1))[0]
+        if len(mem):
+            roots.append(int(mem[np.argmin(pos[mem, 1])]))
+    cn = np.where(inmain & (pos[:, 1] > 1.8) & (rho > P["rho_min"]))[0]
+    if len(roots) == 0 or len(cn) == 0:
+        raise SystemExit(f"no growth possible: {len(roots)} roots, {len(cn)} attractor candidates")
     prob = rho[cn] ** P["attr_pow"]; prob /= prob.sum()
     attr = rng.choice(cn, size=min(P["n_attr"], len(cn)), replace=False, p=prob)
     parent = {r: -1 for r in roots}

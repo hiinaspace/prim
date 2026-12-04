@@ -58,6 +58,10 @@ func _go() -> void:
 	var wpath := PrimWorld.requested_path(OS.get_cmdline_user_args(), OS.get_environment("PRIM_WORLD"))
 	for cl in app.find_children("*", "CanvasLayer", true, false):
 		cl.visible = false
+	for lb in app.find_children("*", "Label3D", true, false):
+		lb.visible = false
+	if app.local_body != null:
+		app.local_body.visible = false
 	var scr: Dictionary = view.placement.screen
 	var screen_node := get_tree().get_first_node_in_group("prim_screen") as MeshInstance3D
 	var sm := StandardMaterial3D.new()
@@ -75,6 +79,8 @@ func _go() -> void:
 		e.ssao_power = 1.6
 		e.ssao_detail = 0.8
 		e.tonemap_mode = Environment.TONE_MAPPER_FILMIC
+		e.background_mode = Environment.BG_COLOR
+		e.background_color = Color(0.16, 0.16, 0.18)
 	for l in view.world.find_children("*", "DirectionalLight3D", true, false):
 		(l as DirectionalLight3D).light_energy = 0.08
 	var spos: Vector3 = scr.pos
