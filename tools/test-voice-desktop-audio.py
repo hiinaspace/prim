@@ -24,13 +24,13 @@ What it does, on a machine with PipeWire installed (a Linux desktop):
      into the source shows in the mic level file), that a 440 Hz tone played through the device
      sink arrives at the sink's monitor, and that the session reports what happened
      (`voice.audio_open`, `voice.audio_error`: the text the room menu shows as "Voice off: ...").
-  4. Removes the private sink and source while voice runs and puts them back: the same voice
+  4. Stops the private sound server while voice runs and starts it again: the same voice
      process must report audio closed with a reason, then open again. Then it picks the 24-bit
      source as the microphone and checks unmuting it works.
 
 Prints one line per check and `RESULT PASS` or `RESULT FAIL`; exit 0 only on PASS (a teardown that
 leaves a process or directory behind is a FAIL too).
-Needs: pipewire, wireplumber, pipewire-pulse, pw-cli, pw-dump, pw-cat, pactl, parec on PATH (Ubuntu:
+Needs: pipewire, wireplumber, pipewire-pulse, pw-cat, pw-link, pactl, parec on PATH (Ubuntu:
 pipewire, pipewire-bin, wireplumber, pipewire-pulse, pulseaudio-utils).
 """
 from __future__ import annotations
@@ -175,31 +175,6 @@ def streams(penv: dict, kind: str) -> list[str]:
     return [l for l in p.stdout.splitlines() if l.strip()]
 
 
-def pw_node_id(env: dict, name: str):
-    """The PipeWire global id of the node called `name` in the private graph, or None."""
-    p = sh(["pw-dump"], env)
-    try:
-        objs = json.loads(p.stdout)
-    except ValueError:
-        return None
-    for o in objs:
-        props = (o.get("info") or {}).get("props") or {}
-        if o.get("type") == "PipeWire:Interface:Node" and props.get("node.name") == name:
-            return o["id"]
-    return None
-
-
-def remove_node(env: dict, name: str) -> bool:
-    i = pw_node_id(env, name)
-    return i is not None and sh(["pw-cli", "destroy", i], env).returncode == 0
-
-
-def restore_node(env: dict, name: str) -> bool:
-    media_class, prio, fmt = NODES[name]
-    p = sh(["pw-cli", "create-node", "adapter", "{ " + node_args(name, media_class, prio, fmt) + " }"], env)
-    return p.returncode == 0 and pw_node_id(env, name) is not None
-
-
 def source_of_capture(penv: dict):
     """Names of the sources the voice process's capture streams are reading."""
     idx = {}
@@ -215,6 +190,13 @@ def source_of_capture(penv: dict):
     return names
 
 
+def diag(penv: dict) -> None:
+    for argv in (["pactl", "list", "short", "sinks"], ["pactl", "list", "short", "sources"],
+                 ["pactl", "list", "short", "sink-inputs"], ["pactl", "list", "short", "source-outputs"], ["pw-link", "-l"]):
+        q = sh(argv, penv)
+        print(f"       $ {' '.join(argv)}\n" + "\n".join("       " + l for l in (q.stdout + q.stderr).splitlines()[-12:]))
+
+
 def write_tone_wav(path: Path, secs: int = 60, freq: float = 523.0) -> None:
     import wave
     n = 48000 * secs
@@ -228,7 +210,14 @@ def write_tone_wav(path: Path, secs: int = 60, freq: float = 523.0) -> None:
 
 def start_feeder(rig: ht.Rig, env: dict, wav: Path, target: str):
     """Play the tone into the null source `target` (a stand-in for a person talking)."""
-    return rig.spawn(f"feeder-{target}", ["pw-cat", "--playback", f"--target={target}", wav], env)
+    # A null *source* is not a playback target by name: start the stream unconnected and link
+    # it to the source's input ports ourselves.
+    f = rig.spawn(f"feeder-{target}", ["pw-cat", "--playback", "-P", "{ node.autoconnect = false }", wav], env)
+    if not wait_for(lambda: "pw-cat:output_MONO" in sh(["pw-link", "-o"], env).stdout, 10):
+        return f
+    for ch in ("FL", "FR"):
+        sh(["pw-link", "pw-cat:output_MONO", f"{target}:input_{ch}"], env)
+    return f
 
 
 def mic_peak(levels: Path, secs: float = 1.5) -> float:
@@ -305,23 +294,27 @@ def run_session_checks(rig: ht.Rig, prim: Path, env: dict, out: Path) -> None:
     check(peak > 0.05, "the tone fed into the null source shows in the voice process's microphone level", f"peak {peak:.3f}")
     pid = v2.get("pid")
 
-    # 3. The devices go away mid-session and come back: the same process says so each time.
-    gone = [remove_node(env, SINK), remove_node(env, SOURCE)]
-    check(all(gone), "the private sink and source are removed", str(gone))
+    # 3. The sound server goes away mid-session (restarted, crashed) and comes back: the same voice
+    # process says audio is closed, with a reason, then open again. (Removing just the sink would
+    # not do: PipeWire moves the streams to a fallback device and audio keeps flowing.)
+    server = next(p for p in rig.procs if getattr(p, "pname", "") == "pipewire-pulse")
+    server.terminate()
+    server.wait(timeout=10)
     v3 = wait_for(lambda: (lambda x: x if not x.get("audio_open") else None)(voice_now()), 15) or voice_now()
     lost_ok = v3.get("running") and v3.get("pid") == pid and not v3.get("audio_open") and bool(v3.get("audio_error"))
-    check(bool(lost_ok), "device lost: the same voice process reports audio closed, with a reason",
+    check(bool(lost_ok), "server gone: the same voice process reports audio closed, with a reason",
           f"pid {pid}->{v3.get('pid')} audio_open={v3.get('audio_open')!r} menu: {menu_says(v3)}")
-    back = [restore_node(env, SINK), restore_node(env, SOURCE)]
-    check(all(back), "the private sink and source are put back", str(back))
-    feeder.terminate()
-    feeder = start_feeder(rig, env, wav, SOURCE)
-    sh(["pactl", "set-default-source", SOURCE], penv)
-    sh(["pactl", "set-default-sink", SINK], penv)
+    time.sleep(2)  # it keeps retrying; the reason must still stand
+    v3b = voice_now()
+    check(bool(v3b.get("running")) and v3b.get("pid") == pid and not v3b.get("audio_open") and bool(v3b.get("audio_error")),
+          "server still gone: still closed, still the same process", menu_says(v3b))
+    rig.spawn("pipewire-pulse-again", ["pipewire-pulse"], env)
     v4 = wait_for(lambda: (lambda x: x if x.get("audio_open") else None)(voice_now()), 25) or voice_now()
     back_ok = v4.get("running") and v4.get("pid") == pid and bool(v4.get("audio_open")) and not v4.get("audio_error")
-    check(bool(back_ok), "device back: the same voice process reports audio open again, reason cleared",
+    check(bool(back_ok), "server back: the same voice process reports audio open again, reason cleared",
           f"pid {pid}->{v4.get('pid')} audio_open={v4.get('audio_open')!r} menu: {menu_says(v4)}")
+    if not back_ok:
+        diag(penv)
 
     # 4. A 24-bit microphone: Pulse reports s24, prim asks for f32 and lets the server convert.
     spec = [l for l in sh(["pactl", "list", "short", "sources"], penv).stdout.splitlines() if f"\t{SOURCE24}\t" in l]
@@ -398,7 +391,7 @@ def main() -> int:
     if not prim.exists():
         print(f"no such binary: {prim}", file=sys.stderr)
         return 2
-    for tool in ("pipewire", "wireplumber", "pipewire-pulse", "pw-cli", "pw-dump", "pw-cat", "pactl", "parec"):
+    for tool in ("pipewire", "wireplumber", "pipewire-pulse", "pw-cat", "pw-link", "pactl", "parec"):
         if not shutil.which(tool):
             print(f"{tool} is not on PATH; this check needs PipeWire installed (it runs a private one)", file=sys.stderr)
             return 2
