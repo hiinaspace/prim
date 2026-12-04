@@ -166,10 +166,11 @@ pub fn resolve(want: &Option<DeviceRef>, avail: &[DeviceRef]) -> Resolved {
 pub struct Levels {
     /// Largest |sample| since the last `take_peak`, as f32 bits.
     in_peak: AtomicU32,
-    /// Sum of squares (f64 bits) and sample count since the last reading: the RMS is over
-    /// that window (~33 ms), not one callback block, so it does not jitter with block size.
-    in_sq: AtomicU64,
-    in_n: AtomicU64,
+    /// Sum of squares (f32 bits, high half) and sample count (low half) since the last
+    /// reading, in ONE word so a reading never pairs one callback's energy with another's
+    /// count (two words did, and gave a window that read 3 dB low). The RMS is over that
+    /// window (~50 ms), not one callback block, so it does not jitter with block size.
+    in_acc: AtomicU64,
     /// Samples at or above full scale since start.
     clips: AtomicU32,
     out_peak: AtomicU32,
@@ -258,15 +259,16 @@ impl Audio {
         if !buf.is_empty() {
             self.levels.last_in_us.store(crate::clock::mono_us(), Ordering::Relaxed);
             max_bits(&self.levels.in_peak, peak);
-            let mut cur = self.levels.in_sq.load(Ordering::Relaxed);
+            let mut cur = self.levels.in_acc.load(Ordering::Relaxed);
             loop {
-                let new = (f64::from_bits(cur) + sq as f64).to_bits();
-                match self.levels.in_sq.compare_exchange_weak(cur, new, Ordering::Relaxed, Ordering::Relaxed) {
+                let sq_sum = f32::from_bits((cur >> 32) as u32) + sq;
+                let n = (cur as u32).saturating_add(buf.len() as u32);
+                let new = ((sq_sum.to_bits() as u64) << 32) | n as u64;
+                match self.levels.in_acc.compare_exchange_weak(cur, new, Ordering::Relaxed, Ordering::Relaxed) {
                     Ok(_) => break,
                     Err(c) => cur = c,
                 }
             }
-            self.levels.in_n.fetch_add(buf.len() as u64, Ordering::Relaxed);
             if clips > 0 {
                 self.levels.clips.fetch_add(clips, Ordering::Relaxed);
             }
@@ -324,10 +326,11 @@ impl Audio {
 
     fn snapshot(&self) -> (f32, f32, u32, f32, u64) {
         let peak = f32::from_bits(self.levels.in_peak.swap(0, Ordering::Relaxed));
-        let n = self.levels.in_n.swap(0, Ordering::Relaxed);
-        let sq = f64::from_bits(self.levels.in_sq.swap(0, Ordering::Relaxed));
+        let acc = self.levels.in_acc.swap(0, Ordering::Relaxed);
+        let n = acc & 0xffff_ffff;
+        let sq = f32::from_bits((acc >> 32) as u32);
         let rms = if n > 0 {
-            let r = ((sq / n as f64) as f32).sqrt();
+            let r = ((sq as f64 / n as f64) as f32).sqrt();
             r
         } else {
             // No samples this window (no source is running): silence.
@@ -969,6 +972,39 @@ mod tests {
         let mut hot = vec![0.9f32; 10];
         a.condition_input(&mut hot);
         assert_eq!(a.snapshot().2, 10, "clipping counted");
+    }
+
+    #[test]
+    fn the_window_rms_pairs_energy_and_count_across_callbacks() {
+        // Uneven blocks and concurrent readers: every reading of a steady tone is its RMS.
+        let a = std::sync::Arc::new(Audio::new(&Settings::default()));
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let w = {
+            let (a, stop) = (a.clone(), stop.clone());
+            std::thread::spawn(move || {
+                let mut i = 0usize;
+                while !stop.load(Ordering::Relaxed) {
+                    let n = 100 + (i % 7) * 37;
+                    let mut b: Vec<f32> = (0..n).map(|k| 0.5 * ((k + i) as f32 * 0.3).sin()).collect();
+                    a.condition_input(&mut b);
+                    i += 1;
+                }
+            })
+        };
+        let mut worst = 0f32;
+        let mut seen = 0;
+        for _ in 0..4000 {
+            let (_, rms, _, _, n) = a.snapshot();
+            if n > 300 {
+                worst = worst.max((rms - 0.5 / 2f32.sqrt()).abs());
+                seen += 1;
+            }
+            std::thread::sleep(std::time::Duration::from_micros(200));
+        }
+        stop.store(true, Ordering::Relaxed);
+        w.join().unwrap();
+        assert!(seen > 100, "readings with samples: {seen}");
+        assert!(worst < 0.04, "worst deviation from the tone's RMS: {worst}");
     }
 
     fn tempdir() -> PathBuf {

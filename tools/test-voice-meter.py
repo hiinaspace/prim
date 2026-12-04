@@ -145,17 +145,19 @@ def run(rig, prim: Path, env: dict, out: Path, leak: bool) -> None:
     wav = out / "talk.wav"
     vda.write_tone_wav(wav, secs=120, freq=TONE_HZ)
     vda.start_feeder(rig, env, wav, SOURCE)
+    # The feeder is a separate process: wait until its tone is in the source, then settle.
+    wait_for(lambda: r.level_once()[1].get("rms_db", -100) > -30, 15, 0.3)
     time.sleep(1.0)
     rms, peak = [], []
-    for _ in range(4):
+    for _ in range(5):
         code, lv = r.level_once()
         if lv.get("present"):
             rms.append(lv["rms_db"])
             peak.append(lv["peak_db"])
     mr = sorted(rms)[len(rms) // 2] if rms else None
     mp = sorted(peak)[len(peak) // 2] if peak else None
-    check(mr is not None and abs(mr - TONE_RMS_DB) <= 1.0, f"tone while muted: RMS within 1 dB of {TONE_RMS_DB:.1f} dBFS", f"read {mr}")
-    check(mp is not None and abs(mp - TONE_PEAK_DB) <= 1.0, f"tone while muted: peak within 1 dB of {TONE_PEAK_DB:.1f} dBFS", f"read {mp}")
+    check(mr is not None and abs(mr - TONE_RMS_DB) <= 1.0, f"tone while muted: RMS within 1 dB of {TONE_RMS_DB:.1f} dBFS", f"read {mr} of {rms}")
+    check(mp is not None and abs(mp - TONE_PEAK_DB) <= 1.0, f"tone while muted: peak within 1 dB of {TONE_PEAK_DB:.1f} dBFS", f"read {mp} of {peak}")
     v = r.voice()
     check(not v.get("mic") and r.sent() == sent0, "the meter moved while muted and nothing was sent to the room",
           f"mic={v.get('mic')} sent {sent0} -> {r.sent()}")
@@ -173,6 +175,10 @@ def run(rig, prim: Path, env: dict, out: Path, leak: bool) -> None:
     dt = time.time() - t0
     lines = [json.loads(l) for l in so.splitlines() if l.startswith("{")]
     rate = len(lines) / max(dt - 0.2, 0.1)
+    rr = sorted(l["rms_db"] for l in lines if l.get("present"))
+    if rr:
+        print(f"       live readings: rms min {rr[0]:.1f} median {rr[len(rr) // 2]:.1f} max {rr[-1]:.1f}; "
+              f"first 30 rms: {[round(l.get('rms_db', -999), 1) for l in lines[:30]]}")
     check(15 <= rate <= 25, "the live meter prints about 20 readings a second", f"{len(lines)} lines in {dt:.1f} s = {rate:.1f}/s")
     check(pr.returncode == 0, "Ctrl-C ends the live meter with exit 0", f"exit {pr.returncode}")
     closed = bool(wait_for(lambda: r.captures() == [], 6))
@@ -225,11 +231,15 @@ def run(rig, prim: Path, env: dict, out: Path, leak: bool) -> None:
         time.sleep(0.15)
     so, se = pt.communicate(timeout=5)
     active = [s for s in samples if s[0] in ("recording", "playing")]
-    steady = [s for s in active if s[2] - active[0][2] > 0.4] if active else []
+    # The state reaches us through the session's 0.5 s poll of voice (a report is up to 1.5 s old),
+    # so trim the edges: the gate takes a few frames to fade at the start, and the last samples
+    # that still say "playing" may be after the real end.
+    steady = [s for s in active if active[0][2] + 0.8 < s[2] < active[-1][2] - 1.2] if active else []
     vals = {s[1] for s in steady}
     check(pt.returncode == 0 and len(steady) >= 6 and len(vals) == 1,
           "live test: nothing is sent to the room while it records and plays back",
-          f"exit {pt.returncode}; {len(steady)} samples, sent values {sorted(vals)}; {se.strip()[:120]!r}")
+          f"exit {pt.returncode}; {len(steady)} samples, sent values {sorted(vals)}; {se.strip()[:120]!r}; "
+          + " ".join(f"{s[0][:3]}:{s[1]}" for s in samples))
     time.sleep(1.5)
     s3 = r.sent()
     time.sleep(1.0)
