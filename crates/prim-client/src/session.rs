@@ -51,6 +51,21 @@ pub enum SessionRequest {
     SetMic { on: bool },
     /// Silence what you hear on/off.
     SetDeafen { on: bool },
+    /// Hold the microphone open for a level meter while it is muted. A lease of a few
+    /// seconds: send `on` about once a second while watching, `off` when done. The mute
+    /// gate is untouched, so nothing is sent to the room. The smooth meter is the levels
+    /// file (`prim_client::levels`); the status carries the same reading at the poll rate.
+    VoiceMonitor { on: bool },
+    /// The loopback test: record `seconds` (0: the default 4, at most 10) from the
+    /// microphone, then play it back through the speakers. Nothing goes to the room and
+    /// the mute state is unchanged. `cancel` stops a running test. An error reply says why
+    /// the request was not taken (a test already runs).
+    VoiceTest {
+        #[serde(default)]
+        seconds: u8,
+        #[serde(default)]
+        cancel: bool,
+    },
     /// Stop voice, the room daemon and the session itself.
     Quit,
 }
@@ -80,6 +95,15 @@ pub struct VoiceState {
     /// The latest reason the devices are not open; empty once they are.
     #[serde(default)]
     pub audio_error: String,
+    /// The microphone level in dBFS over voice's last ~50 ms, measured before the mute gate;
+    /// `None` (absent, not zero) when no microphone stream is delivering samples, and
+    /// whenever voice's answer is not fresh. Coarse here (the 0.5 s poll): see
+    /// `prim_client::levels` for the smooth stream.
+    #[serde(default)]
+    pub mic_level: Option<crate::wire::MicLevel>,
+    /// The loopback test as voice reports it (idle while voice does not answer).
+    #[serde(default)]
+    pub loopback: crate::wire::Loopback,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]

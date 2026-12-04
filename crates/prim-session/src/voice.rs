@@ -21,6 +21,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use prim_client::paths;
+use prim_client::client::VoiceError;
 use prim_client::session::VoiceState;
 use prim_client::wire::VoiceStatus;
 
@@ -49,6 +50,17 @@ struct Inner {
     gen: u64,
     acked: u64,
     report: Option<(Instant, VoiceStatus)>,
+    /// A microphone-monitor or loopback-test request waiting for the link thread (which holds
+    /// the connection to the room daemon) and its answer.
+    audio_req: Option<AudioReq>,
+    audio_res: Option<Result<VoiceStatus, String>>,
+}
+
+#[derive(Clone)]
+struct AudioReq {
+    monitor: Option<bool>,
+    test: Option<&'static str>,
+    seconds: Option<u8>,
 }
 
 /// The wanted state and the latest answer from voice, shared with the link thread.
@@ -72,6 +84,8 @@ impl Owner {
                 gen: 0,
                 acked: 0,
                 report: None,
+                audio_req: None,
+                audio_res: None,
             }),
             kick: Condvar::new(),
             done: Condvar::new(),
@@ -148,6 +162,50 @@ impl Owner {
         }
     }
 
+    /// The one path for the microphone meter and the loopback test: hands the request to the
+    /// link thread and waits for voice's answer. Errors: voice is not there, does not answer,
+    /// or refused (`loopback.refused`: a test already runs).
+    pub fn audio(&self, monitor: Option<bool>, test: Option<&'static str>, seconds: Option<u8>) -> Result<(), String> {
+        let mut g = self.lock();
+        if g.pid.is_none() {
+            return Err("voice is not running".into());
+        }
+        // One at a time: the slot is a hand-off, not a queue.
+        let deadline = Instant::now() + CONFIRM + Duration::from_millis(1500);
+        while g.audio_req.is_some() || g.audio_res.is_some() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err("voice is busy with another audio request".into());
+            }
+            g = self.done.wait_timeout(g, left).unwrap_or_else(|e| e.into_inner()).0;
+        }
+        g.audio_req = Some(AudioReq { monitor, test, seconds });
+        self.kick.notify_all();
+        let deadline = Instant::now() + CONFIRM + Duration::from_millis(1500);
+        let res = loop {
+            if let Some(r) = g.audio_res.take() {
+                break r;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                g.audio_req = None;
+                break Err("voice did not answer".into());
+            }
+            g = self.done.wait_timeout(g, left).unwrap_or_else(|e| e.into_inner()).0;
+        };
+        self.done.notify_all();
+        let st = res?;
+        // Show what voice just said without making the report look fresher than it is.
+        if let Some((_, r)) = g.report.as_mut() {
+            r.loopback = st.loopback.clone();
+            r.mic_level = st.mic_level;
+        }
+        if !st.loopback.refused.is_empty() {
+            return Err(st.loopback.refused);
+        }
+        Ok(())
+    }
+
     pub fn wanted(&self) -> (bool, bool) {
         let g = self.lock();
         (g.want_mic, g.want_deaf)
@@ -173,7 +231,7 @@ impl Owner {
         loop {
             let (pid, incarnation, epoch, gen, want_mic, want_deaf, push) = {
                 let mut g = self.lock();
-                if g.pid.is_none() || (g.epoch == g.synced && g.gen == g.acked) {
+                if g.pid.is_none() || (g.epoch == g.synced && g.gen == g.acked && g.audio_req.is_none()) {
                     g = self.kick.wait_timeout(g, ASK_EVERY).unwrap_or_else(|e| e.into_inner()).0;
                 }
                 (
@@ -187,6 +245,23 @@ impl Owner {
                 )
             };
             if pid.is_none() {
+                continue;
+            }
+            // A meter or loopback request is answered first and on its own: it changes no
+            // wanted state, so it neither pushes nor compares anything.
+            let audio = self.lock().audio_req.take();
+            if let Some(a) = audio {
+                let r = client
+                    .voice_audio(a.monitor, a.test, a.seconds)
+                    .map_err(|e| match e {
+                        VoiceError::NotRunning => "voice is not running".to_string(),
+                        VoiceError::Reconnecting => "voice is reconnecting; try again in a moment".to_string(),
+                        VoiceError::NoAck => "voice did not answer".to_string(),
+                        other => format!("{other:?}"),
+                    });
+                let mut g = self.lock();
+                g.audio_res = Some(r);
+                self.done.notify_all();
                 continue;
             }
             let answer = if push {
@@ -295,6 +370,10 @@ impl Voice {
         let (want_mic, want_deaf) = self.owner.wanted();
         // What the menu shows is voice's own answer. Without one the microphone shows as wanted
         // (the wanted state, never a claim voice has not confirmed) and the reason says why.
+        let (mic_level, loopback) = match &fresh {
+            Some(s) => (s.mic_level, s.loopback.clone()),
+            None => (None, Default::default()),
+        };
         let (mic, deaf, audio_open, audio_error) = match &fresh {
             Some(s) => (!s.muted, s.deaf, s.audio_open, s.audio_error.clone()),
             None => {
@@ -321,6 +400,8 @@ impl Voice {
             detail: self.detail.clone(),
             pid: self.pid().map(|p| p as u32),
             starts: self.starts,
+            mic_level,
+            loopback,
         }
     }
 

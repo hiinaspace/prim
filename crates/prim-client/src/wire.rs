@@ -85,6 +85,18 @@ pub enum Request {
     },
     /// The voice client's last reported state.
     VoiceStatus { req: u64 },
+    /// Hold the voice client's microphone open for a level meter even while muted
+    /// (`monitor: true` is a lease of a few seconds; renew about once a second), and start
+    /// (`test: "start"`, `seconds` 1 to 10) or cancel (`"cancel"`) the loopback test.
+    VoiceAudio {
+        req: u64,
+        #[serde(default)]
+        monitor: Option<bool>,
+        #[serde(default)]
+        test: Option<String>,
+        #[serde(default)]
+        seconds: Option<u8>,
+    },
     /// Stop the daemon (it replies Ok, saves state and exits).
     Shutdown { req: u64 },
     Drain {
@@ -133,6 +145,39 @@ pub struct VoiceStatus {
     #[serde(default)]
     pub audio_error: String,
     pub tracking_held: bool,
+    /// Microphone level in dBFS over the client's last ~50 ms; `None` (absent, not zero)
+    /// while no microphone stream delivers samples.
+    #[serde(default)]
+    pub mic_level: Option<MicLevel>,
+    /// The loopback test as the client reports it.
+    #[serde(default)]
+    pub loopback: Loopback,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
+pub struct MicLevel {
+    pub rms_db: f32,
+    pub peak_db: f32,
+}
+
+/// The loopback test (mirrors `prim_room::rt::LoopbackJson`).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct Loopback {
+    /// "idle", "recording", "playing" or "failed".
+    pub state: String,
+    /// Seconds into the phase and how long it is.
+    pub t: f32,
+    pub of: f32,
+    /// Why the last test failed.
+    pub reason: String,
+    /// Why this request was not taken (only in the reply to it).
+    pub refused: String,
+}
+
+impl Default for Loopback {
+    fn default() -> Self {
+        Loopback { state: "idle".into(), t: 0.0, of: 0.0, reason: String::new(), refused: String::new() }
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]

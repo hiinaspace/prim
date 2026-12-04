@@ -332,6 +332,10 @@ fn encoder_loop(sh: &Shared) {
             sh.stats.bump("device_changes");
         }
         let n = sh.cap_ring.pop(&mut tmp);
+        if n > 0 {
+            // The loopback test records what is about to be encoded (after the input gain).
+            sh.loopback.feed(sh.gen.capture_rate.load(Ordering::SeqCst), &tmp[..n], mono_us());
+        }
         if n == 0 && enc.is_none() {
             sh.ctl.enc_seen.store(ctl_version, Ordering::SeqCst);
             std::thread::sleep(Duration::from_millis(2));
@@ -358,7 +362,8 @@ fn encoder_loop(sh: &Shared) {
             enc,
             gate,
             &tmp[..n],
-            || sh.ctl.mic_live.load(Ordering::SeqCst),
+            // A loopback test keeps the gate shut whatever `mic_live` says: it never talks to the room.
+            || sh.ctl.mic_live.load(Ordering::SeqCst) && !sh.loopback.blocks_send(),
             fade,
             Some(&sh.stats),
             &mut counts,

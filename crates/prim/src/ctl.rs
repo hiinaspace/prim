@@ -28,6 +28,11 @@ prim ctl [--socket PATH] <subcommand>
                                        (create/join/resume: other --flags go to `prim room`, e.g. --relay=none)
                                        the session supervisor (`prim session`); the Godot menu's actions
   chat tail [--count N] [--timeout SECS]  print chat lines as they arrive (nothing from before you started)
+  voice level [--once] [--json]        live microphone meter until Ctrl-C (RMS and peak in dBFS, also
+                                       while muted); --once prints one reading; absent when no
+                                       microphone stream is open (exit 1 with --once)
+  voice test [--seconds N] [--cancel]  record N seconds (default 4, at most 10) from the microphone,
+                                       then play it back through the speakers; nothing goes to the room
   voice mute|unmute|deafen|undeafen|tray-live|no-tray|status
                                        change or read the running voice client without restarting it;
                                        prints its own report as JSON (mic, muted, deaf, listening,
@@ -51,7 +56,7 @@ fn check_delegation(args: &Args) -> Result<()> {
 }
 
 pub async fn run(args: Vec<String>) -> Result<ExitCode> {
-    let args = Args::parse(args, &["socket", "expiry", "count", "timeout"])?;
+    let args = Args::parse(args, &["socket", "expiry", "count", "timeout", "seconds"])?;
     if args.has("help") || args.positional.is_empty() {
         eprint!("{HELP}");
         return Ok(ExitCode::from(2));
@@ -373,6 +378,10 @@ fn parse_duration_ms(s: &str) -> Result<u64> {
 #[derive(Debug, PartialEq, Eq)]
 pub enum VoiceOp {
     Status,
+    /// `level`: the meter (flags `--once`, `--json` are read by the caller).
+    Level,
+    /// `test`: the loopback test (flags `--seconds`, `--cancel`).
+    Test,
     Control {
         mic: Option<bool>,
         deaf: Option<bool>,
@@ -393,6 +402,8 @@ pub fn parse_voice_op(p: &[String]) -> Result<VoiceOp, String> {
     }
     match p.get(1).map(String::as_str) {
         Some("status") => Ok(VoiceOp::Status),
+        Some("level") => Ok(VoiceOp::Level),
+        Some("test") => Ok(VoiceOp::Test),
         Some("mute") => Ok(ctl(Some(false), None, None)),
         Some("unmute") => Ok(ctl(Some(true), None, None)),
         Some("deafen") => Ok(ctl(None, Some(true), None)),
@@ -400,9 +411,9 @@ pub fn parse_voice_op(p: &[String]) -> Result<VoiceOp, String> {
         Some("tray-live") => Ok(ctl(None, None, Some(true))),
         Some("no-tray") => Ok(ctl(None, None, Some(false))),
         Some(other) => Err(format!(
-            "voice: unknown subcommand {other:?} (mute, unmute, deafen, undeafen, tray-live, no-tray, status)"
+            "voice: unknown subcommand {other:?} (mute, unmute, deafen, undeafen, tray-live, no-tray, status, level, test)"
         )),
-        None => Err("voice: missing subcommand (mute, unmute, deafen, undeafen, tray-live, no-tray, status)".into()),
+        None => Err("voice: missing subcommand (mute, unmute, deafen, undeafen, tray-live, no-tray, status, level, test)".into()),
     }
 }
 
@@ -414,6 +425,11 @@ async fn voice(socket: &std::path::Path, args: &Args) -> Result<ExitCode> {
             return Ok(ExitCode::from(2));
         }
     };
+    match op {
+        VoiceOp::Level => return voice_level(socket, args).await,
+        VoiceOp::Test => return voice_test(socket, args),
+        _ => {}
+    }
     // Mic and deafen have one write path: the session that supervises voice (it remembers
     // what is wanted and re-applies it when voice is replaced). With no session answering,
     // the request goes straight to the voice client as before.
@@ -446,6 +462,7 @@ async fn voice(socket: &std::path::Path, args: &Args) -> Result<ExitCode> {
     let r = c
         .call(|req| match op {
             VoiceOp::Status => Request::VoiceStatus { req },
+            VoiceOp::Level | VoiceOp::Test => unreachable!("handled above"),
             VoiceOp::Control {
                 mic,
                 deaf,
@@ -476,6 +493,188 @@ async fn voice(socket: &std::path::Path, args: &Args) -> Result<ExitCode> {
             Ok(ExitCode::FAILURE)
         }
         other => reply_result(other),
+    }
+}
+
+/// A meter line: a bar over -60..0 dBFS, then the numbers.
+fn meter_line(rms_db: f32, peak_db: f32) -> String {
+    const W: usize = 40;
+    let fill = (((rms_db + 60.0) / 60.0).clamp(0.0, 1.0) * W as f32).round() as usize;
+    let pk = (((peak_db + 60.0) / 60.0).clamp(0.0, 1.0) * (W - 1) as f32).round() as usize;
+    let mut bar: Vec<char> = (0..W).map(|i| if i < fill { '#' } else { '.' }).collect();
+    bar[pk] = '|';
+    format!("[{}] rms {:6.1} dBFS  peak {:6.1} dBFS", bar.iter().collect::<String>(), rms_db, peak_db)
+}
+
+/// `prim ctl voice level`: hold a monitor lease on the session (renewed every second; the
+/// lease lapses by itself if this process dies) and print the voice-owned levels file at 20 Hz.
+async fn voice_level(socket: &std::path::Path, args: &Args) -> Result<ExitCode> {
+    use prim_client::session::{SessionClient, SessionRequest};
+    let (once, json) = (args.has("once"), args.has("json"));
+    let session = SessionClient::new(socket);
+    if !session.alive() {
+        eprintln!("prim ctl: no session on {} (start one: `prim session`)", socket.display());
+        return Ok(ExitCode::FAILURE);
+    }
+    let path = prim_client::paths::voice_levels(socket);
+    let lease = |on| session.call(&SessionRequest::VoiceMonitor { on });
+    if let Err(e) = lease(true) {
+        eprintln!("prim ctl: the session did not take it: {e}");
+        return Ok(ExitCode::FAILURE);
+    }
+    let started = std::time::Instant::now();
+    let mut last_lease = started;
+    let mut last_seq = None;
+    let mut printed = false;
+    let mut absent_shown = false;
+    let mut tick = tokio::time::interval(Duration::from_millis(50));
+    let code = loop {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => break ExitCode::SUCCESS,
+            _ = tick.tick() => {}
+        }
+        if last_lease.elapsed() >= Duration::from_secs(1) {
+            let _ = lease(true);
+            last_lease = std::time::Instant::now();
+        }
+        let r = prim_client::levels::read(&path);
+        // Fresh: the writer bumps `seq` every tick; an unchanged one means it is gone.
+        let fresh = match (&r, last_seq) {
+            (Some(r), Some(prev)) => r.seq != prev,
+            (Some(_), None) => true,
+            _ => false,
+        };
+        if let Some(r) = &r {
+            last_seq = Some(r.seq);
+        }
+        match r.filter(|r| r.present && (fresh || !printed)) {
+            Some(r) => {
+                if json {
+                    println!("{{\"present\":true,\"rms_db\":{:.1},\"peak_db\":{:.1}}}", r.rms_db(), r.peak_db());
+                } else if once {
+                    println!("{}", meter_line(r.rms_db(), r.peak_db()));
+                } else {
+                    use std::io::Write;
+                    print!("\r{}", meter_line(r.rms_db(), r.peak_db()));
+                    let _ = std::io::stdout().flush();
+                }
+                printed = true;
+                absent_shown = false;
+                if once {
+                    break ExitCode::SUCCESS;
+                }
+            }
+            None => {
+                let waited = started.elapsed() > Duration::from_millis(2500);
+                if once && waited {
+                    if json {
+                        println!("{{\"present\":false}}");
+                    } else {
+                        eprintln!("prim ctl: no microphone stream is open (no level)");
+                    }
+                    break ExitCode::FAILURE;
+                }
+                if waited && !absent_shown {
+                    if json {
+                        println!("{{\"present\":false}}");
+                    } else {
+                        eprintln!("\nprim ctl: no microphone stream is open (waiting; Ctrl-C to stop)");
+                    }
+                    absent_shown = true;
+                    printed = false;
+                }
+            }
+        }
+    };
+    let _ = lease(false);
+    if !json && !once {
+        println!();
+    }
+    Ok(code)
+}
+
+/// `prim ctl voice test [--seconds N] [--cancel]`: start the loopback test and follow it to
+/// its end. Exit 0 when the playback finished, 1 when it was refused or failed.
+fn voice_test(socket: &std::path::Path, args: &Args) -> Result<ExitCode> {
+    use prim_client::session::{SessionClient, SessionRequest};
+    let session = SessionClient::new(socket);
+    if !session.alive() {
+        eprintln!("prim ctl: no session on {} (start one: `prim session`)", socket.display());
+        return Ok(ExitCode::FAILURE);
+    }
+    let seconds: u8 = match args.value("seconds") {
+        None => 0,
+        Some(v) => match v.parse::<u8>() {
+            Ok(n) if (1..=10).contains(&n) => n,
+            _ => {
+                eprintln!("prim ctl: --seconds takes 1 to 10");
+                return Ok(ExitCode::from(2));
+            }
+        },
+    };
+    if args.has("cancel") {
+        return match session.call(&SessionRequest::VoiceTest { seconds: 0, cancel: true }) {
+            Ok(_) => {
+                println!("cancelled");
+                Ok(ExitCode::SUCCESS)
+            }
+            Err(e) => {
+                eprintln!("prim ctl: {e}");
+                Ok(ExitCode::FAILURE)
+            }
+        };
+    }
+    let mut st = match session.call(&SessionRequest::VoiceTest { seconds, cancel: false }) {
+        Ok(st) => st,
+        Err(e) => {
+            eprintln!("prim ctl: the test was not started: {e}");
+            return Ok(ExitCode::FAILURE);
+        }
+    };
+    let begun = std::time::Instant::now();
+    let deadline = Duration::from_secs(u64::from(if seconds == 0 { 4 } else { seconds }) * 2 + 15);
+    let mut seen = false;
+    let mut last = String::new();
+    loop {
+        let lb = st.voice.loopback.clone();
+        let line = match lb.state.as_str() {
+            "recording" => {
+                seen = true;
+                format!("recording {:.1}/{:.1} s (speak now)", lb.t, lb.of)
+            }
+            "playing" => {
+                seen = true;
+                format!("playing back {:.1}/{:.1} s", lb.t, lb.of)
+            }
+            _ => String::new(),
+        };
+        if !line.is_empty() && line != last {
+            println!("{line}");
+            last = line;
+        }
+        match lb.state.as_str() {
+            "failed" => {
+                eprintln!("prim ctl: loopback test failed: {}", lb.reason);
+                return Ok(ExitCode::FAILURE);
+            }
+            "idle" if seen => {
+                println!("done");
+                return Ok(ExitCode::SUCCESS);
+            }
+            _ => {}
+        }
+        if begun.elapsed() > deadline {
+            eprintln!("prim ctl: the loopback test did not finish in time");
+            return Ok(ExitCode::FAILURE);
+        }
+        std::thread::sleep(Duration::from_millis(250));
+        st = match session.call(&SessionRequest::Status) {
+            Ok(st) => st,
+            Err(e) => {
+                eprintln!("prim ctl: {e}");
+                return Ok(ExitCode::FAILURE);
+            }
+        };
     }
 }
 
@@ -763,6 +962,16 @@ mod tests {
     }
 
     #[test]
+    fn voice_flags_and_meter_line() {
+        let a = Args::parse(p(&["voice", "test", "--seconds", "6", "--cancel"]), &["seconds"]).unwrap();
+        assert_eq!(a.value("seconds"), Some("6"));
+        assert!(a.has("cancel"));
+        let l = meter_line(-11.7, -8.7);
+        assert!(l.contains("rms  -11.7 dBFS") && l.contains("peak   -8.7 dBFS"), "{l}");
+        assert_eq!(meter_line(-100.0, -100.0).matches('#').count(), 0);
+    }
+
+    #[test]
     fn voice_words_map_to_requests() {
         use VoiceOp::*;
         let c = |mic, deaf, tray_live| Control {
@@ -771,6 +980,8 @@ mod tests {
             tray_live,
         };
         assert_eq!(parse_voice_op(&p(&["voice", "status"])), Ok(Status));
+        assert_eq!(parse_voice_op(&p(&["voice", "level"])), Ok(Level));
+        assert_eq!(parse_voice_op(&p(&["voice", "test"])), Ok(Test));
         assert_eq!(parse_voice_op(&p(&["voice", "mute"])), Ok(c(Some(false), None, None)));
         assert_eq!(parse_voice_op(&p(&["voice", "unmute"])), Ok(c(Some(true), None, None)));
         assert_eq!(parse_voice_op(&p(&["voice", "deafen"])), Ok(c(None, Some(true), None)));

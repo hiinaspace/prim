@@ -220,6 +220,11 @@ fn handle(sh: &Shared, m: RtMsg, read_us: u64, matched: &mut bool) -> Flow {
                 }
             });
         }
+        RtMsg::VoiceAudioControl { req, monitor, test } => {
+            // A meter or a test is a controller too: the session asks for them.
+            sh.ctl.last_ctl_us.store(crate::clock::mono_us(), Ordering::SeqCst);
+            sh.send_cmd(crate::control::Cmd::Audio { req, monitor, test });
+        }
         RtMsg::TrackingLease { held } => tracking_lease(sh, held),
         RtMsg::Revoked { reason } => {
             if sh.cfg.rt_socket.is_some() && reconnectable_revoke(reason) {

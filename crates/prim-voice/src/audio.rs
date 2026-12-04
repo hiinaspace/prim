@@ -173,7 +173,30 @@ pub struct Levels {
     /// Samples at or above full scale since start.
     clips: AtomicU32,
     out_peak: AtomicU32,
+    /// `mono_us` of the latest input callback with samples (0: none yet).
+    last_in_us: AtomicU64,
+    /// The newest window's reading, published by the levels writer for reports: RMS and peak
+    /// as f32 bits, and whether samples are arriving at all.
+    pub_rms: AtomicU32,
+    pub_peak: AtomicU32,
+    pub_present: AtomicBool,
 }
+
+/// The floor of the dBFS scale: what silence reads.
+pub const DB_FLOOR: f32 = -100.0;
+
+/// A linear amplitude as dBFS, clamped to [`DB_FLOOR`].
+pub fn to_dbfs(lin: f32) -> f32 {
+    if lin <= 1e-5 {
+        DB_FLOOR
+    } else {
+        (20.0 * lin.log10()).max(DB_FLOOR)
+    }
+}
+
+/// How long after the last samples a microphone still counts as delivering them. A device
+/// callback is 10 to 40 ms apart; this is several missed ones.
+pub const PRESENT_US: u64 = 300_000;
 
 fn max_bits(a: &AtomicU32, v: f32) {
     let mut cur = a.load(Ordering::Relaxed);
@@ -233,6 +256,7 @@ impl Audio {
             // Processing (noise suppression, AGC) would go here, per sample or per block.
         }
         if !buf.is_empty() {
+            self.levels.last_in_us.store(crate::clock::mono_us(), Ordering::Relaxed);
             max_bits(&self.levels.in_peak, peak);
             let mut cur = self.levels.in_sq.load(Ordering::Relaxed);
             loop {
@@ -262,7 +286,43 @@ impl Audio {
         max_bits(&self.levels.out_peak, peak);
     }
 
-    fn snapshot(&self) -> (f32, f32, u32, f32) {
+    /// The microphone is delivering samples right now (a stream is open and calling back).
+    fn mic_present(&self) -> bool {
+        let t = self.levels.last_in_us.load(Ordering::Relaxed);
+        t != 0 && crate::clock::mono_us().saturating_sub(t) < PRESENT_US
+    }
+
+    /// The microphone level over the writer's last window, in dBFS (RMS, peak): `None` while
+    /// no microphone stream is delivering samples (closed, failed, not configured). Silence
+    /// from an open microphone reads [`DB_FLOOR`], which is not the same thing.
+    pub fn mic_level(&self) -> Option<(f32, f32)> {
+        let (peak, rms) = self.mic_level_linear()?;
+        Some((to_dbfs(rms), to_dbfs(peak)))
+    }
+
+    fn mic_level_linear(&self) -> Option<(f32, f32)> {
+        if !self.levels.pub_present.load(Ordering::Relaxed) {
+            return None;
+        }
+        Some((
+            f32::from_bits(self.levels.pub_peak.load(Ordering::Relaxed)),
+            f32::from_bits(self.levels.pub_rms.load(Ordering::Relaxed)),
+        ))
+    }
+
+    /// Fold the window into the published reading. Called once per writer tick. A window
+    /// with no samples (the callback was late) keeps the previous reading while the
+    /// microphone still counts as present.
+    fn publish(&self, peak: f32, rms: f32, n: u64) {
+        let present = self.mic_present();
+        if n > 0 {
+            self.levels.pub_rms.store(rms.to_bits(), Ordering::Relaxed);
+            self.levels.pub_peak.store(peak.to_bits(), Ordering::Relaxed);
+        }
+        self.levels.pub_present.store(present, Ordering::Relaxed);
+    }
+
+    fn snapshot(&self) -> (f32, f32, u32, f32, u64) {
         let peak = f32::from_bits(self.levels.in_peak.swap(0, Ordering::Relaxed));
         let n = self.levels.in_n.swap(0, Ordering::Relaxed);
         let sq = f64::from_bits(self.levels.in_sq.swap(0, Ordering::Relaxed));
@@ -275,7 +335,7 @@ impl Audio {
         };
         let clips = self.levels.clips.load(Ordering::Relaxed);
         let out = f32::from_bits(self.levels.out_peak.swap(0, Ordering::Relaxed));
-        (peak, rms, clips, out)
+        (peak, rms, clips, out, n)
     }
 }
 
@@ -283,6 +343,11 @@ impl Audio {
 
 pub const LEVELS_MAGIC: &[u8; 4] = b"LVL1";
 pub const LEVELS_LEN: usize = 32;
+/// Bit 0 of the flags word at byte 24: a microphone stream is delivering samples. The
+/// reader must treat the peak and RMS as absent, not zero, when it is clear.
+pub const LEVELS_MIC_PRESENT: u32 = 1;
+/// The levels writer's period: one window (about 50 ms, 20 readings a second).
+pub const LEVELS_PERIOD_MS: u64 = 50;
 
 /// One reading of the levels file.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -293,6 +358,8 @@ pub struct LevelsReading {
     pub rms: f32,
     pub clips: u32,
     pub out_peak: f32,
+    /// A microphone stream is delivering samples; when false `peak` and `rms` mean nothing.
+    pub mic_present: bool,
 }
 
 pub fn read_levels(path: &Path) -> Option<LevelsReading> {
@@ -310,11 +377,13 @@ pub fn read_levels(path: &Path) -> Option<LevelsReading> {
         rms: f(12),
         clips: u(16),
         out_peak: f(20),
+        mic_present: u(24) & LEVELS_MIC_PRESENT != 0,
     })
 }
 
-/// Rewrites the levels file ~30 times a second and re-reads gain and volume from the
-/// settings file twice a second. Ends when `stop` is set.
+/// Rewrites the levels file 20 times a second (one ~50 ms window each), publishes the same
+/// reading for reports, and re-reads gain and volume from the settings file twice a second.
+/// Ends when `stop` is set.
 pub fn spawn_levels_writer(
     audio: Arc<Audio>,
     path: Option<PathBuf>,
@@ -336,8 +405,14 @@ pub fn spawn_levels_writer(
             let mut tick = 0u32;
             let mut mtime = None;
             while !stop.load(Ordering::Relaxed) {
+                let (peak, rms, clips, out, n) = audio.snapshot();
+                audio.publish(peak, rms, n);
                 if let Some(f) = &file {
-                    let (peak, rms, clips, out) = audio.snapshot();
+                    // The published reading carries a late window over; with no microphone it is zeros and the flag says so.
+                    let (peak, rms) = match audio.mic_level_linear() {
+                        Some(v) => v,
+                        None => (0.0, 0.0),
+                    };
                     let mut b = [0u8; LEVELS_LEN];
                     b[0..4].copy_from_slice(LEVELS_MAGIC);
                     seq = seq.wrapping_add(1);
@@ -346,10 +421,12 @@ pub fn spawn_levels_writer(
                     b[12..16].copy_from_slice(&rms.to_bits().to_le_bytes());
                     b[16..20].copy_from_slice(&clips.to_le_bytes());
                     b[20..24].copy_from_slice(&out.to_bits().to_le_bytes());
+                    let flags = if audio.levels.pub_present.load(Ordering::Relaxed) { LEVELS_MIC_PRESENT } else { 0 };
+                    b[24..28].copy_from_slice(&flags.to_le_bytes());
                     let _ = f.write_all_at(&b, 0);
                 }
                 tick += 1;
-                if tick % 15 == 0 {
+                if tick % 10 == 0 {
                     let m = std::fs::metadata(&settings_path).and_then(|m| m.modified()).ok();
                     if m != mtime {
                         mtime = m;
@@ -360,7 +437,7 @@ pub fn spawn_levels_writer(
                         }
                     }
                 }
-                std::thread::sleep(Duration::from_millis(33));
+                std::thread::sleep(Duration::from_millis(LEVELS_PERIOD_MS));
             }
         })
         .expect("spawn levels writer")
@@ -885,7 +962,7 @@ mod tests {
         let mut b = vec![0.25f32; 480];
         a.condition_input(&mut b);
         assert!((b[0] - 0.25 * db_to_linear(6.0)).abs() < 1e-6);
-        let (peak, rms, clips, _) = a.snapshot();
+        let (peak, rms, clips, _, _) = a.snapshot();
         assert!((peak - b[0]).abs() < 1e-6, "meter sees the amplified signal");
         assert!((rms - b[0]).abs() < 1e-5);
         assert_eq!(clips, 0);
