@@ -10,6 +10,7 @@
 //! fixed seat instead.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -32,6 +33,8 @@ const KEEP: usize = 16;
 #[derive(Default)]
 pub struct PoseBook {
     map: Mutex<HashMap<Key, VecDeque<(u64, [f32; 3])>>>,
+    /// Test-only fault (`--test-keep-last-pose`): stale or removed records are not forgotten.
+    keep_last: AtomicBool,
 }
 
 impl PoseBook {
@@ -49,7 +52,14 @@ impl PoseBook {
         }
     }
 
+    pub fn set_keep_last(&self, on: bool) {
+        self.keep_last.store(on, Ordering::Relaxed);
+    }
+
     pub fn remove(&self, k: &Key) {
+        if self.keep_last.load(Ordering::Relaxed) {
+            return;
+        }
         self.map.lock().unwrap().remove(k);
     }
 
@@ -60,7 +70,14 @@ impl PoseBook {
     /// The head `k`'s avatar is drawn at `now_us`, or None when `k` has no fresh record.
     pub fn head_at(&self, k: &Key, now_us: u64) -> Option<[f32; 3]> {
         let m = self.map.lock().unwrap();
-        sample(m.get(k)?, now_us)
+        sample_with(m.get(k)?, now_us, self.keep_last.load(Ordering::Relaxed))
+    }
+
+    /// Like `head_at` for the audio thread: never waits. `None` means the writer holds the
+    /// map this instant (the caller reuses what it last had); `Some(None)` means no fresh record.
+    pub fn try_head_at(&self, k: &Key, now_us: u64) -> Option<Option<[f32; 3]>> {
+        let m = self.map.try_lock().ok()?;
+        Some(m.get(k).and_then(|q| sample_with(q, now_us, self.keep_last.load(Ordering::Relaxed))))
     }
 
     /// Members that currently have a fresh record.
@@ -73,8 +90,12 @@ impl PoseBook {
 /// The interpolated head at `now - RENDER_DELAY_US`, clamped to the samples held (no
 /// extrapolation); None when the newest sample is stale.
 pub fn sample(q: &VecDeque<(u64, [f32; 3])>, now_us: u64) -> Option<[f32; 3]> {
+    sample_with(q, now_us, false)
+}
+
+fn sample_with(q: &VecDeque<(u64, [f32; 3])>, now_us: u64, ignore_stale: bool) -> Option<[f32; 3]> {
     let (t_last, last) = *q.back()?;
-    if now_us.saturating_sub(t_last) > STALE_US {
+    if !ignore_stale && now_us.saturating_sub(t_last) > STALE_US {
         return None;
     }
     let at = now_us.saturating_sub(RENDER_DELAY_US);
@@ -205,6 +226,28 @@ mod tests {
         assert_eq!(book.head_at(&k, 100).unwrap()[0], 1.0);
         book.remove(&k);
         assert!(book.head_at(&k, 100).is_none());
+    }
+
+    #[test]
+    fn the_audio_side_never_waits_for_the_writer() {
+        let book = PoseBook::default();
+        let k = Key([7; 32]);
+        book.push(k, 100, [1.0, 1.6, 0.0]);
+        assert_eq!(book.try_head_at(&k, 100), Some(Some([1.0, 1.6, 0.0])));
+        assert_eq!(book.try_head_at(&Key([8; 32]), 100), Some(None));
+        let _held = book.map.lock().unwrap();
+        assert_eq!(book.try_head_at(&k, 100), None);
+    }
+
+    #[test]
+    fn keep_last_never_forgets() {
+        let book = PoseBook::default();
+        book.set_keep_last(true);
+        let k = Key([7; 32]);
+        book.push(k, 100, [1.0, 1.6, 0.0]);
+        assert!(book.head_at(&k, 100 + STALE_US * 5).is_some());
+        book.remove(&k);
+        assert!(book.head_at(&k, 100).is_some());
     }
 
     #[test]

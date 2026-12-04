@@ -13,6 +13,10 @@ var rt: PrimRt
 var rig # main.gd: camera
 var enabled := true
 var frozen := OS.get_environment("PRIM_FAULT") == "freeze-listener"
+## PRIM_FAULT=invert-listener-yaw sends the head turned the other way about the vertical axis
+## (yaw negated; pitch, roll and position as they are). A turn of 0 or 180 degrees is its own
+## inverse, so only a quarter turn tells it apart (V1 oracle, check C90).
+var invert_yaw := OS.get_environment("PRIM_FAULT") == "invert-listener-yaw"
 var _frozen_pose := Transform3D.IDENTITY
 var _have_frozen := false
 var sent := 0
@@ -36,6 +40,9 @@ func _process(_dt: float) -> void:
 			_frozen_pose = head
 			_have_frozen = true
 		head = _frozen_pose
+	if invert_yaw:
+		var e := head.basis.get_euler()
+		head.basis = Basis.from_euler(Vector3(e.x, -e.y, e.z))
 	var t := PrimRt.mono_us()
 	if rt.send_pose(head, t):
 		sent += 1

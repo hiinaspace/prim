@@ -5,7 +5,7 @@
 # ///
 """V1 oracle: voice comes from where the avatar is. Desktop, headless, one run.
 
-  tools/test-voice-seats.py [--product] [--fault flip-azimuth|freeze-listener] [--bundle DIR] [--out DIR] [--display sway|current]
+  tools/test-voice-seats.py [--product] [--fault flip-azimuth|freeze-listener|invert-yaw|keep-last-pose|seat-shift] [--godot BIN] [--bundle DIR] [--out DIR] [--display sway|current]
 
 Two `prim room` daemons (A founds, B joins; loopback). B's "member" is `prim-bot`, which holds
 the head wherever the harness says (--cmd) and logs every pose with a CLOCK_MONOTONIC stamp; B's
@@ -32,7 +32,17 @@ test must add goes through a PRIM_BIN wrapper that appends flags to the voices t
 Extra check P: while the friend has a pose, A's voice counts blocks at the avatar and none at the seat.
 
 FAULTS (red before green): flip-azimuth (the voice mixes with the left-right sign flipped),
-freeze-listener (Godot sends its first head pose forever).  A faulted run must exit non-zero.
+freeze-listener (Godot sends its first head pose forever), invert-yaw (Godot sends the listener's yaw negated: only the quarter turns
+C90 see it, since 0 and 180 degrees are their own inverse), keep-last-pose (a stale talker stays where last seen: only H sees it, F
+cannot because E posed the friend on the seat first), seat-shift (a pose-less talker is put on the next seat: H and I).
+A faulted run must exit non-zero.
+
+  C90  quarter turns each way: yaw +90 puts the talker on the right, yaw -90 on the left (derived by hand from the geometry here)
+  H    the friend publishes far from the seat (RIGHT), then stops: after the record goes stale they are heard from the seat (E's ears)
+  I    (--product) a third member who never published a pose: heard from their table seat; the viewer is turned so it is on the right
+
+Decision for a stale talker (H): the pose expires after 2 s (poses.rs STALE_US, as the avatar does) or when the record is removed,
+and the voice then uses the member's table seat. It does not hold the last position.
 Outputs: OUT/result.json, OUT/probe.jsonl, OUT/bot.log.jsonl, OUT/a.wav, stills, logs.
 """
 import argparse, glob, json, math, os, re, shutil, signal, subprocess, sys, time, wave
@@ -41,7 +51,8 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
 ap = argparse.ArgumentParser()
-ap.add_argument("--fault", choices=["flip-azimuth", "freeze-listener"])
+ap.add_argument("--fault", choices=["flip-azimuth", "freeze-listener", "invert-yaw", "keep-last-pose", "seat-shift"])
+ap.add_argument("--godot", help="the Godot engine binary (else $PRIM_GODOT, the bundle's prim-try.json engine, $PATH)")
 ap.add_argument("--bundle", default=str(ROOT))
 ap.add_argument("--out", default=None)
 ap.add_argument("--display", default="sway", choices=["sway", "current"])
@@ -59,6 +70,7 @@ RT.chmod(0o700)
 prim = BUNDLE / "target/debug/prim"
 bot = BUNDLE / "target/debug/prim-bot"
 FREQ = 2000.0
+FREQ_C = 3000.0  # the member who never publishes a pose
 THR_DB = 1.5  # an ear difference we call a side
 V = (1.0, 1.7, 0.0)  # the viewer's head, facing -Z (yaw 0)
 LEFT = (-0.5, 1.7, -2.5)
@@ -66,8 +78,12 @@ RIGHT = (2.5, 1.7, -2.5)
 procs = []
 
 
+VOICE_FAULT = {"flip-azimuth": "--test-flip-azimuth", "keep-last-pose": "--test-keep-last-pose", "seat-shift": "--test-seat-shift"}.get(a.fault, "")
+CLIENT_FAULT = {"freeze-listener": "freeze-listener", "invert-yaw": "invert-listener-yaw"}.get(a.fault, "")
+
+
 def godot_bin():
-    c = os.environ.get("PRIM_GODOT")
+    c = a.godot or os.environ.get("PRIM_GODOT")
     if c and Path(c).exists():
         return c
     m = BUNDLE / "prim-try.json"
@@ -75,10 +91,10 @@ def godot_bin():
         c = Path(json.loads(m.read_text())["engine"]) / "bin/godot"
         if c.exists():
             return str(c)
-    for c in (BUNDLE / ".local/godot/bin/godot", Path.home() / "code/prim-gw/.local/godot/bin/godot", shutil.which("godot")):
+    for c in (BUNDLE / ".local/godot/bin/godot", shutil.which("godot")):
         if c and Path(c).exists():
             return str(c)
-    sys.exit("no Godot engine: set PRIM_GODOT")
+    sys.exit("no Godot engine: pass --godot, set PRIM_GODOT, or put godot on PATH")
 
 
 def spawn(name, argv, env=None):
@@ -110,7 +126,7 @@ def mono_us():
 
 def cleanup():
     if a.product:
-        for n in ("a", "b"):
+        for n in ("a", "b", "c"):
             sock = RT / n / "room.sock"
             if sock.exists():
                 try:
@@ -170,21 +186,26 @@ if [ "$1" = voice ]; then
   case "$(basename "$(dirname "$PRIM_SOCKET")")" in
     a) exec {real} "$@" --capture none --output wav:{OUT}/a.wav --stats {OUT}/voice-a.stats.json $VSEAT_A_EXTRA ;;
     b) exec {real} "$@" --capture tone:{int(FREQ)} --output null --stats {OUT}/voice-b.stats.json ;;
+    c) exec {real} "$@" --capture tone:{int(FREQ_C)} --output null --stats {OUT}/voice-c.stats.json ;;
   esac
 fi
 exec {real} "$@"
 """)
     wrap.chmod(0o755)
     envs = {}
-    for n in ("a", "b"):
+
+    def make_env(n):
         d = RT / n
         d.mkdir()
         e = {k: v for k, v in os.environ.items() if k not in ("PRIM_SOCKET", "PRIM_EVENT_LOG")}
         e.update(PRIM_SOCKET=str(d / "room.sock"), PRIM_BIN=str(wrap), PRIM_SESSION_VOICE_TEST="1", XDG_STATE_HOME=str(RT / f"{n}-state"),
                  XDG_DATA_HOME=str(RT / f"{n}-data"), PRIM_AUDIO_SETTINGS=str(d / "audio.json"), PRIM_NAME=f"vseat-{n}")
-        if n == "a" and a.fault == "flip-azimuth":
-            e["VSEAT_A_EXTRA"] = "--test-flip-azimuth"
+        if n == "a" and VOICE_FAULT:
+            e["VSEAT_A_EXTRA"] = VOICE_FAULT
         envs[n] = e
+
+    for n in ("a", "b"):
+        make_env(n)
     def ctl(n, *args, timeout=40):
         return subprocess.run([prim, "ctl", "--socket", envs[n]["PRIM_SOCKET"], *args], env=envs[n], text=True, capture_output=True, timeout=timeout)
     def ctl_json(n, *args):
@@ -220,7 +241,24 @@ exec {real} "$@"
     key_a = next(k for k in keys if k != key_b)
     (OUT / "status-a.json").write_text(json.dumps(sta, indent=1))
     (OUT / "status-b.json").write_text(json.dumps(stb, indent=1))
-    return envs, key_a, key_b, ctl
+    def add_member_c():
+        """A third member that never publishes a pose (no client, no bot): session, voice with a 3 kHz tone, joins by invite."""
+        make_env("c")
+        ctl_json("c", "session", "ensure")
+        ctl_json("c", "session", "voice", "on")
+        tok2 = ctl("a", "invite").stdout.strip()
+        ctl_json("c", "session", "join", tok2)
+        wait_open("c")
+        ctl("c", "voice", "unmute")
+        end = time.time() + 30
+        while time.time() < end:
+            st = json.loads(ctl("a", "status", "--json").stdout)
+            if len(st["members"]) >= 3 and all(m.get("connected", True) for m in st["members"]):
+                return sorted(m["key"] for m in st["members"])
+            time.sleep(0.5)
+        sys.exit("member c did not appear in the room")
+
+    return envs, key_a, key_b, ctl, add_member_c
 
 
 def display():
@@ -304,15 +342,20 @@ def load_wav(path):
     return pcm
 
 
-def ild_series(pcm, win_ms=10, hop_ms=1):
-    """Level difference left-right in dB at FREQ per hop, and each window's start sample."""
+def ild_series(pcm, freq=None, win_ms=10, hop_ms=1):
+    """Level difference left-right in dB at `freq` per hop, and each window's centre sample."""
+    freq = freq or FREQ
     n, h = int(48 * win_ms), int(48 * hop_ms)
     k = np.arange(n)
-    ref = np.exp(-2j * math.pi * FREQ * k / 48000.0) * np.hanning(n)
+    ref = np.exp(-2j * math.pi * freq * k / 48000.0) * np.hanning(n)
     starts = np.arange(0, len(pcm) - n, h)
-    idx = starts[:, None] + k[None, :]
-    L = np.abs((pcm[idx, 0] * ref).sum(axis=1))
-    R = np.abs((pcm[idx, 1] * ref).sum(axis=1))
+    L = np.empty(len(starts))
+    R = np.empty(len(starts))
+    for c in range(0, len(starts), 20000):
+        st = starts[c : c + 20000]
+        idx = st[:, None] + k[None, :]
+        L[c : c + 20000] = np.abs((pcm[idx, 0] * ref).sum(axis=1))
+        R[c : c + 20000] = np.abs((pcm[idx, 1] * ref).sum(axis=1))
     lvl = np.sqrt(L * L + R * R)
     d = 20 * np.log10((L + 1e-9) / (R + 1e-9))
     d[lvl < 1e-4] = np.nan  # no tone
@@ -320,9 +363,9 @@ def ild_series(pcm, win_ms=10, hop_ms=1):
 
 
 class Audio:
-    def __init__(self, pcm, t0_us):
+    def __init__(self, pcm, t0_us, freq=None):
         self.t0 = t0_us
-        self.centres, self.d = ild_series(pcm)
+        self.centres, self.d = ild_series(pcm, freq)
         self.t = self.t0 + self.centres * 1e6 / 48000.0  # mono_us at each window centre
 
     def mean_ild(self, t_a_us, t_b_us):
@@ -345,7 +388,7 @@ def first_cross(t, y, t_from, target, direction, t_to=None):
 # ---- the run ---------------------------------------------------------------------------------
 def main():
     if a.product:
-        envs, key_a, key_b, ctl = start_product()
+        envs, key_a, key_b, ctl, add_member_c = start_product()
         da, db = Path(envs["a"]["PRIM_SOCKET"]).parent, Path(envs["b"]["PRIM_SOCKET"]).parent
     else:
         da, db, key_a, key_b = start_rig()
@@ -360,7 +403,7 @@ def main():
         cmd("bot-cmd.txt", "hold %g %g %g" % LEFT)
         genv = dict(env)
         genv.update(XDG_DATA_HOME=str(RT / "a-data"), XDG_STATE_HOME=str(RT / "a-state"), PRIM_SOCKET=envs["a"]["PRIM_SOCKET"],
-                    PRIM_FAULT="freeze-listener" if a.fault == "freeze-listener" else "")
+                    PRIM_FAULT=CLIENT_FAULT)
         gargs = ["--desktop", "--name", "viewer", "--voice-test", "main", "--test-dir", OUT]
         va = None
     else:
@@ -369,11 +412,11 @@ def main():
         # A: the viewer. Voice first (so the listener lease has someone to talk to), then Godot.
         vargs = [prim, "voice", "--rt-socket", da / "rt.sock", "--room-socket", da / "room.sock", "--capture", "none", "--output", f"wav:{OUT / 'a.wav'}",
                  "--stats", OUT / "voice-a.stats.json"]
-        if a.fault == "flip-azimuth":
-            vargs.append("--test-flip-azimuth")
+        if VOICE_FAULT:
+            vargs.append(VOICE_FAULT)
         va = spawn("voice-a", vargs)
         genv = dict(env)
-        genv.update(XDG_DATA_HOME=str(RT / "a-data"), XDG_STATE_HOME=str(RT / "a-state"), PRIM_FAULT="freeze-listener" if a.fault == "freeze-listener" else "")
+        genv.update(XDG_DATA_HOME=str(RT / "a-data"), XDG_STATE_HOME=str(RT / "a-state"), PRIM_FAULT=CLIENT_FAULT)
         genv.pop("PRIM_SOCKET", None)
         gargs = ["--desktop", "--name", "viewer", "--socket", da / "room.sock", "--rt-socket", da / "rt.sock", "--voice-test", "main", "--test-dir", OUT]
     gdt = godot_bin()
@@ -415,6 +458,12 @@ def main():
         rows = [x for x in probe_rows() if x.get("ev") == "view"]
         turns.append((yaw, rows[-1]["mono_us"]))
         time.sleep(2.0)
+    # C90: quarter turns each way (180 and 0 cannot tell a yaw from its inverse). The talker is at LEFT = (-0.5, -2.5)
+    # and the viewer at V = (1, 0): yaw +90 faces -X, so the talker is on the viewer's right; yaw -90 faces +X, so on the left.
+    quarter = {}
+    for yawq in (90, -90):
+        cmd("cmd.txt", "view %g %g %g %d" % (*V, yawq))
+        quarter[yawq] = shot(f"Q{yawq}", settle=2.5)
     # D: talker walks across the viewer's centre (viewer yaw 0, at V)
     cmd("cmd.txt", "view %g %g %g 0" % V)
     cmd("bot-cmd.txt", "hold %g %g %g" % LEFT)
@@ -442,6 +491,29 @@ def main():
     cmd("bot-cmd.txt", "resume")
     cmd("bot-cmd.txt", "hold %g %g %g" % LEFT)
     sg = shot("G", settle=3.5)
+    # H: the friend publishes far from the seat (RIGHT), then stops. After STALE (2 s) the voice must put them on the seat,
+    # not keep them where they were last seen. (E posed the friend on the seat first, so F alone cannot tell.)
+    cmd("bot-cmd.txt", "hold %g %g %g" % RIGHT)
+    sh1 = shot("H1", settle=3.0)
+    st_h1 = json.load(open(OUT / "voice-a.stats.json"))
+    cmd("bot-cmd.txt", "silent")
+    time.sleep(4.5)
+    sh2 = shot("H2", settle=0.5)
+    st_h2 = json.load(open(OUT / "voice-a.stats.json"))
+    # I: a member who has NEVER published a pose (product mode: a third session with a tone and no client). The viewer stands at
+    # the table centre turned so that member's seat is exactly on the right; the seat comes from the table formula below.
+    si, seat_c, key_c = None, None, None
+    if a.product:
+        keys3 = add_member_c()
+        key_c = next(k for k in keys3 if k not in (key_a, key_b))
+        jc = keys3.index(key_c)
+        bc = -2 * math.pi * jc / 3
+        seat_c = (1.5 * math.sin(bc), 1.6, -1.5 * math.cos(bc))
+        yaw_c = math.degrees(math.atan2(-seat_c[2], seat_c[0]))  # faces so that the seat is at the viewer's right-hand side
+        cmd("cmd.txt", "view 0 1.7 0 %g" % yaw_c)
+        time.sleep(4.0)
+        si = shot("I", settle=1.0)
+        st_i = json.load(open(OUT / "voice-a.stats.json"))
     cmd("cmd.txt", "quit")
     time.sleep(1.0)
     st_end = json.load(open(OUT / "voice-a.stats.json"))
@@ -455,7 +527,9 @@ def main():
 
     # ---- analysis ----
     t0 = st_end["control"]["out_t0_mono_us"] if "control" in st_end else st_e["control"]["out_t0_mono_us"]
-    au = Audio(load_wav(OUT / "a.wav"), t0)
+    pcm = load_wav(OUT / "a.wav")
+    au = Audio(pcm, t0)
+    au3 = Audio(pcm, t0, FREQ_C) if a.product else None
 
     def ear(r, before=1.2, after=0.1):
         return au.mean_ild(r["mono_us"] - before * 1e6, r["mono_us"] + after * 1e6)
@@ -469,6 +543,16 @@ def main():
         scr = ("left" if s.get("screen_x", 0) < s["img_w"] / 2 else "right") if s.get("visible") and not s.get("behind") else None
         det = f"ear L-R {i:+.1f} dB; capture diff side {s['diff_side']} (centre x {s['diff_cx']}, {s['diff_px']} px); engine local x {s.get('local_x',0):+.2f} m, screen x {s.get('screen_x',0):.0f}/{s['img_w']}"
         check(f"{nm}: talker is on the {want} on screen, in the engine and at the ears", s["diff_side"] == want and geo == want and scr == want and sgn(i) == want and abs(i) > THR_DB, det)
+    # C90
+    q = {}
+    for yawq, want in ((90, "right"), (-90, "left")):
+        r = quarter[yawq]
+        i = ear(r)
+        geo = ("left" if r.get("local_x", 0) < 0 else "right") if r.get("visible") else None
+        q[yawq] = (i, geo, want)
+    check("C90: a quarter turn each way puts the talker on the right (yaw +90) and the left (yaw -90), engine and ears",
+          all(g == w and sgn(i) == w and abs(i) > THR_DB for i, g, w in q.values()),
+          "; ".join(f"yaw {y:+d}: ear L-R {i:+.1f} dB, engine side {g}, expected {w}" for y, (i, g, w) in q.items()))
     # P: while the friend has a pose, the voice places them at the avatar
     pa, ps = st_p1["mixer"]["blocks_at_avatar"] - st_p0["mixer"]["blocks_at_avatar"], st_p1["mixer"]["blocks_at_seat"] - st_p0["mixer"]["blocks_at_seat"]
     check("P: with a posed talker the viewer's voice counts blocks at the avatar and none at the seat", pa > 100 and ps == 0,
@@ -509,6 +593,19 @@ def main():
     check("F: a talker with no pose lands on the defined seat (same ears as E, voice counts blocks at the seat, avatar gone)",
           sf.get("visible", 1) == 0 and abs(ifx - ie) < 1.0 and blocks_seat > 50 and blocks_avatar == 0,
           f"ear L-R {ifx:+.1f} dB vs E {ie:+.1f} dB; blocks_at_seat +{blocks_seat}, blocks_at_avatar +{blocks_avatar} while silent; avatars drawn {sf.get('visible')}")
+    # H
+    ih1, ih2 = ear(sh1), ear(sh2, 0.4, 0.1)
+    hs = st_h2["mixer"]["blocks_at_seat"] - st_h1["mixer"]["blocks_at_seat"]
+    ha = st_h2["mixer"]["blocks_at_avatar"] - st_h1["mixer"]["blocks_at_avatar"]
+    check("H: a talker who published far from the seat and stopped is heard from the seat after the record goes stale, not from where they were",
+          sh2.get("visible", 1) == 0 and abs(ih2 - ie) < 1.0 and abs(ih2 - ih1) > 3.0 and hs > 50,
+          f"far pose ear L-R {ih1:+.1f} dB; after stopping {ih2:+.1f} dB; seat reference (E) {ie:+.1f} dB; blocks_at_seat +{hs}, blocks_at_avatar +{ha} between the two shots")
+    # I
+    if a.product:
+        ii = au3.mean_ild(si["mono_us"] - 1.2e6, si["mono_us"] + 0.1e6)
+        sc = st_i["mixer"]["blocks_at_seat"]
+        check("I: a member who never published a pose is heard from their seat (table formula, viewer turned so it is on the right)",
+              sgn(ii) == "right" and abs(ii) > THR_DB, f"seat {tuple(round(x, 2) for x in seat_c)} of {len(keys3)}; 3 kHz ear L-R {ii:+.1f} dB (expected right, below 0); blocks_at_seat so far {sc}")
     check("G: the friend resumes and the ears follow the avatar again", sg.get("visible", 0) >= 1 and sgn(ig) == "left" and be(st_end, "blocks_at_avatar") > be(st_f2, "blocks_at_avatar"), f"ear L-R {ig:+.1f} dB")
     print(f"head-turn-to-ear latency (median of {len(lats)} turns, 50% of the ear swing, probe-applied yaw -> WAV sink): {lat:.0f} ms; all: {['%.0f' % x for x in lats]}")
     json.dump({"fault": a.fault, "checks": checks, "latency_ms_median": lat, "latencies_ms": lats,

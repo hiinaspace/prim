@@ -138,8 +138,22 @@ func _rt_socket_path(sock: String) -> String:
 		return str(args["rt-socket"])
 	if sock != "":
 		return sock.get_base_dir().path_join("rt.sock")
+	# The same defaults as crates/prim-client/src/paths.rs: $XDG_RUNTIME_DIR/prim/rt.sock, else
+	# /tmp/prim-<uid>/rt.sock (no prim/ subdirectory there).
 	var xdg := OS.get_environment("XDG_RUNTIME_DIR")
-	return (xdg if xdg != "" else "/tmp/prim-%d" % OS.get_process_id()).path_join("prim/rt.sock")
+	if xdg != "":
+		return xdg.path_join("prim/rt.sock")
+	return "/tmp/prim-%s/rt.sock" % _uid()
+
+
+## The real uid, as paths.rs reads it (the owner of /proc/self); Godot has no call for it.
+func _uid() -> String:
+	var f := FileAccess.open("/proc/self/status", FileAccess.READ)
+	if f != null:
+		for line in f.get_as_text().split("\n"):
+			if line.begins_with("Uid:"):
+				return line.split("\t", false)[1] if "\t" in line else line.substr(4).strip_edges().split(" ")[0]
+	return "0"
 
 
 func _parse_args() -> void:

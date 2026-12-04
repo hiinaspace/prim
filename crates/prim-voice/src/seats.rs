@@ -98,6 +98,12 @@ impl Seats {
         room_seat(j, n)
     }
 
+    /// Test-only fault: the seat of the next member along the table.
+    pub fn room_position_shifted(&self, k: &Key) -> [f32; 3] {
+        let (j, n) = self.room_index(k);
+        room_seat((j + 1) % n, n)
+    }
+
     /// Where an untracked listener is: on their own seat, facing the table centre.
     pub fn room_default_listener(&self) -> ([f32; 3], [f32; 4]) {
         let (j, n) = self.room_index(&self.self_key);

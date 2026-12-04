@@ -71,6 +71,8 @@ options:
   --test-reorder N,K    TEST ONLY: hold every Nth media packet and send it after K more (K=1 swaps)
   --test-no-idle-skip   TEST ONLY: mixer renders silent peers too (A/B for the idle skip)
   --test-flip-azimuth   TEST ONLY: mirror every talker left-right at the renderer (V1 oracle fault)
+  --test-keep-last-pose TEST ONLY: a talker whose pose went stale stays where it was last seen (V1 oracle fault)
+  --test-seat-shift     TEST ONLY: a talker with no pose is put on the next member's seat (V1 oracle fault)
   --test-no-fade        TEST ONLY: mute and unmute without the 10 ms fade (clicks)
   --start-muted         start with the microphone muted (change it with `prim ctl voice`)
   --start-deaf          start deafened (nothing is rendered; the outgoing stream is unaffected)
@@ -156,6 +158,10 @@ pub struct Config {
     pub room_socket: Option<PathBuf>,
     /// Test-only fault: mirror every talker left-right at the renderer.
     pub test_flip_azimuth: bool,
+    /// Test-only fault: never expire a talker's last known position to the seat.
+    pub test_keep_last_pose: bool,
+    /// Test-only fault: seat a pose-less talker one place along the table.
+    pub test_seat_shift: bool,
     /// Start with the microphone muted / the output deafened.
     pub start_muted: bool,
     pub start_deaf: bool,
@@ -190,6 +196,8 @@ impl Default for Config {
             room_frame: false,
             room_socket: None,
             test_flip_azimuth: false,
+            test_keep_last_pose: false,
+            test_seat_shift: false,
             start_muted: false,
             start_deaf: false,
             tray_live: false,
@@ -288,6 +296,8 @@ impl Config {
         c.room_frame = !f.has("seat-frame") && c.seats.is_empty();
         c.room_socket = f.value("room-socket").map(PathBuf::from);
         c.test_flip_azimuth = f.has("test-flip-azimuth");
+        c.test_keep_last_pose = f.has("test-keep-last-pose");
+        c.test_seat_shift = f.has("test-seat-shift");
         c.stats_path = f.value("stats").map(PathBuf::from);
         c.stats_tone = f.has("stats-tone");
         c.dtx = !f.has("no-dtx");

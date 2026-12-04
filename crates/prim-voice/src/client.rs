@@ -113,6 +113,7 @@ impl Client {
         threads.push(crate::send::spawn(sh.clone()));
         threads.push(crate::recv::spawn(sh.clone()));
         if let Some(path) = sh.cfg.room_socket.clone().filter(|_| sh.cfg.room_frame) {
+            sh.poses.set_keep_last(sh.cfg.test_keep_last_pose);
             threads.push(crate::poses::spawn(sh.clone(), path)?);
         }
         threads.push(crate::mixer::spawn(sh.clone()));

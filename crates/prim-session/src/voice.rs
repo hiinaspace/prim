@@ -76,6 +76,8 @@ impl Voice {
         let mut a = vec![
             "voice".to_string(),
             format!("--rt-socket={}", paths::rt_socket(sock).display()),
+            // Poses are read from the room daemon: say where it is instead of letting voice guess.
+            format!("--room-socket={}", sock.display()),
             format!("--levels={}", paths::voice_levels(sock).display()),
             format!("--capture={capture}"),
             format!("--output={output}"),

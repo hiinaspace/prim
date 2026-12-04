@@ -122,6 +122,9 @@ pub struct Mixer {
     /// Output gain of the deafen fade: 1 hearing, 0 deaf.
     deaf_gain: f32,
     deaf_flushed: bool,
+    /// The last head each talker's avatar was read at: reused when the pose map is busy (the
+    /// subscription thread is writing), so the audio thread never waits on it.
+    last_head: std::collections::HashMap<Key, Option<[f32; 3]>>,
 }
 
 /// Scale a stereo block by a gain that moves linearly from `g0` to `g1` across it (one
@@ -165,6 +168,7 @@ impl Mixer {
             tail_blocks,
             deaf_gain: 1.0,
             deaf_flushed: false,
+            last_head: std::collections::HashMap::new(),
         }
     }
 
@@ -314,14 +318,26 @@ impl Mixer {
             let seat = if room {
                 // Where the talker's avatar is (their `member/<id>/pose`); a member with no
                 // fresh pose (their Godot is closed) is heard from their fixed seat.
-                match sh.poses.head_at(&key, now) {
+                let head = match sh.poses.try_head_at(&key, now) {
+                    Some(h) => {
+                        self.last_head.insert(key, h);
+                        h
+                    }
+                    None => self.last_head.get(&key).copied().flatten(),
+                };
+                match head {
                     Some(h) => {
                         at_avatar += 1;
                         h
                     }
                     None => {
                         at_seat += 1;
-                        timed(&sh.seats, &mut lock_ns).room_position(&key)
+                        let seats = timed(&sh.seats, &mut lock_ns);
+                        if sh.cfg.test_seat_shift {
+                            seats.room_position_shifted(&key)
+                        } else {
+                            seats.room_position(&key)
+                        }
                     }
                 }
             } else {
