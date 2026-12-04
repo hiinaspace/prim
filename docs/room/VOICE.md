@@ -244,8 +244,18 @@ Threads; the device callbacks only copy between preallocated ring buffers:
   `prim_hrtf::voice_gain(distance) × level_match`, sum. `level_match` is −4.7 dB:
   prim-hrtf runs that much louder than the Godot/Steam Audio path at equal gain
   (R2a), so the two match.
-- **output:** the device callback (cpal/ALSA → PipeWire), a WAV sink paced by the
-  wall clock for headless runs, or null.
+- **output:** the device callback (cpal), a WAV sink paced by the
+  wall clock for headless runs, or null. cpal's host is its PulseAudio client when a
+  server socket exists (PulseAudio, or PipeWire's pipewire-pulse: every PipeWire
+  desktop), else ALSA; `PRIM_AUDIO_HOST=alsa|pulse` forces one. The PulseAudio client
+  is pure Rust, so a bundle needs no sound library or ALSA plugin from the machine: the
+  Nix-built libasound in a bundle cannot load the system's `default -> pipewire` ALSA
+  plugin (`tools/test-voice-desktop-audio.py` reproduces and checks this). Pulse
+  streams ask for 40 ms output periods and 20 ms input fragments (the protocol default
+  is a buffer of about two seconds). When the voice process cannot open a device it
+  exits, the session reports `voice.state = "failed"` with the reason in `voice.detail`,
+  and the room menu shows "Voice off: <reason>" with the mute and deafen controls
+  disabled.
 - **capture:** the device callback, or a WAV file paced by a clock (synthetic
   talkers, with an optional ppm skew). An encoder thread makes 20 ms Opus packets
   (`voice_core::VoiceEncoder`) and sends `VoiceOut`.
