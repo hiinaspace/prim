@@ -234,7 +234,30 @@ def mic_peak(levels: Path, secs: float = 1.5) -> float:
     return best
 
 
-def run_session_checks(rig: ht.Rig, prim: Path, env: dict, out: Path) -> None:
+class Click:
+    """The real room menu in headless Godot, talking to the real session (tools/test-voice-click.gd)."""
+
+    def __init__(self, rig: ht.Rig, godot: str, client: Path, senv: dict, out: Path):
+        self.dir = out / "click"
+        self.dir.mkdir()
+        self.n = 0
+        genv = senv | {"XDG_DATA_HOME": str(Path(senv["XDG_RUNTIME_DIR"]) / "godot-data")}
+        Path(genv["XDG_DATA_HOME"]).mkdir(exist_ok=True)
+        script = ROOT / "tools/test-voice-click.gd"
+        self.proc = rig.spawn("godot-menu", [godot, "--headless", "--audio-driver", "Dummy", "--path", client,
+                                             "--script", script, "--", self.dir], genv)
+
+    def do(self, op: str, on: bool = False, wait: float = 12.0) -> dict:
+        self.n += 1
+        (self.dir / "cmd").write_text(json.dumps({"id": self.n, "op": op, "on": on}))
+        res = self.dir / f"res.{self.n}.json"
+        if not wait_for(res.exists, wait):
+            return {}
+        time.sleep(0.05)
+        return json.loads(res.read_text())
+
+
+def run_session_checks(rig: ht.Rig, prim: Path, env: dict, out: Path, godot: str | None, client: Path) -> None:
     rt = Path(env["XDG_RUNTIME_DIR"])
     penv = env | {"PULSE_SERVER": f"unix:{rt}/pulse/native"}
     sock = rt / "prim/room.sock"
@@ -275,6 +298,8 @@ def run_session_checks(rig: ht.Rig, prim: Path, env: dict, out: Path) -> None:
         log = out / "state/prim/session/voice.log"
         if log.exists():
             print("       voice.log: " + " | ".join(l for l in log.read_text().splitlines() if l.strip())[-400:])
+    check(source_of_capture(penv) == [], "muted start: no capture stream is open (no microphone indicator)",
+          ", ".join(source_of_capture(penv)))
     playing = streams(penv, "sink-inputs")
     check(bool(playing), "the sound server sees the voice process's playback stream", f"{len(playing)} sink-input(s)")
 
@@ -294,6 +319,48 @@ def run_session_checks(rig: ht.Rig, prim: Path, env: dict, out: Path) -> None:
     check(peak > 0.05, "the tone fed into the null source shows in the voice process's microphone level", f"peak {peak:.3f}")
     pid = v2.get("pid")
 
+    # 2b. A real click on the real menu, against the real session: the capture stream follows the
+    # microphone toggle (absent while muted, on the null source while live) and the menu shows
+    # what the session says, which is what voice itself reported.
+    click = Click(rig, godot, client, senv, out) if godot else None
+    if click is None:
+        print("  skip click checks (no --godot)")
+    else:
+        snap = click.do("snapshot", wait=40)
+        check(bool(snap) and snap["voice"].get("mic") and snap["mic_pressed"], "the menu connects to the session and shows the microphone on",
+              "" if snap else "no answer from the Godot driver")
+
+        def menu_matches(r: dict) -> bool:
+            st = voice_now()
+            return bool(r) and r["mic_pressed"] == bool(st.get("mic")) and r["deaf_pressed"] == bool(st.get("deaf")) \
+                and r["voice"].get("mic") == st.get("mic") and r["voice"].get("deaf") == st.get("deaf")
+
+        r = click.do("mic", False)
+        gone = bool(wait_for(lambda: source_of_capture(penv) == [], 5))
+        check(gone and not r.get("blocked") and not voice_now().get("mic") and menu_matches(r),
+              "click mute: the capture stream closes, voice and the menu say muted",
+              f"capture={source_of_capture(penv)} blocked={r.get('blocked')} menu mic={r.get('mic_pressed')} status mic={voice_now().get('mic')}")
+        r = click.do("mic", True)
+        back = bool(wait_for(lambda: SOURCE in source_of_capture(penv), 5))
+        check(back and not r.get("blocked") and bool(voice_now().get("mic")) and menu_matches(r),
+              "click unmute: the capture stream opens on the null source, voice and the menu say live",
+              f"capture={source_of_capture(penv)} menu mic={r.get('mic_pressed')} status mic={voice_now().get('mic')}")
+        r = click.do("deaf", True)
+        check(not r.get("blocked") and bool(voice_now().get("deaf")) and r.get("deaf_pressed") is True and menu_matches(r),
+              "click deafen: voice and the menu say deaf", f"menu deaf={r.get('deaf_pressed')} status deaf={voice_now().get('deaf')}")
+        r = click.do("deaf", False)
+        check(not r.get("blocked") and not voice_now().get("deaf") and r.get("deaf_pressed") is False and menu_matches(r),
+              "click undeafen: voice and the menu say hearing", f"menu deaf={r.get('deaf_pressed')} status deaf={voice_now().get('deaf')}")
+        # Both off: speakers still open and ready (the readiness rule), no capture stream.
+        click.do("mic", False)
+        r = click.do("deaf", True)
+        v_both = voice_now()
+        check(bool(v_both.get("audio_open")) and not v_both.get("mic") and bool(v_both.get("deaf")) and source_of_capture(penv) == [],
+              "muted and deafened: no capture stream, speakers open and ready", f"audio_open={v_both.get('audio_open')} menu: {menu_says(v_both)}")
+        click.do("deaf", False)
+        click.do("mic", True)
+        wait_for(lambda: SOURCE in source_of_capture(penv), 5)
+
     # 3. The sound server goes away mid-session (restarted, crashed) and comes back: the same voice
     # process says audio is closed, with a reason, then open again. (Removing just the sink would
     # not do: PipeWire moves the streams to a fallback device and audio keeps flowing.)
@@ -308,6 +375,20 @@ def run_session_checks(rig: ht.Rig, prim: Path, env: dict, out: Path) -> None:
     v3b = voice_now()
     check(bool(v3b.get("running")) and v3b.get("pid") == pid and not v3b.get("audio_open") and bool(v3b.get("audio_error")),
           "server still gone: still closed, still the same process", menu_says(v3b))
+    if click is not None:
+        # No device, microphone live: muting must still work (the toggle stays enabled), and the
+        # unmute must not be offered while nothing can open.
+        snap = click.do("snapshot")
+        check(bool(snap) and not snap["mic_disabled"] and snap["deaf_disabled"] and snap["label_visible"],
+              "no device, microphone on: the mute toggle stays enabled, deafen is off, the reason is shown",
+              f"mic_disabled={snap.get('mic_disabled')} deaf_disabled={snap.get('deaf_disabled')} label={snap.get('label')!r}")
+        r = click.do("mic", False)
+        st = voice_now()
+        check(not r.get("blocked") and not st.get("mic") and r.get("mic_pressed") is False and st.get("running") and st.get("pid") == pid,
+              "no device: a click mutes, voice reports muted, same process", f"status mic={st.get('mic')} menu mic={r.get('mic_pressed')}")
+        r = click.do("mic", True)
+        check(bool(r.get("blocked")) and not voice_now().get("mic"), "no device: unmuting is not offered (toggle disabled), nothing opens",
+              f"blocked={r.get('blocked')}")
     rig.spawn("pipewire-pulse-again", ["pipewire-pulse"], env)
     v4 = wait_for(lambda: (lambda x: x if x.get("audio_open") else None)(voice_now()), 25) or voice_now()
     back_ok = v4.get("running") and v4.get("pid") == pid and bool(v4.get("audio_open")) and not v4.get("audio_error")
@@ -315,6 +396,11 @@ def run_session_checks(rig: ht.Rig, prim: Path, env: dict, out: Path) -> None:
           f"pid {pid}->{v4.get('pid')} audio_open={v4.get('audio_open')!r} menu: {menu_says(v4)}")
     if not back_ok:
         diag(penv)
+    if click is not None:
+        r = click.do("mic", True)
+        up = bool(wait_for(lambda: SOURCE in source_of_capture(penv), 8))
+        check(up and not r.get("blocked") and bool(voice_now().get("mic")) and r.get("mic_pressed") is True,
+              "device back: a click unmutes, the capture stream opens on the null source", f"capture={source_of_capture(penv)} blocked={r.get('blocked')}")
 
     # 4. A 24-bit microphone: Pulse reports s24, prim asks for f32 and lets the server convert.
     spec = [l for l in sh(["pactl", "list", "short", "sources"], penv).stdout.splitlines() if f"\t{SOURCE24}\t" in l]
@@ -327,8 +413,11 @@ def run_session_checks(rig: ht.Rig, prim: Path, env: dict, out: Path) -> None:
     except (ValueError, StopIteration, KeyError):
         mic24 = None
     if check(mic24 is not None, "`prim voice devices` lists the 24-bit microphone", "" if mic24 else listing.stdout[-200:]):
-        sh([prim, "ctl", "--socket", sock, "session", "mic", "off"], senv)
+        # The microphone choice is read when voice starts: restart voice (off, on) around the change.
+        sh([prim, "ctl", "--socket", sock, "session", "voice", "off"], senv)
         (out / "audio.json").write_text(json.dumps({"v": 1, "input": mic24, "output": None}))
+        sh([prim, "ctl", "--socket", sock, "session", "voice", "on"], senv)
+        wait_for(lambda: voice_now().get("running") and voice_now().get("audio_open"), 25)
         sh([prim, "ctl", "--socket", sock, "session", "mic", "on"], senv)
         v5 = wait_for(lambda: (lambda x: x if x.get("mic") and (x.get("audio_open") or x.get("state") == "failed") else None)(
             voice_now()), 25) or voice_now()
@@ -386,6 +475,8 @@ def main() -> int:
     ap.add_argument("--prim", default=str(ROOT / "target/debug/prim"), help="the prim binary to test (a bundle's target/debug/prim)")
     ap.add_argument("--out", default=None, help="keep logs here (default: a temp dir, removed unless --keep)")
     ap.add_argument("--keep", action="store_true")
+    ap.add_argument("--godot", default=None, help="a Godot binary: also click the real room menu (needs the native extension staged in --client)")
+    ap.add_argument("--client", default=str(ROOT / "client"), help="the Godot project directory (default: the repo's client/)")
     a = ap.parse_args()
     prim = Path(a.prim).resolve()
     if not prim.exists():
@@ -418,7 +509,7 @@ def main() -> int:
     try:
         if start_servers(rig, env):
             run_tone_check(rig, prim, env, out)
-            run_session_checks(rig, prim, env, out)
+            run_session_checks(rig, prim, env, out, a.godot, Path(a.client).resolve())
     finally:
         try:
             rig.teardown(prim=prim)

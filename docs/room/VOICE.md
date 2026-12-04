@@ -187,20 +187,24 @@ voice --SetState (peers)--> daemon       voice --VoiceReport{ack,state}--> daemo
   = microphone live) and `voice_status {req}`. Both answer `{"kind":"voice","voice":{voice_running,
   session, incarnation, listening, mic, muted, deaf, tray_live, reported, tracking_held}}`;
   errors are `voice_not_running`, `voice_reconnecting`, `voice_no_ack` (no `VoiceReport`
-  within 1 s) and `bad_request` (nothing to change). A request with no voice client is **not
-  remembered**. `voice_reconnecting` means a voice lease ended less than 4 s ago, or ended
+  within 1 s) and `bad_request`. A request with no voice client is **not
+  remembered**. With none of `mic`/`deaf`/`tray_live` it is a *query*: voice answers with its
+  report (and counts it as a sign of life from its controller, see Ownership below). The reply also
+  carries `audio_open` and `audio_error`. `voice_reconnecting` means a voice lease ended less than 4 s ago, or ended
   while the request waited (so it may or may not have been applied): the process is
   reconnecting in place. **Do not restart voice on it** (a second launch would be refused
   BUSY or fight the first); wait a moment and repeat the command (controls are idempotent) or
   read `voice_status`. Only `voice_not_running` after the grace means start voice.
 - **rt messages.** `VoiceControl{req u32 != 0, mic, deaf, tray_live}` (0x87, daemon to
   client; each field is one byte: 0 leave, 1 false, 2 true). `VoiceReport{ack u32, state u8}`
-  (0x06, client to daemon; `state` bits: 1 muted, 2 deaf, 4 tray_live; `ack` is the request it
+  (0x06, client to daemon; `state` bits: 1 muted, 2 deaf, 4 tray_live, 8 audio open, bits 4-5 the
+  reason it is not (0 opening, 1 output, 2 input, 3 lost); `ack` is the request it
   answers, 0 for a change the client made itself). `TrackingLease{held}` (0x88, daemon to
   client; sent on voice acquire with the current state and on every tracking acquire/release).
   The client sends `SetState` (the `member/<id>/voice` flags) and then `VoiceReport`.
-- **Mute** drops frames before the encoder; capture keeps running (so the OS microphone
-  indicator stays on while muted). The gate cuts capture into 20 ms frames and reads the target
+- **Mute** drops frames before the encoder. With a real device the capture stream is closed
+  while muted (no OS microphone indicator, and a machine with no microphone can listen) and
+  opened again at unmute. The gate cuts capture into 20 ms frames and reads the target
   at each frame boundary: the first muted frame fades out over 10 ms, then whole frames are
   dropped. The first muted frame ends the talkspurt (END marker, consumes a seq with the
   timestamp of that frame); every dropped frame advances only the timestamp by 960, so seq is
@@ -220,13 +224,43 @@ voice --SetState (peers)--> daemon       voice --VoiceReport{ack,state}--> daemo
   back to the seat/origin pose (default head, identity rotation) at once. The daemon also drops
   its stale forwarded pose.
 - **Start flags:** `--start-muted`, `--start-deaf`, `--tray-live`. A supervisor should start
-  voice with `--capture device --output device --start-muted` and control it afterwards.
+  voice with `--supervised --capture device --output device` and control it afterwards.
+  `--supervised` starts muted whatever else is given and mutes the client by itself when no
+  `VoiceControl` (a query counts) arrives for 3 s.
 - **Acknowledgement.** The control thread sets the targets, waits up to 100 ms until the
   encoder and the mixer have each passed a frame boundary under the new version, then reports
   (`control_ack_timeouts` counts a miss). The rt reader never waits for it.
 - **CLI:** `prim ctl voice mute|unmute|deafen|undeafen|tray-live|no-tray|status` prints the
   client's report as JSON (exit 1 with `voice not running` or `no ack`).
 - **Oracles:** `tools/r0/oracles.py vc` (see "Oracles (R0)").
+
+## Ownership (round 3)
+
+Voice owns `mic_live`, `deafened`, `audio_open` and `audio_error`. The session keeps only what
+was asked for and pushes it with the `VoiceControl` fields over the existing channel; it never
+infers state from launch arguments, pids or files (`--audio-status` is gone).
+
+- Every voice process the session starts is `--supervised`: the microphone is not live until
+  the session says so, and the session pushes the wanted state (both fields) as soon as the
+  process answers with the incarnation the session gave it (`--incarnation`), which is also
+  how the session knows the answer is from its own child. A voice left by an older session is
+  never adopted or signalled.
+- `prim ctl voice mute|unmute|deafen|undeafen` goes through the session when one answers (one
+  write path, so a later replacement of voice cannot undo a mute); with no session it talks to
+  voice directly.
+- Muting wins: a mute the voice client makes itself (link loss, tracking loss) is adopted as
+  the wanted state; an unmute counts only when voice's report says so.
+- The session status is built from a report no older than 1.5 s. A client that does not answer
+  (frozen, starting, dead) shows as unavailable: `audio_open` false, microphone off, with a
+  reason. The setters wait up to 1.5 s for the confirmation, and the menu polls every 0.5 s.
+- A voice that hears nothing from its controller for 3 s mutes itself. Its lifetime is tied to
+  the session with `PR_SET_PDEATHSIG` (SIGTERM, set from one long-lived spawner thread because
+  the signal follows the forking *thread*). **Windows:** the same rule is a Job Object with
+  `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` holding the voice process; not built yet.
+- Restarts back off: 1 s doubling to 60 s (a run that lasted 30 s starts over), 5 s doubling
+  for devices that would not open, none for a usage error (exit 2) or another program holding
+  the lease (exit 3). Only the last 8 KB of `voice.log` is read, and a log past 512 KB is
+  rotated to `voice.log.1`.
 
 ## `prim-voice`
 
@@ -256,19 +290,18 @@ Threads; the device callbacks only copy between preallocated ring buffers:
   streams ask for 40 ms output periods and 20 ms input fragments (the protocol default
   is a buffer of about two seconds). A microphone whose native format the callback does
   not read directly (packed 24-bit, 8-bit) is opened as `f32` and the server converts.
-  **Audio readiness.** `--audio-status PATH` (the session passes it) publishes
-  `{pid, open, error}`: `open` is true only once every device stream has called back, so a
-  stream the sound server never serves is not open. A stream error, a stalled callback
-  or a failed reopen sets `open` false with the latest reason and keeps retrying every
-  250 ms; the first successful reopen clears the reason. The session passes both through
-  as `voice.audio_open` and `voice.audio_error`, and the room menu enables mute and
-  deafen only while `audio_open` is true; otherwise it shows "Voice off: <reason>"
-  ("opening the audio devices" while a client is just starting). When the devices will not
-  open at all the voice process exits, the session reports `voice.state = "failed"` with the
-  reason in `voice.detail`, keeps the message up, and starts voice again every 5 s while a
-  room is up, so a headset plugged in later is picked up without a restart. A saved device
-  whose display name matches more than one device (and whose id is gone) counts as missing,
-  so the system default is used rather than a guess.
+  **Audio readiness.** Voice reports it in every `VoiceReport` (`audio_open`, plus the reason).
+  "Ready" means: the speakers are open (when the output is a device), and the microphone is
+  open only while it is live. Muted, the microphone is not needed, so with the microphone
+  muted *and* deafened the speakers must still be open to be ready (the output stays open when
+  deafened: the mixer renders silence). A stream is open only once it has called back; a stream
+  error, a stalled callback or a failed reopen reports not-open with the reason and retries
+  every 250 ms. When the devices will not open at all at start, voice exits with code 6 and
+  the session starts it again after 5 s, doubling to 60 s. The room menu shows "Voice off:
+  <reason>" and enables the deafen toggle only while ready; the microphone toggle also stays
+  enabled while the microphone is on, so muting is always possible. A saved device whose display
+  name matches more than one device (and whose id is gone) counts as missing, so the system
+  default is used rather than a guess.
 - **capture:** the device callback, or a WAV file paced by a clock (synthetic
   talkers, with an optional ppm skew). An encoder thread makes 20 ms Opus packets
   (`voice_core::VoiceEncoder`) and sends `VoiceOut`.

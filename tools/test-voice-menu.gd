@@ -49,6 +49,13 @@ func _init() -> void:
 	menu.refresh()
 	check(menu.voice_label.visible and menu.voice_label.text == "Voice off: the device is no longer available", "device lost: label says why: " + menu.voice_label.text)
 	check(menu.mic_button.disabled and menu.deafen_button.disabled, "device lost: mic and deafen disabled")
+	# a live microphone whose device is gone: the mute toggle stays enabled (muting is always possible), deafen is off
+	st.voice = R.duplicate()
+	st.voice["mic"] = true
+	st.voice["audio_open"] = false
+	st.voice["audio_error"] = "the device is no longer available"
+	menu.refresh()
+	check(not menu.mic_button.disabled and menu.deafen_button.disabled, "device lost, microphone on: mute stays enabled, deafen disabled")
 	# running, nothing reported yet (the process just started)
 	st.voice = R.duplicate()
 	st.voice["audio_open"] = false

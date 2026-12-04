@@ -111,7 +111,7 @@ impl Rig {
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
-        let mut rig = Rig {
+        let rig = Rig {
             dir,
             sock,
             session,

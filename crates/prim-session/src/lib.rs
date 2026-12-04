@@ -190,7 +190,7 @@ pub fn run(opts: Options) -> Result<()> {
     };
     let listener = bind(&ctl_path)?;
     let mut room = Room::new();
-    let mut voice = Voice::new(opts.voice);
+    let voice = Voice::new(opts.voice);
     // The room daemon outlives a session and is adopted. Voice does not: it dies with its
     // session, and a voice an older build left is taken over by the next start.
     room.adopt(&opts.room_socket);

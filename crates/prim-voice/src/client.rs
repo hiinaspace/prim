@@ -221,14 +221,13 @@ struct Dir {
     streams: Option<crate::device::Streams>,
     /// Set by the first callback after opening (the stream is then really open).
     opened_us: u64,
-    last_cb_us: u64,
     /// Earliest time to try opening again after a failure.
     retry_us: u64,
 }
 
 impl Dir {
     fn new() -> Dir {
-        Dir { streams: None, opened_us: 0, last_cb_us: 0, retry_us: 0 }
+        Dir { streams: None, opened_us: 0, retry_us: 0 }
     }
 }
 
