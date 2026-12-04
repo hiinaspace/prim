@@ -152,7 +152,7 @@ func _ik() -> void:
 	await _settle(0.5)
 	var scn := [
 		await _measure("stand_pose", "pose", Vector3(0, 1.7, 3.5), 0.0),
-		await _measure("turned_pose", "pose", Vector3(1.0, 1.7, 2.0), deg_to_rad(110.0)),
+		await _measure("turned_pose", "pose", Vector3(-3.0, 1.7, -1.0), deg_to_rad(110.0)),
 		await _measure("crouch_reach", "reach", Vector3(-1.0, 1.15, 2.5), deg_to_rad(-40.0)),
 	]
 	await _snap_png("pose_turned")
@@ -181,9 +181,115 @@ func _ik() -> void:
 			if absf(c - want_c[h * 5 + f]) > 0.03:
 				curl_ok = false
 	_check("fingers show the scripted curls (each within 0.03)", curl_ok, {"shown": shown, "want": Array(want_c)})
+	await _fingers_signed()
+	await _palms()
 	# first-person head hiding
 	await _headhide()
+	await _hand_stills()
 	_finish()
+
+
+# The geometry below uses only drawn bone positions (and the rest pose for a sign convention), never the driver's own numbers.
+func _hand_geom(side: String) -> Dictionary:
+	var b = app.local_body.body
+	var w: Vector3 = b.bone_global(side + "Hand").origin
+	var mid: Vector3 = b.bone_global(side + "MiddleProximal").origin
+	var idx: Vector3 = b.bone_global(side + "IndexProximal").origin
+	var lit: Vector3 = b.bone_global(side + "LittleProximal").origin
+	var f := (mid - w).normalized()
+	var n := f.cross(idx - lit).normalized()
+	# sign: Alicia's rest pose is a T with palms down, so her palm normal at rest points down
+	var sk: Skeleton3D = b.skeleton
+	var r := func(n_: String) -> Vector3: return sk.get_bone_global_rest(sk.find_bone(side + n_)).origin
+	var rf: Vector3 = ((r.call("MiddleProximal") as Vector3) - (r.call("Hand") as Vector3)).normalized()
+	var rn := rf.cross((r.call("IndexProximal") as Vector3) - (r.call("LittleProximal") as Vector3)).normalized()
+	if rn.y > 0.0:
+		n = -n
+	return {"f": f, "n": n, "wrist": w}
+
+
+func _bend(side: String, finger: String) -> float:
+	# how far the fingertip (distal bone) sits on the palm side of the finger's base: positive = curled toward the palm
+	var b = app.local_body.body
+	var g := _hand_geom(side)
+	var d: Vector3 = b.bone_global(side + finger + "Distal").origin - b.bone_global(side + finger + "Proximal").origin
+	return d.dot(g["n"])
+
+
+func _fingers_signed() -> void:
+	var lb = app.local_body
+	var s := Motion.sample("reach", 0.0, Vector3(0, 1.7, 3.5), 0.0)
+	var res := {}
+	for c in [0.0, 1.0]:
+		s["curls"] = PackedFloat32Array([c, c, c, c, c, c, c, c, c, c])
+		lb.script_override = s
+		app.camera.global_transform = s["head"]
+		await _settle(1.2)
+		for side in ["Left", "Right"]:
+			for fg in ["Index", "Middle", "Ring", "Little"]:
+				res["%s%s@%s" % [side, fg, str(int(c))]] = _bend(side, fg)
+			var b = lb.body
+			res["%sThumbIdx@%s" % [side, str(int(c))]] = (b.bone_global(side + "ThumbDistal").origin - b.bone_global(side + "IndexProximal").origin).length()
+	for side in ["Left", "Right"]:
+		for fg in ["Index", "Middle", "Ring", "Little"]:
+			var d: float = res["%s%s@1" % [side, fg]] - res["%s%s@0" % [side, fg]]
+			_check("fingers: %s %s moves toward the palm as curl goes 0 to 1 (>= 2 cm)" % [side, fg], d >= 0.02, {"bend_0": res["%s%s@0" % [side, fg]], "bend_1": res["%s%s@1" % [side, fg]]})
+		var t0: float = res["%sThumbIdx@0" % side]
+		var t1: float = res["%sThumbIdx@1" % side]
+		_check("fingers: %s thumb tip moves toward the index base (>= 10%%)" % side, t1 <= t0 * 0.9, {"d0": t0, "d1": t1})
+
+
+func _v(v: Vector3) -> Array:
+	return [snappedf(v.x, 0.01), snappedf(v.y, 0.01), snappedf(v.z, 0.01)]
+
+
+func _angle_deg(a: Vector3, b: Vector3) -> float:
+	return rad_to_deg(acos(clampf(a.dot(b), -1.0, 1.0)))
+
+
+func _palms() -> void:
+	# The intended hand is the motion's own flat orientation (fingers -Z, palm -Y at identity), not the grip.
+	var lb = app.local_body
+	for pose in ["pose", "reach", "roll"]:
+		var s := Motion.sample(pose, 0.0, Vector3(0, 1.7, 3.5), deg_to_rad(30.0))
+		s["curls"] = PackedFloat32Array([0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+		lb.script_override = s
+		app.camera.global_transform = s["head"]
+		await _settle(1.5)
+		for i in 2:
+			var side := "Left" if i == 0 else "Right"
+			var grip: Transform3D = s["left"] if i == 0 else s["right"]
+			var g := _hand_geom(side)
+			var flat: Transform3D = s["left_flat"] if i == 0 else s["right_flat"]
+			var want_n: Vector3 = -flat.basis.y
+			var want_f: Vector3 = -flat.basis.z
+			var an := _angle_deg(g["n"], want_n)
+			var af := _angle_deg(g["f"], want_f)
+			_check("palm: %s %s palm faces the way the controller's does (within 20 deg)" % [pose, side], an <= 20.0, {"deg": snappedf(an, 0.1), "n_in_grip": _v(grip.basis.inverse() * g["n"]), "f_in_grip": _v(grip.basis.inverse() * g["f"])})
+			_check("palm: %s %s fingers point the way the controller's do (within 20 deg)" % [pose, side], af <= 20.0, {"deg": snappedf(af, 0.1)})
+
+
+func _hand_stills() -> void:
+	var lb = app.local_body
+	var s := Motion.sample("roll", 0.0, Vector3(-4.0, 1.7, 0.5), 0.0)
+	s["curls"] = PackedFloat32Array([0.4, 0.5, 0.5, 0.5, 0.5, 0.4, 0.5, 0.5, 0.5, 0.5])
+	lb.script_override = s
+	app.camera.global_transform = s["head"]
+	await _settle(1.5)
+	var cam := Camera3D.new()
+	add_child(cam)
+	cam.fov = 35.0
+	cam.cull_mask = 0xFFFFF & ~Body.LOCAL_FIRST
+	for side in ["Left", "Right"]:
+		var g := _hand_geom(side)
+		var c: Vector3 = lb.body.bone_global(side + "MiddleProximal").origin
+		cam.global_position = c + g["n"] * 0.32 + g["f"] * -0.05
+		cam.look_at(c, g["f"])
+		cam.current = true
+		await _settle(0.4)
+		await _snap_png("hand_" + side.to_lower())
+	cam.queue_free()
+	app.camera.current = true
 
 
 func _region_diff(a: Image, b: Image, c: Vector2, r: float) -> int:
@@ -204,7 +310,7 @@ func _region_diff(a: Image, b: Image, c: Vector2, r: float) -> int:
 func _headhide() -> void:
 	var lb = app.local_body
 	var b = lb.body
-	var s := Motion.sample("pose", 0.0, Vector3(0, 1.7, 3.5), 0.0)
+	var s := Motion.sample("pose", 0.0, Vector3(-4.0, 1.7, 0.5), 0.0)
 	lb.script_override = s
 	app.camera.global_transform = s["head"]
 	await _settle(1.5)
@@ -333,6 +439,10 @@ func _do(line: String) -> void:
 				break
 		"localbody":
 			app.local_body.body.visible = w[1] == "1"
+		"seqjump":
+			app.local_body.jump_seq(int(w[1]))
+		"place":
+			app.camera.position = Vector3(float(w[1]), float(w[2]), float(w[3]))
 		"chase":
 			app.local_body.toggle_chase()
 		"quit":

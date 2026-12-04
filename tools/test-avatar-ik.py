@@ -5,13 +5,14 @@
 # ///
 """AV1 M1 oracle: the local Alicia is posed from head and hands by IK. Desktop, headless sway, no room.
 
-  tools/test-avatar-ik.py [--fault ik-off|swap-hands|head-visible] [--godot BIN] [--bundle DIR] [--out DIR]
+  tools/test-avatar-ik.py [--fault ik-off|swap-hands|head-visible|curl-flip|hand-roll] [--godot BIN] [--bundle DIR] [--out DIR]
 
 One windowed Godot client inside a private headless sway, with one `prim session` so the client has its
 daemon. `--avatar-test ik` (client/avatar/avatar_test.gd) puts the body through three fixed head-and-hands
 poses, restated in that file, and measures the engine's own skeleton: hand bones within 5 cm of their wrist
 targets, elbows bent below the shoulder-hand line (not inverted), hands on the correct side, feet on the floor
-under the body, head under the eye point, fingers showing the scripted curls; then renders the head from two
+under the body, head under the eye point, fingers showing the scripted curls; then (check fixes) fingers must bend toward the palm side as curl goes 0 to 1 (signed, from drawn bone positions)
+and each drawn palm normal and finger direction must match the controller's within 20 degrees in three poses, then renders the head from two
 cameras that differ only in cull mask: the owner's (head must not be drawn) and a second one (it must).
 A faulted run must exit non-zero (red before green). Outputs: OUT/ik.report.json, stills, logs.
 """
@@ -20,7 +21,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 ap = argparse.ArgumentParser()
-ap.add_argument("--fault", choices=["ik-off", "swap-hands", "head-visible"])
+ap.add_argument("--fault", choices=["ik-off", "swap-hands", "head-visible", "curl-flip", "hand-roll"])
 ap.add_argument("--godot")
 ap.add_argument("--bundle", default=str(ROOT))
 ap.add_argument("--out", default=None)
@@ -60,12 +61,14 @@ def mesa_env(env):
     except OSError:
         pass
     icd = "share/vulkan/icd.d/radeon_icd.x86_64.json"
-    cands = [os.environ.get("PRIM_MESA"), str(BUNDLE / ".local/mesa")] + sorted(glob.glob(str(Path.home() / ".cache/prim-try/roots/mesa-*"))) + [str(Path.home() / "code/prim-gw/.local/mesa")]
+    cands = [os.environ.get("PRIM_MESA"), str(BUNDLE / ".local/mesa")] + sorted(glob.glob(str(Path.home() / ".cache/prim-try/roots/mesa-*")))
     for c in cands:
         if c and (Path(c) / icd).exists():
             env["VK_DRIVER_FILES"] = str(Path(c) / icd)
             env["VK_LOADER_LAYERS_DISABLE"] = "~implicit~"
             break
+    else:
+        print("note: no Mesa Vulkan ICD found (set PRIM_MESA to a mesa store path); using the system driver", file=sys.stderr)
     return env
 
 

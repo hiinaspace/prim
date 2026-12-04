@@ -35,7 +35,7 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
 ap = argparse.ArgumentParser()
-ap.add_argument("--fault", choices=["mirror-lr", "bone-order", "stale-forever", "no-flag"])
+ap.add_argument("--fault", choices=["mirror-lr", "bone-order", "stale-forever", "no-flag", "flag-lost", "flag-lost-noretry", "keep-seq"])
 ap.add_argument("--godot")
 ap.add_argument("--bundle", default=str(ROOT))
 ap.add_argument("--out", default=None)
@@ -86,11 +86,13 @@ def mesa_env(env):
     except OSError:
         pass
     icd = "share/vulkan/icd.d/radeon_icd.x86_64.json"
-    for c in [os.environ.get("PRIM_MESA"), str(BUNDLE / ".local/mesa")] + sorted(glob.glob(str(Path.home() / ".cache/prim-try/roots/mesa-*"))) + [str(Path.home() / "code/prim-gw/.local/mesa")]:
+    for c in [os.environ.get("PRIM_MESA"), str(BUNDLE / ".local/mesa")] + sorted(glob.glob(str(Path.home() / ".cache/prim-try/roots/mesa-*"))):
         if c and (Path(c) / icd).exists():
             env["VK_DRIVER_FILES"] = str(Path(c) / icd)
             env["VK_LOADER_LAYERS_DISABLE"] = "~implicit~"
             break
+    else:
+        print("note: no Mesa Vulkan ICD found (set PRIM_MESA to a mesa store path); using the system driver", file=sys.stderr)
     return env
 
 
@@ -322,7 +324,7 @@ def main():
     ea, eb = dict(base), dict(base)
     ea.update(envs["a"]); eb.update(envs["b"])
     ea["XDG_RUNTIME_DIR"] = eb["XDG_RUNTIME_DIR"] = env["XDG_RUNTIME_DIR"]
-    ea["PRIM_FAULT"] = a.fault if a.fault in ("mirror-lr", "stale-forever") else ""
+    ea["PRIM_FAULT"] = a.fault if a.fault in ("mirror-lr", "stale-forever", "flag-lost", "flag-lost-noretry", "keep-seq") else ""
     eb["PRIM_FAULT"] = {"bone-order": "bone-order", "no-flag": "no-flag"}.get(a.fault, "")
     eb["PRIM_SPAWN_X"] = "1.0"
     common = ["--display-driver", "wayland", "--audio-driver", "Dummy", "--path", BUNDLE / "client", "--xr-mode", "off", "--resolution", "960x540"]
@@ -336,6 +338,10 @@ def main():
     s = wait_for(lambda s: (avatar_of(s, key_b) or {}).get("src") == "snapshot" and (avatar_of(s, key_b) or {}).get("body_rx", 0) > 20, 90, "snapshots flowing")
     if not check("the friend's body arrives (A draws B from snapshots)", s is not None, json.dumps((stats() or {}).get("avatars"))):
         return
+    cmd("b", "stop")
+    cmd("b", "place -5 1.7 -3")  # the friend stands clear of the theater's glowing capsule
+    cmd("b", "drive wave")
+    time.sleep(1.0)
     cmd("a", "viewbody")
     time.sleep(2.0)
     cmd("a", "shot still_wave1")
@@ -442,6 +448,9 @@ def main():
     d_pose = s1["received_pose"] - s0["received_pose"]
     check("M3a: a peer that is not drawing avatars receives zero body datagrams in 4 s", d_rx == 0 and d_off == 0 and d_sent == 0, f"A body_rx +{d_rx}, body_off +{d_off}; B sent_to[A] +{d_sent}")
     check("M3b: it still gets the head-and-hands record (about 20 Hz)", d_pose >= 40, f"+{d_pose} records in 4 s")
+    # the counter moves on by more than half the u16 window while A is not drawing (a long pause), then A resumes
+    cmd("b", "seqjump 40000")
+    time.sleep(0.5)
     cmd("a", "drawing 1")
     t_on = mono_us()
     ok = None
@@ -453,7 +462,7 @@ def main():
             ok = (mono_us() - t_on) / 1000
             break
         time.sleep(0.05)
-    check("M3c: flipping it back on resumes the body within a second", ok is not None and ok <= 1000, f"{ok} ms")
+    check("M3c: flipping it back on resumes the body within 0.5 s, even after the sender's counter moved on by 40,000", ok is not None and ok <= 500, f"{ok} ms")
     res["flag"] = {"off_rx": d_rx, "off_sent": d_sent, "off_pose_records": d_pose, "resume_ms": ok}
     cmd("a", "shot still_after")
     time.sleep(1.0)

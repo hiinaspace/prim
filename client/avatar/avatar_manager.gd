@@ -39,7 +39,10 @@ var fault_no_flag := OS.get_environment("PRIM_FAULT") == "no-flag"
 var loss := 0.0 # PRIM_AVATAR_LOSS: test-only receive-side loss probability
 var _rng := RandomNumberGenerator.new()
 var body_log_path := "" # test hook: one JSON line per frame, per remote avatar (what is displayed)
-var _flag_sent := -1
+var _flag_sent := -1 # what the daemon last showed us for our own flag record (-1 unknown)
+var fault_flag_lost := OS.get_environment("PRIM_FAULT") in ["flag-lost", "flag-lost-noretry"]
+var fault_no_retry := OS.get_environment("PRIM_FAULT") == "flag-lost-noretry" # what the old code did: no retry
+var _flag_lost_done := false
 
 
 func setup(c: PrimClient, me_callable: Callable, name_callable: Callable) -> void:
@@ -87,10 +90,15 @@ func set_drawing(on: bool) -> void:
 	_publish_flag()
 
 
+## The flag counts as published only when the daemon hands our own record back (_on_flag); until then the
+## once-a-second refresh in _process asks again, so a lost or rejected write heals by itself.
 func _publish_flag() -> void:
 	var want := 1 if drawing else 0
-	if client.is_daemon_connected() and client.write_state("member", "avatars", false, false, PackedByteArray([1, want])) >= 0:
-		_flag_sent = want
+	if fault_flag_lost and not _flag_lost_done: # oracle fault: the first write never reaches the daemon
+		_flag_lost_done = true
+		return
+	if client.is_daemon_connected():
+		client.write_state("member", "avatars", false, false, PackedByteArray([1, want]))
 
 
 ## Members that said they draw avatars (and are not me): where the sender sends bodies.
@@ -112,6 +120,8 @@ func _on_flag(path: String, writer: String, value: PackedByteArray) -> void:
 	var parts := path.split("/")
 	if parts.size() != 3 or parts[0] != "member" or parts[2] != "avatars" or parts[1] != writer:
 		return
+	if writer == str(me_fn.call()):
+		_flag_sent = value[1] if value.size() == 2 and value[0] == 1 else -1
 	if value.size() == 2 and value[0] == 1 and value[1] <= 1:
 		peer_drawing[writer] = value[1] == 1
 	else:
@@ -218,7 +228,7 @@ func _process(dt: float) -> void:
 		_flag_timer = 1.0
 		# Minimised means not drawing (a later round may add an overlay-only mode); explicit set_drawing
 		# calls (tests, --no-avatars) win while they stand.
-		if (1 if drawing else 0) != _flag_sent:
+		if (1 if drawing else 0) != _flag_sent and not (fault_no_retry and _flag_lost_done):
 			_publish_flag()
 	if not drawing:
 		for key in avatars:

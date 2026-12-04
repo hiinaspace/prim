@@ -40,6 +40,7 @@ var seq_newest := -1
 var body_rx := 0
 var body_old := 0
 var failed := false
+var fault_keep_seq := OS.get_environment("PRIM_FAULT") == "keep-seq" # oracle fault: the baseline survives a gap
 var fault_nointerp := OS.get_environment("PRIM_FAULT") == "nointerp"
 var fault_mirror := OS.get_environment("PRIM_FAULT") == "mirror-x"
 ## PRIM_FAULT=stale-forever: a snapshot never expires (the fallback never happens).
@@ -95,6 +96,11 @@ func push(now: float, decoded: Dictionary) -> void:
 ## A decoded solved-body datagram (Wire.decode), `age_s` after the sender made it, arriving at `now`.
 ## Returns false when it is older than one already taken (reordered or duplicated: dropped).
 func push_body(now: float, age_s: float, snap: Dictionary) -> bool:
+	# The sequence baseline only means something while snapshots are flowing. After a gap (the receiver was in
+	# record fallback, or not drawing) the sender's counter may have moved on by more than half the u16 window,
+	# and a valid new packet would look "older": take the first packet after BODY_STALE_S unconditionally.
+	if last_body_rx >= 0.0 and now - last_body_rx >= BODY_STALE_S and not fault_keep_seq:
+		seq_newest = -1
 	if seq_newest >= 0 and not Wire.seq_newer(snap["seq"], seq_newest):
 		body_old += 1
 		return false

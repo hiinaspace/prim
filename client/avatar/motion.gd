@@ -24,11 +24,21 @@ const TAU_ := TAU
 
 
 static func names() -> Array:
-	return ["wave", "reach", "pose"]
+	return ["wave", "reach", "pose", "roll"]
 
 
 static func _yaw_basis(yaw: float) -> Basis:
 	return Basis(Vector3.UP, yaw)
+
+
+## The controller-grip rotation that a hand held in the flat orientation `flat` would produce, by the
+## convention the avatar driver was tuned with (project/avatars/hand_pose.gd, 6 cm wrist shift along grip +Y):
+## in the grip's frame the fingers point -Y and the palm faces +X (left hand) or -X (right hand). Not
+## verified against a headset in this round.
+static func grip_of_flat(flat: Basis, left: bool) -> Basis:
+	var y := flat.z # fingers: grip -Y = flat -Z
+	var x := -flat.y if left else flat.y # palm: grip (+X left, -X right) = flat -Y
+	return Basis(x, y, x.cross(y))
 
 
 ## base: the head position (eye height included) to stand at; yaw0: its facing, radians about +Y.
@@ -60,6 +70,11 @@ static func sample(name: String, t: float, base: Vector3, yaw0: float) -> Dictio
 			var c := 0.5 + 0.5 * sin(TAU_ * 0.4 * t)
 			for i in 10:
 				curls[i] = c
+		"roll": # hands in front of the chest, palms turned toward each other (a rolled wrist the IK must honour)
+			lp = Vector3(-0.15, -0.25, -0.38)
+			rp = Vector3(0.15, -0.25, -0.38)
+			lrot = Basis(Vector3.FORWARD, deg_to_rad(90))
+			rrot = Basis(Vector3.FORWARD, deg_to_rad(-90))
 		"pose":
 			lp = Vector3(-0.15, -0.05, -0.42)
 			rp = Vector3(0.45, -0.45, -0.10)
@@ -71,8 +86,11 @@ static func sample(name: String, t: float, base: Vector3, yaw0: float) -> Dictio
 	var head_basis := yb
 	return {
 		"head": Transform3D(head_basis, head_pos),
-		"left": Transform3D(yb * lrot, head_pos + yb * lp),
-		"right": Transform3D(yb * rrot, head_pos + yb * rp),
+		"left": Transform3D(yb * grip_of_flat(lrot, true), head_pos + yb * lp),
+		"right": Transform3D(yb * grip_of_flat(rrot, false), head_pos + yb * rp),
+		# what the motion means, as a flat hand (fingers -Z, palm facing -Y at identity): the oracle compares the drawn hand to this
+		"left_flat": Transform3D(yb * lrot, head_pos + yb * lp),
+		"right_flat": Transform3D(yb * rrot, head_pos + yb * rp),
 		"flags": 1 | 2 | 4, # PrimPose.FLAG_LEFT | FLAG_RIGHT | FLAG_VR (scripted hands are "tracked")
 		"curls": curls,
 	}

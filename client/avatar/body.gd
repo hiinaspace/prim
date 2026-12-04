@@ -37,11 +37,14 @@ const FINGER_JOINTS := [["Metacarpal", "Proximal", "Distal"], ["Proximal", "Inte
 enum Mode { IK, SNAPSHOT }
 
 class FingerMod extends SkeletonModifier3D:
-	## Curl each finger: rest rotation, then a bend about the bone's own X axis per joint.
+	## Curl each finger: rest rotation, then a bend about the bone's own X axis per joint. The thumb's bones are
+	## oriented differently (found by scanning the axes against the thumb-to-index distance): its bend is about
+	## local Y, mirrored between hands.
 	var curls := PackedFloat32Array([0, 0, 0, 0, 0, 0, 0, 0, 0, 0]) # left thumb..little, right thumb..little
 	var bones: Array = [] # [hand 0/1][finger 0..4] -> PackedInt32Array of 3 bone indices
 	var gain := 1.2
 	var mirror_fault := false # oracle fault: left and right curls swapped
+	var flip_fault := false # oracle fault (PRIM_FAULT=curl-flip): fingers bend backwards
 
 	func _process_modification_with_delta(_delta: float) -> void:
 		var sk := get_skeleton()
@@ -54,7 +57,7 @@ class FingerMod extends SkeletonModifier3D:
 					if b < 0:
 						continue
 					var rest := sk.get_bone_rest(b).basis.get_rotation_quaternion()
-					sk.set_bone_pose_rotation(b, rest * Quaternion(Vector3.RIGHT, c * gain))
+					sk.set_bone_pose_rotation(b, rest * Quaternion(Vector3.UP if f == 0 else Vector3.RIGHT, c * gain * ((1.0 if h == 0 else -1.0) if f == 0 else 1.0) * (-1.0 if flip_fault else 1.0)))
 
 var model: Node3D
 var skeleton: Skeleton3D
@@ -77,6 +80,7 @@ var reset_pending := false
 var last_head := Transform3D.IDENTITY
 var resets := 0
 var tracked_mask := 0
+var fault_hand_roll := OS.get_environment("PRIM_FAULT") == "hand-roll" # oracle fault: palms rolled 180 degrees
 var fault_ik_off := OS.get_environment("PRIM_FAULT") == "ik-off" # oracle fault: the body never follows the targets
 var fault_head_visible := OS.get_environment("PRIM_FAULT") == "head-visible" # oracle fault: own head drawn in first person
 var mirror_lr := false # oracle fault (PRIM_FAULT=mirror-lr): apply left bones to right ones
@@ -181,6 +185,7 @@ func _build_ik(head_rest: Transform3D) -> void:
 		_add_limb(i, true)
 	finger_mod = FingerMod.new()
 	finger_mod.gain = CURL_GAIN
+	finger_mod.flip_fault = OS.get_environment("PRIM_FAULT") == "curl-flip"
 	for h in 2:
 		var per_hand := []
 		for f in 5:
@@ -266,6 +271,8 @@ func drive(head: Transform3D, left_grip: Transform3D, right_grip: Transform3D, t
 		var target: Transform3D
 		if tracked & (1 << i) != 0:
 			target = wrist_of(grips[i], i == 0)
+			if fault_hand_roll:
+				target.basis = target.basis * Basis(Vector3.RIGHT, PI)
 		else:
 			var forward := -head.basis.z
 			forward.y = 0.0

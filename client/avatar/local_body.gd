@@ -43,7 +43,10 @@ var _acc := 0.0
 var _fitted := false
 var chase: Camera3D # F3: a camera in front of me, looking back, to see my own body
 var send_enabled := true # test hook: stop sending the body (the log still records what would be sent)
-var script_override := {} # test hook: a fixed tracking dictionary (the IK oracle), wins over everything
+var script_override := {}
+func jump_seq(n: int) -> void: # test knob: advance the counter as a long pause would
+	seq = (seq + n) & 0xffff
+ # test hook: a fixed tracking dictionary (the IK oracle), wins over everything
 
 
 func setup(r, c: PrimClient, mgr, ready_callable: Callable) -> void:
