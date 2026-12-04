@@ -78,6 +78,11 @@ pub struct PlayerReport {
     /// 0 when unknown (live, or not yet probed).
     pub duration_s: f64,
     pub paused: bool,
+    /// When `position_s` was read, on the same clock as the machine's `now_us`; None when it
+    /// was read at the moment of the report. A host that reports less often than it is polled
+    /// (a window whose frames are stalled) gives it so the machine can bring the position up
+    /// to the moment it compares it with the room's timeline.
+    pub sample_us: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -894,7 +899,7 @@ impl Cowatch {
                     return;
                 }
                 // No timeline to project: hold where our own player is, else at the record.
-                let own = self.player.filter(|_| self.loaded).map(|p| p.position_s);
+                let own = self.player_now(now_us).filter(|_| self.loaded).map(|p| p.position_s);
                 (own.unwrap_or(base.position_ms as f64 / 1000.0), true)
             }
         };
@@ -1409,6 +1414,18 @@ impl Cowatch {
         self.usable().map_or(0.0, |i| i.duration_ms as f64 / 1000.0)
     }
 
+    /// The player's last report with its position brought up to `now_us` (see
+    /// `PlayerReport::sample_us`): while it plays, it has moved on since the sample.
+    fn player_now(&self, now_us: u64) -> Option<PlayerReport> {
+        let mut p = self.player?;
+        if let Some(t) = p.sample_us {
+            if !p.paused && matches!(p.state, PlayerState::Ready | PlayerState::Buffering) {
+                p.position_s += now_us.saturating_sub(t) as f64 / 1e6 * self.cmd_speed.unwrap_or(1.0);
+            }
+        }
+        Some(p)
+    }
+
     /// Where the room is now: (position s, paused, rate). None without a usable record
     /// or without a clock estimate.
     fn target(&self, now_us: u64) -> Option<(f64, bool, f64)> {
@@ -1664,7 +1681,7 @@ impl Cowatch {
         if !self.loaded || self.reload_at.is_some() || self.failed {
             return;
         }
-        let Some(p) = self.player else { return };
+        let Some(p) = self.player_now(now_us) else { return };
         if self.reload_attempts > 0 && now_us.saturating_sub(self.loaded_at_us) > 10_000_000 {
             self.reload_attempts = 0;
         }

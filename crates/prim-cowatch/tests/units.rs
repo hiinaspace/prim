@@ -511,6 +511,7 @@ fn playing_alone(faults: Faults) -> (Cowatch, u32) {
         position_s: 0.0,
         duration_s: 100.0,
         paused: true,
+        sample_us: None,
     };
     a.handle(S + 400_000, Event::Player(r));
     (a, token)
@@ -525,6 +526,7 @@ fn end_at(a: &mut Cowatch, token: u32, pos: f64, dur: f64, t: u64) -> Vec<Action
             position_s: pos,
             duration_s: dur,
             paused: false,
+            sample_us: None,
         }),
     )
 }
@@ -569,6 +571,7 @@ fn an_end_more_than_three_seconds_early_reloads_with_backoff_and_never_finishes(
                 position_s: 0.0,
                 duration_s: 0.0,
                 paused: true,
+                sample_us: None,
             }),
         );
         if has_notice(&acts, Notice::Failed) {

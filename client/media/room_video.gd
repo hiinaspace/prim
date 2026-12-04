@@ -270,7 +270,7 @@ func _process(dt: float) -> void:
 		state = "buffering"
 	var dur: float = 0.0 if state == "loading" else float(st.get("duration", 0.0))
 	last_report = {"token": token, "state": state, "position": pos, "duration": dur, "paused": bool(st.get("paused", true))}
-	cowatch.report(token, state, pos, dur, bool(st.get("paused", true)), sample_us, float(st.get("speed", 1.0)))
+	cowatch.report(token, state, pos, dur, bool(st.get("paused", true)), sample_us)
 	_status_timer -= dt
 	if _status_timer <= 0.0:
 		_status_timer = 0.25

@@ -154,6 +154,7 @@ impl Player {
                 self.duration
             },
             paused: self.paused,
+            sample_us: None,
         }
     }
 

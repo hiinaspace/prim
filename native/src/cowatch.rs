@@ -45,9 +45,6 @@ pub struct PrimCowatch {
     host: Option<Host<GodotSink>>,
     has_src: bool,
     report: Option<PlayerReport>,
-    /// CLOCK_MONOTONIC microseconds at which `report`'s position was read, and the rate it advances at.
-    report_sample_us: u64,
-    report_rate: f64,
     trace: bool,
     last_tick_us: u64,
     fault_no_correction: bool,
@@ -57,7 +54,7 @@ pub struct PrimCowatch {
 #[godot_api]
 impl INode for PrimCowatch {
     fn init(base: Base<Node>) -> Self {
-        Self { base, pre: None, host: None, has_src: false, report: None, report_sample_us: 0, report_rate: 1.0, trace: std::env::var_os("PRIM_COWATCH_TRACE").is_some(), last_tick_us: 0, fault_no_correction: false, fault_truncate_off: false }
+        Self { base, pre: None, host: None, has_src: false, report: None, trace: std::env::var_os("PRIM_COWATCH_TRACE").is_some(), last_tick_us: 0, fault_no_correction: false, fault_truncate_off: false }
     }
 
     fn process(&mut self, _: f64) {
@@ -134,14 +131,9 @@ impl PrimCowatch {
             if stopped.is_none() && now.saturating_sub(self.last_tick_us) >= 100_000 {
                 self.last_tick_us = now;
                 if self.has_src {
-                    if let Some(mut r) = self.report {
-                        // The position was read at `report_sample_us`; the machine compares it
-                        // with the room's timeline at `now`, so bring it up to `now` while it plays.
-                        if self.report_sample_us != 0 && !r.paused && matches!(r.state, PlayerState::Ready | PlayerState::Buffering) {
-                            r.position_s += now.saturating_sub(self.report_sample_us) as f64 / 1e6 * self.report_rate;
-                        }
+                    if let Some(r) = self.report {
                         if self.trace {
-                            eprintln!("cowatch-trace feed now={} sample={} raw_report_age_ms={} pos={:.3} state={:?} paused={}", now, self.report_sample_us, now.saturating_sub(self.report_sample_us) / 1000, r.position_s, r.state, r.paused);
+                            eprintln!("cowatch-trace feed now={} sample={:?} pos={:.3} state={:?} paused={}", now, r.sample_us, r.position_s, r.state, r.paused);
                         }
                         h.feed(Event::Player(r));
                     }
@@ -266,15 +258,14 @@ impl PrimCowatch {
 
     /// What the player is doing now. `state`: loading, ready, seeking, buffering, ended, error.
     #[func]
-    fn report(&mut self, token: i64, state: GString, position: f64, duration: f64, paused: bool, sample_us: i64, rate: f64) {
-        self.report_sample_us = sample_us.max(0) as u64;
-        self.report_rate = if rate.is_finite() && rate > 0.0 { rate } else { 1.0 };
+    fn report(&mut self, token: i64, state: GString, position: f64, duration: f64, paused: bool, sample_us: i64) {
         self.report = Some(PlayerReport {
             token: token as u32,
             state: state_of(&state.to_string()),
             position_s: position,
             duration_s: duration,
             paused,
+            sample_us: if sample_us > 0 { Some(sample_us as u64) } else { None },
         });
     }
 
