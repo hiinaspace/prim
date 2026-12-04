@@ -90,6 +90,7 @@ impl Client {
             primed: AtomicBool::new(false),
             out_burst: AtomicUsize::new(0),
             last_send_us: AtomicU64::new(mono_us()),
+            loopback: crate::loopback::Loopback::new(std::env::var_os("PRIM_VOICE_TEST_LEAK_LOOPBACK").is_some()),
             cfg,
         });
 
@@ -231,6 +232,11 @@ impl Dir {
     }
 }
 
+/// The capture stream should be open: see `Control::wants_capture_stream` and the loopback test.
+fn want_capture(sh: &Shared) -> bool {
+    sh.ctl.wants_capture_stream() || sh.loopback.recording()
+}
+
 const STALL_US: u64 = 300_000;
 const FIRST_US: u64 = 1_500_000;
 const TICK_GAP_US: u64 = 150_000;
@@ -356,8 +362,9 @@ fn device_manager(sh: Arc<Shared>, ready: std::sync::mpsc::Sender<Result<(), Str
         } else if out.streams.take().is_some() {
             sh.ctl.audio_out.store(dev::CLOSED, Ordering::SeqCst);
         }
-        // Input: only while the microphone is live.
-        if sh.ctl.wants_input() {
+        // Input: only while the microphone is live, a level meter is watching it, or the
+        // loopback test records from it.
+        if want_capture(&sh) {
             if inp.streams.is_none() && now >= inp.retry_us {
                 // Stale samples from before are dropped by the generation change.
                 bump_gen(&sh);

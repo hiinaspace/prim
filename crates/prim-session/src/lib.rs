@@ -135,6 +135,22 @@ impl Control {
         Ok(self.status())
     }
 
+    /// Ask the running voice client to hold its microphone open for a meter (`monitor`) or to
+    /// start or cancel the loopback test. Voice owns the answer: a refusal comes back as the
+    /// error. Nothing is remembered, so a voice that is not running just fails.
+    pub fn voice_audio(
+        &self,
+        monitor: Option<bool>,
+        test: Option<&'static str>,
+        seconds: Option<u8>,
+    ) -> Result<SessionStatus, String> {
+        let owner = self.lock().voice.owner.clone();
+        // A cancel carries no length.
+        let seconds = if test == Some("cancel") { None } else { seconds };
+        owner.audio(monitor, test, seconds)?;
+        Ok(self.status())
+    }
+
     pub fn quit(&self) -> SessionStatus {
         let mut s = self.lock();
         let sock = s.room_socket.clone();
@@ -305,6 +321,10 @@ fn handle(c: &Control, req: SessionRequest) -> Result<SessionStatus, String> {
         Voice { on } => c.set_voice_wanted(on),
         SetMic { on } => c.set_voice_state(Some(on), None),
         SetDeafen { on } => c.set_voice_state(None, Some(on)),
+        VoiceMonitor { on } => c.voice_audio(Some(on), None, None),
+        VoiceTest { seconds, cancel } => {
+            c.voice_audio(None, Some(if cancel { "cancel" } else { "start" }), Some(seconds))
+        }
         Quit => Ok(c.quit()),
     }
 }

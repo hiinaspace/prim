@@ -71,6 +71,12 @@ enum LaneCmd {
         tray_live: Option<bool>,
         reply: oneshot::Sender<Result<VoiceStatusJson, &'static str>>,
     },
+    /// Hold the microphone open for a meter, start or cancel the loopback test.
+    Audio {
+        monitor: Option<bool>,
+        test: room_core::rt::TestOp,
+        reply: oneshot::Sender<Result<VoiceStatusJson, &'static str>>,
+    },
 }
 
 // ---- clock ------------------------------------------------------------------------
@@ -480,6 +486,56 @@ pub struct VoiceStatusJson {
     pub audio_error: String,
     /// A `tracking_source` lease is held.
     pub tracking_held: bool,
+    /// The microphone level over the client's last ~50 ms window, in dBFS, measured before
+    /// the mute gate. `null` (absent, not zero) while no microphone stream is delivering
+    /// samples: muted with no meter attached, no device, or before the first report.
+    #[serde(default)]
+    pub mic_level: Option<MicLevelJson>,
+    /// The loopback test (record then play back), as the client reports it.
+    #[serde(default)]
+    pub loopback: LoopbackJson,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct MicLevelJson {
+    pub rms_db: f32,
+    pub peak_db: f32,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct LoopbackJson {
+    /// "idle", "recording", "playing" or "failed".
+    pub state: String,
+    /// Seconds into the phase and how long it is (0 when idle).
+    pub t: f32,
+    pub of: f32,
+    /// Why the last test failed (while `state` is "failed").
+    pub reason: String,
+    /// Set only in the reply to a request that was not taken (a test already runs). It is
+    /// not part of the state: the next report has it empty.
+    pub refused: String,
+}
+
+impl Default for LoopbackJson {
+    fn default() -> Self {
+        LoopbackJson {
+            state: "idle".into(),
+            t: 0.0,
+            of: 0.0,
+            reason: String::new(),
+            refused: String::new(),
+        }
+    }
+}
+
+/// What the voice client last said about its microphone and the loopback test.
+#[derive(Clone, Debug, Default)]
+struct AudioInfo {
+    mic: Option<room_core::rt::MicLevel>,
+    state: u8,
+    t_ds: u16,
+    of_ds: u16,
+    reason: String,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
@@ -691,6 +747,28 @@ impl RtShared {
                 tray_live,
                 reply,
             })
+            .map_err(|_| "voice_not_running")?;
+        match tokio::time::timeout(VOICE_ACK_TIMEOUT, rx).await {
+            Ok(Ok(r)) => r,
+            Ok(Err(_)) => Err("voice_reconnecting"),
+            Err(_) => Err("voice_no_ack"),
+        }
+    }
+
+    /// Hold the voice client's microphone open for a level meter even while muted (`monitor:
+    /// Some(true)`, a lease that lapses in a few seconds unless asked again; `Some(false)`
+    /// ends it), and start or cancel its loopback test. Waits for the client's `VoiceAudio`
+    /// answer like [`RtShared::voice_control`] waits for its report; the reply's
+    /// `loopback.refused` says why a request was not taken. Same errors as `voice_control`.
+    pub async fn voice_audio(
+        &self,
+        monitor: Option<bool>,
+        test: room_core::rt::TestOp,
+    ) -> Result<VoiceStatusJson, &'static str> {
+        let (reply, rx) = oneshot::channel();
+        self.0
+            .lane_tx
+            .send(LaneCmd::Audio { monitor, test, reply })
             .map_err(|_| "voice_not_running")?;
         match tokio::time::timeout(VOICE_ACK_TIMEOUT, rx).await {
             Ok(Ok(r)) => r,
@@ -1117,6 +1195,20 @@ impl Core {
             audio_open: report.is_some_and(|r| r & report_bits::AUDIO_OPEN != 0),
             audio_error: report.map(report_bits::audio_reason).unwrap_or("").to_string(),
             tracking_held,
+            mic_level: v.audio.borrow().mic.map(|m| MicLevelJson {
+                rms_db: m.rms_cdb as f32 / 100.0,
+                peak_db: m.peak_cdb as f32 / 100.0,
+            }),
+            loopback: {
+                let a = v.audio.borrow();
+                LoopbackJson {
+                    state: room_core::rt::loopback::name(a.state).into(),
+                    t: a.t_ds as f32 / 10.0,
+                    of: a.of_ds as f32 / 10.0,
+                    reason: a.reason.clone(),
+                    refused: String::new(),
+                }
+            },
         }
     }
 
@@ -1137,6 +1229,24 @@ impl Core {
 
     fn on_lane_cmd(&mut self, cmd: LaneCmd) {
         match cmd {
+            LaneCmd::Audio { monitor, test, reply } => {
+                let Some(v) = self.voice.clone().filter(|v| v.close_by.get().is_none()) else {
+                    let recent = self
+                        .voice_lost_at
+                        .is_some_and(|t| t.elapsed() < VOICE_RECONNECT_GRACE);
+                    let _ = reply.send(Err(if recent {
+                        "voice_reconnecting"
+                    } else {
+                        "voice_not_running"
+                    }));
+                    return;
+                };
+                let req = self.next_voice_req;
+                self.next_voice_req = self.next_voice_req.wrapping_add(1).max(1);
+                v.waiters.borrow_mut().insert(req, reply);
+                v.out.borrow_mut().ctl.push_back(RtMsg::VoiceAudioControl { req, monitor, test });
+                v.wake.notify_one();
+            }
             LaneCmd::Control {
                 mic,
                 deaf,
@@ -1485,6 +1595,25 @@ impl Core {
         self.publish_holders();
     }
 
+    /// What the voice client says about its microphone and the loopback test. Sent before
+    /// every report, and as the answer (`ack`) to a `VoiceAudioControl`.
+    #[allow(clippy::too_many_arguments)]
+    fn on_voice_audio(&mut self, s: &Rc<Session>, ack: u32, info: AudioInfo, refused: String) {
+        if !self.is_holder(s) || s.role != Role::Voice {
+            bump(&self.shared.counters.bad_role);
+            return;
+        }
+        *s.audio.borrow_mut() = info;
+        self.publish_holders();
+        if ack != 0 {
+            if let Some(w) = s.waiters.borrow_mut().remove(&ack) {
+                let mut j = self.voice_json();
+                j.loopback.refused = refused;
+                let _ = w.send(Ok(j));
+            }
+        }
+    }
+
     /// The voice client's own account of what it is doing, after `SetState` (same socket,
     /// so in order). Answers the control request `ack`, if one waits.
     fn on_voice_report(&mut self, s: &Rc<Session>, ack: u32, state: u8) {
@@ -1550,6 +1679,8 @@ struct Session {
     wake: Notify,
     /// Voice: the last `VoiceReport` state, and the control requests waiting for theirs.
     report: Cell<Option<u8>>,
+    /// Voice: the last `VoiceAudio` (microphone level, loopback test).
+    audio: RefCell<AudioInfo>,
     waiters: RefCell<HashMap<u32, oneshot::Sender<Result<VoiceStatusJson, &'static str>>>>,
 }
 
@@ -1582,6 +1713,7 @@ impl Session {
             out: RefCell::new(Out::default()),
             wake: Notify::new(),
             report: Cell::new(None),
+            audio: RefCell::new(AudioInfo::default()),
             waiters: RefCell::new(HashMap::new()),
         }
     }
@@ -1818,6 +1950,26 @@ fn on_client_msg(core: &CoreRef, sess: &Rc<Session>, m: RtMsg) {
         } => c.on_pose(sess, source_mono_us, seq, pose),
         RtMsg::SetState { flags, incarnation } => c.on_set_state(sess, flags, incarnation),
         RtMsg::VoiceReport { ack, state } => c.on_voice_report(sess, ack, state),
+        RtMsg::VoiceAudio {
+            ack,
+            mic,
+            state,
+            t_ds,
+            of_ds,
+            reason,
+            refused,
+        } => c.on_voice_audio(
+            sess,
+            ack,
+            AudioInfo {
+                mic,
+                state,
+                t_ds,
+                of_ds,
+                reason,
+            },
+            refused,
+        ),
         RtMsg::Keepalive => {}
         // A second hello, or a daemon-to-client message: ignored (but it renewed the lease).
         _ => bump(&c.shared.counters.decode),

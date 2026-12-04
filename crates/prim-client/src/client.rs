@@ -421,6 +421,24 @@ impl Client {
         )
     }
 
+    /// Hold the voice client's microphone open for a meter while muted (`monitor`), and
+    /// start (`test: Some("start")`, `seconds` 0 for the default) or cancel (`Some("cancel")`)
+    /// the loopback test. Returns the client's report; `loopback.refused` says why a request
+    /// was not taken. The daemon waits at most 1 s for the client.
+    pub fn voice_audio(
+        &self,
+        monitor: Option<bool>,
+        test: Option<&str>,
+        seconds: Option<u8>,
+    ) -> std::result::Result<VoiceStatus, VoiceError> {
+        self.voice_call(|req| Request::VoiceAudio {
+            req,
+            monitor,
+            test: test.map(str::to_string),
+            seconds,
+        })
+    }
+
     /// The voice client's last reported state (`voice_running` false: no client holds the
     /// lease). Read it after reconnecting to learn what voice is doing.
     pub fn voice_status(&self) -> std::result::Result<VoiceStatus, VoiceError> {

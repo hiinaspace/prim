@@ -283,8 +283,89 @@ infers state from launch arguments, pids or files (`--audio-status` is gone).
 - When the session dies, voice is asked to stop (SIGTERM through the parent-death signal), which a
   wedged or stopped voice process may not act on at once.
 - Log rotation happens when a run starts, so a long-running voice can grow `voice.log` past 512 KB.
+- A numeric `mic_level` can outlive a closed capture stream by up to 300 ms (the presence window).
+- If a session-layer audio request times out while voice is still working on it, its late answer
+  is discarded by the next request, not delivered to it (concurrent requests no longer cross).
 - A voice process frozen with an unmute already queued applies it when it resumes; the session's
   withdrawing mute follows within about a second.
+
+## Microphone level and loopback test
+
+Two diagnostics for a person with a real microphone, added on top of the ownership contract
+above without changing it: voice still owns `mic_live`, `deafened` and `audio_open`, and the
+session still keeps only the wanted state. Nothing here is sent to the room.
+
+**Level.** Voice measures RMS and peak in dBFS (full scale 0, floor -100) over windows of about
+50 ms, on the conditioned input (after gain), before the mute gate, so it moves while muted.
+When no input stream is delivering samples (none open, or the device is lost) there is no level:
+it is absent, never zero. The first few windows after a stream opens (about 150 ms, the device is still
+filling) can read low; `prim ctl voice level --once` skips them.
+
+- *Smooth stream, no IPC:* the voice-owned `voice.levels` file beside `room.sock` (`LVL1`, 32
+  bytes), rewritten 20 times a second. Flags bit 0 (byte 24) is "a microphone stream is
+  delivering"; when clear the peak and RMS mean nothing. `prim_client::levels` reads it. This is
+  what `prim ctl voice level` prints, so the rate does not touch the daemon, the session or the
+  0.5 s poll.
+- *Coarse, in the owner report:* `VoiceAudio` (rt 0x07, client to daemon) carries the latest
+  window (`rms`, `peak` as centi-dBFS i16, or absent) with the loopback state, sent next to
+  every `VoiceReport`. It reaches the session at the 0.5 s poll, and `session status` shows it
+  as `voice.mic_level` (`{rms_db, peak_db}` or `null`, also `null` when voice's report is
+  older than 1.5 s) and `voice.loopback`. A front end that wants a smooth meter should read the
+  file; one that only wants a "mic works" light can use the status.
+- *Chosen:* polled-coarse plus file, not a subscribed stream. A stream through the daemon would
+  put 20 messages a second on the rt socket, the local API and the session for a number only the
+  machine that owns the microphone ever shows.
+- *Monitor lease:* the capture stream is normally closed while muted (no microphone indicator).
+  To meter while muted, a front end holds a lease: `VoiceAudioControl{monitor: true}` (rt 0x89)
+  opens the stream without opening the gate, and it lapses 3 s after the last renewal (renew
+  about once a second), so a front end that dies cannot leave it open. It does not change
+  `mic_live`, the wanted state, or what peers hear. `prim ctl voice level` holds it while it
+  runs; the session API is `{"op":"voice_monitor","on":true}`.
+
+**Gate and controller.** The send decision is made for the samples of each encoder pass as they
+arrive: a test cuts the gate at once (no fade-out frame of test audio), and a partial frame left
+after a muted pass is dropped, so audio captured while muted (a meter holds the stream open)
+cannot ride out with the first frame after an unmute. A meter or test request is not the
+controller: it never renews the 3 s controller deadline, and an expired one is enforced before the
+request is looked at.
+
+**Freshness.** `voice.levels` counts only while its modification time is under 400 ms old
+(`prim_client::levels::read` sets `present` false otherwise), the same rule in `--once` and
+continuous mode; a dead voice's last sample is absent.
+
+**Loopback test.** `VoiceAudioControl{test: start{seconds}}` records `seconds` (default 4, at
+most 10) from the microphone, then plays the recording through the speakers (device output,
+not the room mix). States: `idle`, `recording`, `playing`, `done` (played to its end; the only
+success, held until the next request or a cancel), `failed`; the session reports `unknown` while
+voice's report is stale (a waiter keeps waiting, it does not read that as an end).
+
+- The recording is bounded by the length cap (10 s at the device rate, never more than 10 s of
+  samples kept) and freed when the test ends.
+- The encoder gate stays shut for the whole test whatever `mic_live` says: no packet leaves,
+  muted or live. If the microphone was muted the capture stream is opened for the test and
+  closed again; if it was live it stays as it was. `mic_live` and the wanted state are never
+  touched, so the mute state before equals the mute state after.
+- A request while a test runs is refused with a reason (`a loopback test is already running
+  (cancel it first)`) and the running test goes on. `cancel` stops either phase at once and
+  leaves `idle`. The requester renews the monitor lease (about once a second) while it waits;
+  a recording whose requester stops renewing is abandoned within the lease (3 s) and the
+  microphone closes again. `prim ctl voice test` succeeds only on `done`.
+- It fails (state `failed`, `reason` text, kept until the next request) when the microphone
+  will not open, delivers nothing for 2.5 s or stops for 1 s, or the speakers are not open.
+  With no sound server that is the whole story: `prim ctl voice test` exits 1 with the reason.
+- Memory: one recording at most (about 2 MB at 48 kHz), no allocation per callback beyond the
+  buffer growth already reserved at start.
+
+`session status` fields: `voice.mic_level` = `null | {rms_db, peak_db}`; `voice.loopback` =
+`{state, t, of, reason, refused}` (`t` and `of` in seconds, `reason` for `failed`, `refused`
+only in the reply to a refused request). Session requests: `voice_monitor{on}`,
+`voice_test{seconds, cancel}`.
+
+CLI: `prim ctl voice level [--once] [--json]` (live meter until Ctrl-C; exit 1 with `--once`
+when no stream is open), `prim ctl voice test [--seconds N] [--cancel]`. Both go through the
+session. Tests: `tools/test-voice-meter.py` (private PipeWire, tone in, sink captured);
+`PRIM_VOICE_TEST_LEAK_LOOPBACK=1` is the deliberate fault for it (the gate stays open during the
+test, and the "nothing reaches the room" checks must go red).
 
 ## `prim-voice`
 
