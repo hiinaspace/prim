@@ -45,6 +45,8 @@ pub struct PrimCowatch {
     host: Option<Host<GodotSink>>,
     has_src: bool,
     report: Option<PlayerReport>,
+    /// `report` was set since it was last fed to the machine.
+    report_fresh: bool,
     trace: bool,
     last_tick_us: u64,
     fault_no_correction: bool,
@@ -54,7 +56,7 @@ pub struct PrimCowatch {
 #[godot_api]
 impl INode for PrimCowatch {
     fn init(base: Base<Node>) -> Self {
-        Self { base, pre: None, host: None, has_src: false, report: None, trace: std::env::var_os("PRIM_COWATCH_TRACE").is_some(), last_tick_us: 0, fault_no_correction: false, fault_truncate_off: false }
+        Self { base, pre: None, host: None, has_src: false, report: None, report_fresh: false, trace: std::env::var_os("PRIM_COWATCH_TRACE").is_some(), last_tick_us: 0, fault_no_correction: false, fault_truncate_off: false }
     }
 
     fn process(&mut self, _: f64) {
@@ -121,6 +123,18 @@ impl PrimCowatch {
         }
         let mut stopped: Option<String> = None;
         if let Some(h) = &mut self.host {
+            // The frame's report goes in before the queued client events run the machine: events
+            // that arrived while frames were stalled are evaluated against where the player is
+            // now, and projection from an older sample is only the fallback.
+            if self.report_fresh && self.has_src {
+                if let Some(r) = self.report {
+                    if self.trace {
+                        eprintln!("cowatch-trace fresh sample={:?} pos={:.3} state={:?}", r.sample_us, r.position_s, r.state);
+                    }
+                    h.feed(Event::Player(r));
+                }
+            }
+            self.report_fresh = false;
             while let Some(e) = h.client.try_recv() {
                 if let Err(err) = h.client_event(e) {
                     stopped = Some(err.to_string());
@@ -267,6 +281,7 @@ impl PrimCowatch {
             paused,
             sample_us: if sample_us > 0 { Some(sample_us as u64) } else { None },
         });
+        self.report_fresh = true;
     }
 
     #[func]

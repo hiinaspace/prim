@@ -44,8 +44,8 @@ var cmd_counts := {}
 var cmd_log: Array = []
 var last_age := 0.0
 var last_now := {}
-## Which synchronous mpv property the report reads: audio_pts or time_pos.
-var pos_source := "audio_pts" if OS.get_environment("PRIM_VIDEO_POS_SRC") != "time_pos" else "time_pos"
+## Longest get_position_now call so far, microseconds (the call waits for mpv's core).
+var pn_dur_max_us := 0
 ## Faults for the oracles (PRIM_VIDEO_FAULT): "no_correction" turns the drift correction off,
 ## "offset:S" also seeks S seconds past every target (so this screen runs S early, uncorrected),
 ## "ignore_pause" drops pause requests from this client before they reach the machine,
@@ -246,7 +246,9 @@ func _process(dt: float) -> void:
 		# the oracle's red run.
 		if fault != "stale_sample" and player.has_method("get_position_now"):
 			last_now = player.get_position_now()
-			var v := float(last_now.get(pos_source, NAN))
+			pn_dur_max_us = maxi(pn_dur_max_us, int(last_now.get("dur_us", 0)))
+			# One mpv call: the audio position (what is heard), or the video position if mpv has none.
+			var v := float(last_now.get("audio_pts", NAN))
 			if is_nan(v):
 				v = float(last_now.get("time_pos", NAN))
 			if not is_nan(v):

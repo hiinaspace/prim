@@ -1011,3 +1011,122 @@ fn the_player_is_not_driven_before_synced() {
     let acts = a.handle(30_000, Event::Synced);
     assert_eq!(load_sources(&acts), vec![b"https://x.test/b".to_vec()]);
 }
+
+// ---------------------------------------------------------------------------------
+// Reports with a sample time (a host whose frames stall reports a position read earlier)
+// ---------------------------------------------------------------------------------
+
+fn sampled(state: PlayerState, pos: f64, paused: bool, sample_us: Option<u64>) -> PlayerReport {
+    PlayerReport { token: 1, state, position_s: pos, duration_s: 100.0, paused, sample_us }
+}
+
+#[test]
+fn a_playing_sample_is_brought_up_to_now() {
+    let p = sampled(PlayerState::Ready, 1.0, false, Some(2_000_000));
+    assert!((project_report(p, 10_000_000, 1.0, 0).position_s - 9.0).abs() < 1e-9);
+    // 8 s old: mpv kept playing while the host's frames stalled
+    assert!((project_report(p, 10_000_000, 1.0, 0).position_s - 9.0).abs() < 1e-9);
+}
+
+#[test]
+fn projection_follows_the_commanded_speed() {
+    let p = sampled(PlayerState::Ready, 1.0, false, Some(2_000_000));
+    assert!((project_report(p, 10_000_000, 1.03, 0).position_s - (1.0 + 8.0 * 1.03)).abs() < 1e-9);
+}
+
+#[test]
+fn a_paused_buffering_or_seeking_report_is_not_moved() {
+    for (state, paused) in [(PlayerState::Ready, true), (PlayerState::Buffering, false), (PlayerState::Seeking, false), (PlayerState::Loading, false)] {
+        let p = sampled(state, 5.0, paused, Some(2_000_000));
+        assert_eq!(project_report(p, 10_000_000, 1.0, 0).position_s, 5.0, "{state:?} paused={paused}");
+    }
+}
+
+#[test]
+fn a_sample_from_before_a_seek_is_never_carried_across_it() {
+    let before = sampled(PlayerState::Ready, 5.0, false, Some(2_000_000));
+    assert_eq!(project_report(before, 10_000_000, 1.0, 6_000_000).position_s, 5.0);
+    assert_eq!(project_report(before, 10_000_000, 1.0, 2_000_000).position_s, 5.0, "at the command time counts as before");
+    let after = sampled(PlayerState::Ready, 20.0, false, Some(7_000_000));
+    assert!((project_report(after, 10_000_000, 1.0, 6_000_000).position_s - 23.0).abs() < 1e-9);
+}
+
+#[test]
+fn projection_stops_at_the_longest_age_and_unstamped_reports_are_as_they_were() {
+    let old = sampled(PlayerState::Ready, 1.0, false, Some(1));
+    let moved = project_report(old, 1_000_000_000, 1.0, 0).position_s;
+    assert!((moved - (1.0 + PROJECT_MAX_AGE_US as f64 / 1e6)).abs() < 1e-9, "{moved}");
+    let none = sampled(PlayerState::Ready, 1.0, false, None);
+    assert_eq!(project_report(none, 1_000_000_000, 1.0, 0).position_s, 1.0);
+}
+
+/// One seek of the playing member A aimed at a position `behind` s behind the room, answered the
+/// way a host with `frame` s between frames sees it when mpv takes `took` s to land: a Seeking
+/// report one frame after the command, a Ready report one frame later. Returns how far past
+/// the room's position the seek aimed (the lead).
+fn one_seek(a: &mut Cowatch, token: u32, t: u64, play_at: u64, behind: f64, frame: u64, took: f64) -> f64 {
+    let now_pos = (t - play_at) as f64 / 1e6;
+    let mut acts = a.handle(t, Event::Player(sampled_tok(token, PlayerState::Ready, (now_pos - behind).max(0.0), false, Some(t))));
+    acts.extend(a.handle(t + 100_000, Event::Tick));
+    let to = acts
+        .iter()
+        .find_map(|x| if let Action::Player(PlayerCmd::Seek(to)) = x { Some(*to) } else { None })
+        .expect("a seek");
+    let lead = to - ((t + 100_000 - play_at) as f64 / 1e6);
+    // the host reports once per frame: Seeking while mpv has no position, then Ready
+    let mut u = t + frame;
+    a.handle(u, Event::Player(sampled_tok(token, PlayerState::Seeking, to, false, Some(u))));
+    u += frame;
+    // mpv resumed `took` s after the command; the sample says where it was when read
+    let played = ((u - t) as f64 / 1e6 - took).max(0.0);
+    a.handle(u, Event::Player(sampled_tok(token, PlayerState::Ready, to + played, false, Some(u))));
+    a.handle(u + 100_000, Event::Tick);
+    lead
+}
+
+fn sampled_tok(token: u32, state: PlayerState, pos: f64, paused: bool, sample_us: Option<u64>) -> PlayerReport {
+    PlayerReport { token, ..sampled(state, pos, paused, sample_us) }
+}
+
+fn playing_alone_from(play_at: u64) -> (Cowatch, u32) {
+    let (mut a, token) = playing_alone(Faults::default());
+    a.handle(play_at, Event::Command(UserCommand::Play));
+    (a, token)
+}
+
+#[test]
+fn the_learned_seek_lead_is_how_long_mpv_took_not_how_often_the_host_looked() {
+    // mpv lands in 0.2 s; the host's frames are 1 s apart (a 1 fps or stalled window).
+    for frame in [1_000_000u64, 2_000_000] {
+        let play_at = S + 1_000_000;
+        let (mut a, token) = playing_alone_from(play_at);
+        let mut t = play_at + 10_000_000;
+        let mut lead = 0.0;
+        for _ in 0..4 {
+            lead = one_seek(&mut a, token, t, play_at, 3.0, frame, 0.2);
+            t += 20_000_000;
+        }
+        assert!(lead > -0.05 && lead < 0.3, "frame {frame}: lead {lead}");
+    }
+}
+
+#[test]
+fn red_a_report_without_a_sample_teaches_the_frame_period_as_the_seek_time() {
+    let play_at = S + 1_000_000;
+    let (mut a, token) = playing_alone_from(play_at);
+    let mut t = play_at + 10_000_000;
+    let mut lead = 0.0;
+    for _ in 0..4 {
+        // the same exchange, but the host gives no sample times
+        let now_pos = (t - play_at) as f64 / 1e6;
+        let mut acts = a.handle(t, Event::Player(sampled_tok(token, PlayerState::Ready, now_pos - 3.0, false, None)));
+        acts.extend(a.handle(t + 100_000, Event::Tick));
+        let to = acts.iter().find_map(|x| if let Action::Player(PlayerCmd::Seek(to)) = x { Some(*to) } else { None }).expect("a seek");
+        lead = to - ((t + 100_000 - play_at) as f64 / 1e6);
+        a.handle(t + 1_000_000, Event::Player(sampled_tok(token, PlayerState::Seeking, to, false, None)));
+        a.handle(t + 2_000_000, Event::Player(sampled_tok(token, PlayerState::Ready, to + 1.8, false, None)));
+        a.handle(t + 2_100_000, Event::Tick);
+        t += 20_000_000;
+    }
+    assert!(lead > 0.5, "without samples the lead grows to the frame period: {lead}");
+}
