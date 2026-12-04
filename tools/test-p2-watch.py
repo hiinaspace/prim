@@ -555,7 +555,8 @@ def tone_dropouts(rig, who, t0, t1):
             j = i
             while j < len(low) and low[j]:
                 j += 1
-            runs.append({"at_s": (i + win) / rate, "ms": (j - i) / rate * 1e3})
+            if (j - i) / rate >= 0.003:  # shorter dips are in the control client too (resampler)
+                runs.append({"at_s": (i + win) / rate, "ms": (j - i) / rate * 1e3})
             i = j
         else:
             i += 1
