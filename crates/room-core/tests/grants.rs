@@ -622,3 +622,28 @@ fn grant_set_is_capped() {
     assert_eq!(out.last().unwrap(), &Err(InsertError::Full));
     assert_eq!(w.gs.len(), MAX_RECORDS + 1);
 }
+
+#[test]
+fn bogus_invite_for_a_keyholder_key_cannot_undo_a_readmission() {
+    // Found by authority_model::model_properties_hold ("adversary removed M").
+    // A keyholder re-admits M citing M's revocation. An ordinary member Z then signs an
+    // invite that names the keyholder's own key. Z has no authority to invite, so the
+    // invite is not valid and the keyholder must not start counting as an invite key:
+    // invite-key member grants lose the cite waiver, which would revoke M again.
+    let mut w = World::new();
+    let (a, m, z) = (ident(2), ident(4), ident(5));
+    w.keyholder(&a);
+    w.grant(&w.root.clone(), Kind::Member, z.key(), RecordId::ZERO);
+    let rv = w.revoke(&w.root.clone(), m.key());
+    w.grant(&a, Kind::Member, m.key(), rv.id);
+    assert!(w.gs.is_member(&m.key()), "readmitted before the attack");
+    w.invite(&z, &a, 1, 0);
+    assert!(
+        !w.gs.authority().invites.contains_key(&a.key()),
+        "Z may not invite"
+    );
+    assert!(
+        w.gs.is_member(&m.key()),
+        "a member's invalid invite naming a keyholder removed a readmitted member"
+    );
+}

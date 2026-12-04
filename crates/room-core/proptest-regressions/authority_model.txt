@@ -1,0 +1,4 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+cc 8e37248ab505619430a71880fdb9d9402c411146e5b76673beac35f598080da2 # adversary invite naming keyholder A masks A's readmission of M
