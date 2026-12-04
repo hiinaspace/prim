@@ -58,7 +58,7 @@ impl PrimRt {
             d.set("sent", s as i64);
             d.set("dropped", dr as i64);
             d.set("leases", l as i64);
-            d.set("error", GString::from(t.last_error().as_str()));
+            d.set("error", &GString::from(t.last_error().as_str()).to_variant());
         }
         d
     }
