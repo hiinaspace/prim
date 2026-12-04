@@ -290,6 +290,53 @@ def run(rig, prim: Path, env: dict, out: Path, leak: bool) -> None:
           repr(r.voice().get("loopback")))
     check(not r.voice().get("mic"), "the mute state is as it was (muted)")
 
+    # --- one lease per requester: a meter and a test do not end or prolong each other ----------
+    # (microphone muted here). Each of these was wrong while both shared one monitor lease.
+    pm = r.popen_ctl("voice", "level", "--json")  # a meter that goes on renewing its own lease
+    time.sleep(0.5)
+    pk = r.popen_ctl("voice", "test", "--seconds", "10")
+    wait_for(lambda: r.voice().get("loopback", {}).get("state") == "recording", 8)
+    pk.kill()
+    pk.communicate()
+    t0 = time.time()
+    idle = wait_for(lambda: r.voice().get("loopback", {}).get("state") == "idle", 7)
+    check(bool(idle) and time.time() - t0 < 6.5,
+          "the test's requester is killed while a meter still renews: the recording is abandoned all the same",
+          f"state {r.voice().get('loopback')} after {time.time() - t0:.1f} s")
+    pm.send_signal(signal.SIGINT)
+    pm.communicate(timeout=10)
+    wait_for(lambda: r.captures() == [], 6)
+
+    pt = r.popen_ctl("voice", "test", "--seconds", "6")
+    wait_for(lambda: r.voice().get("loopback", {}).get("state") == "recording", 8)
+    time.sleep(0.5)
+    code, _lv = r.level_once()  # a meter comes and goes during the recording
+    time.sleep(1.5)
+    still = r.voice().get("loopback", {}).get("state")
+    try:
+        so, se = pt.communicate(timeout=30)
+    except subprocess.TimeoutExpired:
+        pt.kill()
+        so, se = pt.communicate()
+    check(still == "recording" and pt.returncode == 0 and "done" in so,
+          "a meter that comes and goes during a test does not cancel it: it records, plays and says done",
+          f"state after the meter left {still!r}; exit {pt.returncode} {se.strip()[:120]!r}")
+    wait_for(lambda: r.captures() == [], 6)
+
+    pt = r.popen_ctl("voice", "test", "--seconds", "4")
+    wait_for(lambda: r.voice().get("loopback", {}).get("state") == "playing", 12)
+    time.sleep(1.2)  # the session's report lags; the recording ended, the microphone need with it
+    during = r.captures()
+    state = r.voice().get("loopback", {}).get("state")
+    try:
+        pt.communicate(timeout=30)
+    except subprocess.TimeoutExpired:
+        pt.kill()
+        pt.communicate()
+    check(state == "playing" and during == [],
+          "muted test: the microphone is closed while the recording plays back, not held through playback and after",
+          f"state {state!r}, capture streams {during}")
+
     # --- no device ---------------------------------------------------------------------------
     server = next(p for p in rig.procs if getattr(p, "pname", "") == "pipewire-pulse")
     server.terminate()

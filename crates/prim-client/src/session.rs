@@ -55,16 +55,30 @@ pub enum SessionRequest {
     /// seconds: send `on` about once a second while watching, `off` when done. The mute
     /// gate is untouched, so nothing is sent to the room. The smooth meter is the levels
     /// file (`prim_client::levels`); the status carries the same reading at the poll rate.
-    VoiceMonitor { on: bool },
+    ///
+    /// Every requester holds its own lease, named by `who` (a short word that is the same
+    /// on every call of one watcher: "menu", "ctl-level-1234"): one watcher ending or
+    /// dying never closes the microphone under another. Empty `who` is one shared name.
+    VoiceMonitor {
+        on: bool,
+        #[serde(default)]
+        who: String,
+    },
     /// The loopback test: record `seconds` (0: the default 4, at most 10) from the
     /// microphone, then play it back through the speakers. Nothing goes to the room and
     /// the mute state is unchanged. `cancel` stops a running test. An error reply says why
     /// the request was not taken (a test already runs).
+    ///
+    /// The requester keeps the test with `renew: true` about once a second (its own lease,
+    /// apart from every meter's): a requester that stops lets a recording go within about
+    /// three seconds. `renew` starts and cancels nothing.
     VoiceTest {
         #[serde(default)]
         seconds: u8,
         #[serde(default)]
         cancel: bool,
+        #[serde(default)]
+        renew: bool,
     },
     /// Stop voice, the room daemon and the session itself.
     Quit,
@@ -95,6 +109,12 @@ pub struct VoiceState {
     /// The latest reason the devices are not open; empty once they are.
     #[serde(default)]
     pub audio_error: String,
+    /// What a front end should treat voice as, decided here and nowhere else:
+    /// "ready" (devices open), "starting", "device_error" (`audio_error`/`detail` say why),
+    /// "unavailable" (running but not answering), "restarting", "busy" (another program holds
+    /// the lease) or "off". Front ends read this, never `audio_error` text.
+    #[serde(default)]
+    pub phase: String,
     /// The microphone level in dBFS over voice's last ~50 ms, measured before the mute gate;
     /// `None` (absent, not zero) when no microphone stream is delivering samples, and
     /// whenever voice's answer is not fresh. Coarse here (the 0.5 s poll): see

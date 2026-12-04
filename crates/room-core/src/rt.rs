@@ -122,6 +122,9 @@ pub enum TestOp {
     Cancel,
     /// Record this many seconds (0: the default) then play them back.
     Start { seconds: u8 },
+    /// The requester is still here: keeps a running test's lease (it lapses about 3 s after
+    /// the last start or renewal, and a recording nobody waits for is abandoned).
+    Renew,
 }
 
 /// The microphone level as the client measured it: RMS and peak in hundredths of a dBFS
@@ -430,6 +433,7 @@ impl RtMsg {
                     TestOp::Leave => (0u8, 0u8),
                     TestOp::Cancel => (1, 0),
                     TestOp::Start { seconds } => (2, *seconds),
+                    TestOp::Renew => (3, 0),
                 };
                 w.u8(0x89).u32(*req).u8(tri(*monitor)).u8(op).u8(secs);
             }
@@ -568,6 +572,7 @@ impl RtMsg {
                 let test = match (op, seconds) {
                     (0, 0) => TestOp::Leave,
                     (1, 0) => TestOp::Cancel,
+                    (3, 0) => TestOp::Renew,
                     (2, s) if s <= loopback::MAX_SECONDS => TestOp::Start { seconds: s },
                     _ => return Err(DecodeError::Field("test op")),
                 };
@@ -666,6 +671,11 @@ mod tests {
                 req: 5,
                 monitor: None,
                 test: TestOp::Cancel,
+            },
+            RtMsg::VoiceAudioControl {
+                req: 6,
+                monitor: Some(false),
+                test: TestOp::Renew,
             },
             RtMsg::VoiceAudio {
                 ack: 4,

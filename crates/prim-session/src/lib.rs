@@ -146,9 +146,19 @@ impl Control {
     ) -> Result<SessionStatus, String> {
         let owner = self.lock().voice.owner.clone();
         // A cancel carries no length.
-        let seconds = if test == Some("cancel") { None } else { seconds };
+        let seconds = if matches!(test, Some("cancel" | "renew")) { None } else { seconds };
         owner.audio(monitor, test, seconds)?;
         Ok(self.status())
+    }
+
+    /// A watcher of the microphone level renews or lets go of its own lease. Voice hears of it
+    /// only when that changes whether anybody is watching.
+    pub fn voice_monitor(&self, who: &str, on: bool) -> Result<SessionStatus, String> {
+        let owner = self.lock().voice.owner.clone();
+        match owner.meter_request(who, on) {
+            Some(m) => self.voice_audio(Some(m), None, None),
+            None => Ok(self.status()),
+        }
     }
 
     pub fn quit(&self) -> SessionStatus {
@@ -321,8 +331,9 @@ fn handle(c: &Control, req: SessionRequest) -> Result<SessionStatus, String> {
         Voice { on } => c.set_voice_wanted(on),
         SetMic { on } => c.set_voice_state(Some(on), None),
         SetDeafen { on } => c.set_voice_state(None, Some(on)),
-        VoiceMonitor { on } => c.voice_audio(Some(on), None, None),
-        VoiceTest { seconds, cancel } => {
+        VoiceMonitor { on, who } => c.voice_monitor(&who, on),
+        VoiceTest { renew: true, .. } => c.voice_audio(None, Some("renew"), None),
+        VoiceTest { seconds, cancel, .. } => {
             c.voice_audio(None, Some(if cancel { "cancel" } else { "start" }), Some(seconds))
         }
         Quit => Ok(c.quit()),

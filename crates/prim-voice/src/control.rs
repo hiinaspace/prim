@@ -71,6 +71,10 @@ pub struct Control {
     pub last_ctl_us: AtomicU64,
     /// Until when (`mono_us`) a level meter holds the microphone open while muted; 0: none.
     pub monitor_until_us: AtomicU64,
+    /// Until when (`mono_us`) the loopback test's requester is believed to be there; 0: none.
+    /// A lease of its own: the meter's requesters neither renew nor end it, and it does not
+    /// hold the microphone open (the recording does, only while it records).
+    pub test_until_us: AtomicU64,
     supervised: bool,
 }
 
@@ -92,6 +96,7 @@ impl Control {
             in_device: matches!(cfg.capture, CaptureSpec::Device),
             last_ctl_us: AtomicU64::new(mono_us()),
             monitor_until_us: AtomicU64::new(0),
+            test_until_us: AtomicU64::new(0),
             supervised: cfg.supervised,
         }
     }
@@ -123,6 +128,25 @@ impl Control {
     /// The gate in front of the encoder is not touched, so nothing is sent.
     pub fn monitoring(&self) -> bool {
         mono_us() < self.monitor_until_us.load(Ordering::SeqCst)
+    }
+
+    /// A meter request: `Some(true)` renews the meter lease, `Some(false)` ends it.
+    pub fn meter_request(&self, on: Option<bool>) {
+        match on {
+            Some(true) => self.monitor_until_us.store(mono_us() + MONITOR_LEASE_US, Ordering::SeqCst),
+            Some(false) => self.monitor_until_us.store(0, Ordering::SeqCst),
+            None => {}
+        }
+    }
+
+    /// The test's requester started or renewed its lease.
+    pub fn test_lease_renewed(&self) {
+        self.test_until_us.store(mono_us() + MONITOR_LEASE_US, Ordering::SeqCst);
+    }
+
+    /// The test's requester has renewed within the lease.
+    pub fn test_leased(&self) -> bool {
+        mono_us() < self.test_until_us.load(Ordering::SeqCst)
     }
 
     /// The capture stream should be open: the microphone is live, or a meter is watching it
@@ -362,23 +386,24 @@ fn apply(
 /// Take a microphone-monitor and loopback-test request. Returns why a request was refused
 /// (empty: taken).
 fn apply_audio(sh: &Shared, monitor: Option<bool>, test: TestOp) -> String {
-    match monitor {
-        Some(true) => sh.ctl.monitor_until_us.store(mono_us() + MONITOR_LEASE_US, Ordering::SeqCst),
-        Some(false) => sh.ctl.monitor_until_us.store(0, Ordering::SeqCst),
-        None => {}
-    }
+    sh.ctl.meter_request(monitor);
     match test {
         TestOp::Leave => String::new(),
+        TestOp::Renew => {
+            sh.ctl.test_lease_renewed();
+            String::new()
+        }
         TestOp::Cancel => {
             sh.loopback.cancel();
             sh.stats.bump("loopback_cancelled");
             String::new()
         }
         TestOp::Start { seconds } => {
-            // The request is itself the first lease: the requester renews it (about every
-            // second) for as long as it waits for the recording, and a requester that dies
-            // lets the recording go within the lease (`Loopback::tick`).
-            sh.ctl.monitor_until_us.store(mono_us() + MONITOR_LEASE_US, Ordering::SeqCst);
+            // The request is itself the first lease of the test's own: the requester renews it
+            // (about every second) for as long as it waits for the recording, and a requester
+            // that dies lets the recording go within the lease (`Loopback::tick`). It is not
+            // the meter's lease: the capture stream is held open by the recording alone.
+            sh.ctl.test_lease_renewed();
             let rate = sh.gen.capture_rate.load(Ordering::SeqCst);
             match sh.loopback.start(seconds, sh.ctl.has_capture(&sh.cfg), rate, mono_us()) {
                 Ok(()) => {
@@ -476,6 +501,23 @@ mod tests {
         let before = c.last_ctl_us.load(Ordering::SeqCst);
         c.diagnostic_arrived();
         assert_eq!(c.last_ctl_us.load(Ordering::SeqCst), before, "no renewal from a meter");
+    }
+
+    #[test]
+    fn the_meter_and_the_test_hold_separate_leases() {
+        let c = Control::new(&Config::default());
+        // A test starts: its lease is its own, and the capture stream is not held for it.
+        c.test_lease_renewed();
+        assert!(c.test_leased() && !c.monitoring(), "a test is not a meter");
+        // A meter comes and goes: the test's lease is neither ended nor prolonged by it.
+        c.meter_request(Some(true));
+        assert!(c.monitoring());
+        c.meter_request(Some(false));
+        assert!(!c.monitoring() && c.test_leased(), "the meter ending does not end the test's lease");
+        // The test's requester dies while a meter still renews: the test lease lapses anyway.
+        c.test_until_us.store(1, Ordering::SeqCst);
+        c.meter_request(Some(true));
+        assert!(c.monitoring() && !c.test_leased(), "a meter does not keep a dead test's requester alive");
     }
 
     #[test]
