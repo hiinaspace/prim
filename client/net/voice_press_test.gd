@@ -13,7 +13,7 @@ extends RefCounted
 ##   control    one press on, one press off: the oracle sees a live mic and a quiet one
 ##   double     Unmute then Mute one frame apart, before any reply
 ##   reconnect  the same while voice has lost its lease (process frozen past the lease TTL)
-##   many       eleven alternating presses a few frames apart, the last one Mute
+##   many       twelve alternating presses a few frames apart (on first), the last one Mute
 ##   many_on    nine alternating presses, the last one Unmute (voice must go live: liveness)
 ##   ui         right after presses the button shows the last press, marked pending until
 ##              voice reports it
@@ -46,7 +46,7 @@ func run(test) -> void:
 	await _control()
 	await _double()
 	await _reconnect()
-	await _many(11, "many")
+	await _many(12, "many")
 	await _many_on()
 
 
