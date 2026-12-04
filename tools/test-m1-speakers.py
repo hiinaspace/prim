@@ -12,13 +12,15 @@ film whose LEFT channel is white noise and whose right channel is silent. The re
 phases, each a few seconds:
   facing   spatial, looking at the screen: the left ear must be louder than the right by >= 3 dB
   turned   after `turn 180`: the ears must have swapped (right louder by >= 3 dB)
+  left90   after `turn 90` (head turned to its left): right ear louder by >= 3 dB
+  right90  after `turn -90`: left ear louder by >= 3 dB (a yaw applied backwards passes 0 and 180 but fails these)
   direct   `audio direct`: the film as plain stereo (left ear only; the reference spectrum)
 and the spatial spectrum (both ears' power summed, facing) is compared to direct in 22 third-octave
 bands from 100 Hz to 12.7 kHz after removing the median level: every band within BAND dB of the plain
 stereo band, and the 3-12 kHz mean within TILT dB of the 0.1-1 kHz mean.
 
 Red-before-green: --fault swap fails `facing`, --fault freeze fails `turned`, --fault lowpass fails
-the spectrum. (PRIM_MOVIE_FAULT inside the client; the unfaulted run must exit 0.)
+the spectrum, --fault invert fails left90 and right90. (PRIM_MOVIE_FAULT inside the client; the unfaulted run must exit 0.)
 Exit 0 when every check passes. Writes OUT/result.json.
 """
 import argparse, importlib.util, json, os, subprocess, sys, time, wave
@@ -101,7 +103,7 @@ def spectrum_check(spatial, direct):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--fault", choices=["swap", "freeze", "lowpass"])
+    ap.add_argument("--fault", choices=["swap", "freeze", "lowpass", "invert"])
     ap.add_argument("--bundle", default=str(ROOT))
     ap.add_argument("--out", default=None)
     ap.add_argument("--display", choices=["sway", "current"], default="sway")
@@ -136,6 +138,12 @@ def main():
         time.sleep(1.5)
         res["movie_stats_turned"] = rig.last("a").get("movie")
         record(sink, pre + "turned", a.phase)
+        qd = {}
+        for name, deg in (("left90", 90), ("right90", -90)):
+            rig.cmd("a", f"turn {deg}")
+            time.sleep(1.5)
+            record(sink, pre + name, a.phase)
+            qd[name] = ears(load(pre + name))
         rig.cmd("a", "turn 0")
         rig.cmd("a", "audio direct")
         time.sleep(2.0)
@@ -150,12 +158,16 @@ def main():
         res["direct_left_minus_right_db"] = dl - dr
         res["facing_ear_dbfs"] = [fl, fr]
         res["direct_ear_dbfs"] = [dl, dr]
+        res["left90_left_minus_right_db"] = qd["left90"][0] - qd["left90"][1]
+        res["right90_left_minus_right_db"] = qd["right90"][0] - qd["right90"][1]
         res["spatial_active_facing"] = bool((res["movie_stats_facing"] or {}).get("active_spatial"))
         res["checks"] = {
             "recording_is_live": bool(dl > -60),
             "direct_is_left_only": bool(dl - dr > 20),
             "facing_left_louder": bool(fl - fr >= EAR_DB and res["spatial_active_facing"]),
             "turned_ears_swapped": bool(tr - tl >= EAR_DB),
+            "left90_right_ear_louder": bool(res["left90_left_minus_right_db"] <= -EAR_DB),
+            "right90_left_ear_louder": bool(res["right90_left_minus_right_db"] >= EAR_DB),
         }
         res["spectrum"] = spectrum_check(facing, direct)
         res["checks"]["spectrum_in_band"] = res["spectrum"]["pass"]

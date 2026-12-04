@@ -83,6 +83,13 @@ pub enum Fault {
     FreezeListener,
     /// A one-pole low-pass at 2 kHz on both ears: the dull sound.
     Lowpass,
+    /// The head's turn is applied backwards (inverse rotation): right at 0 and 180 degrees,
+    /// wrong at 90.
+    InvertYaw,
+    /// The film is 6 dB hotter than the level match says.
+    Hot,
+    /// The output bound is off.
+    Unbounded,
 }
 
 impl Fault {
@@ -91,6 +98,9 @@ impl Fault {
             "swap" => Fault::SwapChannels,
             "freeze" => Fault::FreezeListener,
             "lowpass" => Fault::Lowpass,
+            "invert" => Fault::InvertYaw,
+            "hot" => Fault::Hot,
+            "unbounded" => Fault::Unbounded,
             _ => Fault::None,
         }
     }
@@ -142,6 +152,9 @@ impl Spatializer {
     fn effective_listener(&mut self, scene: &Scene) -> Listener {
         if self.fault == Fault::FreezeListener {
             *self.frozen.get_or_insert(scene.listener)
+        } else if self.fault == Fault::InvertYaw {
+            let a = scene.listener.axes;
+            Listener { pos: scene.listener.pos, axes: [[a[0][0], a[1][0], a[2][0]], [a[0][1], a[1][1], a[2][1]], [a[0][2], a[1][2], a[2][2]]] }
         } else {
             scene.listener
         }
@@ -154,7 +167,8 @@ impl Spatializer {
         std::array::from_fn(|i| {
             let d = sub(scene.speakers[map[i]], l.pos);
             let dist = norm(d);
-            (l.local(d), dist, speaker_gain(dist, scene.near, scene.far))
+            let hot = if self.fault == Fault::Hot { 2.0 } else { 1.0 };
+            (l.local(d), dist, speaker_gain(dist, scene.near, scene.far) * hot)
         })
     }
 
@@ -176,6 +190,28 @@ impl Spatializer {
                 }
             }
         }
+        if self.fault != Fault::Unbounded {
+            for x in out_l.iter_mut().chain(out_r.iter_mut()) {
+                *x = soft_limit(*x);
+            }
+        }
+    }
+}
+
+/// Level above which the output is rounded off.
+pub const CLIP_KNEE: f32 = 0.8;
+
+/// Memoryless bound on one sample: unchanged up to [`CLIP_KNEE`], then a tanh shoulder that stays
+/// below 1.0 for any input. Two correlated channels (centre dialogue) at full scale sum to about
+/// 2.6 at the ear before this; the voice mixer has no such bound because talkers are not
+/// correlated. No lookahead, so no latency.
+pub fn soft_limit(x: f32) -> f32 {
+    let a = x.abs();
+    if a <= CLIP_KNEE {
+        x
+    } else {
+        let room = 1.0 - CLIP_KNEE;
+        x.signum() * (CLIP_KNEE + room * ((a - CLIP_KNEE) / room).tanh())
     }
 }
 

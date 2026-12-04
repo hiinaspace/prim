@@ -115,6 +115,41 @@ fn red_a_frozen_listener_fails_the_head_turn() {
 
 // ---- the dull check ------------------------------------------------------------------------
 
+/// Quarter turns: with the head turned 90 degrees to the left both speakers are on its right and
+/// the left speaker is the one ahead, so the left-only signal is louder in the right ear; turned 90
+/// to the right the left speaker is behind-left, so the left ear is louder.
+fn quarter_turns(fault: Fault, margin_db: f32) -> Result<(f32, f32), String> {
+    let mut diffs = [0.0f32; 2];
+    for (k, yaw) in [90.0f32, -90.0].into_iter().enumerate() {
+        let mut p = with_fault(fault);
+        let mut film = left_only(0.1, 9);
+        let _ = render(&mut p, &scene(yaw), 0.3, 256, &mut film);
+        let b = render(&mut p, &scene(yaw), 1.0, 256, &mut film);
+        diffs[k] = db(rms(&b[0])) - db(rms(&b[1]));
+    }
+    eprintln!("quarter turns [{fault:?}]: left minus right ear {:+.1} dB after +90 (left), {:+.1} dB after -90 (right)", diffs[0], diffs[1]);
+    if diffs[0] > -margin_db {
+        return Err(format!("after a 90 degree turn to the left the left ear is {:+.1} dB over the right (need {} or less)", diffs[0], -margin_db));
+    }
+    if diffs[1] < margin_db {
+        return Err(format!("after a 90 degree turn to the right the left ear is only {:+.1} dB over the right (need {margin_db})", diffs[1]));
+    }
+    Ok((diffs[0], diffs[1]))
+}
+
+#[test]
+fn a_quarter_turn_moves_the_sound_to_the_expected_ear() {
+    quarter_turns(Fault::None, 3.0).expect("green");
+}
+
+#[test]
+fn red_an_inverted_yaw_fails_the_quarter_turns() {
+    let e = quarter_turns(Fault::InvertYaw, 3.0).expect_err("an inverted turn must fail");
+    assert!(e.contains("90 degree"), "{e}");
+    // and it is invisible to the 0 / 180 degree check, which is why the quarter turns exist
+    head_turn(Fault::InvertYaw, 3.0).expect("0 and 180 degrees cannot tell yaw from inverse yaw");
+}
+
 /// Third-octave centres from 100 Hz to 12.5 kHz.
 fn bands() -> Vec<(f32, f32, f32)> {
     (-10..=11)
@@ -337,13 +372,11 @@ fn report_the_renderer_delay() {
     }
 }
 
-/// The film against a voice talker 1.5 m in front, same input level, same renderer. Prints the
-/// numbers for the report; asserts only that they are finite and the talker is not silent.
-#[test]
-fn report_movie_level_against_voice_at_1_5_m() {
+/// The film against a voice talker 1.5 m in front, same input level, same renderer: dB of the film
+/// over the talker, per ear power mean. Dialogue: the same signal on both channels.
+fn movie_over_voice_db(fault: Fault) -> (f32, f32, f32) {
     let amp = 0.1;
-    // Film: dialogue on both channels (identical), the listener at the seat facing the screen.
-    let mut p = Pump::new();
+    let mut p = with_fault(fault);
     let mut n = Noise(21);
     let mut film = vec![0.0f32; 48000];
     n.fill(&mut film, amp);
@@ -365,15 +398,101 @@ fn report_movie_level_against_voice_at_1_5_m() {
     let both = |a: &[f32], b: &[f32]| ((rms(a).powi(2) + rms(b).powi(2)) / 2.0).sqrt();
     let movie = both(&out[0][4800..], &out[1][4800..]);
     let voice = both(&vl[4800..], &vr[4800..]);
-    let dist = |s: [f32; 3]| ((s[0] - SEAT[0]).powi(2) + (s[1] - SEAT[1]).powi(2) + (s[2] - SEAT[2]).powi(2)).sqrt();
-    eprintln!(
-        "level: film on both speakers ({:.2} m and {:.2} m away) {:.1} dBFS rms per ear; a talker at 1.5 m {:.1} dBFS; film is {:+.1} dB against the talker (same input level {:.1} dBFS)",
-        dist(SPEAKERS[0]),
-        dist(SPEAKERS[1]),
-        db(movie),
-        db(voice),
-        db(movie) - db(voice),
-        db(amp / 3f32.sqrt())
-    );
-    assert!(movie > 0.0 && voice > 0.0 && movie.is_finite() && voice.is_finite());
+    (db(movie), db(voice), db(movie) - db(voice))
+}
+
+/// Gate: at the default seat the film is within +-3 dB of a talker at 1.5 m.
+const LEVEL_GATE_DB: f32 = 3.0;
+
+fn level_gate(fault: Fault) -> Result<f32, String> {
+    let (m, v, d) = movie_over_voice_db(fault);
+    eprintln!("level [{fault:?}]: film {m:.1} dBFS rms per ear; a talker at 1.5 m {v:.1} dBFS; film is {d:+.1} dB against the talker (same input level)");
+    if !(m.is_finite() && v.is_finite() && v > -80.0) {
+        return Err("a level is not finite or the talker is silent".into());
+    }
+    if d.abs() > LEVEL_GATE_DB {
+        return Err(format!("the film is {d:+.1} dB against a talker at 1.5 m (gate +-{LEVEL_GATE_DB})"));
+    }
+    Ok(d)
+}
+
+#[test]
+fn the_film_is_within_3_db_of_a_talker_at_1_5_m() {
+    level_gate(Fault::None).expect("green");
+}
+
+#[test]
+fn red_a_film_6_db_too_hot_fails_the_level_gate() {
+    let e = level_gate(Fault::Hot).expect_err("a +6 dB film must fail");
+    assert!(e.contains("against a talker"), "{e}");
+}
+
+/// Two correlated channels (centre dialogue) add before Master: the peak of a full-scale signal in
+/// both channels, at the seat and 0.5 m from a speaker, whatever the frequency.
+fn peak_full_scale(listener: Listener, fault: Fault) -> f32 {
+    let mut worst = 0.0f32;
+    let sc = Scene::new(SPEAKERS, listener);
+    let mut inputs: Vec<Vec<f32>> = Vec::new();
+    for f in [60.0f32, 200.0, 500.0, 1000.0, 2000.0, 3500.0, 5000.0, 8000.0, 12000.0] {
+        inputs.push((0..24000).map(|i| (2.0 * std::f32::consts::PI * f * i as f32 / RATE).sin()).collect());
+    }
+    // full-scale square and uniform noise (worst crest).
+    inputs.push((0..24000).map(|i| if (i / 48) % 2 == 0 { 1.0 } else { -1.0 }).collect());
+    let mut n = Noise(5);
+    let mut nz = vec![0.0; 24000];
+    n.fill(&mut nz, 1.0);
+    inputs.push(nz);
+    for x in &inputs {
+        let mut p = with_fault(fault);
+        let mut pos = 0;
+        let out = render(&mut p, &sc, 0.5, 256, |l, r| {
+            l.copy_from_slice(&x[pos..pos + l.len()]);
+            r.copy_from_slice(&x[pos..pos + r.len()]);
+            pos += l.len();
+        });
+        for e in &out {
+            worst = worst.max(e.iter().fold(0.0f32, |a, v| a.max(v.abs())));
+        }
+    }
+    worst
+}
+
+fn headroom(fault: Fault) -> Result<(f32, f32), String> {
+    let seat = peak_full_scale(Listener::at_yaw(SEAT, 0.0), fault);
+    // 0.5 m from the left speaker, facing it and facing the screen, ear height.
+    let near_l = peak_full_scale(Listener::at_yaw([-2.0, 1.1458, -1.5], 0.0), fault);
+    let near_r = peak_full_scale(Listener::at_yaw([2.0, 1.1458, -1.5], 0.0), fault);
+    let near = near_l.max(near_r);
+    eprintln!("headroom [{fault:?}]: peak of a full-scale signal in both channels: {seat:.3} at the seat, {near:.3} 0.5 m from a speaker (1.0 = 0 dBFS)");
+    if seat > 1.0 || near > 1.0 {
+        return Err(format!("peak {:.3} exceeds 0 dBFS", seat.max(near)));
+    }
+    Ok((seat, near))
+}
+
+#[test]
+fn full_scale_dialogue_cannot_clip_master() {
+    headroom(Fault::None).expect("the stage bounds its output");
+}
+
+#[test]
+fn red_without_the_bound_full_scale_dialogue_clips() {
+    let e = headroom(Fault::Unbounded).expect_err("unbounded output must exceed 0 dBFS");
+    assert!(e.contains("exceeds 0 dBFS"), "{e}");
+}
+
+
+#[test]
+fn the_soft_limit_is_transparent_below_the_knee_and_bounded_above() {
+    for i in -800..=800 {
+        let x = i as f32 / 1000.0;
+        assert_eq!(soft_limit(x), x);
+    }
+    let mut prev = 0.0;
+    for i in 0..=2000 {
+        let y = soft_limit(i as f32 / 100.0);
+        assert!(y <= 1.0 && y >= prev, "monotone and not over 1.0: {y}");
+        prev = y;
+    }
+    assert!(soft_limit(f32::MAX) <= 1.0);
 }

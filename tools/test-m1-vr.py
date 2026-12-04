@@ -13,7 +13,10 @@ baseline before and after, VRAM gate). The film has noise in its LEFT channel on
 audio goes to a private null sink that this script records with parec. Phases:
   facing   the XR head looks at the screen: left ear louder than right by >= 3 dB
   turned   `turn 180` rotates the XR origin 180 degrees: the ears swap (right louder by >= 3 dB)
-Faults (red first): swap -> facing fails; freeze -> turned fails.
+  left90 / right90  the origin turned +90 / -90 degrees: right / left ear louder by >= 3 dB
+  head90  the origin stays put (`aim off`) and the private Monado's remote driver turns the HMD itself
+          +90 then -90 degrees (the sound must follow the head: same ears as left90 / right90)
+Faults (red first): swap -> facing fails; freeze -> turned fails; invert -> the 90 degree phases fail.
 """
 import argparse, fcntl, importlib.util, json, os, signal, subprocess, sys, time
 from pathlib import Path
@@ -36,7 +39,7 @@ watch = vr.load(TOOLS / "test-p2-watch.py", "p2watch")
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--fault", choices=["swap", "freeze"])
+    ap.add_argument("--fault", choices=["swap", "freeze", "invert"])
     ap.add_argument("--bundle", default=str(ROOT))
     ap.add_argument("--out", default=None)
     ap.add_argument("--xrprobe", default=os.environ.get("XRPROBE", str(Path.home() / "code/xrprobe")))
@@ -116,6 +119,30 @@ def main():
             time.sleep(1.5)
             res["movie_after_turn"] = rig.last("a").get("movie")
             m1.record(sink, pre + "turned", a.phase)
+            for name, deg in (("left90", 90), ("right90", -90)):
+                rig.cmd("a", f"turn {deg}")
+                time.sleep(1.5)
+                m1.record(sink, pre + name, a.phase)
+            head = {}
+            rig.cmd("a", "turn 0")
+            time.sleep(1.5)
+            rig.cmd("a", "aim off")
+            time.sleep(0.5)
+            try:
+                sys.path.insert(0, str(xp / "src"))
+                from xrprobe.remote import RemoteClient
+                rc_ = RemoteClient()
+                import math
+                for name, deg in (("head_left90", 90), ("head_right90", -90)):
+                    h = math.radians(deg) / 2
+                    rc_.state.head[24:31] = [0.0, math.sin(h), 0.0, math.cos(h), 0.0, 1.6, 0.0]
+                    rc_.hold(1.5)
+                    res["movie_" + name] = rig.last("a").get("movie")
+                    m1.record(sink, pre + name, a.phase)
+                    head[name] = m1.ears(m1.load(pre + name))
+                rc_.close()
+            except Exception as e:  # the remote driver is private ABI; say so instead of failing the rest
+                res["head_pose_run"] = f"skipped: {e!r}"
             rig.cmd("a", "quit")
             try:
                 p.wait(timeout=40)
@@ -128,6 +155,17 @@ def main():
             res["checks"] = {"recording_is_live": bool(max(fl, fr) > -60),
                              "facing_left_louder": bool(fl - fr >= m1.EAR_DB),
                              "turned_ears_swapped": bool(tr - tl >= m1.EAR_DB)}
+            for name, sign in (("left90", -1), ("right90", 1)):
+                l, r = m1.ears(m1.load(pre + name))
+                res[name + "_left_minus_right_db"] = l - r
+                res["checks"][name + ("_right_ear_louder" if sign < 0 else "_left_ear_louder")] = bool(sign * (l - r) >= m1.EAR_DB)
+            for name, sign in (("head_left90", -1), ("head_right90", 1)):
+                if name in head:
+                    l, r = head[name]
+                    res[name + "_left_minus_right_db"] = l - r
+                    res["checks"][name + "_follows_head"] = bool(sign * (l - r) >= m1.EAR_DB)
+                else:
+                    res["checks"][name + "_follows_head"] = False
             res["pass"] = all(res["checks"].values())
         res["xrprobe_rc"] = p.poll()
         verdict = rig.out / "xrprobe" / "verdict.md"

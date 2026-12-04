@@ -27,6 +27,7 @@ var left_pos := Vector3.ZERO
 var right_pos := Vector3.ZERO
 var _have_world := false
 var _scan_t := 0.0
+var _warned := {}
 ## PRIM_MOVIE_AUDIO=direct|spatial overrides the saved setting for a run (tests); not saved.
 var _forced := OS.get_environment("PRIM_MOVIE_AUDIO")
 
@@ -123,10 +124,16 @@ func _scan() -> void:
 	for n in get_tree().get_nodes_in_group("prim_speaker"):
 		var m = n.get_meta("prim_world") if n.has_meta("prim_world") else null
 		var ch := str(m.get("channel", "")) if m is Dictionary else ""
-		if ch == "left" and l == null and n is Node3D:
-			l = n
-		elif ch == "right" and r == null and n is Node3D:
-			r = n
+		if ch == "left" and n is Node3D:
+			if l == null:
+				l = n
+			else:
+				_warn_duplicate(ch, n)
+		elif ch == "right" and n is Node3D:
+			if r == null:
+				r = n
+			else:
+				_warn_duplicate(ch, n)
 	var have := l != null and r != null
 	if have:
 		left_pos = l.global_position
@@ -134,6 +141,16 @@ func _scan() -> void:
 	if have != _have_world:
 		_have_world = have
 		_apply()
+
+
+## Two nodes tagged with the same channel: the first one found is used. Say so once per node.
+func _warn_duplicate(ch: String, n: Node) -> void:
+	if _warned.has(n.get_instance_id()):
+		return
+	_warned[n.get_instance_id()] = true
+	var msg := "movie-speakers: two speakers are tagged channel %s; using the first found, ignoring %s" % [ch, n.get_path()]
+	push_warning(msg)
+	print(msg)
 
 
 ## The listener: the local camera, which is the XR head in VR.

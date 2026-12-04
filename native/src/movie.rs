@@ -61,6 +61,9 @@ impl Shared {
             1 => Fault::SwapChannels,
             2 => Fault::FreezeListener,
             3 => Fault::Lowpass,
+            4 => Fault::InvertYaw,
+            5 => Fault::Hot,
+            6 => Fault::Unbounded,
             _ => Fault::None,
         }
     }
@@ -373,6 +376,9 @@ impl PrimMovieSpeakers {
             "swap" => 1,
             "freeze" => 2,
             "lowpass" => 3,
+            "invert" => 4,
+            "hot" => 5,
+            "unbounded" => 6,
             _ => 0,
         };
         self.shared.fault.store(code, Ordering::Relaxed);
