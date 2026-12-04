@@ -8,6 +8,8 @@
   prim-try REF --check                 fetch, then only check that it can load here (no window)
   prim-try REF --fetch                 fetch only
   prim-try --list                      what is cached
+  prim-try REF --ctl NAME -- ARGS      run this bundle's `prim ctl ARGS` against profile NAME's session
+                                       (a and b in --pair), e.g.:  prim-try main --ctl a -- session status
 
 Two clients on one machine (side by side, switch windows to switch person):
   prim-try REF --pair                  profiles a and b: a hosts (or resumes) a room, b joins it
@@ -623,6 +625,7 @@ def main() -> int:
     ap.add_argument("--keep", type=int, default=5)
     ap.add_argument("--pair", action="store_true")
     ap.add_argument("--profile")
+    ap.add_argument("--ctl", metavar="PROFILE", help="run `prim ctl ARGS` (after --) for this profile's session")
     ap.add_argument("--fresh", action="store_true")
     ap.add_argument("--stop", action="store_true")
     ap.add_argument("--voice", choices=["a", "b", "both", "none"], default="a")
@@ -639,6 +642,13 @@ def main() -> int:
         return 0
     if a.profile and a.pair:
         die("--profile and --pair do not go together")
+    if a.ctl and (a.pair or a.profile or a.tool):
+        die("--ctl NAME goes alone (NAME is the profile: a or b for --pair, or the one you passed to --profile)")
+    if a.ctl and not rest:
+        die("--ctl NAME needs the `prim ctl` words after --, e.g.:  prim-try main --ctl a -- session status")
+    for name in (a.profile, a.ctl):
+        if name and not name.replace("-", "").replace("_", "").isalnum():
+            die("a profile name is letters, digits, - and _")
     if a.profile and not a.profile.replace("-", "").replace("_", "").isalnum():
         die("a profile name is letters, digits, - and _")
     for tool in ("gh", "nix-store"):
@@ -655,6 +665,11 @@ def main() -> int:
         return check(build)
 
     env = env_for(build)
+    if a.ctl:
+        # The bundle's own prim, on that profile's socket: what `prim ctl` needs, with nothing to look up.
+        env = profile_env(env, a.ctl)
+        prim = env["PRIM_BIN"]
+        os.execve(prim, [prim, "ctl", "--socket", env["PRIM_SOCKET"], *rest], env)
     if a.pair:
         return pair(build, env, a)
     socket = None
