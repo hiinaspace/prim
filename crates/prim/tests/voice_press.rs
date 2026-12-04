@@ -290,22 +290,30 @@ impl Room {
     /// same socket, in order) says muted (`frames_while_muted`). A frame between the ack
     /// and the first probe is counted there.
     async fn quiet_from(&self, what: &str, base: &Probe, ms: u64) {
+        if let Err(e) = self.quiet_check(what, base, ms).await {
+            panic!("{e}");
+        }
+    }
+
+    async fn quiet_check(&self, what: &str, base: &Probe, ms: u64) -> Result<(), String> {
         let end = Instant::now() + Duration::from_millis(ms);
         let mut n = 0;
         loop {
             let p = self.probe().await;
             n += 1;
-            assert_eq!(
-                p.report.frames_while_muted, 0,
-                "{what}: the daemon accepted frames while voice's last report said muted, sample {n}, now {p:?}"
-            );
-            assert!(
-                !p.live && p.sent == base.sent,
-                "{what}: voice went live or sent after the Mute: {} frames since, sample {n}, now {p:?}",
-                p.sent - base.sent
-            );
+            if p.report.frames_while_muted != 0 {
+                return Err(format!(
+                    "{what}: the daemon accepted frames while voice's last report said muted, sample {n}, now {p:?}"
+                ));
+            }
+            if p.live || p.sent != base.sent {
+                return Err(format!(
+                    "{what}: voice went live or sent after the Mute: {} frames since, sample {n}, now {p:?}",
+                    p.sent - base.sent
+                ));
+            }
             if Instant::now() >= end {
-                return;
+                return Ok(());
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -402,9 +410,24 @@ fn same_voice(what: &str, pid0: Option<u32>, inc0: u32, r: &Room, p: &Probe) {
     assert_eq!(p.inc, inc0, "{what}: the voice incarnation changed");
 }
 
-fn spawn_call(r: &Room, req: SessionRequest) -> std::thread::JoinHandle<Result<(), String>> {
+/// One press on its own thread. `Ok(refused)`: the session's answer, with voice's refusal
+/// bit; `Err`: the session said it could not confirm.
+fn spawn_call(r: &Room, req: SessionRequest) -> std::thread::JoinHandle<Result<bool, String>> {
     let sock = r.socket.clone();
-    std::thread::spawn(move || SessionClient::new(&sock).call(&req).map(|_| ()).map_err(|e| e.to_string()))
+    std::thread::spawn(move || SessionClient::new(&sock).call(&req).map(|st| st.voice.refused).map_err(|e| e.to_string()))
+}
+
+/// An Unmute the test means to fail: refused by voice, or not confirmed; never applied.
+fn never_applied(what: &str, t: std::thread::JoinHandle<Result<bool, String>>) {
+    let r = tokio::task::block_in_place(|| t.join().unwrap());
+    assert!(!matches!(r, Ok(false)), "{what}: the stale Unmute was answered as applied: {r:?}");
+}
+
+/// A Mute the test means to land: answered without a refusal.
+fn accepted(what: &str, t: std::thread::JoinHandle<Result<bool, String>>) -> Result<bool, String> {
+    let r = tokio::task::block_in_place(|| t.join().unwrap());
+    assert!(matches!(r, Ok(false)), "{what}: the Mute was not accepted: {r:?}");
+    r
 }
 
 macro_rules! rt_test {
@@ -465,7 +488,8 @@ rt_test!(hole3_a_relaunch_during_a_retry_never_opens_the_new_voice, async {
     let q = r.wait(10, "the new voice process holds the lease", |p| p.running && p.inc != p0.inc).await;
     assert!(!q.live, "Q started live: {q:?}");
     r.quiet_from("hole 3", &q, 3500).await;
-    let _ = (t1.join(), t2.join());
+    never_applied("hole 3", t1);
+    let _ = tokio::task::block_in_place(|| t2.join());
 });
 
 // astra 1: `prim ui` clicks Unmute and its request is late; Godot presses Mute and voice
@@ -548,7 +572,8 @@ rt_test!(astra4_an_unmute_in_flight_never_opens_the_mic_after_the_mute_press, as
     assert!(!base.live, "astra 4: live before the Mute press: {base:?}");
     let t2 = spawn_call(&r, fe::godot_mic(false, &seen));
     r.quiet_from("astra 4 (from the press)", &base, 3500).await;
-    let _ = (t1.join(), t2.join());
+    never_applied("astra 4", t1);
+    accepted("astra 4", t2);
 });
 
 // astra 5: voice P was started by something else (no --incarnation); the session adopted it.
@@ -582,7 +607,8 @@ rt_test!(astra5_an_unmute_for_an_adopted_process_never_reaches_its_successor, as
     let q = r.wait(10, "the new voice process holds the lease", |p| p.running && p.inc != p0.inc).await;
     assert!(!q.live, "Q started live: {q:?}");
     r.quiet_from("astra 5", &q, 3500).await;
-    let _ = (t1.join(), t2.join());
+    never_applied("astra 5", t1);
+    let _ = tokio::task::block_in_place(|| t2.join());
 });
 
 // astra 6: `prim ctl voice unmute`, built from what it read before, arrives after a Godot
@@ -679,8 +705,7 @@ rt_test!(a_mute_pressed_while_voice_has_no_link_holds_when_voice_comes_back, asy
     }
     let seen = r.seen();
     let t = spawn_call(&r, fe::godot_mic(false, &seen));
-    let res = tokio::task::block_in_place(|| t.join().unwrap());
-    assert!(res.is_ok(), "the Mute during the gap is accepted (nothing is sending): {res:?}");
+    accepted("link loss: the Mute during the gap (nothing is sending)", t);
     let base = r.probe().await;
     // SAFETY: as above.
     unsafe { libc::kill(vpid, libc::SIGCONT) };
@@ -715,6 +740,22 @@ rt_test!(a_refused_ctl_unmute_exits_non_zero_and_shows_the_state, async {
         assert!(out.contains("refused") && out.contains("muted"), "prim ctl {args:?}: say it was refused and show the state: {out}");
     }
     r.quiet_from("refused ctl unmute", &base, 500).await;
+});
+
+// The quiet check itself (re-check of a30e641): a voice built to put one frame on the wire
+// right after it acknowledges a Mute (test fault). The frame can land before the test's
+// first probe, inside the `sent` baseline, so only the daemon's muted-frame counter, read
+// live and ordered after the ack, can see it. The check must fail.
+rt_test!(the_quiet_check_catches_one_frame_right_after_the_ack, async {
+    let r = Room::start(&[("PRIM_VOICE_TEST_FRAME_AFTER_MUTE_ACK", "1")]).await;
+    r.ready().await;
+    r.go_live().await;
+    let seen = r.seen();
+    r.press(&fe::godot_mic(false, &seen));
+    let base = acked_mute(&r, "fault").await;
+    let got = r.quiet_check("fault", &base, 1000).await;
+    assert!(got.is_err(), "the quiet check missed a frame sent right after the Mute's ack: {:?}", r.probe().await);
+    eprintln!("the quiet check caught it: {}", got.unwrap_err());
 });
 
 // The unsequenced path (old SetMic) cannot open the mic: an Unmute needs what the sender saw.

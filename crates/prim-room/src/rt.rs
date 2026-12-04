@@ -675,9 +675,14 @@ impl RtShared {
         self.0.no_rate_limits.store(true, Ordering::Relaxed);
     }
 
-    /// The voice client's last reported state (a copy; no trip through the lane).
+    /// The voice client's last reported state (a copy; no trip through the lane). The frame
+    /// counters are read live, not from the copy: `frames_while_muted` counts every frame
+    /// accepted after a muted report, so a read after an ack sees any frame that followed it.
     pub fn voice_status(&self) -> VoiceStatusJson {
-        self.0.voice_info.lock().unwrap().clone()
+        let mut v = self.0.voice_info.lock().unwrap().clone();
+        v.frames = self.0.counters.sent.load(Ordering::Relaxed);
+        v.frames_while_muted = self.0.counters.sent_while_muted.load(Ordering::Relaxed);
+        v
     }
 
     /// Hand one command to the voice client and wait for its report, which answers it

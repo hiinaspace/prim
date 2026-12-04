@@ -359,10 +359,31 @@ fn handle(sh: &Shared, cmd: Cmd) -> bool {
                 }
                 let _wire = c.wire.lock().unwrap();
                 c.sealed.store(true, Ordering::SeqCst);
-                report(sh, req, false)
+                let ok = report(sh, req, false);
+                if req != 0 && std::env::var_os("PRIM_VOICE_TEST_FRAME_AFTER_MUTE_ACK").is_some() {
+                    leak_one_frame(sh);
+                }
+                ok
             }
         }
     }
+}
+
+/// Test fault only (`PRIM_VOICE_TEST_FRAME_AFTER_MUTE_ACK`): one media frame on the wire
+/// right after a Mute's report, past the seal. It exists so the end-to-end quiet check can
+/// be seen to fail; nothing sets it outside `crates/prim/tests/voice_press.rs`.
+fn leak_one_frame(sh: &Shared) {
+    let p = voice_core::VoicePacket {
+        seq: 0xfff0,
+        timestamp: 0,
+        flags: voice_core::PacketFlags::from_bits(0),
+        payload: vec![0xf8, 0xff, 0xfe],
+    };
+    sh.stats.bump("test_leaked_frames");
+    let _ = sh.link.send(&RtMsg::VoiceOut {
+        sent_mono_us: mono_us(),
+        env: crate::send::envelope(&p, sh.incarnation, u64::MAX),
+    });
 }
 
 /// Wait (bounded by `APPLY_WAIT_US`) for `done`. `false` on a timeout.
