@@ -390,3 +390,71 @@ fn voice_does_not_outlive_its_session() {
         .output();
     assert!(died, "the voice process {voice} outlived its session");
 }
+
+// ---- round 4: what a click does when voice cannot answer ----------------------------------
+
+/// The microphone is live, then the voice process is frozen.
+fn live_then_frozen(rig: &Rig) -> u32 {
+    rig.call(SessionRequest::SetMic { on: true });
+    rig.wait_owner_mic(true);
+    let pid = rig.voice_pid().unwrap();
+    signal(pid, libc::SIGSTOP);
+    pid
+}
+
+fn wait_session_muted(rig: &Rig, secs: u64) {
+    wait_for(secs, "the session shows the microphone off", || {
+        let v = rig.client().status().ok()?.voice;
+        (!v.mic).then_some(())
+    });
+}
+
+#[test]
+fn an_unmute_that_voice_never_confirmed_is_dropped_and_does_not_fire_later() {
+    let rig = Rig::start();
+    let pid = rig.voice_pid().unwrap();
+    signal(pid, libc::SIGSTOP);
+    // The click: voice cannot confirm, so the reply says the microphone is not on.
+    let st = rig.call(SessionRequest::SetMic { on: true });
+    assert!(!st.voice.mic, "an unconfirmed unmute must not read as on: {:?}", st.voice);
+    std::thread::sleep(Duration::from_secs(3));
+    signal(pid, libc::SIGCONT);
+    // Voice is back: it must stay muted, and so must the session's idea of it.
+    std::thread::sleep(Duration::from_millis(1500));
+    let seen = rig.watch_owner(3, |v| v["muted"] == true, "the unconfirmed unmute fired after voice came back");
+    assert!(seen > 2, "voice never answered ({seen})");
+    assert!(!rig.status().voice.mic, "the menu shows the unmute that never happened");
+}
+
+#[test]
+fn a_live_voice_frozen_shows_unknown_not_off_and_a_mute_click_sticks() {
+    let rig = Rig::start();
+    let pid = live_then_frozen(&rig);
+    std::thread::sleep(Duration::from_millis(2200));
+    let v = rig.status().voice;
+    assert!(!v.audio_open && !v.audio_error.is_empty(), "the menu needs the reason: {v:?}");
+    assert!(v.mic, "a live microphone must not read as a confident off while voice is silent: {v:?}");
+    // Mute during the freeze: the session latches it at once, no confirmation needed.
+    let st = rig.call(SessionRequest::SetMic { on: false });
+    assert!(!st.voice.mic, "a mute click shows muted at once: {:?}", st.voice);
+    signal(pid, libc::SIGCONT);
+    rig.wait_owner_mic(false);
+    let seen = rig.watch_owner(3, |v| v["muted"] == true, "voice came back live after the mute click");
+    assert!(seen > 2);
+    assert!(!rig.status().voice.mic);
+}
+
+#[test]
+fn a_live_voice_frozen_for_five_seconds_comes_back_muted_without_any_click() {
+    let rig = Rig::start();
+    let pid = live_then_frozen(&rig);
+    std::thread::sleep(Duration::from_secs(5));
+    signal(pid, libc::SIGCONT);
+    wait_for(3, "voice muted itself on resuming past its controller deadline", || {
+        let v = rig.owner()?;
+        (v["voice_running"] == true && v["muted"] == true).then_some(())
+    });
+    let seen = rig.watch_owner(3, |v| v["muted"] == true, "voice went live again after its deadline mute");
+    assert!(seen > 2);
+    wait_session_muted(&rig, 5);
+}
