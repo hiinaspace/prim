@@ -134,11 +134,12 @@ func setup(s) -> void:
 	_room_box.add_child(roster)
 	mic_button = CheckButton.new()
 	mic_button.text = "Microphone on"
-	mic_button.toggled.connect(func(on): if on != session.voice.get("mic", false): session.set_mic(on))
+	# Every press is sent: the last one is what voice must do (never compared with reports).
+	mic_button.toggled.connect(func(on): session.set_mic(on))
 	_room_box.add_child(mic_button)
 	deafen_button = CheckButton.new()
 	deafen_button.text = "Deafen (hear no one)"
-	deafen_button.toggled.connect(func(on): if on != session.voice.get("deaf", false): session.set_deafen(on))
+	deafen_button.toggled.connect(func(on): session.set_deafen(on))
 	_room_box.add_child(deafen_button)
 	leave_button = Button.new()
 	leave_button.text = "Leave room"
@@ -176,10 +177,13 @@ func refresh() -> void:
 	if invite_edit.text != s.invite:
 		invite_edit.text = s.invite
 		copy_button.text = "Copy"
-	if mic_button.button_pressed != s.voice.get("mic", false):
-		mic_button.set_pressed_no_signal(s.voice.get("mic", false))
-	if deafen_button.button_pressed != s.voice.get("deaf", false):
-		deafen_button.set_pressed_no_signal(s.voice.get("deaf", false))
+	# The switches show the last press (desired state), marked until voice reports it.
+	if mic_button.button_pressed != s.want_mic:
+		mic_button.set_pressed_no_signal(s.want_mic)
+	if deafen_button.button_pressed != s.want_deaf:
+		deafen_button.set_pressed_no_signal(s.want_deaf)
+	mic_button.text = "Microphone on" + ("  (applying…)" if s.voice_pending("mic") else "")
+	deafen_button.text = "Deafen (hear no one)" + ("  (applying…)" if s.voice_pending("deaf") else "")
 	var vr: bool = s.voice.get("running", false)
 	mic_button.disabled = not s.voice.get("wanted", false) and not vr
 	deafen_button.disabled = mic_button.disabled

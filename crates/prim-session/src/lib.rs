@@ -124,9 +124,13 @@ impl Control {
     /// state, so requests cannot overtake each other). The call waits up to 3 s for voice to
     /// acknowledge; the returned status shows what voice reports, and `voice.pending` says
     /// whether the change is still being applied. A toggle never starts or replaces voice.
-    pub fn set_voice_state(&self, mic: Option<bool>, deaf: Option<bool>) -> Result<SessionStatus, String> {
+    /// `seq` is the press's sequence: a request older than the desired state is dropped and
+    /// answered at once with the current status (whose `voice.seq` is newer than it).
+    pub fn set_voice_state(&self, mic: Option<bool>, deaf: Option<bool>, seq: Option<u64>) -> Result<SessionStatus, String> {
         let mut s = self.lock();
-        s.voice.set_desired(mic, deaf);
+        if s.voice.set_desired(mic, deaf, seq).is_none() {
+            return Ok(status_of(&s));
+        }
         self.changed.notify_all();
         let end = Instant::now() + Duration::from_secs(3);
         while !s.voice.settled() {
@@ -318,8 +322,9 @@ fn handle(c: &Control, req: SessionRequest) -> Result<SessionStatus, String> {
         Leave => c.leave(),
         Cancel => c.cancel(),
         Voice { on } => c.set_voice_wanted(on),
-        SetMic { on } => c.set_voice_state(Some(on), None),
-        SetDeafen { on } => c.set_voice_state(None, Some(on)),
+        SetMic { on } => c.set_voice_state(Some(on), None, None),
+        SetDeafen { on } => c.set_voice_state(None, Some(on), None),
+        SetVoice { mic, deaf, seq } => c.set_voice_state(mic, deaf, seq),
         Quit => Ok(c.quit()),
     }
 }

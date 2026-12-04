@@ -411,12 +411,26 @@ impl Client {
         deaf: Option<bool>,
         tray_live: Option<bool>,
     ) -> std::result::Result<VoiceStatus, VoiceError> {
+        self.voice_control_for(mic, deaf, tray_live, None)
+    }
+
+    /// [`Client::voice_control`] for one voice process only: `incarnation` is the one it
+    /// was started with. If another process holds the lease by now, nothing changes and
+    /// the error is `Other("voice_wrong_incarnation")`.
+    pub fn voice_control_for(
+        &self,
+        mic: Option<bool>,
+        deaf: Option<bool>,
+        tray_live: Option<bool>,
+        incarnation: Option<u32>,
+    ) -> std::result::Result<VoiceStatus, VoiceError> {
         self.voice_call(
             |req| Request::VoiceControl {
                 req,
                 mic,
                 deaf,
                 tray_live,
+                incarnation,
             },
         )
     }

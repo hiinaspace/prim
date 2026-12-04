@@ -51,6 +51,19 @@ pub enum SessionRequest {
     SetMic { on: bool },
     /// Silence what you hear on/off.
     SetDeafen { on: bool },
+    /// The person's last press (wiring fix 3): the desired mic and deafen, normally both, and
+    /// the sequence the press was given where it happened ([`press_seq`]). The session keeps
+    /// the highest sequence and ignores a request whose `seq` is not above it, so requests
+    /// may arrive in any order. `seq` left out: the session numbers it on arrival
+    /// (`SetMic`/`SetDeafen` are that, for one field).
+    SetVoice {
+        #[serde(default)]
+        mic: Option<bool>,
+        #[serde(default)]
+        deaf: Option<bool>,
+        #[serde(default)]
+        seq: Option<u64>,
+    },
     /// Stop voice, the room daemon and the session itself.
     Quit,
 }
@@ -77,6 +90,18 @@ pub struct VoiceState {
     /// `mic`/`deaf` above are what voice last reported, never what was asked for.
     #[serde(default)]
     pub pending: bool,
+    /// The desired state (the last press the session accepted, or its own fail-safe change:
+    /// a start is muted, voice's safety mute) and its sequence. A front end whose own last
+    /// press has a lower sequence shows this instead.
+    #[serde(default)]
+    pub want_mic: bool,
+    #[serde(default)]
+    pub want_deaf: bool,
+    #[serde(default)]
+    pub seq: u64,
+    /// The highest sequence voice has acknowledged applying (or started in).
+    #[serde(default)]
+    pub applied_seq: u64,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
@@ -103,6 +128,26 @@ pub struct SessionStatus {
 pub enum SessionReply {
     Ok { status: SessionStatus },
     Error { message: String },
+}
+
+/// The sequence of a press made now: CLOCK_MONOTONIC microseconds, so presses from every
+/// front end on this machine (and the session's own changes) order by when they happened.
+pub fn press_seq() -> u64 {
+    prim_events::mono_us()
+}
+
+impl SessionRequest {
+    /// `SetVoice` from the JSON a front end hands over (`{"mic":..,"deaf":..,"seq":..}`).
+    pub fn set_voice_from_json(s: &str) -> Result<SessionRequest, String> {
+        #[derive(Deserialize)]
+        struct Press {
+            mic: Option<bool>,
+            deaf: Option<bool>,
+            seq: Option<u64>,
+        }
+        let p: Press = serde_json::from_str(s).map_err(|e| format!("set_voice {s:?}: {e}"))?;
+        Ok(SessionRequest::SetVoice { mic: p.mic, deaf: p.deaf, seq: p.seq })
+    }
 }
 
 fn io_err(m: impl ToString) -> std::io::Error {

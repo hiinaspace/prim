@@ -37,6 +37,15 @@ var max_members_seen := 0
 var removed_members: Array = [] # keys the daemon told us were removed
 var starting_kind := ""
 var voice := {} # last session voice state: running, wanted, mic, deaf, state, detail, pid, starts
+# The person's last press is the desired state (wiring fix 3). Each press gets a sequence here,
+# where it happens (CLOCK_MONOTONIC us, comparable with every other front end and with the
+# session's own changes); every hop keeps the highest one. The menu shows these, marked
+# pending until voice reports them; a newer desired state from the session replaces them.
+var want_mic := false
+var want_deaf := false
+var want_seq := 0
+var _applied_seq := 0 # highest sequence voice has acknowledged
+var _last_press := "" # "mic" or "deaf"
 var session_ready := false
 var tray_live := false # the session has a tray icon (round T1); false until then
 var _t := 0.0
@@ -123,11 +132,33 @@ func cancel_start() -> void:
 
 
 func set_mic(on: bool) -> void:
-	_request("mic_on" if on else "mic_off", "", [], _apply_session)
+	want_mic = on
+	_press("mic")
 
 
 func set_deafen(on: bool) -> void:
-	_request("deafen_on" if on else "deafen_off", "", [], _apply_session)
+	want_deaf = on
+	_press("deaf")
+
+
+## Send the whole desired state with this press's sequence. Requests may reach the session in
+## any order (one thread and connection each); it drops any that is older than what it has.
+func _press(what: String) -> void:
+	_last_press = what
+	want_seq = maxi(want_seq + 1, PrimEvents.mono_us())
+	_request("set_voice", '{"mic":%s,"deaf":%s,"seq":%d}' % [str(want_mic), str(want_deaf), want_seq], [], _apply_session)
+	_emit()
+
+
+## Voice has not yet reported the last press for `what` ("mic", "deaf" or "" for either).
+func voice_pending(what := "") -> bool:
+	var mic_off: bool = voice.get("mic", false) != want_mic
+	var deaf_off: bool = voice.get("deaf", false) != want_deaf
+	var unacked := want_seq > _applied_seq
+	match what:
+		"mic": return mic_off or (unacked and _last_press == "mic")
+		"deaf": return deaf_off or (unacked and _last_press == "deaf")
+	return mic_off or deaf_off or unacked
 
 
 func set_voice(on: bool) -> void:
@@ -218,6 +249,14 @@ func _apply_session(d: Dictionary) -> void:
 					_apply_session(r))
 		return
 	voice = d.get("voice", {})
+	# Keep the highest sequence: a newer desired state (another front end, a muted start,
+	# voice's own safety mute) replaces the last press; an older reply changes nothing.
+	var seq := int(voice.get("seq", 0))
+	if seq > want_seq:
+		want_seq = seq
+		want_mic = voice.get("want_mic", false)
+		want_deaf = voice.get("want_deaf", false)
+	_applied_seq = maxi(_applied_seq, int(voice.get("applied_seq", 0)))
 	tray_live = d.get("tray_live", false)
 	_session_room = d.get("room", "none")
 	attached = d.get("kind", "") == "attached"

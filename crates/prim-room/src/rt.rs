@@ -69,6 +69,8 @@ enum LaneCmd {
         mic: Option<bool>,
         deaf: Option<bool>,
         tray_live: Option<bool>,
+        /// Only for the holder with this stream incarnation.
+        incarnation: Option<u32>,
         reply: oneshot::Sender<Result<VoiceStatusJson, &'static str>>,
     },
 }
@@ -675,6 +677,19 @@ impl RtShared {
         deaf: Option<bool>,
         tray_live: Option<bool>,
     ) -> Result<VoiceStatusJson, &'static str> {
+        self.voice_control_for(mic, deaf, tray_live, None).await
+    }
+
+    /// [`RtShared::voice_control`] for one voice process: with `incarnation`, a lease holder
+    /// with another incarnation (a relaunched client) is not changed, and the answer is
+    /// `"voice_wrong_incarnation"`.
+    pub async fn voice_control_for(
+        &self,
+        mic: Option<bool>,
+        deaf: Option<bool>,
+        tray_live: Option<bool>,
+        incarnation: Option<u32>,
+    ) -> Result<VoiceStatusJson, &'static str> {
         let (reply, rx) = oneshot::channel();
         self.0
             .lane_tx
@@ -682,6 +697,7 @@ impl RtShared {
                 mic,
                 deaf,
                 tray_live,
+                incarnation,
                 reply,
             })
             .map_err(|_| "voice_not_running")?;
@@ -1132,6 +1148,7 @@ impl Core {
                 mic,
                 deaf,
                 tray_live,
+                incarnation,
                 reply,
             } => {
                 let Some(v) = self.voice.clone().filter(|v| v.close_by.get().is_none()) else {
@@ -1145,6 +1162,11 @@ impl Core {
                     }));
                     return;
                 };
+                if incarnation.is_some_and(|i| i != v.incarnation.get()) {
+                    // Meant for a voice process that is gone; this one never gets it.
+                    let _ = reply.send(Err("voice_wrong_incarnation"));
+                    return;
+                }
                 let req = self.next_voice_req;
                 self.next_voice_req = self.next_voice_req.wrapping_add(1).max(1);
                 v.waiters.borrow_mut().insert(req, reply);

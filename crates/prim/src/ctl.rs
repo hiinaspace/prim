@@ -412,6 +412,7 @@ async fn voice(socket: &std::path::Path, args: &Args) -> Result<ExitCode> {
                 mic,
                 deaf,
                 tray_live,
+                incarnation: None,
             },
         })
         .await?;
@@ -687,8 +688,9 @@ fn session(socket: &std::path::Path, args: &Args) -> Result<ExitCode> {
         Some("leave") => R::Leave,
         Some("cancel") => R::Cancel,
         Some("voice") => R::Voice { on: onoff(2)? },
-        Some("mic") => R::SetMic { on: onoff(2)? },
-        Some("deafen") => R::SetDeafen { on: onoff(2)? },
+        // A press here: sequenced now, so it orders with presses from every other front end.
+        Some("mic") => R::SetVoice { mic: Some(onoff(2)?), deaf: None, seq: Some(prim_client::session::press_seq()) },
+        Some("deafen") => R::SetVoice { mic: None, deaf: Some(onoff(2)?), seq: Some(prim_client::session::press_seq()) },
         Some("quit") => R::Quit,
         Some(other) => bail!("session: unknown action {other:?}"),
     };

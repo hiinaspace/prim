@@ -82,6 +82,10 @@ pub enum Request {
         deaf: Option<bool>,
         #[serde(default)]
         tray_live: Option<bool>,
+        /// Only for this voice process (its stream incarnation); another one holding the
+        /// lease answers `voice_wrong_incarnation` and is not changed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        incarnation: Option<u32>,
     },
     /// The voice client's last reported state.
     VoiceStatus { req: u64 },

@@ -421,7 +421,8 @@ impl PrimClient {
     /// Ask the session to do something, off the main thread: returns an id; the answer
     /// comes as `session_reply(id, data)`. `op`: ensure (start one if none runs), status,
     /// create (arg = room name), join (arg = invite), resume (arg = room id), leave,
-    /// cancel, voice_on, voice_off, mic_on, mic_off, deafen_on, deafen_off, quit.
+    /// cancel, voice_on, voice_off, mic_on, mic_off, deafen_on, deafen_off, quit, and
+    /// set_voice (arg = `{"mic": bool, "deaf": bool, "seq": int}`, the last press).
     #[func]
     fn session_request(&mut self, op: GString, arg: GString, extra: PackedStringArray) -> i64 {
         let id = self.next_session_req;
@@ -452,6 +453,15 @@ impl PrimClient {
                 "mic_off" => SessionRequest::SetMic { on: false },
                 "deafen_on" => SessionRequest::SetDeafen { on: true },
                 "deafen_off" => SessionRequest::SetDeafen { on: false },
+                // The menu's last press: arg = {"mic":..,"deaf":..,"seq":..}. Each request still
+                // has its own thread and connection; the session orders them by `seq`.
+                "set_voice" => match SessionRequest::set_voice_from_json(&arg) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        let _ = tx.send((id, Err(e)));
+                        return;
+                    }
+                },
                 "quit" => SessionRequest::Quit,
                 other => {
                     let _ = tx.send((id, Err(format!("unknown session op {other:?}"))));
@@ -490,6 +500,7 @@ impl PrimClient {
                     mic: tri(mic),
                     deaf: tri(deaf),
                     tray_live: tri(tray_live),
+                    incarnation: None,
                 })
                 .ok()
             })

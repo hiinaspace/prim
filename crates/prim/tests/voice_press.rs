@@ -23,10 +23,10 @@ use prim_room::local::{Client, ReplyJson, Request};
 use prim_room::transport::iroh::{IrohConfig, IrohTransport, PeerAddrs, RelaySetting};
 
 /// What a front end sends for one press, given the whole desired state after it and the
-/// sequence the press was given where it happened.
+/// sequence the press was given where it happened (as `room_session.gd` sends it through
+/// `PrimClient.session_request("set_voice", ...)`).
 fn press(mic: bool, deaf: bool, seq: u64) -> SessionRequest {
-    let _ = (deaf, seq);
-    SessionRequest::SetMic { on: mic }
+    SessionRequest::SetVoice { mic: Some(mic), deaf: Some(deaf), seq: Some(seq) }
 }
 
 /// CLOCK_MONOTONIC microseconds: where a press happens, this is its sequence.
@@ -202,8 +202,9 @@ async fn two_presses_delivered_out_of_order_end_on_the_last_press() {
     let r = Room::start(&[]).await;
     r.ready().await;
     positive_control(&r).await;
-    let unmute = press(true, false, now_seq());
-    let mute = press(false, false, now_seq());
+    let s = now_seq();
+    let unmute = press(true, false, s);
+    let mute = press(false, false, s + 1);
     tokio::task::block_in_place(|| {
         r.call(&mute);
         r.call(&unmute);

@@ -150,6 +150,10 @@ pub enum Request {
         deaf: Option<bool>,
         #[serde(default)]
         tray_live: Option<bool>,
+        /// Only for the voice client with this stream incarnation; another lease holder
+        /// answers `voice_wrong_incarnation` and is not changed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        incarnation: Option<u32>,
     },
     /// The voice client's last reported state (never a request to it).
     VoiceStatus {
@@ -930,12 +934,13 @@ async fn voice_reply(req: &Request, rt: &Option<RtShared>) -> ReplyJson {
             mic,
             deaf,
             tray_live,
+            incarnation,
             ..
         } => {
             if mic.is_none() && deaf.is_none() && tray_live.is_none() {
                 return err("bad_request");
             }
-            match rt.voice_control(*mic, *deaf, *tray_live).await {
+            match rt.voice_control_for(*mic, *deaf, *tray_live, *incarnation).await {
                 Ok(voice) => ReplyJson::Voice { voice },
                 Err(code) => err(code),
             }
