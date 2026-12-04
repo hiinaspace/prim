@@ -550,6 +550,22 @@ impl Cowatch {
 
     // ----- event entry -----------------------------------------------------
 
+    /// Take a player report in without deciding anything. A host whose frames stalled has client
+    /// events queued that the machine has not seen yet (a peer's seek, say): the fresh report
+    /// belongs in before they run, but a decision on it alone would be made against the old room
+    /// and seek the wrong way. Returns false for the reports that need actions (Error, Ended);
+    /// feed those as an ordinary event.
+    pub fn note_player(&mut self, now_us: u64, r: PlayerReport) -> bool {
+        if matches!(r.state, PlayerState::Error | PlayerState::Ended) {
+            return false;
+        }
+        self.now_us = now_us;
+        let mut out = Vec::new();
+        self.on_player(now_us, r, &mut out);
+        debug_assert!(out.is_empty());
+        true
+    }
+
     pub fn handle(&mut self, now_us: u64, ev: Event) -> Vec<Action> {
         let mut out = Vec::new();
         self.now_us = now_us;

@@ -131,7 +131,10 @@ impl PrimCowatch {
                     if self.trace {
                         eprintln!("cowatch-trace fresh sample={:?} pos={:.3} state={:?}", r.sample_us, r.position_s, r.state);
                     }
-                    h.feed(Event::Player(r));
+                    // Noted, not acted on: the room's queued events are still to come.
+                    if !h.cw.note_player(mono_us(), r) {
+                        h.feed(Event::Player(r));
+                    }
                 }
             }
             self.report_fresh = false;

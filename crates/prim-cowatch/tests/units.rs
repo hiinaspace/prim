@@ -1154,3 +1154,20 @@ fn red_a_report_without_a_sample_teaches_the_frame_period_as_the_seek_time() {
     }
     assert!(extra >= 3, "without samples the lead grows to the frame period and the landing is overshot: {extra} extra seeks");
 }
+
+#[test]
+fn noting_a_report_decides_nothing_and_is_seen_by_the_next_event() {
+    // After a stall the fresh report goes in first; a decision on it alone would be made against
+    // the room as it was before the queued events, and seek the wrong way.
+    let play_at = S + 1_000_000;
+    let (mut a, token) = playing_alone_from(play_at);
+    let t = play_at + 20_000_000;
+    let behind = sampled_tok(token, PlayerState::Ready, 1.0, false, Some(t));
+    assert!(a.note_player(t, behind), "an ordinary report is only noted");
+    // the tick that follows decides, with that report in hand
+    let seeks = a.handle(t + 100_000, Event::Tick).into_iter().filter(|x| matches!(x, Action::Player(PlayerCmd::Seek(_)))).count();
+    assert_eq!(seeks, 1);
+    // Ended needs actions: it goes through the ordinary path
+    let ended = sampled_tok(token, PlayerState::Ended, 1.0, false, Some(t));
+    assert!(!a.note_player(t, ended));
+}
