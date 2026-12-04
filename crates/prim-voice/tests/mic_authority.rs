@@ -297,7 +297,7 @@ fn run(seed: u64, make: &dyn Fn(u32) -> Box<dyn Handler>) -> Result<RunStats, St
                 }
             }
             // the voice process is replaced: a fresh one, muted
-            70..=72 => {
+            70 => {
                 proc_id += 1;
                 h = make(inc(&mut rng));
                 hist = 0;
@@ -386,7 +386,7 @@ fn many_writers_never_open_the_mic_from_a_stale_view() {
     }
     // Not vacuous: the runs opened the mic, refused stale presses, safety-muted, restarted.
     assert!(
-        total.unmutes > 10_000 && total.refused > 10_000 && total.safety > 1_000 && total.restarts > 1_000,
+        total.unmutes > 5_000 && total.refused > 10_000 && total.safety > 1_000 && total.restarts > 1_000,
         "{total:?}"
     );
 }

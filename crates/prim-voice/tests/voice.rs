@@ -46,7 +46,7 @@ fn handshake_hello_and_refusal() {
             assert!(takeover);
             assert_eq!(incarnation, 0xabcd);
             assert_eq!(flags, voice_state::LISTENING | voice_state::MIC);
-            assert_eq!(proto, 1);
+            assert_eq!(proto, 2, "RT_PROTO 2: versioned VoiceControl / VoiceReport");
         }
         m => panic!("{m:?}"),
     }
