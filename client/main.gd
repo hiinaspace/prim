@@ -72,9 +72,33 @@ var _checks: Array = []
 var _verify_started := false
 
 
+## Every 5 s: how many frames this process ran in that time and whether its window has focus,
+## so a run's event log shows whether an unfocused or covered window really slows down.
+var _fps_last_frames := 0
+var _fps_last_ms := 0
+
+
+func _start_fps_log() -> void:
+	_fps_last_frames = Engine.get_process_frames()
+	_fps_last_ms = Time.get_ticks_msec()
+	var t := Timer.new()
+	t.wait_time = 5.0
+	t.timeout.connect(func():
+		var now := Time.get_ticks_msec()
+		var frames := Engine.get_process_frames()
+		var dt := maxf(0.001, (now - _fps_last_ms) / 1000.0)
+		PrimEvents.emit("fps", JSON.stringify({"fps": snappedf((frames - _fps_last_frames) / dt, 0.1),
+			"focused": get_window().has_focus(), "seconds": snappedf(dt, 0.1)}))
+		_fps_last_frames = frames
+		_fps_last_ms = now)
+	add_child(t)
+	t.start()
+
+
 func _ready() -> void:
 	_parse_args()
 	PrimEvents.emit("spawn", JSON.stringify({"what": "godot", "xr": want_xr}))
+	_start_fps_log()
 	_setup_camera()
 	_load_view()
 	client = PrimClient.new()

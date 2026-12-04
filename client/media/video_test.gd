@@ -43,7 +43,7 @@ func _process(dt: float) -> void:
 		var ad: Dictionary = video.player.get_audio_diagnostics()
 		_file.store_line(JSON.stringify({"t": Time.get_unix_time_from_system(), "pos": video.position_s(), "paused": video.is_paused(),
 			"state": r.get("state", ""), "view": v, "src": video.current_source, "token": video.token, "notice": video.notice_text,
-			"frames": Engine.get_process_frames(), "cmds": video.cmd_counts,
+			"frames": Engine.get_process_frames(), "age": video.last_age, "cmds": video.cmd_counts,
 			"audio": {"underruns": ad.get("underrun_count", -1), "queued": ad.get("max_queued_frames", -1),
 				"pulls": ad.get("pull_calls_per_channel", []), "gen": ad.get("generation", -1)}}))
 		_file.flush()

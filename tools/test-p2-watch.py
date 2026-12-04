@@ -645,7 +645,7 @@ def main():
     ap.add_argument("scenario", choices=["drift", "propagate", "late", "eof", "av", "unfocus"])
     ap.add_argument("--throttle", default="hidden", help="unfocus: hidden (window on an off-screen workspace) or fpsN (engine frame cap N)")
     ap.add_argument("--window", type=int, default=60, help="unfocus: seconds throttled")
-    ap.add_argument("--fault", choices=["offset", "droppause", "truncate", "nocorrect"])
+    ap.add_argument("--fault", choices=["offset", "droppause", "truncate", "nocorrect", "stale"])
     ap.add_argument("--bundle", default=str(ROOT))
     ap.add_argument("--out", default=None)
     ap.add_argument("--display", choices=["sway", "current"], default="sway")
@@ -675,6 +675,8 @@ def main():
             fault_b = "offset:0.5"
         if a.fault == "nocorrect" and a.scenario == "unfocus":
             fault_a = "no_correction"
+        if a.fault == "stale" and a.scenario == "unfocus":
+            fault_a = "stale_sample"
         if a.fault == "droppause":
             fault_a = fault_b = "ignore_pause"
         if a.fault == "truncate":

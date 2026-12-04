@@ -42,10 +42,12 @@ var last_report := {}
 ## test can say "no seeks and no speed changes happened in this window".
 var cmd_counts := {}
 var cmd_log: Array = []
+var last_age := 0.0
 ## Faults for the oracles (PRIM_VIDEO_FAULT): "no_correction" turns the drift correction off,
 ## "offset:S" also seeks S seconds past every target (so this screen runs S early, uncorrected),
 ## "ignore_pause" drops pause requests from this client before they reach the machine,
-## "truncate_off" treats every end of stream as a clean finish.
+## "truncate_off" treats every end of stream as a clean finish, "stale_sample" reports the position
+## without bringing it up to date (how it was before P2b).
 var fault := OS.get_environment("PRIM_VIDEO_FAULT")
 var fault_offset := 0.0
 
@@ -231,6 +233,14 @@ func _process(dt: float) -> void:
 		else:
 			_seek_target = -1.0
 	var pos: float = _seek_target if seeking else float(st.get("position", 0.0))
+	last_age = 0.0
+	if not seeking and not bool(st.get("paused", true)):
+		# The position is the value mpv produced `position_age` seconds ago; the report is stamped
+		# now. Bring it up to now so the room compares like with like (a window that renders 5
+		# frames a second sees samples a frame or two old).
+		last_age = clampf(float(st.get("position_age", 0.0)), 0.0, 2.0)
+		if fault != "stale_sample":
+			pos += last_age * float(st.get("speed", 1.0))
 	_last_pos = pos
 	var state := "ready"
 	if _load_pending or st.get("loading", false) and not st.get("loaded", false):
