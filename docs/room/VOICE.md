@@ -247,15 +247,28 @@ Threads; the device callbacks only copy between preallocated ring buffers:
 - **output:** the device callback (cpal), a WAV sink paced by the
   wall clock for headless runs, or null. cpal's host is its PulseAudio client when a
   server socket exists (PulseAudio, or PipeWire's pipewire-pulse: every PipeWire
-  desktop), else ALSA; `PRIM_AUDIO_HOST=alsa|pulse` forces one. The PulseAudio client
+  desktop), else ALSA. `PRIM_AUDIO_HOST=alsa|pulse` forces one and is strict: a host that
+  cannot start, or a name this build does not know, is an error (voice exits and the menu
+  says so), never a quiet fall back to the automatic choice. The PulseAudio client
   is pure Rust, so a bundle needs no sound library or ALSA plugin from the machine: the
   Nix-built libasound in a bundle cannot load the system's `default -> pipewire` ALSA
   plugin (`tools/test-voice-desktop-audio.py` reproduces and checks this). Pulse
   streams ask for 40 ms output periods and 20 ms input fragments (the protocol default
-  is a buffer of about two seconds). When the voice process cannot open a device it
-  exits, the session reports `voice.state = "failed"` with the reason in `voice.detail`,
-  and the room menu shows "Voice off: <reason>" with the mute and deafen controls
-  disabled.
+  is a buffer of about two seconds). A microphone whose native format the callback does
+  not read directly (packed 24-bit, 8-bit) is opened as `f32` and the server converts.
+  **Audio readiness.** `--audio-status PATH` (the session passes it) publishes
+  `{pid, open, error}`: `open` is true only once every device stream has called back, so a
+  stream the sound server never serves is not open. A stream error, a stalled callback
+  or a failed reopen sets `open` false with the latest reason and keeps retrying every
+  250 ms; the first successful reopen clears the reason. The session passes both through
+  as `voice.audio_open` and `voice.audio_error`, and the room menu enables mute and
+  deafen only while `audio_open` is true; otherwise it shows "Voice off: <reason>"
+  ("opening the audio devices" while a client is just starting). When the devices will not
+  open at all the voice process exits, the session reports `voice.state = "failed"` with the
+  reason in `voice.detail`, keeps the message up, and starts voice again every 5 s while a
+  room is up, so a headset plugged in later is picked up without a restart. A saved device
+  whose display name matches more than one device (and whose id is gone) counts as missing,
+  so the system default is used rather than a guess.
 - **capture:** the device callback, or a WAV file paced by a clock (synthetic
   talkers, with an optional ppm skew). An encoder thread makes 20 ms Opus packets
   (`voice_core::VoiceEncoder`) and sends `VoiceOut`.

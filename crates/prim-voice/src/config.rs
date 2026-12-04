@@ -40,6 +40,7 @@ pub const VALUED_FLAGS: &[&str] = &[
     "gain-db",
     "volume",
     "levels",
+    "audio-status",
     "seconds",
     "yaw",
 ];
@@ -82,6 +83,7 @@ options:
   --gain-db N           microphone gain before the encoder and the meter
   --volume X            output volume (1.0 = unchanged)
   --levels PATH         publish the live mic level here (for the room window)
+  --audio-status PATH   publish whether the audio devices are open, and why not (JSON)
   --duration SECS       exit after this long (default: run until SIGINT/SIGTERM)
   SIGUSR1               reopen the audio devices on the current default
 
@@ -130,6 +132,8 @@ pub struct Config {
     pub output: OutputSpec,
     pub seats: Vec<(SeatSel, f32)>,
     pub stats_path: Option<PathBuf>,
+    /// Where to publish device readiness (`{"pid","open","error"}`), for the session.
+    pub audio_status: Option<PathBuf>,
     pub stats_tone: bool,
     pub dtx: bool,
     pub arrival: ArrivalPolicy,
@@ -183,6 +187,7 @@ impl Default for Config {
             output: OutputSpec::Null,
             seats: vec![],
             stats_path: None,
+            audio_status: None,
             stats_tone: false,
             dtx: true,
             arrival: ArrivalPolicy::Stamp,
@@ -299,6 +304,7 @@ impl Config {
         c.test_keep_last_pose = f.has("test-keep-last-pose");
         c.test_seat_shift = f.has("test-seat-shift");
         c.stats_path = f.value("stats").map(PathBuf::from);
+        c.audio_status = f.value("audio-status").map(PathBuf::from);
         c.stats_tone = f.has("stats-tone");
         c.dtx = !f.has("no-dtx");
         if let Some(v) = f.value("incarnation") {

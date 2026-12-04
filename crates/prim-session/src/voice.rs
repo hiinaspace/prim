@@ -25,7 +25,16 @@ pub struct Voice {
     restarts: VecDeque<Instant>,
     /// Private-sink mode for tests: a tone "microphone" and a null output, never real devices.
     test: bool,
+    /// Where the running voice client publishes whether its devices are open.
+    audio_status: Option<PathBuf>,
+    /// The last reason audio was not open; kept while a retry starts so the menu does not blink.
+    last_error: String,
+    /// When to start voice again after a failed start (a device that was not there may be now).
+    retry_at: Option<Instant>,
 }
+
+/// How long to wait before starting voice again when its devices would not open.
+const RETRY_AFTER: Duration = Duration::from_secs(5);
 
 impl Voice {
     pub fn new(auto: bool) -> Voice {
@@ -42,6 +51,9 @@ impl Voice {
             restarts: VecDeque::new(),
             test: std::env::var_os("PRIM_SESSION_VOICE_TEST").is_some()
                 || std::env::var_os("PRIM_UI_VOICE_TEST").is_some(),
+            audio_status: None,
+            last_error: String::new(),
+            retry_at: None,
         }
     }
 
@@ -53,8 +65,31 @@ impl Voice {
         self.pid().is_some()
     }
 
+    /// (devices open, why not) from the running client's own report. A report from another
+    /// process (an earlier run's file) does not count.
+    fn audio(&self) -> (bool, String) {
+        let Some(pid) = self.pid() else { return (false, String::new()) };
+        let reported = self
+            .audio_status
+            .as_ref()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+            .filter(|v| v["pid"].as_i64() == Some(pid as i64));
+        match reported {
+            Some(v) => (
+                v["open"].as_bool().unwrap_or(false),
+                v["error"].as_str().unwrap_or("").to_string(),
+            ),
+            // Just started: nothing reported yet.
+            None => (false, self.last_error.clone()),
+        }
+    }
+
     pub fn view(&self) -> VoiceState {
+        let (audio_open, audio_error) = self.audio();
         VoiceState {
+            audio_open,
+            audio_error,
             running: self.running(),
             wanted: self.wanted,
             mic: self.mic,
@@ -67,6 +102,9 @@ impl Voice {
     }
 
     fn args(&self, sock: &Path, takeover: bool) -> Vec<String> {
+        let status = paths::voice_audio(sock);
+        // A file from an earlier run must not read as this run's.
+        let _ = std::fs::remove_file(&status);
         let capture = match (self.mic, self.test) {
             (false, _) => "none",
             (true, true) => "tone:auto",
@@ -79,6 +117,7 @@ impl Voice {
             // Poses are read from the room daemon: say where it is instead of letting voice guess.
             format!("--room-socket={}", sock.display()),
             format!("--levels={}", paths::voice_levels(sock).display()),
+            format!("--audio-status={}", status.display()),
             format!("--capture={capture}"),
             format!("--output={output}"),
         ];
@@ -90,6 +129,8 @@ impl Voice {
 
     /// Keep this a single place: how a start is made.
     fn start(&mut self, sock: &Path, takeover: bool) {
+        self.audio_status = Some(paths::voice_audio(sock));
+        self.retry_at = None;
         let args = self.args(sock, takeover);
         match procs::spawn(&args, "voice.log") {
             Ok(c) => {
@@ -144,6 +185,7 @@ impl Voice {
         self.wanted = true;
         if !self.running() && matches!(self.state, "busy" | "failed") {
             self.restarts.clear();
+            self.retry_at = None;
             self.state = "off";
             self.detail.clear();
             if room_up {
@@ -178,6 +220,7 @@ impl Voice {
             self.mic = procs::flag_value(&argv, "capture").is_some_and(|c| c != "none");
             self.deaf = procs::flag_value(&argv, "output").is_some_and(|o| o == "null") && !self.test;
             self.adopted = Some(pid);
+            self.audio_status = Some(paths::voice_audio(sock));
             self.state = "running";
             self.wanted = true;
         }
@@ -213,6 +256,10 @@ impl Voice {
                     Some(n) => {
                         self.state = "failed";
                         self.detail = explain_exit(n, &procs::last_run_log("voice.log"));
+                        // Devices come and go (a USB headset plugged in, the sound server
+                        // restarted): try again by itself, the message stays up meanwhile.
+                        self.last_error = self.detail.clone();
+                        self.retry_at = Some(Instant::now() + RETRY_AFTER);
                     }
                 }
             }
@@ -222,6 +269,17 @@ impl Voice {
                 self.adopted = None;
                 self.state = "off";
             }
+        }
+        if !self.last_error.is_empty() && self.running() && self.audio().0 {
+            self.last_error.clear();
+        }
+        if self.wanted
+            && room_up
+            && !self.running()
+            && self.state == "failed"
+            && self.retry_at.is_some_and(|t| Instant::now() >= t)
+        {
+            self.start(sock, false);
         }
         // Voice follows the room: start it when a room is up, drop it when the room is gone.
         if self.wanted && room_up && !self.running() && self.state == "off" {
@@ -257,7 +315,28 @@ fn explain_exit(code: i32, log: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::explain_exit;
+    use super::{explain_exit, Voice};
+
+    #[test]
+    fn audio_readiness_comes_from_the_running_clients_own_report() {
+        let dir = std::env::temp_dir().join(format!("prim-voice-audio-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("voice.audio.json");
+        let mut v = Voice::new(false);
+        v.audio_status = Some(file.clone());
+        assert_eq!(v.audio(), (false, String::new()), "nothing runs");
+        v.adopted = Some(std::process::id() as i32);
+        v.last_error = "no speakers".into();
+        assert_eq!(v.audio(), (false, "no speakers".into()), "started, nothing reported yet");
+        let me = std::process::id();
+        std::fs::write(&file, format!(r#"{{"pid":{},"open":false,"error":"gone"}}"#, me + 1)).unwrap();
+        assert_eq!(v.audio().0, false, "another process's file does not count");
+        std::fs::write(&file, format!(r#"{{"pid":{me},"open":false,"error":"gone"}}"#)).unwrap();
+        assert_eq!(v.audio(), (false, "gone".into()));
+        std::fs::write(&file, format!(r#"{{"pid":{me},"open":true,"error":""}}"#)).unwrap();
+        assert_eq!(v.audio(), (true, String::new()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn a_missing_device_is_named_without_alsa_chatter() {

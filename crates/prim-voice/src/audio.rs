@@ -151,7 +151,11 @@ pub fn resolve(want: &Option<DeviceRef>, avail: &[DeviceRef]) -> Resolved {
     if let Some(i) = avail.iter().position(|d| d.id == w.id) {
         return Resolved::Named(i);
     }
-    if let Some(i) = avail.iter().position(|d| d.name == w.name) {
+    // Names repeat (two hosts list the same card; two identical headsets): a name that
+    // matches more than one device does not say which, so it counts as missing and the
+    // system default is used instead of a guess.
+    let mut same = avail.iter().enumerate().filter(|(_, d)| d.name == w.name);
+    if let (Some((i, _)), None) = (same.next(), same.next()) {
         return Resolved::Named(i);
     }
     Resolved::Missing(w.name.clone())
@@ -418,16 +422,27 @@ pub mod dev {
     /// client: no ALSA plugin and no sound-server library has to exist on the machine, which the
     /// bundle's own libasound could not rely on (it cannot load the system's `pcm.!default`
     /// pipewire plugin). Otherwise ALSA. `PRIM_AUDIO_HOST=alsa|pulse` forces one.
-    pub fn host() -> cpal::Host {
-        let forced = match std::env::var("PRIM_AUDIO_HOST").ok().as_deref() {
-            Some("alsa") => Some(cpal::HostId::Alsa),
+    /// A forced host is strict: if it cannot start, that is the error (no quiet fall back to
+    /// the automatic choice), and an unknown name is an error too.
+    pub fn host() -> Result<cpal::Host> {
+        match host_choice(std::env::var("PRIM_AUDIO_HOST").ok().as_deref())? {
+            Some((name, id)) => cpal::host_from_id(id)
+                .map_err(|e| anyhow::anyhow!("PRIM_AUDIO_HOST={name}: that audio host cannot start: {e}")),
+            None => Ok(cpal::default_host()),
+        }
+    }
+
+    /// What `PRIM_AUDIO_HOST` asks for: nothing (automatic), a host, or an error for a name
+    /// this build does not know.
+    pub(crate) fn host_choice(value: Option<&str>) -> Result<Option<(&'static str, cpal::HostId)>> {
+        Ok(match value {
+            None | Some("") | Some("auto") => None,
+            #[cfg(any(target_os = "linux", target_os = "dragonfly", target_os = "freebsd", target_os = "netbsd"))]
+            Some("alsa") => Some(("alsa", cpal::HostId::Alsa)),
             #[cfg(target_os = "linux")]
-            Some("pulse") => Some(cpal::HostId::PulseAudio),
-            _ => None,
-        };
-        forced
-            .and_then(|id| cpal::host_from_id(id).ok())
-            .unwrap_or_else(cpal::default_host)
+            Some("pulse") => Some(("pulse", cpal::HostId::PulseAudio)),
+            Some(other) => bail!("PRIM_AUDIO_HOST={other:?} is not an audio host this build has (alsa and pulse on Linux, or auto)"),
+        })
     }
 
     /// Stream buffering for `device`. The PulseAudio protocol's default is a buffer of about two
@@ -447,21 +462,21 @@ pub mod dev {
     }
 
     /// Enumerates without opening any stream (no microphone is touched).
-    pub fn list() -> Listing {
-        let host = host();
+    pub fn list() -> Result<Listing> {
+        let host = host()?;
         let inputs = host.input_devices().map(|i| i.filter_map(|d| info(&d)).collect()).unwrap_or_default();
         let outputs = host.output_devices().map(|i| i.filter_map(|d| info(&d)).collect()).unwrap_or_default();
-        Listing {
+        Ok(Listing {
             inputs: tidy(inputs),
             outputs: tidy(outputs),
             default_input: host.default_input_device().and_then(|d| info(&d)),
             default_output: host.default_output_device().and_then(|d| info(&d)),
-        }
+        })
     }
 
     /// The device to open, and whether a saved choice was missing (so the default is used).
     pub fn pick(input: bool, want: &Option<DeviceRef>) -> Result<(cpal::Device, Option<String>)> {
-        let host = host();
+        let host = host()?;
         let devices: Vec<cpal::Device> = if input {
             host.input_devices().map(|i| i.collect()).unwrap_or_default()
         } else {
@@ -491,7 +506,7 @@ pub mod dev {
 pub fn run_devices(_f: &dyn Flags) -> Result<()> {
     #[cfg(feature = "device")]
     {
-        let l = dev::list();
+        let l = dev::list()?;
         let j = |d: &DeviceRef| json!({"id": d.id, "name": d.name});
         let v = json!({
             "inputs": l.inputs.iter().map(j).collect::<Vec<_>>(),
@@ -597,7 +612,7 @@ fn open_cpal_input(audio: &Arc<Audio>, ring: &Arc<Ring>) -> Result<(cpal::Stream
         )
     }
     let (a, r) = (audio.clone(), ring.clone());
-    let stream = match fmt {
+    let stream = match crate::device::client_format(fmt) {
         SampleFormat::F32 => build::<f32>(&device, cfg, channels, a, r),
         SampleFormat::I16 => build::<i16>(&device, cfg, channels, a, r),
         SampleFormat::I32 => build::<i32>(&device, cfg, channels, a, r),
@@ -828,6 +843,27 @@ mod tests {
         assert_eq!(resolve(&Some(d("b", "x")), &avail), Resolved::Named(1));
         assert_eq!(resolve(&Some(d("zz", "Mic A")), &avail), Resolved::Named(0));
         assert_eq!(resolve(&Some(d("zz", "Gone")), &avail), Resolved::Missing("Gone".into()));
+    }
+
+    #[test]
+    fn a_name_that_matches_two_devices_counts_as_missing() {
+        let avail = vec![d("alsa:x", "Headset"), d("pulseaudio:y", "Headset"), d("z", "Mic B")];
+        assert_eq!(resolve(&Some(d("gone", "Headset")), &avail), Resolved::Missing("Headset".into()));
+        assert_eq!(resolve(&Some(d("pulseaudio:y", "Headset")), &avail), Resolved::Named(1), "the id still decides");
+    }
+
+    #[cfg(feature = "device")]
+    #[test]
+    fn the_audio_host_override_is_strict() {
+        use super::dev::host_choice;
+        assert!(host_choice(None).unwrap().is_none());
+        assert!(host_choice(Some("auto")).unwrap().is_none());
+        assert!(host_choice(Some("wasapi-typo")).is_err(), "an unknown name is an error, not automatic");
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(host_choice(Some("alsa")).unwrap().unwrap().0, "alsa");
+            assert_eq!(host_choice(Some("pulse")).unwrap().unwrap().0, "pulse");
+        }
     }
 
     #[test]

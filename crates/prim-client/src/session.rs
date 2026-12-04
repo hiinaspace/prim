@@ -73,6 +73,13 @@ pub struct VoiceState {
     pub pid: Option<u32>,
     /// How many voice clients this session has started (adoption does not count).
     pub starts: u32,
+    /// The client has its speakers (and microphone, when unmuted) open right now. A client
+    /// that is starting, or lost its device, reports false; `audio_error` says why.
+    #[serde(default)]
+    pub audio_open: bool,
+    /// The latest reason the devices are not open; empty once they are.
+    #[serde(default)]
+    pub audio_error: String,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]

@@ -36,7 +36,7 @@ var daemon_pid := -1 # always -1: Godot does not own the daemon (kept for older 
 var max_members_seen := 0
 var removed_members: Array = [] # keys the daemon told us were removed
 var starting_kind := ""
-var voice := {} # last session voice state: running, wanted, mic, deaf, state, detail, pid, starts
+var voice := {} # last session voice state: running, wanted, mic, deaf, state, detail, pid, starts, audio_open, audio_error
 var session_ready := false
 var tray_live := false # the session has a tray icon (round T1); false until then
 var _t := 0.0
@@ -205,30 +205,44 @@ func _on_session_reply(id: int, data: Dictionary) -> void:
 		cb.call(data)
 
 
-## Why this session has no voice, or "" while voice is running (or the session has not said
-## yet). The room menu shows it, so a missing audio device reads as "Voice off: ..." and not as
-## mute buttons that do nothing.
+## True only while the voice process says its audio devices are open right now. The mic and
+## deafen toggles are live only then: a process that is starting, restarting, or lost its
+## device is not a reason to show controls that do nothing.
+func voice_ready() -> bool:
+	return voice.get("running", false) and voice.get("audio_open", false)
+
+
+## Why audio is not open, or "" while it is (see `voice_ready`). The room menu shows it as
+## "Voice off: ...", so a missing audio device reads as that and not as mute buttons that do
+## nothing.
 func voice_off_reason() -> String:
-	if voice.is_empty() or voice.get("running", false):
+	if voice_ready():
 		return ""
+	if voice.is_empty():
+		return "waiting for the session"
 	var detail: String = str(voice.get("detail", ""))
+	var err: String = str(voice.get("audio_error", ""))
+	if voice.get("running", false):
+		return err if err != "" else "opening the audio devices"
 	match str(voice.get("state", "off")):
 		"failed":
 			return detail if detail != "" else "the voice process stopped"
 		"busy":
 			return "another program holds the voice lease"
 		"restarting":
-			return ""
+			return detail if detail != "" else "restarting"
 		_:
-			# "off": wanted and about to start (the session starts it when a room is up) is not a fault.
 			if detail != "":
 				return detail
-			return "" if voice.get("wanted", false) else "not running"
+			return "starting" if voice.get("wanted", false) else "not running"
 
 
 func _apply_session(d: Dictionary) -> void:
 	if not d.get("ok", false):
 		# The session went away (killed, crashed): bring one back, it adopts what is running.
+		# What it last said about voice is stale now; do not keep showing live controls.
+		voice = {}
+		_emit()
 		if session_ready and not _reviving:
 			session_ready = false
 			_reviving = true

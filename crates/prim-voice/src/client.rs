@@ -73,6 +73,7 @@ impl Client {
                 reopen: AtomicBool::new(false),
                 out_cb_us: AtomicU64::new(0),
                 in_cb_us: AtomicU64::new(0),
+                last_error: Mutex::new(String::new()),
             },
             primed: AtomicBool::new(false),
             out_burst: AtomicUsize::new(0),
@@ -211,19 +212,30 @@ fn device_manager(sh: Arc<Shared>, ready: std::sync::mpsc::Sender<Result<(), Str
     let mut streams = match crate::device::open(&sh) {
         Ok(s) => Some(s),
         Err(e) => {
+            publish_audio(&sh, false, &format!("{e:#}"));
             let _ = ready.send(Err(format!("{e:#}")));
             return;
         }
     };
+    // "Open" means audio is flowing: the streams exist and the device has called back. A
+    // stream the sound server never serves (its sink is gone) is not open.
+    let mut unconfirmed = wants_device;
+    publish_audio(&sh, !wants_device, if wants_device { WAITING } else { "" });
     let _ = ready.send(Ok(()));
     let mut watchdog = Watchdog::new(mono_us());
     while !sh.is_shutdown() {
         std::thread::sleep(Duration::from_millis(20));
+        if unconfirmed && streams.is_some() && callbacks_seen(&sh) {
+            unconfirmed = false;
+            sh.gen.last_error.lock().unwrap().clear();
+            publish_audio(&sh, true, "");
+        }
         if streams.is_some() && watchdog.stalled(&sh, mono_us()) {
             // The device went away without telling us (a sink unloaded, a graph node
             // gone): reopen exactly as SIGUSR1 does. The process env still holds the
             // routing, so the new streams land where the old ones did.
             sh.stats.bump("device_stall_reopen");
+            *sh.gen.last_error.lock().unwrap() = "the audio device stopped responding".into();
             sh.gen.reopen.store(true, Ordering::SeqCst);
         }
         if !sh.gen.reopen.swap(false, Ordering::SeqCst) {
@@ -232,11 +244,17 @@ fn device_manager(sh: Arc<Shared>, ready: std::sync::mpsc::Sender<Result<(), Str
         // Close the old streams first so nothing stale is produced or consumed, then
         // let the encoder flush and acknowledge before new samples can arrive.
         streams = None;
+        let why = sh.gen.last_error.lock().unwrap().clone();
+        publish_audio(&sh, !wants_device, if why.is_empty() { "reopening the audio devices" } else { &why });
         let g = sh.gen.device_gen.fetch_add(1, Ordering::SeqCst) + 1;
         let deadline = mono_us() + 500_000;
         while sh.gen.ack.load(Ordering::SeqCst) != g && mono_us() < deadline && !sh.is_shutdown() {
             std::thread::sleep(Duration::from_millis(2));
         }
+        if !wants_device {
+            publish_audio(&sh, true, "");
+        }
+        unconfirmed = false;
         if wants_device {
             if matches!(sh.cfg.output, OutputSpec::Device) {
                 sh.out_ring.clear();
@@ -247,10 +265,16 @@ fn device_manager(sh: Arc<Shared>, ready: std::sync::mpsc::Sender<Result<(), Str
                     Ok(s) => {
                         streams = Some(s);
                         watchdog.reset(&sh, mono_us());
+                        unconfirmed = true;
+                        // Until it calls back, the reason it was lost still stands.
+                        let why = sh.gen.last_error.lock().unwrap().clone();
+                        publish_audio(&sh, false, if why.is_empty() { WAITING } else { &why });
                         break;
                     }
-                    Err(_) => {
+                    Err(e) => {
                         sh.stats.bump("device_open_failures");
+                        *sh.gen.last_error.lock().unwrap() = format!("{e:#}");
+                        publish_audio(&sh, false, &format!("{e:#}"));
                         std::thread::sleep(Duration::from_millis(250));
                     }
                 }
@@ -258,6 +282,36 @@ fn device_manager(sh: Arc<Shared>, ready: std::sync::mpsc::Sender<Result<(), Str
         }
     }
     drop(streams);
+}
+
+const WAITING: &str = "waiting for the audio device to start";
+
+/// Every device stream this client opened has had a callback since it opened.
+fn callbacks_seen(sh: &Shared) -> bool {
+    (!matches!(sh.cfg.output, OutputSpec::Device) || sh.gen.out_cb_us.load(Ordering::Relaxed) != 0)
+        && (!matches!(sh.cfg.capture, CaptureSpec::Device) || sh.gen.in_cb_us.load(Ordering::Relaxed) != 0)
+}
+
+/// Tell the session whether the audio devices are open and, when not, the latest reason
+/// (`--audio-status`). Written only when the content changes, so a device that stays gone
+/// does not rewrite the file every 250 ms retry. The pid lets a reader ignore a file left
+/// by an earlier process.
+fn publish_audio(sh: &Shared, open: bool, error: &str) {
+    let Some(path) = &sh.cfg.audio_status else { return };
+    // One line, without the sound libraries' chatter, for a menu label.
+    let error: String = error
+        .lines()
+        .filter(|l| !l.trim().is_empty() && !l.starts_with("ALSA lib"))
+        .collect::<Vec<_>>()
+        .join(": ");
+    let doc = serde_json::json!({ "pid": std::process::id(), "open": open, "error": error }).to_string();
+    if std::fs::read_to_string(path).is_ok_and(|old| old == doc) {
+        return;
+    }
+    let tmp = path.with_extension("status.tmp");
+    if std::fs::write(&tmp, &doc).is_ok() {
+        let _ = std::fs::rename(&tmp, path);
+    }
 }
 
 /// Device-callback watchdog. A stream that stops calling back for `STALL_US` while it is

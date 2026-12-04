@@ -17,6 +17,9 @@ class Stub extends Node:
 	func voice_off_reason() -> String:
 		real.voice = voice
 		return real.voice_off_reason()
+	func voice_ready() -> bool:
+		real.voice = voice
+		return real.voice_ready()
 	func display_name() -> String: return "tester"
 	func short(k) -> String: return str(k)
 
@@ -34,10 +37,27 @@ func _init() -> void:
 	var menu = M.new()
 	root.add_child(menu)
 	menu.setup(st)
-	# running: controls live, no message
-	st.voice = {"running": true, "wanted": true, "mic": false, "deaf": false, "state": "running", "detail": ""}
+	var R := {"running": true, "wanted": true, "mic": false, "deaf": false, "state": "running", "detail": "", "audio_open": true, "audio_error": ""}
+	# running with devices open: controls live, no message
+	st.voice = R.duplicate()
 	menu.refresh()
-	check(not menu.voice_label.visible and not menu.mic_button.disabled and not menu.deafen_button.disabled, "voice running: no message, controls enabled")
+	check(not menu.voice_label.visible and not menu.mic_button.disabled and not menu.deafen_button.disabled, "devices open: no message, controls enabled")
+	# running but the device is gone (unplugged mid-session): same process, reason shown, controls disabled
+	st.voice = R.duplicate()
+	st.voice["audio_open"] = false
+	st.voice["audio_error"] = "the device is no longer available"
+	menu.refresh()
+	check(menu.voice_label.visible and menu.voice_label.text == "Voice off: the device is no longer available", "device lost: label says why: " + menu.voice_label.text)
+	check(menu.mic_button.disabled and menu.deafen_button.disabled, "device lost: mic and deafen disabled")
+	# running, nothing reported yet (the process just started)
+	st.voice = R.duplicate()
+	st.voice["audio_open"] = false
+	menu.refresh()
+	check(menu.voice_label.text == "Voice off: opening the audio devices" and menu.mic_button.disabled and menu.deafen_button.disabled, "just started: " + menu.voice_label.text)
+	# device back: message gone, controls enabled again
+	st.voice = R.duplicate()
+	menu.refresh()
+	check(not menu.voice_label.visible and not menu.mic_button.disabled and not menu.deafen_button.disabled, "device back: message gone, controls enabled")
 	# failed: reason shown, controls disabled
 	st.voice = {"running": false, "wanted": true, "mic": false, "deaf": false, "state": "failed", "detail": "no usable audio output (speakers): opening the output stream"}
 	menu.refresh()
@@ -46,17 +66,23 @@ func _init() -> void:
 	# busy
 	st.voice = {"running": false, "wanted": true, "state": "busy", "detail": ""}
 	menu.refresh()
-	check(menu.voice_label.text == "Voice off: another program holds the voice lease" and menu.mic_button.disabled, "voice busy: " + menu.voice_label.text)
-	# starting (off, wanted, no detail): no alarm yet, controls still disabled until it runs
+	check(menu.voice_label.text == "Voice off: another program holds the voice lease" and menu.mic_button.disabled and menu.deafen_button.disabled, "voice busy: " + menu.voice_label.text)
+	# off but wanted (about to start): controls disabled, and it says so
 	st.voice = {"running": false, "wanted": true, "state": "off", "detail": ""}
 	menu.refresh()
-	check(not menu.voice_label.visible, "voice about to start: no message")
+	check(menu.voice_label.visible and menu.mic_button.disabled and menu.deafen_button.disabled, "off, wanted: disabled, label: " + menu.voice_label.text)
+	# restarting, wanted
+	st.voice = {"running": false, "wanted": true, "state": "restarting", "detail": "lost its lease; restarting"}
+	menu.refresh()
+	check(menu.voice_label.visible and menu.mic_button.disabled and menu.deafen_button.disabled, "restarting, wanted: disabled, label: " + menu.voice_label.text)
 	# not wanted
 	st.voice = {"running": false, "wanted": false, "state": "off", "detail": ""}
 	menu.refresh()
-	check(menu.voice_label.text == "Voice off: not running" and menu.mic_button.disabled, "voice not wanted: " + menu.voice_label.text)
-	# back up
-	st.voice = {"running": true, "wanted": true, "state": "running", "detail": ""}
+	check(menu.voice_label.text == "Voice off: not running" and menu.mic_button.disabled and menu.deafen_button.disabled, "voice not wanted: " + menu.voice_label.text)
+	# a failed status reply: the real session drops what it last said about voice
+	real.voice = R.duplicate()
+	real._apply_session({"ok": false})
+	st.voice = real.voice
 	menu.refresh()
-	check(not menu.voice_label.visible and not menu.mic_button.disabled, "voice back: message gone, controls enabled")
+	check(real.voice.is_empty() and menu.mic_button.disabled and menu.deafen_button.disabled and menu.voice_label.visible, "failed status reply: stale voice dropped, controls disabled")
 	quit(1 if bad > 0 else 0)

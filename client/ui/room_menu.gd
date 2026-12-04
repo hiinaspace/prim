@@ -197,13 +197,12 @@ func refresh() -> void:
 		mic_button.set_pressed_no_signal(s.voice.get("mic", false))
 	if deafen_button.button_pressed != s.voice.get("deaf", false):
 		deafen_button.set_pressed_no_signal(s.voice.get("deaf", false))
-	var vr: bool = s.voice.get("running", false)
 	# No voice process (no audio device, another program holds it, never started): say why and
 	# disable the controls, instead of toggles that snap back.
 	var off: String = s.voice_off_reason()
 	voice_label.visible = off != ""
 	voice_label.text = "Voice off: %s" % off if off != "" else ""
-	mic_button.disabled = off != "" or (not s.voice.get("wanted", false) and not vr)
+	mic_button.disabled = not s.voice_ready()
 	deafen_button.disabled = mic_button.disabled
 	invite_button.disabled = s.lifecycle != "open"
 	copy_button.disabled = s.invite == ""

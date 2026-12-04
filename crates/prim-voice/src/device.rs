@@ -50,6 +50,7 @@ fn error_callback(sh: &Arc<Shared>) -> impl FnMut(cpal::Error) + Send + 'static 
     move |e: cpal::Error| {
         use cpal::ErrorKind::*;
         if matches!(e.kind(), DeviceNotAvailable | StreamInvalidated) {
+            *sh.gen.last_error.lock().unwrap() = format!("{e}");
             sh.gen.reopen.store(true, Ordering::SeqCst);
         }
     }
@@ -128,7 +129,7 @@ fn open_input(sh: &Arc<Shared>) -> Result<cpal::Stream> {
     cfg.buffer_size = crate::audio::dev::buffer_size(&dev, rate, false);
     // The encoder reads the rate before the first sample can exist.
     sh.gen.capture_rate.store(rate, Ordering::SeqCst);
-    let stream = match fmt {
+    let stream = match client_format(fmt) {
         SampleFormat::F32 => input_stream::<f32>(&dev, cfg, channels, sh),
         SampleFormat::I16 => input_stream::<i16>(&dev, cfg, channels, sh),
         SampleFormat::I32 => input_stream::<i32>(&dev, cfg, channels, sh),
@@ -138,6 +139,19 @@ fn open_input(sh: &Arc<Shared>) -> Result<cpal::Stream> {
     .context("opening the input stream")?;
     stream.play().context("starting the input stream")?;
     Ok(stream)
+}
+
+/// The sample format to ask the host for, given the device's native one. The formats the
+/// callback reads directly stay; anything else (packed 24-bit, 8-bit) is asked for as
+/// `f32`, which the PulseAudio server converts to. Rejecting them would take down a working
+/// speaker stream when the person unmutes a 24-bit USB microphone.
+#[cfg(feature = "device")]
+pub(crate) fn client_format(native: cpal::SampleFormat) -> cpal::SampleFormat {
+    use cpal::SampleFormat::*;
+    match native {
+        F32 | I16 | I32 | U16 => native,
+        _ => F32,
+    }
 }
 
 #[cfg(feature = "device")]
@@ -181,4 +195,20 @@ where
         error_callback(sh),
         None,
     )
+}
+
+#[cfg(all(test, feature = "device"))]
+mod tests {
+    use super::client_format;
+    use cpal::SampleFormat::*;
+
+    #[test]
+    fn formats_the_callback_cannot_read_are_requested_as_f32() {
+        for native in [I24, U8, I8] {
+            assert_eq!(client_format(native), F32, "{native}");
+        }
+        for native in [F32, I16, I32, U16] {
+            assert_eq!(client_format(native), native);
+        }
+    }
 }

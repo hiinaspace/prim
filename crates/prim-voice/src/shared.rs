@@ -285,6 +285,8 @@ pub struct GenSync {
     /// stream). The device manager's watchdog reads these.
     pub out_cb_us: AtomicU64,
     pub in_cb_us: AtomicU64,
+    /// The latest stream error (a device that went away), until the next successful open.
+    pub last_error: Mutex<String>,
 }
 
 pub struct Shared {
