@@ -1098,20 +1098,23 @@ fn playing_alone_from(play_at: u64) -> (Cowatch, u32) {
 #[test]
 fn the_learned_seek_lead_is_how_long_mpv_took_not_how_often_the_host_looked() {
     // mpv lands in 0.2 s; the host's frames are 1 s or 2 s apart (a 1 fps or stalled window).
-    // The first seek has nothing learned yet and may need one correction; after that each
-    // exchange is one seek aimed about 0.1-0.2 s ahead of the room, not a frame period.
+    // The first seeks have little learned yet (the lead moves halfway to what was measured each
+    // time) and may need a correction; from the fourth on each exchange is one seek aimed 0.1-0.2 s
+    // ahead of the room, not a frame period.
     for frame in [1_000_000u64, 2_000_000] {
         let play_at = S + 1_000_000;
         let (mut a, token) = playing_alone_from(play_at);
         let mut t = play_at + 10_000_000;
         let mut base = None;
         let mut leads = vec![];
-        for i in 0..5 {
+        for i in 0..7 {
             let seeks = one_seek(&mut a, token, t, play_at, 3.0, frame, 0.2);
             let (at0, to0) = seeks[0];
             let b = *base.get_or_insert(to0 - (at0 - play_at) as f64 / 1e6); // the first aims with no lead
             if i > 0 {
-                assert_eq!(seeks.len(), 1, "frame {frame}, exchange {i}: {seeks:?}");
+                if i >= 4 {
+                    assert_eq!(seeks.len(), 1, "frame {frame}, exchange {i}: {seeks:?}");
+                }
                 leads.push(to0 - (at0 - play_at) as f64 / 1e6 - b);
             }
             t += 20_000_000;
