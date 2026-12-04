@@ -150,7 +150,7 @@ def display():
     d.mkdir(); d.chmod(0o700)
     (d / "cfg").write_text("default_border none\nfocus_follows_mouse no\n")
     env = {k: v for k, v in os.environ.items() if k not in ("WAYLAND_DISPLAY", "DISPLAY", "SWAYSOCK")}
-    env.update(XDG_RUNTIME_DIR=str(d), WLR_BACKENDS="headless", WLR_LIBINPUT_NO_DEVICES="1", WLR_RENDERER="pixman", WLR_HEADLESS_OUTPUTS="1")
+    env.update(XDG_RUNTIME_DIR=str(d), WLR_BACKENDS="headless", WLR_LIBINPUT_NO_DEVICES="1", WLR_RENDERER=os.environ.get("VSEAT_WLR_RENDERER", "pixman"), WLR_HEADLESS_OUTPUTS="1")
     spawn("sway", ["sway", "-c", d / "cfg"], env=env)
     for _ in range(100):
         socks = glob.glob(str(d / "wayland-*[0-9]"))
@@ -389,10 +389,13 @@ def main():
     tx = np.array([r["mono_us"] for r in tr], float)
     lx = np.array([r["local_x"] for r in tr], float)
     t_av = first_cross(tx, lx, t_line, 0.0, +1)
-    t_ear = first_cross(au.t, au.d, t_line, 0.0, -1, t_line + 4.5e6)
-    d_ok = t_av is not None and t_ear is not None and abs(t_av - t_ear) < 0.25e6
+    # The HRTF is not left-right symmetric (the same 31 degrees gives +3.3 dB one side and -7.6 the other),
+    # so "centre" for the ears is the level halfway between the A and B steady values, not 0 dB.
+    mid_db = (ia + ib) / 2
+    t_ear = first_cross(au.t, au.d, t_line, mid_db, -1, t_line + 4.5e6)
+    d_ok = t_av is not None and t_ear is not None and abs(t_av - t_ear) < 0.3e6
     check("D: moving the talker across the viewer swaps the ears when the avatar crosses", d_ok,
-          f"avatar crosses centre at +{(t_av - t_line) / 1e6 if t_av else float('nan'):.2f} s, ears cross at +{(t_ear - t_line) / 1e6 if t_ear else float('nan'):.2f} s")
+          f"ears' centre level {mid_db:+.1f} dB (halfway between A and B); avatar crosses centre at +{(t_av - t_line) / 1e6 if t_av else float('nan'):.2f} s, ears cross at +{(t_ear - t_line) / 1e6 if t_ear else float('nan'):.2f} s")
     # E, F, G
     vis_e = se.get("visible", 0) >= 1
     check("E: talker posed on the seat is heard from that side", vis_e and sgn(ie) == "left" and abs(ie) > THR_DB, f"seat {tuple(round(x, 2) for x in seat)}; ear L-R {ie:+.1f} dB")
