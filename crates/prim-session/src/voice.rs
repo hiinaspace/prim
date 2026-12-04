@@ -128,6 +128,24 @@ impl Owner {
             }
             g = self.done.wait_timeout(g, left).unwrap_or_else(|e| e.into_inner()).0;
         }
+        // Unconfirmed: the direction that is not the safe one is dropped, not kept for later.
+        // A click that voice never saw must not take effect when it comes back; the person
+        // clicks again once it answers. (Muting stays: it is pushed until voice confirms.)
+        if g.acked < want {
+            let mut dropped = false;
+            if mic == Some(true) && g.want_mic {
+                g.want_mic = false;
+                dropped = true;
+            }
+            if deaf == Some(false) && !g.want_deaf {
+                g.want_deaf = true;
+                dropped = true;
+            }
+            if dropped {
+                g.gen += 1;
+                self.kick.notify_all();
+            }
+        }
     }
 
     pub fn wanted(&self) -> (bool, bool) {
@@ -198,7 +216,21 @@ impl Owner {
                     g.report = Some((Instant::now(), st));
                 }
                 // Someone else holds the lease, or nothing answered: not our owner.
-                _ => failed = true,
+                other => {
+                    failed = true;
+                    // The request is queued at a voice that does not answer: the unmute must
+                    // not be left to fire when it wakes up, so it is withdrawn now.
+                    if push && matches!(other, Err(prim_client::client::VoiceError::NoAck)) && g.gen == gen {
+                        if want_mic && g.want_mic {
+                            g.want_mic = false;
+                            g.gen += 1;
+                        }
+                        if !want_deaf && !g.want_deaf {
+                            g.want_deaf = true;
+                            g.gen += 1;
+                        }
+                    }
+                }
             }
             self.done.notify_all();
             drop(g);
@@ -257,9 +289,9 @@ impl Voice {
 
     pub fn view(&self) -> VoiceState {
         let fresh = self.owner.fresh();
-        let (_, want_deaf) = self.owner.wanted();
-        // What the menu shows is voice's own answer. Without one the microphone shows off
-        // (never claim a live microphone voice has not confirmed) and the reason says why.
+        let (want_mic, want_deaf) = self.owner.wanted();
+        // What the menu shows is voice's own answer. Without one the microphone shows as wanted
+        // (the wanted state, never a claim voice has not confirmed) and the reason says why.
         let (mic, deaf, audio_open, audio_error) = match &fresh {
             Some(s) => (!s.muted, s.deaf, s.audio_open, s.audio_error.clone()),
             None => {
@@ -270,7 +302,9 @@ impl Voice {
                 } else {
                     "starting voice".to_string()
                 };
-                (false, want_deaf, false, why)
+                // Not knowing is not "off": a microphone that was live stays shown as it was wanted
+                // (so its mute stays offered); only a mute click or voice's own answer changes it.
+                (want_mic, want_deaf, false, why)
             }
         };
         VoiceState {

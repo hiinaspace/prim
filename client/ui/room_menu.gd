@@ -151,11 +151,11 @@ func setup(s, v = null) -> void:
 	_room_box.add_child(voice_label)
 	mic_button = CheckButton.new()
 	mic_button.text = "Microphone on"
-	mic_button.toggled.connect(func(on): if on != session.voice.get("mic", false): session.set_mic(on))
+	mic_button.toggled.connect(func(on): session.set_mic(on))
 	_room_box.add_child(mic_button)
 	deafen_button = CheckButton.new()
 	deafen_button.text = "Deafen (hear no one)"
-	deafen_button.toggled.connect(func(on): if on != session.voice.get("deaf", false): session.set_deafen(on))
+	deafen_button.toggled.connect(func(on): session.set_deafen(on))
 	_room_box.add_child(deafen_button)
 	leave_button = Button.new()
 	leave_button.text = "Leave room"

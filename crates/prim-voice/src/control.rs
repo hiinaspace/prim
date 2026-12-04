@@ -64,6 +64,7 @@ pub struct Control {
     in_device: bool,
     /// When a controller (a `VoiceControl`, even a question) last arrived.
     pub last_ctl_us: AtomicU64,
+    supervised: bool,
 }
 
 impl Control {
@@ -83,7 +84,18 @@ impl Control {
             out_device: matches!(cfg.output, OutputSpec::Device),
             in_device: matches!(cfg.capture, CaptureSpec::Device),
             last_ctl_us: AtomicU64::new(mono_us()),
+            supervised: cfg.supervised,
         }
+    }
+
+    /// A supervised client whose controller has been silent past `LINK_GRACE_US` is muted: the
+    /// deadline is checked where audio would leave (the encoder, each pass) and where a late
+    /// message would renew it (the reader), so a stall (SIGSTOP, a starved host) cannot end
+    /// with the process transmitting first and noticing afterwards. True when this call muted.
+    pub fn enforce_deadline(&self) -> bool {
+        self.supervised
+            && mono_us().saturating_sub(self.last_ctl_us.load(Ordering::SeqCst)) > LINK_GRACE_US
+            && self.mic_live.swap(false, Ordering::SeqCst)
     }
 
     /// The microphone stream is wanted right now.

@@ -257,10 +257,34 @@ infers state from launch arguments, pids or files (`--audio-status` is gone).
   the session with `PR_SET_PDEATHSIG` (SIGTERM, set from one long-lived spawner thread because
   the signal follows the forking *thread*). **Windows:** the same rule is a Job Object with
   `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` holding the voice process; not built yet.
+- **Last click wins.** The menu sends the person's latest choice every time (it never compares
+  with a cached value) and keeps one request per toggle in flight, so clicks reach the session
+  in order. A mute click latches in the session at once; an unmute or un-deafen that voice did
+  not confirm within 1.5 s is dropped (the reply and the menu show it off, with the reason)
+  and the person clicks again once voice answers. While voice is silent the menu shows the
+  wanted state with "voice is not answering" and keeps the mute available. A snapshot the menu
+  has not refreshed for 2 s is shown as "the session is not answering". A supervised voice
+  checks its 3 s controller deadline where audio leaves (the encoder pass) and where a late
+  message would renew it (the reader), so it comes back from a stall muted.
 - Restarts back off: 1 s doubling to 60 s (a run that lasted 30 s starts over), 5 s doubling
   for devices that would not open, none for a usage error (exit 2) or another program holding
   the lease (exit 3). Only the last 8 KB of `voice.log` is read, and a log past 512 KB is
   rotated to `voice.log.1`.
+
+### Known limits
+
+- Muting is a 10 ms fade, and one last packet may leave after voice reports muted; the capture
+  stream is closed a moment after the report, not before it.
+- A hand-run `prim voice` outside the session is not supervised (no muted start, no deadline), and
+  `prim ctl voice` with no session alive talks to voice directly: the session's wanted state does not
+  cover either.
+- A control message can reach a new lease holder before the session compares incarnations; the
+  session rejects the answer but the message was applied.
+- When the session dies, voice is asked to stop (SIGTERM through the parent-death signal), which a
+  wedged or stopped voice process may not act on at once.
+- Log rotation happens when a run starts, so a long-running voice can grow `voice.log` past 512 KB.
+- A voice process frozen with an unmute already queued applies it when it resumes; the session's
+  withdrawing mute follows within about a second.
 
 ## `prim-voice`
 
