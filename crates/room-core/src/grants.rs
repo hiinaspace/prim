@@ -414,7 +414,7 @@ impl GrantSet {
     ///   `g.issuer_cites` covers `x`, or for a retire when `g` is in its `kept`.
     ///   The issuer must still hold, on its own, the authority `g` needs; the waiver
     ///   only stops the cascade from killing records a re-admitted key signs later.
-    fn masks(&self, x: &Record, g: &Record, invite_keys: &BTreeSet<Key>) -> bool {
+    fn masks(&self, x: &Record, g: &Record, invite_authority: bool) -> bool {
         if x.id == g.id {
             return false;
         }
@@ -427,7 +427,7 @@ impl GrantSet {
             }
             _ => unreachable!(),
         };
-        let subject_waived = !(g.kind == Kind::Member && invite_keys.contains(&g.issuer))
+        let subject_waived = !(g.kind == Kind::Member && invite_authority)
             && self.covers(g.cites_revoke(), x.id);
         let issuer_side = g.issuer == k;
         let issuer_waived = self.covers(g.issuer_cites, x.id)
@@ -439,9 +439,9 @@ impl GrantSet {
         &self,
         set: impl IntoIterator<Item = &'a Record>,
         g: &Record,
-        invite_keys: &BTreeSet<Key>,
+        invite_authority: bool,
     ) -> bool {
-        set.into_iter().any(|x| self.masks(x, g, invite_keys))
+        set.into_iter().any(|x| self.masks(x, g, invite_authority))
     }
 
     /// `g` survives its issuer's retirement: at least one retire of the issuer in
@@ -456,7 +456,6 @@ impl GrantSet {
         revs: &[&Record],
         g: &Record,
         keyholders: &BTreeSet<Key>,
-        invite_keys: &BTreeSet<Key>,
     ) -> bool {
         let k = g.issuer;
         let mut retires = revs
@@ -471,7 +470,7 @@ impl GrantSet {
         }
         let revoked = |r: &Record| {
             revs.iter()
-                .any(|x| x.kind == Kind::Revoke && self.masks(x, r, invite_keys))
+                .any(|x| x.kind == Kind::Revoke && self.masks(x, r, false))
         };
         let held = |kind: Kind, issuer_ok: &dyn Fn(Key) -> bool| {
             self.records.values().any(|r| {
@@ -490,14 +489,6 @@ impl GrantSet {
             .copied()
             .filter(|r| matches!(r.kind, Kind::Revoke | Kind::Retire))
             .collect();
-        // Invite keys are the subjects of *valid* invites, known only after stage 5. Only
-        // member grants consult the set (`masks`), and stages 1-5 judge no member grant,
-        // so they run with it empty. Counting unvalidated invites would let any member
-        // sign an invite naming a keyholder's key, which strips the keyholder's
-        // re-admissions of their cite waiver and so removes readmitted members.
-        let no_invite_keys = BTreeSet::new();
-        let ik = &no_invite_keys;
-
         // 1. Root and self revocations; never against root.
         let stage1: Vec<&Record> = revs
             .iter()
@@ -514,7 +505,7 @@ impl GrantSet {
             .iter()
             .filter(|r| r.kind == Kind::Keyholder && r.issuer == root)
         {
-            if !self.masked_by(stage1.iter().copied(), g, ik) {
+            if !self.masked_by(stage1.iter().copied(), g, false) {
                 keyholders.insert(g.subject().unwrap());
             }
         }
@@ -528,18 +519,18 @@ impl GrantSet {
             }
             let s = x.subject().unwrap();
             let issuer_ok = (keyholders.contains(&x.issuer) && x.issuer != root)
-                || self.kept_by(&stage1, x, &keyholders, ik);
+                || self.kept_by(&stage1, x, &keyholders);
             if issuer_ok
                 && !keyholders.contains(&s)
-                && !self.masked_by(stage1.iter().copied(), x, ik)
+                && !self.masked_by(stage1.iter().copied(), x, false)
             {
                 effective.push(x);
             }
         }
         // Stage-1 records masked by another stage-1 record don't need removal: a masked
         // self-revocation only ever concerns a subject that is revoked anyway.
-        let masked = |g: &Record| self.masked_by(effective.iter().copied(), g, ik);
-        let kept_ok = |g: &Record| self.kept_by(&effective, g, &keyholders, ik);
+        let masked = |g: &Record| self.masked_by(effective.iter().copied(), g, false);
+        let kept_ok = |g: &Record| self.kept_by(&effective, g, &keyholders);
 
         let mut valid: BTreeSet<RecordId> = BTreeSet::from([self.genesis.id]);
         valid.extend(effective.iter().map(|x| x.id));
@@ -572,12 +563,13 @@ impl GrantSet {
             }
         }
 
-        // 6. Members. An invite key may issue one member grant ever. From here the invite
-        // keys are those of the valid invites.
-        let invite_keys: BTreeSet<Key> = invites.keys().copied().collect();
-        let ik = &invite_keys;
-        let masked = |g: &Record| self.masked_by(effective.iter().copied(), g, ik);
-        let kept_ok = |g: &Record| self.kept_by(&effective, g, &keyholders, ik);
+        // 6. Members. A member grant stands on keyholder authority (its issuer is a
+        // keyholder, or it is kept by a valid retirement) or on invite authority (its
+        // issuer is the key of a valid invite that issued no second member grant). On
+        // keyholder authority the issuer's cite waiver applies whatever invites name
+        // its key. On invite authority alone it is withheld: whoever holds the token
+        // chooses the cite. The invite-authority check changes nothing for a grant that
+        // already has keyholder authority, so invites never take a re-admission away.
         let mut by_invite_key: BTreeMap<Key, usize> = BTreeMap::new();
         for g in recs.iter().filter(|r| r.kind == Kind::Member) {
             *by_invite_key.entry(g.issuer).or_default() += 1;
@@ -590,10 +582,15 @@ impl GrantSet {
         let mut members: BTreeMap<Key, Vec<RecordId>> =
             keyholders.iter().map(|k| (*k, Vec::new())).collect();
         for g in recs.iter().filter(|r| r.kind == Kind::Member) {
-            let issuer_ok = keyholders.contains(&g.issuer)
-                || kept_ok(g)
-                || (invites.contains_key(&g.issuer) && !equivocated.contains(&g.issuer));
-            if issuer_ok && !masked(g) {
+            let on_authority = keyholders.contains(&g.issuer) || kept_ok(g);
+            let ok = if on_authority {
+                !masked(g)
+            } else {
+                invites.contains_key(&g.issuer)
+                    && !equivocated.contains(&g.issuer)
+                    && !self.masked_by(effective.iter().copied(), g, true)
+            };
+            if ok {
                 members.entry(g.subject().unwrap()).or_default().push(g.id);
                 valid.insert(g.id);
             }

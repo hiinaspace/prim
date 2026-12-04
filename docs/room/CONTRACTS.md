@@ -114,7 +114,12 @@ Let `root` be the genesis issuer. Evaluate in this order:
 5. **Invites** are unmasked invite grants issued by a keyholder or an inviter.
 6. **Members** are the subjects of unmasked member grants whose issuer is a keyholder
    or the ephemeral key of a valid invite. An invite key may issue **one** member
-   grant. If two distinct member grants share an invite key, both are
+   grant. A member grant stands on **keyholder authority** (its issuer is a keyholder,
+   or it is kept by a valid retirement) or on **invite authority** (its issuer is the
+   key of a valid, un-equivocated invite). Which one decides how it is masked (below).
+   A key that is both a keyholder and an invite key issues member grants on keyholder
+   authority: the one-grant limit and the missing waiver apply only to a grant that
+   has no keyholder authority. If two distinct member grants share an invite key, both are
    invalid (equivocation: a leaked token can deny a join, never add a second
    member silently). Keyholders are members.
 7. **Lifecycle.** Open and close records count when their issuer is a keyholder
@@ -129,9 +134,11 @@ sides, each with its own waiver. `G` is masked if either side applies unwaived.
 - **Subject side.** A revoke reaches every grant whose subject is `K`; a retire
   reaches keyholder and inviter grants whose subject is `K` (`K`'s own member grant
   isn't touched). Waived when `G.cites_revoke` **covers** `X`: this is how a grant
-  re-admits. Member grants issued by an invite key never get this waiver, because
-  whoever holds the token chooses that cite; re-admitting a revoked person takes a
-  member grant from a keyholder.
+  re-admits. Member grants resting on invite authority alone never get this waiver,
+  because whoever holds the token chooses that cite; re-admitting a revoked person
+  takes a member grant from a keyholder. Whether an invite names the issuer's key is
+  irrelevant to a grant on keyholder authority, so an invite (valid or not, naming a
+  current or a retired keyholder) never strips a re-admission's waiver.
 - **Issuer side (the cascade).** Both kinds reach every record whose issuer is `K`.
   Invites issued by `K` die, so the members those invites admitted die too.
   Waived when `G.issuer_cites` covers `X` (`K` signed `G` after it saw `X`), or, for

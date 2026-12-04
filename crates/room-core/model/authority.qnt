@@ -92,8 +92,8 @@ module authority {
   pure def authority(rs: RS): Auth = {
     val rset = recs(rs)
     val revs = rset.filter(r => isRev(r))
-    // Stages 1-5 judge no member grant, so the invite-key set (which only member grants
-    // consult) is empty there; afterwards it is the subjects of the VALID invites.
+    // The invite-key waiver exclusion only concerns member grants resting on invite authority
+    // (stage 6); every other judgement passes the empty set.
     val ik0: Set[str] = Set()
     // 1. Root and self revocations; never against root.
     val stage1 = revs.filter(x => x.subj != ROOT and (x.issuer == ROOT or x.issuer == x.subj))
@@ -119,16 +119,21 @@ module authority {
       and (keyholders.contains(g.issuer) or inviters.contains(g.issuer) or kept(rs, eff, g, keyholders, ik0))
       and not(maskedBy(rs, eff, g, ik0)))
     val inviteKeys = inviteGrants.map(g => g.subj)
-    val ik = inviteKeys
     // 6. Members; an invite key may issue one member grant ever.
     val memberRecs = rset.filter(r => r.kind == "member")
     val equivocated = inviteKeys.filter(k => memberRecs.filter(r => r.issuer == k).size() > 1)
+    // A member grant stands on keyholder authority (its issuer is a keyholder, or it is
+    // kept by a valid retirement), or on invite authority (its issuer is a valid,
+    // un-equivocated invite key). On keyholder authority the issuer's cite waiver applies
+    // whatever invites name its key. On invite authority alone the waiver is withheld,
+    // because whoever holds the token chooses the cite.
     val memGrants = memberRecs.filter(g =>
-      (keyholders.contains(g.issuer)
-        or kept(rs, eff, g, keyholders, ik)
-        or (inviteKeys.contains(g.issuer) and not(equivocated.contains(g.issuer))))
-      and not(maskedBy(rs, eff, g, ik)))
-    val khValid = khGrants.filter(g => keyholders.contains(g.subj) and not(maskedBy(rs, eff, g, ik)))
+      if (keyholders.contains(g.issuer) or kept(rs, eff, g, keyholders, ik0))
+        not(maskedBy(rs, eff, g, ik0))
+      else
+        inviteKeys.contains(g.issuer) and not(equivocated.contains(g.issuer))
+        and not(maskedBy(rs, eff, g, inviteKeys)))
+    val khValid = khGrants.filter(g => keyholders.contains(g.subj) and not(maskedBy(rs, eff, g, ik0)))
     {
       keyholders: keyholders,
       inviters: inviters,
@@ -335,6 +340,85 @@ module authority {
     advAdd("Z", "retire", "Z", latestRev(global, "Z"), latestRev(global, "Z"),
            recs(global).filter(r => r.issuer == "Z").map(r => r.id))
 
+  // Z, whatever its standing, signs an invite naming the key of root or of keyholder A.
+  // Covers both an ordinary member doing so (not a valid invite) and a granted inviter
+  // doing so (valid signer, but nothing shows it controls the named key).
+  action advInviteNamesRole = {
+    nondet s = Set("R", "A").oneOf()
+    advAdd("Z", "invite", s, 0, latestRev(global, "Z"), Set())
+  }
+
+  // An honest keyholder signs an invite naming the other keyholder's key.
+  action keyholderInvitesKeyholder = {
+    nondet k = Set("R", "A").oneOf()
+    nondet s = Set("R", "A").oneOf()
+    all {
+      authority(viewOf(k)).keyholders.contains(k),
+      s != k,
+      honestAdd(k, "invite", s, 0, Set()),
+    }
+  }
+
+  // A keyholder re-admits M, citing the latest revocation of M it knows.
+  action keyholderReadmits = {
+    nondet k = Set("R", "A").oneOf()
+    all {
+      authority(viewOf(k)).keyholders.contains(k),
+      latestRev(viewOf(k), "M") != 0,
+      honestAdd(k, "member", "M", latestRev(viewOf(k), "M"), Set()),
+    }
+  }
+
+  // A keyholder makes the invite key E1 an inviter, or root makes it a keyholder: a key that
+  // may already have redeemed its invite gains a role.
+  action promoteInviteKey = {
+    nondet k = Set("R", "A").oneOf()
+    nondet kind = Set("inviter", "keyholder").oneOf()
+    all {
+      authority(viewOf(k)).keyholders.contains(k),
+      kind == "inviter" or k == "R",
+      honestAdd(k, kind, "E1", 0, Set()),
+    }
+  }
+
+  // Root retires A, keeping every member grant A signed (root has seen them by now).
+  action rootRetiresAKeepingReadmission = {
+    val ids = recs(global).filter(r => r.issuer == "A" and r.kind == "member").map(r => r.id)
+    all {
+      ids.size() > 0,
+      honestAdd("R", "retire", "A", latestRev(viewR, "A"), ids),
+    }
+  }
+
+  // Seed state: start from one of three small histories instead of the empty set, so
+  // random simulation spends its few records on the attack rather than on the setup.
+  // R, A and E1 have already signed; every honest view has seen them. 0: root revoked
+  // M, keyholder A re-admitted it and root retired A keeping that grant. 1: the same
+  // without the retirement. 2: A minted an invite for E1 and E1 admitted M.
+  def rec0(id: int, kind: str, issuer: str, subj: str, cites: int, kept: Set[int]): Record =
+    { id: id, kind: kind, issuer: issuer, subj: subj, cites: cites, icites: 0, kept: kept }
+  def seedSet(i: int): RS = {
+    val khA = rec0(1, "keyholder", "R", "A", 0, Set())
+    if (i == 2)
+      Map(1 -> khA, 2 -> rec0(2, "invite", "A", "E1", 0, Set()),
+          3 -> rec0(3, "member", "E1", "M", 0, Set()))
+    else {
+      val base = Map(1 -> khA, 2 -> rec0(2, "revoke", "R", "M", 0, Set()),
+                     3 -> rec0(3, "member", "A", "M", 2, Set()))
+      if (i == 0) base.put(4, rec0(4, "retire", "R", "A", 0, Set(3))) else base
+    }
+  }
+  action seedScenario = {
+    nondet i = Set(0, 1, 2).oneOf()
+    all {
+      nextId == 1,
+      global' = seedSet(i),
+      viewR' = seedSet(i),
+      viewA' = seedSet(i),
+      nextId' = seedSet(i).keys().fold(0, (m, k) => if (k > m) k else m) + 1,
+    }
+  }
+
   action gossip = {
     nondet dest = Set("R", "A").oneOf()
     nondet i = global.keys().oneOf()
@@ -353,7 +437,8 @@ module authority {
       rootMakesKeyholder, keyholderGrants, keyholderMintsInvite, memberRedeems,
       honestRevokes, rootRetiresA, rootRetiresAgain, aRetiresSelf, adversary, gossip,
       advInvite, advRedeem, advCiteNewest, advSelfRetireKeepAll,
-      advRedeemCiting,
+      advRedeemCiting, advInviteNamesRole, keyholderInvitesKeyholder, keyholderReadmits,
+      promoteInviteKey, seedScenario, seedScenario, rootRetiresAKeepingReadmission, rootRetiresAKeepingReadmission,
     },
   }
 
@@ -407,14 +492,48 @@ module authority {
           implies not(a.valid.contains(r.id))))
   }
 
+  pure def withoutIds(rs: RS, drop: Set[int]): RS =
+    rs.keys().filter(k => not(drop.contains(k))).mapBy(k => rs.get(k))
+
+  // Invites never take anything away and never add a member on their own. The set with
+  // every invite dropped is the baseline (member grants then rest on keyholder authority
+  // alone): everything valid there stays valid with the invites, roles are unchanged, and
+  // any member the invites add is admitted by a valid, un-equivocated invite key. This
+  // compares the validity of each record, not just who is a member, so it catches an
+  // invite (valid or not, naming a current or a retired key) that voids one particular
+  // re-admission or kept grant while another grant still admits the same person.
+  pure def invitesInert(rs: RS): bool = {
+    val full = authority(rs)
+    val base = authority(withoutIds(rs, recs(rs).filter(r => r.kind == "invite").map(r => r.id)))
+    base.valid.subseteq(full.valid)
+    and base.members.subseteq(full.members)
+    and base.keyholders == full.keyholders and base.inviters == full.inviters
+    and full.members.forall(m => base.members.contains(m) or recs(rs).exists(g =>
+      g.kind == "member" and g.subj == m and full.valid.contains(g.id)
+      and full.inviteKeys.contains(g.issuer) and not(full.equivocated.contains(g.issuer))))
+  }
+
+  // Granting a valid inviter role to any key (for instance one that already redeemed an
+  // invite) never invalidates a member grant that was valid without that role grant.
+  pure def inviterGrantKeeps(rs: RS): bool = {
+    val full = authority(rs)
+    recs(rs).filter(r => r.kind == "inviter" and full.valid.contains(r.id)).forall(r =>
+      authority(withoutIds(rs, Set(r.id))).valid.filter(i => rs.get(i).kind == "member")
+        .subseteq(full.valid))
+  }
+
   pure def props(rs: RS): bool =
     rootSupreme(rs) and noEscalation(rs) and nonInterference(rs) and noLaundering(rs)
+    and invitesInert(rs) and inviterGrantKeeps(rs)
 
   val invRootSupreme = rootSupreme(global) and rootSupreme(viewR) and rootSupreme(viewA)
   val invNoEscalation = noEscalation(global) and noEscalation(viewR) and noEscalation(viewA)
   val invNonInterference =
     nonInterference(global) and nonInterference(viewR) and nonInterference(viewA)
   val invNoLaundering = noLaundering(global) and noLaundering(viewR) and noLaundering(viewA)
+  val invInvitesInert = invitesInert(global) and invitesInert(viewR) and invitesInert(viewA)
+  val invInviterGrantKeeps =
+    inviterGrantKeeps(global) and inviterGrantKeeps(viewR) and inviterGrantKeeps(viewA)
   val safety = props(global) and props(viewR) and props(viewA)
 
   // ---------------------------------------------------------------- witnesses

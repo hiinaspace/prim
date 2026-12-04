@@ -11,7 +11,7 @@ for Prim, change the property.
 
 ## What it checks
 
-Four safety properties, each over the full record set and over each honest replica's
+Six safety properties, each over the full record set and over each honest replica's
 partial view (records arrive out of order):
 
 - **Root supreme.** Root is always a keyholder and a member.
@@ -22,11 +22,27 @@ partial view (records arrive out of order):
 - **No laundering.** Once an honest keyholder's revocation of Z is effective and no
   honest grant re-admits Z, Z is not a member or inviter, and nothing Z (or its invite
   key E2) signs counts, except Z revoking itself.
+- **Invites inert.** With every invite dropped as the baseline, everything valid there
+  stays valid with the invites, roles are unchanged, and any member the invites add is
+  admitted by a valid, un-equivocated invite key. It compares the validity of each
+  record, not just who is a member, so an invite that voids one particular re-admission
+  or kept grant is caught even when another grant still admits the same person.
+- **Inviter grant keeps members.** Granting a valid inviter role to any key (for
+  instance one that already redeemed an invite) never invalidates a member grant that
+  was valid without it.
 
 The adversary signs anything as Z, O or E2: any kind, subject, `cites_revoke`,
 `issuer_cites` and `kept` list. A few multi-step attacks (Z inviting itself, E2 admitting
 O, citing the newest revocation, re-admitting a revoked Z through E2) are also listed as
-separate moves so random simulation reaches them often.
+separate moves so random simulation reaches them often. So are the invite-subject
+attacks: Z, or a keyholder, signing an invite that names root's or a keyholder's key
+(`advInviteNamesRole`, `keyholderInvitesKeyholder`), a keyholder re-admitting M
+(`keyholderReadmits`), root retiring A keeping its grants, and promoting the invite key
+E1 to inviter or keyholder. `seedScenario` starts a run from one of three small
+histories (a kept re-admission by a retired keyholder, the same without the retirement,
+a redeemed invite) so the few records left go on the attack. A 20,000-sample run of the model before the first invite-key fix
+found no violation, because nothing in it reached that attack; each such rule needs a
+targeted move.
 
 Not modelled: lifecycle records and coordinator claims (stage 7), expiry, the invite
 generation binding, signatures, and the 4096-record cap.
@@ -41,6 +57,7 @@ release binary at `~/.quint/rust-evaluator-v0.8.0/quint_evaluator` by hand.
 cd crates/room-core/model
 quint run authority.qnt \
   --invariants invRootSupreme invNoEscalation invNonInterference invNoLaundering \
+  invInvitesInert invInviterGrantKeeps \
   --max-samples 3000 --max-steps 14 --seed 21
 ```
 
@@ -63,10 +80,10 @@ token Z minted) or `--invariant noReadmission`.
   ```
 
 - `model_properties_hold` is a proptest that drives the same moves directly against
-  room-core and checks the four properties after every step.
+  room-core and checks the six properties after every step.
 - `order_independent` checks that insertion order and batching never change the result.
 
-`model/traces/sample.cases.json` is a committed sample (about 180 KB, 301 record sets)
+`model/traces/sample.cases.json` is a committed sample (about 200 KB, 381 record sets)
 so the replay runs in CI without Quint. It was distilled from 3,000 traces: sets that
 cover every record shape and role outcome seen, plus a few that expose each mutant below.
 
