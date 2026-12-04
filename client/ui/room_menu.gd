@@ -247,6 +247,12 @@ func _build_watch() -> void:
 		b.text = spec[0]
 		b.pressed.connect(func(): video.seek_by(spec[1]))
 		ctl.add_child(b)
+	var spat := CheckButton.new()
+	spat.name = "WatchSpatial"
+	spat.text = "Sound from the room's speakers"
+	spat.button_pressed = video.is_spatial()
+	spat.toggled.connect(func(on): video.set_spatial(on))
+	_watch_box.add_child(spat)
 	_watch_status = Label.new()
 	_watch_status.name = "WatchStatus"
 	_watch_status.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
