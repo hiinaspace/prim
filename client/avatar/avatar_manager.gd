@@ -43,6 +43,13 @@ var _flag_sent := -1 # what the daemon last showed us for our own flag record (-
 var fault_flag_lost := OS.get_environment("PRIM_FAULT") in ["flag-lost", "flag-lost-noretry"]
 var fault_no_retry := OS.get_environment("PRIM_FAULT") == "flag-lost-noretry" # what the old code did: no retry
 var _flag_lost_done := false
+const FLAG_BACKOFF_MIN := 1.0
+const FLAG_BACKOFF_MAX := 30.0
+var _flag_backoff := FLAG_BACKOFF_MIN # seconds between retries while the daemon has not shown our flag
+var flag_attempts := 0 # writes attempted (a test reads it)
+var flag_reject := false # test knob: refuse every write
+var fault_flag_cache := OS.get_environment("PRIM_FAULT") == "flag-cache"
+var _last_me := ""
 
 
 func setup(c: PrimClient, me_callable: Callable, name_callable: Callable) -> void:
@@ -87,17 +94,32 @@ func _add_floor() -> void:
 ## stops senders sending bodies here. Called on change, and each second as a refresh.
 func set_drawing(on: bool) -> void:
 	drawing = on
+	_flag_backoff = FLAG_BACKOFF_MIN
+	_flag_timer = FLAG_BACKOFF_MIN
 	_publish_flag()
+
+
+## The flag in the daemon is unknown again (own record removed, room reset or changed): ask afresh, soon.
+func _flag_forget() -> void:
+	if fault_flag_cache: # oracle fault: the old behaviour, the cached value outlives the record
+		return
+	_flag_sent = -1
+	_flag_backoff = FLAG_BACKOFF_MIN
+	_flag_timer = 0.0
 
 
 ## The flag counts as published only when the daemon hands our own record back (_on_flag); until then the
 ## once-a-second refresh in _process asks again, so a lost or rejected write heals by itself.
 func _publish_flag() -> void:
 	var want := 1 if drawing else 0
+	if flag_reject: # test knob: every write is refused
+		flag_attempts += 1
+		return
 	if fault_flag_lost and not _flag_lost_done: # oracle fault: the first write never reaches the daemon
 		_flag_lost_done = true
 		return
-	if client.is_daemon_connected():
+	if client.is_daemon_connected() and str(me_fn.call()) != "":
+		flag_attempts += 1
 		client.write_state("member", "avatars", false, false, PackedByteArray([1, want]))
 
 
@@ -122,6 +144,7 @@ func _on_flag(path: String, writer: String, value: PackedByteArray) -> void:
 		return
 	if writer == str(me_fn.call()):
 		_flag_sent = value[1] if value.size() == 2 and value[0] == 1 else -1
+		_flag_backoff = FLAG_BACKOFF_MIN
 	if value.size() == 2 and value[0] == 1 and value[1] <= 1:
 		peer_drawing[writer] = value[1] == 1
 	else:
@@ -188,6 +211,8 @@ func _on_removed(s: int, path: String) -> void:
 		var fp := path.split("/")
 		if fp.size() == 3:
 			peer_drawing.erase(fp[1])
+			if fp[1] == str(me_fn.call()):
+				_flag_forget()
 		return
 	if s != sub:
 		return
@@ -199,7 +224,7 @@ func _on_removed(s: int, path: String) -> void:
 func _on_reset(s: int) -> void:
 	if s == sub_flag:
 		peer_drawing.clear()
-		_flag_sent = -1
+		_flag_forget()
 		return
 	if s == sub:
 		for k in avatars.keys():
@@ -224,12 +249,19 @@ var _flag_timer := 0.0
 func _process(dt: float) -> void:
 	var now := _now()
 	_flag_timer -= dt
-	if _flag_timer <= 0.0:
-		_flag_timer = 1.0
+	var me := str(me_fn.call())
+	if me != _last_me: # joined, left or changed room
+		_last_me = me
+		_flag_forget()
+	if _flag_timer <= 0.0 and me != "" and client.is_daemon_connected():
+		_flag_timer = _flag_backoff
 		# Minimised means not drawing (a later round may add an overlay-only mode); explicit set_drawing
 		# calls (tests, --no-avatars) win while they stand.
 		if (1 if drawing else 0) != _flag_sent and not (fault_no_retry and _flag_lost_done):
+			_flag_backoff = minf(_flag_backoff * 2.0, FLAG_BACKOFF_MAX)
 			_publish_flag()
+		else:
+			_flag_backoff = FLAG_BACKOFF_MIN
 	if not drawing:
 		for key in avatars:
 			avatars[key].visible = false

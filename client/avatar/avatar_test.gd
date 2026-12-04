@@ -393,7 +393,7 @@ func _stats() -> void:
 		av[k] = {"src": a.shown_source(), "body_rx": a.body_rx, "visible": a.visible, "seq": a.seq_newest}
 	_jl(dir.path_join("probe.jsonl"), {"ev": "stat", "drawing": m.drawing, "body_rx": m.body_rx, "body_bad": m.body_bad, "body_old": m.body_old,
 		"body_off": m.body_off, "body_unknown": m.body_unknown, "body_lost_sim": m.body_lost_sim, "received_pose": m.received,
-		"sent": lb.sent, "sent_to": lb.sent_to, "peer_drawing": m.peer_drawing, "avatars": av, "drive": lb.drive_name})
+		"sent": lb.sent, "sent_to": lb.sent_to, "peer_drawing": m.peer_drawing, "flag_sent": m._flag_sent, "me": str(m.me_fn.call()).left(8), "daemon": m.client.is_daemon_connected(), "flag_attempts": m.flag_attempts, "avatars": av, "drive": lb.drive_name})
 
 
 func _do(line: String) -> void:
@@ -407,6 +407,8 @@ func _do(line: String) -> void:
 		"stop":
 			app.local_body.stop_drive()
 			_jl(dir.path_join("probe.jsonl"), {"ev": "stop"})
+		"rejectflags":
+			app.avatars.flag_reject = w[1] == "1"
 		"drawing":
 			app.avatars.set_drawing(w[1] == "1")
 			_jl(dir.path_join("probe.jsonl"), {"ev": "drawing", "on": w[1] == "1"})

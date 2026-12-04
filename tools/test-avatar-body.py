@@ -35,7 +35,7 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
 ap = argparse.ArgumentParser()
-ap.add_argument("--fault", choices=["mirror-lr", "bone-order", "stale-forever", "no-flag", "flag-lost", "flag-lost-noretry", "keep-seq"])
+ap.add_argument("--fault", choices=["mirror-lr", "bone-order", "stale-forever", "no-flag", "flag-lost", "flag-lost-noretry", "keep-seq", "flag-cache"])
 ap.add_argument("--godot")
 ap.add_argument("--bundle", default=str(ROOT))
 ap.add_argument("--out", default=None)
@@ -324,7 +324,7 @@ def main():
     ea, eb = dict(base), dict(base)
     ea.update(envs["a"]); eb.update(envs["b"])
     ea["XDG_RUNTIME_DIR"] = eb["XDG_RUNTIME_DIR"] = env["XDG_RUNTIME_DIR"]
-    ea["PRIM_FAULT"] = a.fault if a.fault in ("mirror-lr", "stale-forever", "flag-lost", "flag-lost-noretry", "keep-seq") else ""
+    ea["PRIM_FAULT"] = a.fault if a.fault in ("mirror-lr", "stale-forever", "flag-lost", "flag-lost-noretry", "keep-seq", "flag-cache") else ""
     eb["PRIM_FAULT"] = {"bone-order": "bone-order", "no-flag": "no-flag"}.get(a.fault, "")
     eb["PRIM_SPAWN_X"] = "1.0"
     common = ["--display-driver", "wayland", "--audio-driver", "Dummy", "--path", BUNDLE / "client", "--xr-mode", "off", "--resolution", "960x540"]
@@ -466,6 +466,47 @@ def main():
     res["flag"] = {"off_rx": d_rx, "off_sent": d_sent, "off_pose_records": d_pose, "resume_ms": ok}
     cmd("a", "shot still_after")
     time.sleep(1.0)
+
+    # M3d: backoff while the write is refused (a), then leave and rejoin (b) ----------------------------
+    cmd("a", "rejectflags 1")
+    cmd("a", "drawing 0")
+    time.sleep(0.3)
+    n0 = stats()["flag_attempts"]
+    time.sleep(12.0)
+    n1 = stats()["flag_attempts"]
+    check("M3d: a refused flag write is retried with backoff (2 to 6 tries in 12 s, not one a second)", 2 <= n1 - n0 <= 6, f"{n1 - n0} attempts")
+    cmd("a", "rejectflags 0")
+    cmd("a", "drawing 1")
+    ok = wait_for(lambda s: s.get("flag_sent") == 1, 3, "flag confirmed after the refusal ends")
+    check("M3d2: once writes work again the flag is confirmed within 3 s", ok is not None, "")
+    ok = wait_for(lambda s: (avatar_of(s, key_b) or {}).get("src") == "snapshot", 8, "bodies before leaving")
+    base = (stats() or {}).get("body_rx", 0)
+    room_id = json.loads(ctl("a", "status", "--json").stdout).get("room")
+    r1 = ctl("a", "session", "leave")
+    time.sleep(3.0)
+    gap0 = (stats() or {}).get("body_rx", 0)
+    time.sleep(1.0)
+    gap1 = (stats() or {}).get("body_rx", 0)
+    check("M3e0: while A is out of the room no bodies reach it", gap1 == gap0, f"body_rx {gap0} -> {gap1}")
+    base = gap1
+    t_join = time.time()
+    r2 = ctl("a", "session", "resume", room_id)
+    print("rejoin:", r1.returncode, r1.stdout.strip()[:200], r1.stderr.strip()[:200], "|", r2.returncode, r2.stdout.strip()[:200], r2.stderr.strip()[:1500], flush=True)
+    (OUT / "rejoin.txt").write_text(r1.stdout + r1.stderr + "\n----\n" + r2.stdout + r2.stderr)
+    for lg in (RT / "a-state").rglob("room.log"):
+        shutil.copy(lg, OUT / "a-room.log")
+    time.sleep(3.0)
+    print("a status:", ctl("a", "status", "--json").stdout[:300], flush=True)
+    ok = None
+    end = time.time() + 25
+    while time.time() < end:
+        s = stats()
+        if s and (avatar_of(s, key_b) or {}).get("src") == "snapshot" and s["body_rx"] > base + 5:
+            ok = time.time() - t_join
+            break
+        time.sleep(0.2)
+    check("M3e: after leaving and rejoining the room the flag reaches the peer again and bodies resume (within 20 s)", ok is not None and ok <= 20, f"{ok} s; flag_sent={(stats() or {}).get('flag_sent')}")
+    res["rejoin_s"] = ok
     cmd("a", "quit"); cmd("b", "quit")
     time.sleep(1.5)
     (OUT / "result.json").write_text(json.dumps(res, indent=1))
