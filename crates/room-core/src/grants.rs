@@ -561,10 +561,17 @@ impl GrantSet {
             }
         }
 
-        // 5. Invites.
+        // 5. Invites. An invite naming a key that already holds a role (root, a
+        // keyholder or an inviter, all settled by stage 4) is ignored: nothing shows the
+        // signer controls that key, and counting it would make the key an invite key,
+        // which strips the cite waiver from its member grants. Roles are judged at
+        // stage 4 only, so this depends on the set alone, never on arrival order.
         let mut invites: BTreeMap<Key, Vec<RecordId>> = BTreeMap::new();
         for g in recs.iter().filter(|r| r.kind == Kind::Invite) {
+            let subject = g.subject().unwrap();
             if (keyholders.contains(&g.issuer) || inviters.contains(&g.issuer) || kept_ok(g))
+                && !keyholders.contains(&subject)
+                && !inviters.contains(&subject)
                 && !masked(g)
             {
                 invites.entry(g.subject().unwrap()).or_default().push(g.id);

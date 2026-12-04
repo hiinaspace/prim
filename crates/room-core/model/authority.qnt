@@ -117,6 +117,8 @@ module authority {
     val inviteGrants = rset.filter(g =>
       g.kind == "invite"
       and (keyholders.contains(g.issuer) or inviters.contains(g.issuer) or kept(rs, eff, g, keyholders, ik0))
+      // An invite naming a key that already holds a role (root, keyholder, inviter) is ignored.
+      and not(keyholders.contains(g.subj)) and not(inviters.contains(g.subj))
       and not(maskedBy(rs, eff, g, ik0)))
     val inviteKeys = inviteGrants.map(g => g.subj)
     val ik = inviteKeys
@@ -335,6 +337,35 @@ module authority {
     advAdd("Z", "retire", "Z", latestRev(global, "Z"), latestRev(global, "Z"),
            recs(global).filter(r => r.issuer == "Z").map(r => r.id))
 
+  // Z, whatever its standing, signs an invite naming the key of root or of keyholder A.
+  // Covers both an ordinary member doing so (not a valid invite) and a granted inviter
+  // doing so (valid signer, but nothing shows it controls the named key).
+  action advInviteNamesRole = {
+    nondet s = Set("R", "A").oneOf()
+    advAdd("Z", "invite", s, 0, latestRev(global, "Z"), Set())
+  }
+
+  // An honest keyholder signs an invite naming the other keyholder's key.
+  action keyholderInvitesKeyholder = {
+    nondet k = Set("R", "A").oneOf()
+    nondet s = Set("R", "A").oneOf()
+    all {
+      authority(viewOf(k)).keyholders.contains(k),
+      s != k,
+      honestAdd(k, "invite", s, 0, Set()),
+    }
+  }
+
+  // A keyholder re-admits M, citing the latest revocation of M it knows.
+  action keyholderReadmits = {
+    nondet k = Set("R", "A").oneOf()
+    all {
+      authority(viewOf(k)).keyholders.contains(k),
+      latestRev(viewOf(k), "M") != 0,
+      honestAdd(k, "member", "M", latestRev(viewOf(k), "M"), Set()),
+    }
+  }
+
   action gossip = {
     nondet dest = Set("R", "A").oneOf()
     nondet i = global.keys().oneOf()
@@ -353,7 +384,7 @@ module authority {
       rootMakesKeyholder, keyholderGrants, keyholderMintsInvite, memberRedeems,
       honestRevokes, rootRetiresA, rootRetiresAgain, aRetiresSelf, adversary, gossip,
       advInvite, advRedeem, advCiteNewest, advSelfRetireKeepAll,
-      advRedeemCiting,
+      advRedeemCiting, advInviteNamesRole, keyholderInvitesKeyholder, keyholderReadmits,
     },
   }
 
@@ -407,14 +438,29 @@ module authority {
           implies not(a.valid.contains(r.id))))
   }
 
+  // Naming a role-holder's key in an invite changes nothing: dropping every invite whose
+  // subject is root, a keyholder or an inviter never removes a member. (nonInterference
+  // only sees adversary-signed records; this also covers an honest keyholder doing it.)
+  pure def inviteSubjectInert(rs: RS): bool = {
+    val a = authority(rs)
+    val stripped = rs.keys().filter(k =>
+      not(rs.get(k).kind == "invite"
+          and (a.keyholders.contains(rs.get(k).subj) or a.inviters.contains(rs.get(k).subj))))
+      .mapBy(k => rs.get(k))
+    authority(stripped).members.subseteq(a.members)
+  }
+
   pure def props(rs: RS): bool =
     rootSupreme(rs) and noEscalation(rs) and nonInterference(rs) and noLaundering(rs)
+    and inviteSubjectInert(rs)
 
   val invRootSupreme = rootSupreme(global) and rootSupreme(viewR) and rootSupreme(viewA)
   val invNoEscalation = noEscalation(global) and noEscalation(viewR) and noEscalation(viewA)
   val invNonInterference =
     nonInterference(global) and nonInterference(viewR) and nonInterference(viewA)
   val invNoLaundering = noLaundering(global) and noLaundering(viewR) and noLaundering(viewA)
+  val invInviteSubjectInert =
+    inviteSubjectInert(global) and inviteSubjectInert(viewR) and inviteSubjectInert(viewA)
   val safety = props(global) and props(viewR) and props(viewA)
 
   // ---------------------------------------------------------------- witnesses

@@ -111,7 +111,14 @@ Let `root` be the genesis issuer. Evaluate in this order:
    issuer also takes effect, so retiring a keyholder doesn't lift the bans it kept.
 4. **Inviters** are the subjects of unmasked inviter grants issued by a keyholder.
    An inviter mints invites, never inviters.
-5. **Invites** are unmasked invite grants issued by a keyholder or an inviter.
+5. **Invites** are unmasked invite grants issued by a keyholder or an inviter, whose
+   subject is not root, a keyholder or an inviter (stages 2 and 4). An invite names a
+   fresh ephemeral key; nothing proves the signer controls a key that already holds a
+   role, and counting one would make that key an invite key (stage 6) and so strip the
+   cite waiver from its member grants. Such an invite is ignored. Roles are judged
+   from stages 2 and 4 only, so the result depends on the set alone. If the named key
+   gains a role later, the invite stops counting from then on; if it loses the role,
+   the invite counts again.
 6. **Members** are the subjects of unmasked member grants whose issuer is a keyholder
    or the ephemeral key of a valid invite. An invite key may issue **one** member
    grant. If two distinct member grants share an invite key, both are

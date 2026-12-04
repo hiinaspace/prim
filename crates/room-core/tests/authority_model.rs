@@ -273,6 +273,16 @@ enum Act {
     AdvSelfRetireKeepAll,
     /// E2 admits a revoked Z, citing Z's revocation.
     AdvRedeemCiting,
+    /// R, A or Z signs an invite naming the key of R or A (an inviter or keyholder
+    /// naming a role-holder's key, or an ordinary member doing so).
+    InviteNamesRole {
+        by: usize,
+        subj: usize,
+    },
+    /// A keyholder re-admits M, citing M's latest revocation, if M has one.
+    Readmit {
+        by: usize,
+    },
 }
 
 fn act() -> impl Strategy<Value = Act> {
@@ -288,6 +298,8 @@ fn act() -> impl Strategy<Value = Act> {
         1 => (0..4usize, 0..4usize).prop_map(|(kind, subj)| Act::AdvCiteNewest { kind, subj }),
         1 => Just(Act::AdvSelfRetireKeepAll),
         1 => Just(Act::AdvRedeemCiting),
+        2 => (0..3usize, 0..2usize).prop_map(|(by, subj)| Act::InviteNamesRole { by, subj }),
+        2 => (0..2usize).prop_map(|by| Act::Readmit { by }),
     ]
 }
 
@@ -477,6 +489,19 @@ impl Run {
                 let subj = ["E2", "O", "Z", "M"][subj];
                 rec(kind, "Z", subj, newest, newest, BTreeSet::new())
             }
+            Act::InviteNamesRole { by, subj } => {
+                let by = ["R", "A", "Z"][by];
+                let subj = ["R", "A"][subj];
+                rec("invite", by, subj, 0, latest(by), BTreeSet::new())
+            }
+            Act::Readmit { by } => {
+                let by = ["R", "A"][by];
+                let cites = latest("M");
+                if !gs.is_keyholder(&key(by)) || cites == 0 {
+                    return;
+                }
+                rec("member", by, "M", cites, latest(by), BTreeSet::new())
+            }
             Act::AdvRedeemCiting => rec("member", "E2", "Z", latest("Z"), 0, BTreeSet::new()),
             Act::AdvSelfRetireKeepAll => {
                 let own = self
@@ -527,6 +552,26 @@ fn check_props(recs: &[ARec]) -> Result<(), TestCaseError> {
         }
         prop_assert_eq!(hon.keyholders.contains(k), a.keyholders.contains(k));
     }
+    // inviteSubjectInert: dropping the invites that name a role-holder's key never
+    // removes a member.
+    let stripped = {
+        let mut g = GrantSet::new(genesis());
+        g.insert_all(
+            gs.records()
+                .skip(1)
+                .filter(|r| {
+                    !(r.kind == Kind::Invite
+                        && r.subject()
+                            .is_some_and(|s| gs.is_keyholder(&s) || gs.is_inviter(&s)))
+                })
+                .cloned(),
+        );
+        rust_auth(&g, &ids)
+    };
+    prop_assert!(
+        stripped.members.is_subset(&a.members),
+        "an invite naming a role-holder's key removed a member"
+    );
     // noLaundering
     let unreadmitted = recs.iter().any(|x| {
         (x.kind == "revoke" || x.kind == "retire")
