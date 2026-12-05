@@ -425,11 +425,11 @@ def run(rig, prim: Path, env: dict, out: Path, leak: bool, godot: str | None = N
         check(gaps == 0, "one client closing its menu does not take the other's meter lease with it", f"{gaps} samples with no capture stream")
         # leaving: the panel process ends, its meter lease is RELEASED (not left to lapse: the lease
         # lasts 3 s, so a stream that is closed in well under that was let go on the way out)
-        click2.do("quit", wait=1)
         t0 = time.time()
+        click2.do("quit", wait=1)  # (no answer comes: the process ends; this waits its full second)
         closed = wait_for(lambda: r.captures() == [], 8, 0.05)
         took = time.time() - t0
-        check(bool(closed) and took < 1.5, "the panel exits: its meter lease is released at once, not left to expire in 3 s",
+        check(bool(closed) and took < 2.0, "the panel exits: its meter lease is released at once, not left to expire in 3 s",
               f"after {took:.1f} s: {', '.join(r.captures())}")
 
     # --- no device ---------------------------------------------------------------------------
