@@ -339,7 +339,7 @@ mod imp {
                 pending.fetch_sub(1, Ordering::SeqCst);
                 continue; // dropped unanswered
             }
-            let (tx, pending) = (tx.clone(), pending.clone());
+            let (tx, pending2) = (tx.clone(), pending.clone());
             let spawned = std::thread::Builder::new().name("ipc-auth".into()).spawn(move || {
                 let peer = s.peer_addr();
                 let ok = s.set_nonblocking(false).is_ok()
@@ -348,7 +348,7 @@ mod imp {
                 if let (true, Ok(peer)) = (ok, peer) {
                     let _ = tx.send((s, peer));
                 }
-                pending.fetch_sub(1, Ordering::SeqCst);
+                pending2.fetch_sub(1, Ordering::SeqCst);
             });
             if spawned.is_err() {
                 pending.fetch_sub(1, Ordering::SeqCst);
@@ -482,7 +482,7 @@ mod imp {
                         pending.fetch_sub(1, Ordering::SeqCst);
                         continue;
                     }
-                    let (tx, pending) = (tx.clone(), pending.clone());
+                    let (tx, pending2) = (tx.clone(), pending.clone());
                     tokio::spawn(async move {
                         let ok = matches!(tokio::time::timeout(HANDSHAKE_TOTAL, server_hs(&mut s, &key)).await, Ok(Ok(())))
                             && s.set_nodelay(true).is_ok();
