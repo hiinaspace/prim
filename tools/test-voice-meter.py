@@ -144,7 +144,7 @@ def run(rig, prim: Path, env: dict, out: Path, leak: bool, godot: str | None = N
     # --- tone while muted: within 1 dB, nothing sent ------------------------------------------
     wav = out / "talk.wav"
     vda.write_tone_wav(wav, secs=120, freq=TONE_HZ)
-    vda.start_feeder(rig, env, wav, SOURCE)
+    feeder = vda.start_feeder(rig, env, wav, SOURCE)
     # The feeder is a separate process: wait until its tone is in the source, then settle.
     wait_for(lambda: r.level_once()[1].get("rms_db", -100) > -30, 15, 0.3)
     time.sleep(1.0)
@@ -376,6 +376,34 @@ def run(rig, prim: Path, env: dict, out: Path, leak: bool, godot: str | None = N
         check(bool(gone), "the volumes tab shows no meter: the panel lets the microphone go", ", ".join(r.captures()))
         click.do("press", node="tab.own")
         check(bool(wait_for(lambda: r.captures() != [], 6)), "back on the first tab the meter holds it again")
+
+        # --- the mute hint, with the menu closed: muted + speech shows it, silence fades it, unmuted shows nothing
+        def hint():
+            f = line(click.do("snapshot"), "hud")
+            return (f[2] == "1", f[4]) if len(f) > 4 else (False, "")
+
+        click.do("show", False)  # the menu is closed: only the hint is on screen
+        sent_h = r.sent()
+        shown = wait_for(lambda: hint() == (True, "speaking_muted") or None, 8, 0.2)
+        check(bool(shown), "muted, menu closed, speech-level input: the hint is visible (You are muted)", f"hint {hint()}")
+        check(r.captures() != [] and not r.voice().get("mic"), "the hint holds the capture stream open while muted (the answer to: is the device already open)", ", ".join(r.captures()))
+        check(r.sent() == sent_h, "nothing reached the room while the hint showed", f"sent {sent_h} -> {r.sent()}")
+        feeder.kill()
+        t_stop = time.time()
+        gone = wait_for(lambda: (not hint()[0]) or None, 6, 0.1)
+        took = time.time() - t_stop
+        check(bool(gone) and took <= 3.0, "the speech stops: the hint is gone within 3 s (hold 0.8 s + fade 0.6 s + level and frame latency)", f"after {took:.1f} s, hint {hint()}")
+        time.sleep(1.5)
+        check(r.captures() != [], "with no speech and still muted the stream stays open for the hint (this is what the owner is asked about)", ", ".join(r.captures()))
+        check(r.sent() == sent_h, "and still nothing was sent", f"sent {sent_h} -> {r.sent()}")
+        feeder = vda.start_feeder(rig, env, wav, SOURCE)
+        click.do("mic", True)  # unmute with the tone in
+        wait_for(lambda: r.voice().get("mic"), 10)
+        time.sleep(2.6)  # the 1.5 s change pulse is over
+        check(hint()[0] is False, "unmuted with speech-level input: no hint", f"hint {hint()}")
+        click.do("mic", False)
+        wait_for(lambda: not r.voice().get("mic"), 10)
+        click.do("show", True, wait=60)
 
         # live, then a test, then mute during it
         click.do("mic", True)
