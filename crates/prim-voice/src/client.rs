@@ -373,6 +373,7 @@ fn device_manager(sh: Arc<Shared>, ready: std::sync::mpsc::Sender<Result<(), Str
                 // and no capture stream is made for the sake of a menu.
                 if crate::devstate::fault("open-on-switch") {
                     leaked = crate::device::open_input(&sh).ok();
+                    std::hint::black_box(&leaked);
                 }
                 settle_switch(&sh, None);
             }

@@ -89,8 +89,16 @@ impl Settings {
         if let Some(d) = path.parent() {
             std::fs::create_dir_all(d)?;
         }
-        let v = json!({"v": 1, "input": dev_json(&self.input), "output": dev_json(&self.output),
+        let mut v = json!({"v": 1, "input": dev_json(&self.input), "output": dev_json(&self.output),
                        "gain_db": self.gain_db, "volume": self.volume});
+        // Keys `prim voice` keeps in the same file (voice and per-person volume) are not ours to drop.
+        if let Some(old) = std::fs::read(path).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()) {
+            for k in ["voice_cdb", "people"] {
+                if let Some(x) = old.get(k) {
+                    v[k] = x.clone();
+                }
+            }
+        }
         let tmp = path.with_extension("json.tmp");
         std::fs::write(&tmp, serde_json::to_vec_pretty(&v).unwrap())?;
         std::fs::rename(&tmp, path)
@@ -672,6 +680,7 @@ mod tests {
             output: None,
             gain_db: 4.5,
             volume: 0.8,
+            ..Default::default()
         };
         v.save_to(&p).unwrap();
         let w = Settings::load_from(&p);
