@@ -38,6 +38,7 @@ def stage(name, status, detail=""):
 class Daemon:
     def __init__(self, prim, tag, root, args):
         self.tag = tag
+        self.prim = prim
         self.state = os.path.join(root, tag, "state")
         self.sock = os.path.join(root, tag, "run", "room.sock")
         os.makedirs(os.path.dirname(self.sock), exist_ok=True)
@@ -66,7 +67,10 @@ class Daemon:
         if self.p.poll() is not None:
             return self.p.returncode
         try:
-            self.p.send_signal(signal.CTRL_BREAK_EVENT if WIN else signal.SIGTERM)
+            if WIN:  # no SIGTERM: ask through the protocol first, as the PowerShell smoke does
+                subprocess.run([self.prim, "ctl", "--socket", self.sock, "shutdown"], capture_output=True, timeout=10)
+            else:
+                self.p.send_signal(signal.SIGTERM)
             return self.p.wait(timeout)
         except Exception:
             self.p.kill()
