@@ -90,7 +90,7 @@ pub fn run(args: &dyn Flags) -> Result<ExitCode> {
         .map(|s| player::normalize_source(&s));
     let verbose = std::env::var_os("PRIM_WATCH_DEBUG").is_some();
 
-    prim_sys::signals::install_stop(&STOP);
+    prim_sys::signals::install_stop(&STOP)?;
 
     let client = Client::start(LocalTransport::new(&socket));
     let t0 = Instant::now();

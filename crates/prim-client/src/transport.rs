@@ -35,6 +35,9 @@ impl LocalTransport {
     }
 }
 
+/// The name this type had when it was Linux-only; kept so existing callers still build.
+pub type UnixTransport = LocalTransport;
+
 struct LocalConn(prim_sys::ipc::Stream);
 
 impl Read for LocalConn {
@@ -64,13 +67,21 @@ impl Transport for LocalTransport {
         Ok(Box::new(LocalConn(prim_sys::ipc::connect(&self.path)?)))
     }
     fn describe(&self) -> String {
-        format!("local:{}", self.path.display())
+        // Logs and tools grep for the old `unix:` prefix on Linux; keep it there.
+        let scheme = if cfg!(unix) { "unix" } else { "local" };
+        format!("{scheme}:{}", self.path.display())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_old_public_name_still_works() {
+        let t = UnixTransport::new("/x/room.sock");
+        assert!(t.describe().ends_with("/x/room.sock"));
+    }
 
     /// Logs and tools grep for the old prefix on Linux.
     #[test]

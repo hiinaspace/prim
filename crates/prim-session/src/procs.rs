@@ -96,9 +96,12 @@ fn spawn_with(args: &[String], log: &str, tied: bool) -> std::io::Result<Child> 
         .stderr(log_file(log)?);
     // Own session/console, so nothing that happens to the launcher (its terminal, scope or
     // process group) reaches this process.
-    prim_sys::proc::detach(&mut c);
     if tied {
-        prim_sys::proc::tie_to_parent(&mut c, false);
+        prim_sys::proc::detach(&mut c);
+        prim_sys::proc::tie_to_parent(&mut c, false)?;
+    } else {
+        // Meant to outlive this process, so it must not join its kill-on-close job.
+        prim_sys::proc::survive_parent(&mut c);
     }
     let child = c.spawn()?;
     if tied {

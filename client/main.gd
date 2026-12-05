@@ -198,11 +198,15 @@ func _rt_socket_path(sock: String) -> String:
 	# The same defaults as crates/prim-client/src/paths.rs: $XDG_RUNTIME_DIR/prim/rt.sock, else
 	# /tmp/prim-<uid>/rt.sock (no prim/ subdirectory there).
 	var xdg := OS.get_environment("XDG_RUNTIME_DIR")
-	if xdg == "" and OS.get_environment("LOCALAPPDATA") != "":
-		# Windows: %LOCALAPPDATA%\prim\run (the voice lane is not available there yet)
-		return OS.get_environment("LOCALAPPDATA").path_join("prim/run/rt.sock")
 	if xdg != "":
 		return xdg.path_join("prim/rt.sock")
+	if OS.get_name() == "Windows":
+		# Windows, as prim-sys: %LOCALAPPDATA%\prim\run, else the temp directory.
+		var base := OS.get_environment("LOCALAPPDATA")
+		if base == "":
+			base = OS.get_environment("TEMP")
+		if base != "":
+			return base.path_join("prim/run/rt.sock")
 	return "/tmp/prim-%s/rt.sock" % _uid()
 
 

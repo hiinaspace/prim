@@ -14,7 +14,11 @@ extern "C" fn on_usr1(_: libc::c_int) {
 }
 
 pub fn install() {
-    prim_sys::signals::install_stop(&TERM);
+    // Refusing to run without a working stop path beats a helper nobody can stop cleanly.
+    if let Err(e) = prim_sys::signals::install_stop(&TERM) {
+        eprintln!("prim-voice: cannot install the stop handler: {e}");
+        std::process::exit(1);
+    }
     // SAFETY: the handler is async-signal-safe (an atomic store).
     #[cfg(unix)]
     unsafe {

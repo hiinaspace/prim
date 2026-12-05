@@ -57,15 +57,20 @@ impl Mpv {
         .args(extra)
         .stdin(Stdio::null());
         // mpv must not outlive this process (Linux: parent-death SIGKILL; Windows: Job Object).
-        prim_sys::proc::tie_to_parent(&mut c, true);
-        let child = c
+        prim_sys::proc::tie_to_parent(&mut c, true).context("could not arrange for mpv to die with this process")?;
+        let mut me_child = c
             .spawn()
             .with_context(|| format!("could not start {exe}: is mpv installed? (or set PRIM_MPV)"))?;
-        prim_sys::proc::adopt(&child).context("could not tie mpv to this process")?;
-        let mut me_child = child;
+        if let Err(e) = prim_sys::proc::adopt(&me_child) {
+            // Never drop a live child we could not tie down.
+            let _ = me_child.kill();
+            let _ = me_child.wait();
+            return Err(e).context("could not tie mpv to this process");
+        }
+        let child_pid = me_child.id();
         let deadline = Instant::now() + Duration::from_secs(15);
         let stream = loop {
-            match prim_sys::mpv_ipc::connect(sock) {
+            match prim_sys::mpv_ipc::connect_child(sock, child_pid) {
                 Ok(s) => break s,
                 Err(e) => {
                     if let Ok(Some(st)) = me_child.try_wait() {

@@ -39,6 +39,10 @@ mod imp {
         Listener::bind(path)
     }
 
+    pub fn unlink(path: &Path) -> io::Result<()> {
+        std::fs::remove_file(path)
+    }
+
     pub mod aio {
         use super::*;
         pub use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
@@ -59,62 +63,193 @@ mod imp {
 mod imp {
     use super::*;
     use std::io::{Read, Write};
-    use std::net::{SocketAddr, TcpListener, TcpStream};
-    use std::time::Duration;
+    use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
 
     pub type Stream = TcpStream;
 
     const MAGIC: &str = "prim-ipc1";
     const SECRET_HEX: usize = 64;
-    const HELLO_TIMEOUT: Duration = Duration::from_secs(2);
+    const NONCE: usize = 16;
+    const MAC: usize = 32;
+    /// The whole handshake, both directions, must finish inside this.
+    const HANDSHAKE_TOTAL: Duration = Duration::from_secs(3);
+    /// Connections still being authenticated; more are dropped unanswered.
+    const MAX_PENDING: usize = 32;
+
+    // ---- the handshake ------------------------------------------------------------------
+    //
+    // client -> server: cn                    (16 random bytes)
+    // server -> client: sn || H(server, cn, sn)   (16 random bytes, 32-byte keyed hash)
+    // client -> server: H(client, cn, sn)
+    //
+    // H is keyed BLAKE3 under the endpoint secret. The secret itself never goes on the wire,
+    // each side proves it holds it over a challenge the other chose, and the two roles hash
+    // different messages so a reply cannot be reflected. The client therefore learns that
+    // the thing on the port is the daemon that wrote the endpoint file before it sends a
+    // single command byte; a stranger that picked up a dead daemon's port learns nothing.
 
     fn new_secret() -> io::Result<String> {
         let mut b = [0u8; SECRET_HEX / 2];
-        getrandom::fill(&mut b).map_err(|e| io::Error::other(format!("entropy: {e}")))?;
+        random(&mut b)?;
         Ok(b.iter().map(|x| format!("{x:02x}")).collect())
     }
 
-    fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-        a.len() == b.len() && a.iter().zip(b).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0
+    pub(crate) fn random(b: &mut [u8]) -> io::Result<()> {
+        getrandom::fill(b).map_err(|e| io::Error::other(format!("entropy: {e}")))
     }
 
-    /// Publish `addr`+`secret` at `path`, replacing any older file in one step.
-    fn write_endpoint(path: &Path, addr: SocketAddr, secret: &str) -> io::Result<()> {
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
+    fn key_of(secret: &str) -> io::Result<[u8; 32]> {
+        let mut k = [0u8; 32];
+        if secret.len() != SECRET_HEX {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "bad endpoint secret"));
         }
-        let tmp = path.with_extension("tmp");
-        std::fs::write(&tmp, format!("{MAGIC} {addr} {secret}\n"))?;
-        std::fs::rename(&tmp, path)
+        for (i, b) in k.iter_mut().enumerate() {
+            *b = u8::from_str_radix(&secret[2 * i..2 * i + 2], 16)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad endpoint secret"))?;
+        }
+        Ok(k)
+    }
+
+    fn mac(key: &[u8; 32], role: &str, cn: &[u8], sn: &[u8]) -> blake3::Hash {
+        let mut h = blake3::Hasher::new_keyed(key);
+        h.update(MAGIC.as_bytes()).update(role.as_bytes()).update(&[0]).update(cn).update(sn);
+        h.finalize()
+    }
+
+    fn denied(why: &str) -> io::Error {
+        io::Error::new(io::ErrorKind::PermissionDenied, why.to_string())
+    }
+
+    fn read_by(s: &mut TcpStream, buf: &mut [u8], deadline: Instant) -> io::Result<()> {
+        let mut off = 0;
+        while off < buf.len() {
+            let left = deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero());
+            let Some(left) = left else { return Err(io::ErrorKind::TimedOut.into()) };
+            s.set_read_timeout(Some(left))?;
+            match s.read(&mut buf[off..]) {
+                Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+                Ok(n) => off += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
+                    return Err(io::ErrorKind::TimedOut.into())
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    fn write_by(s: &mut TcpStream, buf: &[u8], deadline: Instant) -> io::Result<()> {
+        let left = deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero());
+        let Some(left) = left else { return Err(io::ErrorKind::TimedOut.into()) };
+        s.set_write_timeout(Some(left))?;
+        s.write_all(buf)
+    }
+
+    fn client_handshake(s: &mut TcpStream, key: &[u8; 32], deadline: Instant) -> io::Result<()> {
+        let mut cn = [0u8; NONCE];
+        random(&mut cn)?;
+        write_by(s, &cn, deadline)?;
+        let mut reply = [0u8; NONCE + MAC];
+        read_by(s, &mut reply, deadline)?;
+        let (sn, theirs) = reply.split_at(NONCE);
+        let theirs: [u8; MAC] = theirs.try_into().unwrap();
+        // blake3::Hash compares in constant time.
+        if blake3::Hash::from(theirs) != mac(key, "server", &cn, sn) {
+            return Err(denied("the endpoint's owner did not prove it holds the secret"));
+        }
+        write_by(s, mac(key, "client", &cn, sn).as_bytes(), deadline)?;
+        s.set_read_timeout(None)?;
+        s.set_write_timeout(None)
+    }
+
+    fn server_handshake(s: &mut TcpStream, key: &[u8; 32], deadline: Instant) -> io::Result<()> {
+        let mut cn = [0u8; NONCE];
+        read_by(s, &mut cn, deadline)?;
+        let mut sn = [0u8; NONCE];
+        random(&mut sn)?;
+        let mut reply = Vec::with_capacity(NONCE + MAC);
+        reply.extend_from_slice(&sn);
+        reply.extend_from_slice(mac(key, "server", &cn, &sn).as_bytes());
+        write_by(s, &reply, deadline)?;
+        let mut theirs = [0u8; MAC];
+        read_by(s, &mut theirs, deadline)?;
+        if blake3::Hash::from(theirs) != mac(key, "client", &cn, &sn) {
+            return Err(denied("client does not hold the secret"));
+        }
+        s.set_read_timeout(None)?;
+        s.set_write_timeout(None)
+    }
+
+    // ---- the endpoint file ---------------------------------------------------------------
+
+    /// Publish `addr`+`secret` at `path`, replacing any older file in one step. The
+    /// temporary file is created exclusively (unique name) and owner-only from its first
+    /// byte, so the secret is never readable by another account, not even briefly.
+    fn write_endpoint(path: &Path, addr: SocketAddr, secret: &str) -> io::Result<()> {
+        let dir = path.parent().unwrap_or(Path::new("."));
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let mut tag = [0u8; 8];
+        random(&mut tag)?;
+        let tmp = dir.join(format!(".{name}.{}.tmp", tag.iter().map(|b| format!("{b:02x}")).collect::<String>()));
+        let mut f = crate::fs::create_private_new(&tmp)?;
+        let r = f.write_all(format!("{MAGIC} {addr} {secret}\n").as_bytes()).and_then(|_| f.flush());
+        drop(f);
+        let r = r.and_then(|_| {
+            // A client reading the old file at this instant can make the rename fail briefly.
+            let mut last = None;
+            for _ in 0..50 {
+                match std::fs::rename(&tmp, path) {
+                    Ok(()) => return Ok(()),
+                    Err(e) => {
+                        last = Some(e);
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                }
+            }
+            Err(last.unwrap())
+        });
+        if r.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        r
     }
 
     fn read_endpoint(path: &Path) -> io::Result<(SocketAddr, String)> {
         let text = std::fs::read_to_string(path)?;
-        let bad = || io::Error::new(io::ErrorKind::InvalidData, format!("{} is not a prim endpoint", path.display()));
+        let bad = |why: &str| io::Error::new(io::ErrorKind::InvalidData, format!("{} is not a prim endpoint ({why})", path.display()));
         let mut it = text.split_whitespace();
         if it.next() != Some(MAGIC) {
-            return Err(bad());
+            return Err(bad("magic"));
         }
-        let addr = it.next().and_then(|a| a.parse().ok()).ok_or_else(bad)?;
-        let secret = it.next().filter(|s| s.len() == SECRET_HEX).ok_or_else(bad)?.to_string();
+        let addr: SocketAddr = it.next().and_then(|a| a.parse().ok()).ok_or_else(|| bad("address"))?;
+        // A daemon only ever listens on loopback; anything else in this file is not ours.
+        if !addr.ip().is_loopback() || addr.port() == 0 {
+            return Err(bad("not a loopback address"));
+        }
+        let secret = it.next().filter(|s| s.len() == SECRET_HEX).ok_or_else(|| bad("secret"))?.to_string();
+        key_of(&secret)?;
         Ok((addr, secret))
-    }
-
-    fn hello(secret: &str) -> Vec<u8> {
-        let mut v = secret.as_bytes().to_vec();
-        v.push(b'\n');
-        v
     }
 
     pub fn connect(path: &Path) -> io::Result<Stream> {
         let (addr, secret) = read_endpoint(path)?;
+        let key = key_of(&secret)?;
+        let deadline = Instant::now() + HANDSHAKE_TOTAL;
         let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(2))?;
         s.set_nodelay(true)?;
-        s.write_all(&hello(&secret))?;
+        client_handshake(&mut s, &key, deadline)?;
         Ok(s)
     }
 
-    /// Remove our endpoint file on drop, unless a newer server has replaced it.
+    // ---- ownership -----------------------------------------------------------------------
+
+    /// Remove our endpoint file on drop, unless it is no longer ours. Held under the
+    /// listener's lifetime lock, so nobody else can have published in between.
     struct Owned {
         path: std::path::PathBuf,
         secret: String,
@@ -128,39 +263,128 @@ mod imp {
         }
     }
 
+    fn lock_path(path: &Path) -> std::path::PathBuf {
+        let mut n = path.file_name().map(|n| n.to_os_string()).unwrap_or_default();
+        n.push(".bind");
+        path.with_file_name(n)
+    }
+
+    /// Everything `bind` does before the first byte is published, in the one order that is
+    /// safe: take the lifetime lock for this endpoint name (a second daemon fails here, it
+    /// never probes, replaces or deletes anything), then open the port.
+    fn prepare(path: &Path) -> io::Result<(std::fs::File, TcpListener, String)> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let lock = crate::fs::lock_exclusive(&lock_path(path)).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::AddrInUse, format!("another process owns the endpoint {}", path.display()))
+        })?;
+        let tcp = TcpListener::bind(("127.0.0.1", 0))?;
+        Ok((lock, tcp, new_secret()?))
+    }
+
+    // ---- blocking listener ---------------------------------------------------------------
+
     pub struct Listener {
-        tcp: TcpListener,
-        secret: String,
+        rx: Mutex<Receiver<(Stream, SocketAddr)>>,
+        nonblocking: AtomicBool,
+        stop: Arc<AtomicBool>,
+        addr: SocketAddr,
+        acceptor: Option<std::thread::JoinHandle<()>>,
+        // Dropped in this order: the endpoint file goes before the lock that guards it.
         _owned: Owned,
+        _lock: std::fs::File,
     }
 
     pub fn bind(path: &Path) -> io::Result<Listener> {
-        let tcp = TcpListener::bind(("127.0.0.1", 0))?;
-        let secret = new_secret()?;
-        write_endpoint(path, tcp.local_addr()?, &secret)?;
-        Ok(Listener { tcp, secret: secret.clone(), _owned: Owned { path: path.to_path_buf(), secret } })
+        let (lock, tcp, secret) = prepare(path)?;
+        let key = key_of(&secret)?;
+        let addr = tcp.local_addr()?;
+        let (tx, rx) = channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let pending = Arc::new(AtomicUsize::new(0));
+        let acceptor = {
+            let stop = stop.clone();
+            std::thread::Builder::new().name("ipc-accept".into()).spawn(move || accept_loop(tcp, key, tx, stop, pending))?
+        };
+        if let Err(e) = write_endpoint(path, addr, &secret) {
+            stop.store(true, Ordering::SeqCst);
+            let _ = TcpStream::connect(addr);
+            let _ = acceptor.join();
+            return Err(e);
+        }
+        Ok(Listener {
+            rx: Mutex::new(rx),
+            nonblocking: AtomicBool::new(false),
+            stop,
+            addr,
+            acceptor: Some(acceptor),
+            _owned: Owned { path: path.to_path_buf(), secret },
+            _lock: lock,
+        })
+    }
+
+    /// Accept raw connections and authenticate each on its own thread under a total
+    /// deadline, so a client that connects and stalls costs nobody else anything.
+    fn accept_loop(tcp: TcpListener, key: [u8; 32], tx: Sender<(Stream, SocketAddr)>, stop: Arc<AtomicBool>, pending: Arc<AtomicUsize>) {
+        for conn in tcp.incoming() {
+            if stop.load(Ordering::SeqCst) {
+                return;
+            }
+            let Ok(mut s) = conn else {
+                std::thread::sleep(Duration::from_millis(20));
+                continue;
+            };
+            if pending.fetch_add(1, Ordering::SeqCst) >= MAX_PENDING {
+                pending.fetch_sub(1, Ordering::SeqCst);
+                continue; // dropped unanswered
+            }
+            let (tx, pending) = (tx.clone(), pending.clone());
+            let spawned = std::thread::Builder::new().name("ipc-auth".into()).spawn(move || {
+                let peer = s.peer_addr();
+                let ok = s.set_nonblocking(false).is_ok()
+                    && server_handshake(&mut s, &key, Instant::now() + HANDSHAKE_TOTAL).is_ok()
+                    && s.set_nodelay(true).is_ok();
+                if let (true, Ok(peer)) = (ok, peer) {
+                    let _ = tx.send((s, peer));
+                }
+                pending.fetch_sub(1, Ordering::SeqCst);
+            });
+            if spawned.is_err() {
+                pending.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
     }
 
     impl Listener {
         pub fn set_nonblocking(&self, nb: bool) -> io::Result<()> {
-            self.tcp.set_nonblocking(nb)
+            self.nonblocking.store(nb, Ordering::SeqCst);
+            Ok(())
         }
 
-        /// The next client that presented the secret. A client that did not is dropped and
-        /// reported as `PermissionDenied`; the caller just accepts again.
+        /// The next client that proved it holds the secret (others never appear here).
+        /// Non-blocking mode returns `WouldBlock` at once when there is none.
         pub fn accept(&self) -> io::Result<(Stream, SocketAddr)> {
-            let (mut s, a) = self.tcp.accept()?;
-            s.set_nonblocking(false)?;
-            s.set_read_timeout(Some(HELLO_TIMEOUT))?;
-            let mut got = [0u8; SECRET_HEX + 1];
-            s.read_exact(&mut got)
-                .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, format!("no hello: {e}")))?;
-            if !ct_eq(&got, &hello(&self.secret)) {
-                return Err(io::Error::new(io::ErrorKind::PermissionDenied, "wrong secret"));
+            let rx = self.rx.lock().unwrap();
+            if self.nonblocking.load(Ordering::SeqCst) {
+                return match rx.try_recv() {
+                    Ok(x) => Ok(x),
+                    Err(TryRecvError::Empty) => Err(io::ErrorKind::WouldBlock.into()),
+                    Err(TryRecvError::Disconnected) => Err(io::ErrorKind::BrokenPipe.into()),
+                };
             }
-            s.set_read_timeout(None)?;
-            s.set_nodelay(true)?;
-            Ok((s, a))
+            rx.recv().map_err(|_| io::ErrorKind::BrokenPipe.into())
+        }
+    }
+
+    impl Drop for Listener {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            // Wake the blocked accept so the port is really closed when drop returns.
+            let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(500)).map(|s| s.shutdown(Shutdown::Both));
+            if let Some(t) = self.acceptor.take() {
+                let _ = t.join();
+            }
         }
     }
 
@@ -170,9 +394,15 @@ mod imp {
     }
 
     #[cfg(test)]
-    pub fn __ct_eq_for_tests(a: &[u8], b: &[u8]) -> bool {
-        ct_eq(a, b)
+    pub fn __mac_for_tests(secret: &str, role: &str, cn: &[u8], sn: &[u8]) -> [u8; 32] {
+        *mac(&key_of(secret).unwrap(), role, cn, sn).as_bytes()
     }
+
+    pub fn unlink(_: &Path) -> io::Result<()> {
+        Ok(())
+    }
+
+    // ---- tokio flavour -------------------------------------------------------------------
 
     pub mod aio {
         use super::*;
@@ -180,53 +410,119 @@ mod imp {
         pub use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
         pub use tokio::net::TcpStream as Stream;
 
+        async fn client_hs(s: &mut Stream, key: &[u8; 32]) -> io::Result<()> {
+            let mut cn = [0u8; NONCE];
+            random(&mut cn)?;
+            s.write_all(&cn).await?;
+            let mut reply = [0u8; NONCE + MAC];
+            s.read_exact(&mut reply).await?;
+            let (sn, theirs) = reply.split_at(NONCE);
+            let theirs: [u8; MAC] = theirs.try_into().unwrap();
+            if blake3::Hash::from(theirs) != mac(key, "server", &cn, sn) {
+                return Err(denied("the endpoint's owner did not prove it holds the secret"));
+            }
+            s.write_all(mac(key, "client", &cn, sn).as_bytes()).await
+        }
+
+        async fn server_hs(s: &mut Stream, key: &[u8; 32]) -> io::Result<()> {
+            let mut cn = [0u8; NONCE];
+            s.read_exact(&mut cn).await?;
+            let mut sn = [0u8; NONCE];
+            random(&mut sn)?;
+            let mut reply = Vec::with_capacity(NONCE + MAC);
+            reply.extend_from_slice(&sn);
+            reply.extend_from_slice(mac(key, "server", &cn, &sn).as_bytes());
+            s.write_all(&reply).await?;
+            let mut theirs = [0u8; MAC];
+            s.read_exact(&mut theirs).await?;
+            if blake3::Hash::from(theirs) != mac(key, "client", &cn, &sn) {
+                return Err(denied("client does not hold the secret"));
+            }
+            Ok(())
+        }
+
         pub async fn connect(path: &Path) -> io::Result<Stream> {
             let (addr, secret) = read_endpoint(path)?;
-            let mut s = tokio::time::timeout(Duration::from_secs(2), Stream::connect(addr))
-                .await
-                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "connect timed out"))??;
-            s.set_nodelay(true)?;
-            s.write_all(&hello(&secret)).await?;
-            Ok(s)
+            let key = key_of(&secret)?;
+            let timed = |_| io::Error::new(io::ErrorKind::TimedOut, "endpoint did not answer in time");
+            tokio::time::timeout(HANDSHAKE_TOTAL, async {
+                let mut s = Stream::connect(addr).await?;
+                s.set_nodelay(true)?;
+                client_hs(&mut s, &key).await?;
+                Ok(s)
+            })
+            .await
+            .map_err(timed)?
         }
 
         pub struct Listener {
-            tcp: tokio::net::TcpListener,
-            secret: String,
+            rx: tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<(Stream, SocketAddr)>>,
+            acceptor: tokio::task::JoinHandle<()>,
             _owned: Owned,
+            _lock: std::fs::File,
         }
 
         /// Must be called inside a tokio runtime.
         pub fn bind(path: &Path) -> io::Result<Listener> {
-            let std_l = TcpListener::bind(("127.0.0.1", 0))?;
+            let (lock, std_l, secret) = prepare(path)?;
             std_l.set_nonblocking(true)?;
-            let secret = new_secret()?;
-            write_endpoint(path, std_l.local_addr()?, &secret)?;
+            let key = key_of(&secret)?;
+            let addr = std_l.local_addr()?;
+            let tcp = tokio::net::TcpListener::from_std(std_l)?;
+            write_endpoint(path, addr, &secret)?;
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            let pending = Arc::new(AtomicUsize::new(0));
+            let acceptor = tokio::spawn(async move {
+                loop {
+                    let Ok((mut s, peer)) = tcp.accept().await else {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        continue;
+                    };
+                    if pending.fetch_add(1, Ordering::SeqCst) >= MAX_PENDING {
+                        pending.fetch_sub(1, Ordering::SeqCst);
+                        continue;
+                    }
+                    let (tx, pending) = (tx.clone(), pending.clone());
+                    tokio::spawn(async move {
+                        let ok = matches!(tokio::time::timeout(HANDSHAKE_TOTAL, server_hs(&mut s, &key)).await, Ok(Ok(())))
+                            && s.set_nodelay(true).is_ok();
+                        if ok {
+                            let _ = tx.send((s, peer));
+                        }
+                        pending.fetch_sub(1, Ordering::SeqCst);
+                    });
+                }
+            });
             Ok(Listener {
-                tcp: tokio::net::TcpListener::from_std(std_l)?,
-                secret: secret.clone(),
+                rx: tokio::sync::Mutex::new(rx),
+                acceptor,
                 _owned: Owned { path: path.to_path_buf(), secret },
+                _lock: lock,
             })
         }
 
         impl Listener {
-            /// The next client that presented the secret; others are dropped silently.
+            /// The next client that proved it holds the secret; others never appear.
             pub async fn accept(&self) -> io::Result<(Stream, SocketAddr)> {
-                loop {
-                    let (mut s, a) = self.tcp.accept().await?;
-                    let mut got = [0u8; SECRET_HEX + 1];
-                    let ok = matches!(
-                        tokio::time::timeout(HELLO_TIMEOUT, s.read_exact(&mut got)).await,
-                        Ok(Ok(_))
-                    ) && ct_eq(&got, &hello(&self.secret));
-                    if ok {
-                        s.set_nodelay(true)?;
-                        return Ok((s, a));
-                    }
-                }
+                self.rx.lock().await.recv().await.ok_or_else(|| io::ErrorKind::BrokenPipe.into())
+            }
+        }
+
+        impl Drop for Listener {
+            fn drop(&mut self) {
+                // Closes the port (the task owns it) before the endpoint file goes.
+                self.acceptor.abort();
             }
         }
     }
+}
+
+/// Forget the endpoint at `path` as its owner is gone (Linux: the stale socket file is
+/// removed). On Windows this does nothing: a listener removes its own endpoint if it is
+/// still the owner when it closes, and a new one replaces a stale file under its lock, so
+/// no caller ever deletes a file another daemon may have just published.
+pub fn unlink(path: &Path) -> io::Result<()> {
+    imp::unlink(path)
 }
 
 /// Does something answer at `path` right now?
@@ -322,35 +618,47 @@ mod tests {
     /// not get a session, and must not stop real clients from connecting afterwards.
     #[cfg(windows)]
     #[test]
-    fn wrong_secret_is_refused_and_does_not_block_the_next_client() {
+    fn a_client_without_the_secret_never_reaches_accept_and_does_not_block_the_next() {
         let p = endpoint("secret");
         let l = bind(&p).unwrap();
         let (addr, _) = super::imp::__read_endpoint_for_tests(&p).unwrap();
         let server = std::thread::spawn(move || {
-            let first = l.accept();
-            assert_eq!(first.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
             let (mut s, _) = l.accept().unwrap();
             let mut b = [0u8; 2];
             s.read_exact(&mut b).unwrap();
             assert_eq!(&b, b"ok");
         });
         let mut bad = std::net::TcpStream::connect(addr).unwrap();
-        bad.write_all(&[b'x'; 65]).unwrap();
+        bad.write_all(&[b'x'; 80]).unwrap();
         let mut good = connect(&p).unwrap();
         good.write_all(b"ok").unwrap();
         server.join().unwrap();
         std::fs::remove_dir_all(p.parent().unwrap()).unwrap();
     }
 
-    /// Fault check for the test above: with the secret check removed the bad client would
-    /// be accepted. Kept as a plain unit test of the comparison it depends on.
+    /// The raw secret is never sent: a server that logs everything it receives sees
+    /// nonces and a keyed hash only.
     #[cfg(windows)]
     #[test]
-    fn secret_comparison_rejects_off_by_one() {
-        use super::imp::__ct_eq_for_tests as eq;
-        assert!(eq(b"abc", b"abc"));
-        assert!(!eq(b"abc", b"abd"));
-        assert!(!eq(b"abc", b"ab"));
+    fn the_secret_itself_never_crosses_the_wire() {
+        let p = endpoint("nowire");
+        let l = bind(&p).unwrap();
+        let (_, secret) = super::imp::__read_endpoint_for_tests(&p).unwrap();
+        let (addr, _) = super::imp::__read_endpoint_for_tests(&p).unwrap();
+        // A man in the middle on the port: speak the protocol as a client with a wrong
+        // secret, record what the real server answers.
+        let mut c = std::net::TcpStream::connect(addr).unwrap();
+        let cn = [7u8; 16];
+        c.write_all(&cn).unwrap();
+        let mut reply = [0u8; 48];
+        c.read_exact(&mut reply).unwrap();
+        let text = String::from_utf8_lossy(&reply).into_owned();
+        assert!(!text.contains(&secret));
+        // And the server's proof is exactly the keyed hash for its role.
+        let want = super::imp::__mac_for_tests(&secret, "server", &cn, &reply[..16]);
+        assert_eq!(&reply[16..], &want);
+        drop(l);
+        std::fs::remove_dir_all(p.parent().unwrap()).unwrap();
     }
 }
 

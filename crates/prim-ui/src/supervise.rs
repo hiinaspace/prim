@@ -168,7 +168,16 @@ impl Supervised {
 
     pub fn start(&mut self, args: &[String]) -> Result<()> {
         self.stop(); // never overwrite (and so orphan) a live child
-        let c = command(args, &format!("{}.log", self.id))?.spawn()?;
+        let mut cmd = command(args, &format!("{}.log", self.id))?;
+        // Helpers started from the window go away with it, even if it dies abruptly.
+        prim_sys::proc::tie_to_parent(&mut cmd, false)?;
+        let mut c = cmd.spawn()?;
+        if let Err(e) = prim_sys::proc::adopt(&c) {
+            // Never drop a live child we could not tie down.
+            let _ = c.kill();
+            let _ = c.wait();
+            return Err(e.into());
+        }
         self.child = Some(c);
         self.state = ProcState::Running;
         Ok(())

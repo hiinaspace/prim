@@ -749,7 +749,7 @@ pub async fn bind(path: &Path) -> std::io::Result<Listener> {
                 format!("a daemon is already listening on {}", path.display()),
             ));
         }
-        std::fs::remove_file(path)?;
+        prim_sys::ipc::unlink(path)?;
     }
     let l = prim_sys::ipc::aio::bind(path)?;
     prim_sys::fs::restrict_file(path)?;

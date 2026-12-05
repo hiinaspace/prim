@@ -22,9 +22,10 @@ pub fn connect(path: &Path) -> io::Result<Conn> {
 
 /// Like [`connect`], for an mpv this process started as `child_pid`: on Windows the pipe's
 /// server must be that process (or one it started), so a stranger that created a pipe of
-/// the same name first cannot receive our commands. (Stub: not verifying yet.)
-pub fn connect_child(path: &Path, _child_pid: u32) -> io::Result<Conn> {
-    connect(path)
+/// the same name first cannot receive our commands. On Linux the socket lives in a
+/// directory only this user can enter, so this is [`connect`].
+pub fn connect_child(path: &Path, child_pid: u32) -> io::Result<Conn> {
+    imp::connect_child(path, child_pid).map(Conn)
 }
 
 /// One connection to mpv: read events and replies from one clone, write commands to another.
@@ -71,6 +72,10 @@ mod imp {
         UnixStream::connect(path).map(Conn)
     }
 
+    pub fn connect_child(path: &Path, _child_pid: u32) -> io::Result<Conn> {
+        connect(path)
+    }
+
     impl Conn {
         pub fn try_clone(&self) -> io::Result<Conn> {
             self.0.try_clone().map(Conn)
@@ -102,7 +107,11 @@ mod imp {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
     use std::time::Duration;
-    use windows_sys::Win32::System::Pipes::PeekNamedPipe;
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+    };
+    use windows_sys::Win32::System::Pipes::{GetNamedPipeServerProcessId, PeekNamedPipe};
 
     pub struct Conn {
         f: File,
@@ -110,7 +119,62 @@ mod imp {
     }
 
     pub fn endpoint(_: &Path, pid: u32) -> PathBuf {
-        PathBuf::from(format!(r"\\.\pipe\prim-mpv-{pid}"))
+        PathBuf::from(format!(r"\\.\pipe\prim-mpv-{pid}-{}", random_hex()))
+    }
+
+    /// 128 random bits as hex, so the pipe name cannot be guessed from the pid.
+    fn random_hex() -> String {
+        let mut b = [0u8; 16];
+        getrandom::fill(&mut b).expect("the OS random source");
+        b.iter().map(|x| format!("{x:02x}")).collect()
+    }
+
+    pub fn connect_child(path: &Path, child_pid: u32) -> io::Result<Conn> {
+        let c = connect(path)?;
+        let mut server = 0u32;
+        // SAFETY: a valid pipe handle and one valid out pointer.
+        if unsafe { GetNamedPipeServerProcessId(c.f.as_raw_handle() as _, &mut server) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if server == child_pid || descends_from(server, child_pid) {
+            Ok(c)
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("the pipe is served by process {server}, not by the mpv this process started ({child_pid})"),
+            ))
+        }
+    }
+
+    /// True when `pid` was started (directly or not) by `ancestor`, by walking the parent
+    /// links of a process snapshot.
+    fn descends_from(pid: u32, ancestor: u32) -> bool {
+        // SAFETY: the snapshot handle is closed below; the entry struct is zeroed POD with
+        // its size field set as the API requires.
+        unsafe {
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if snap as isize == -1 || snap.is_null() {
+                return false;
+            }
+            let mut parent = std::collections::HashMap::new();
+            let mut e: PROCESSENTRY32W = std::mem::zeroed();
+            e.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+            let mut ok = Process32FirstW(snap, &mut e);
+            while ok != 0 {
+                parent.insert(e.th32ProcessID, e.th32ParentProcessID);
+                ok = Process32NextW(snap, &mut e);
+            }
+            CloseHandle(snap);
+            let mut cur = pid;
+            for _ in 0..16 {
+                match parent.get(&cur) {
+                    Some(&p) if p == ancestor => return true,
+                    Some(&p) if p != 0 && p != cur => cur = p,
+                    _ => return false,
+                }
+            }
+            false
+        }
     }
 
     pub fn connect(path: &Path) -> io::Result<Conn> {

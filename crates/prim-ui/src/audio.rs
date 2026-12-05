@@ -156,10 +156,22 @@ pub fn read_levels(path: &Path) -> Option<Reading> {
 
 /// Helpers die with the window: unlike voice (which keeps you in the room), the meter and
 /// the test only make sense while the panel is on screen.
-fn die_with_parent(c: &mut Command) -> &mut Command {
+fn die_with_parent(c: &mut Command) -> std::io::Result<&mut Command> {
     prim_sys::proc::own_group(c);
-    prim_sys::proc::tie_to_parent(c, false);
-    c
+    prim_sys::proc::tie_to_parent(c, false)?;
+    Ok(c)
+}
+
+/// Start a helper that dies with this process. If it cannot be confirmed inside the
+/// kill-on-close job it is killed and reaped, never left running untied.
+fn spawn_tied(c: &mut Command) -> std::io::Result<std::process::Child> {
+    let mut child = die_with_parent(c)?.spawn()?;
+    if let Err(e) = prim_sys::proc::adopt(&child) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(e);
+    }
+    Ok(child)
 }
 
 /// Frequency of the private tone "microphone" in test mode (0: silence).
@@ -281,14 +293,13 @@ impl Panel {
             args.push(format!("--capture=tone:{}", test_tone()));
             args.push("--output=null".into());
         }
-        let spawned = die_with_parent(Command::new(supervise::exe()).args(&args))
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .inspect(|c| {
-                let _ = prim_sys::proc::adopt(c);
-            });
+        let spawned = spawn_tied(
+            Command::new(supervise::exe())
+                .args(&args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null()),
+        );
         match spawned {
             Ok(mut child) => {
                 let out = child.stdout.take().unwrap();
@@ -333,15 +344,14 @@ impl Panel {
         if self.test_mode {
             args.push(format!("--capture=tone:{}", test_tone()));
         }
-        self.meter = die_with_parent(Command::new(supervise::exe()).args(&args))
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .inspect(|c| {
-                let _ = prim_sys::proc::adopt(c);
-            })
-            .ok();
+        self.meter = spawn_tied(
+            Command::new(supervise::exe())
+                .args(&args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null()),
+        )
+        .ok();
     }
 
     /// The meter child must follow the settings that choose the device.

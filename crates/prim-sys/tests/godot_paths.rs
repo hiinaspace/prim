@@ -11,8 +11,8 @@ fn client(rel: &str) -> String {
     std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()))
 }
 
-/// Every non-comment line that reads `var` must also test for Windows (same line or the
-/// line before, as an `if`).
+/// Every non-comment line that reads `var` must also test for Windows (in the
+/// few lines above, as the `if` that opens the block).
 fn assert_guarded(src: &str, file: &str, var: &str) {
     let lines: Vec<&str> = src.lines().collect();
     let mut seen = 0;
@@ -21,7 +21,8 @@ fn assert_guarded(src: &str, file: &str, var: &str) {
             continue;
         }
         seen += 1;
-        let ctx = format!("{}{}", if i > 0 { lines[i - 1] } else { "" }, l);
+        // The check opens the block this line sits in, a few lines up at most.
+        let ctx = lines[i.saturating_sub(5)..=i].join("\n");
         assert!(ctx.contains("OS.get_name() == \"Windows\""), "{file}:{}: {var} is read without an OS check: {l}", i + 1);
     }
     assert!(seen > 0, "{file} no longer mentions {var}: update this test with the code");

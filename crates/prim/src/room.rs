@@ -164,6 +164,7 @@ pub async fn run(args: Vec<String>) -> Result<ExitCode> {
         _ = daemon.wait() => {}
     }
     daemon.shutdown().await;
+    prim_sys::signals::cleanup_finished();
     Ok(ExitCode::SUCCESS)
 }
 

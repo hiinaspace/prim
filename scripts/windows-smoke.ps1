@@ -13,6 +13,9 @@ $Prim = (Resolve-Path $Prim).Path
 $root = Join-Path ([IO.Path]::GetTempPath()) ("prim-smoke-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
 New-Item -ItemType Directory -Force $root | Out-Null
 $results = @()
+# Start-Process joins an argument array with plain spaces, so a path with one (or a
+# non-ASCII character) arrives split. Quote every argument ourselves.
+function Quote([string]$a) { '"' + ($a -replace '(\\*)"', '$1$1\"' -replace '(\\+)$', '$1$1') + '"' }
 function Stage($name, $status, $detail = '') { $script:results += ,@($name, $status); Write-Host "[$status] $name $detail" }
 
 function Start-Daemon($tag, $mode) {
@@ -24,7 +27,7 @@ function Start-Daemon($tag, $mode) {
     $sock = Join-Path $d 'run\room.sock'
     $out = Join-Path $d 'out.txt'
     $argv = @('room') + $mode + @('--state-dir', (Join-Path $d 'state'), '--socket', $sock)
-    $p = Start-Process -FilePath $Prim -ArgumentList $argv -PassThru -WindowStyle Hidden -RedirectStandardOutput $out -RedirectStandardError (Join-Path $d 'err.txt')
+    $p = Start-Process -FilePath $Prim -ArgumentList ($argv | ForEach-Object { Quote $_ }) -PassThru -WindowStyle Hidden -RedirectStandardOutput $out -RedirectStandardError (Join-Path $d 'err.txt')
     [pscustomobject]@{ Tag = $tag; Proc = $p; Sock = $sock; Out = $out; Err = (Join-Path $d 'err.txt') }
 }
 function Wait-Ready($d, $secs) {
@@ -71,20 +74,23 @@ try {
 
     if ($Engine) {
         $env:PRIM_BIN = $Prim
-        $e = Start-Process -FilePath $Engine -ArgumentList @('--headless', '--', '--socket', $B.Sock, '--pose-test', '1') -PassThru -Wait -WindowStyle Hidden
+        $e = Start-Process -FilePath $Engine -ArgumentList (@('--headless', '--', '--socket', $B.Sock, '--pose-test', '1') | ForEach-Object { Quote $_ }) -PassThru -Wait -WindowStyle Hidden
         if ($e.ExitCode -eq 0) { Stage 'pose' 'PASS' } else { Stage 'pose' 'FAIL' "engine exit $($e.ExitCode)" }
     } else { Stage 'pose' 'SKIP' 'no -Engine given (no Windows engine build exists yet)' }
 } catch { if ($_.Exception.Message -ne 'stop') { Stage 'scenario' 'FAIL' $_.Exception.Message } }
 finally {
     # Graceful stop through the protocol (Windows has no SIGTERM): ctl shutdown; then verify.
-    foreach ($d in $daemons) { if (-not $d.Proc.HasExited) { Ctl $d @('shutdown') | Out-Null } }
+    $shutRc = @()
+    foreach ($d in $daemons) { if (-not $d.Proc.HasExited) { $shutRc += (Ctl $d @('shutdown')).Rc } }
     foreach ($d in $daemons) { [void]$d.Proc.WaitForExit(15000) }
     $alive = @($daemons | Where-Object { -not $_.Proc.HasExited } | ForEach-Object { $_.Proc.Id })
     $gone = -not ($daemons | Where-Object { Test-Path $_.Sock })
     $codes = $daemons | ForEach-Object { if ($_.Proc.HasExited) { $_.Proc.ExitCode } else { 'running' } }
     foreach ($id in $alive) { Stop-Process -Id $id -Force -ErrorAction SilentlyContinue }   # only our own children
-    $clean = ($alive.Count -eq 0) -and $gone
-    Stage 'exit' $(if ($clean) { 'PASS' } else { 'FAIL' }) "exit codes $($codes -join ','), endpoints removed=$gone, still alive=$($alive -join ',')"
+    # Every exit code must be zero: a daemon that was killed or crashed is not a clean stop.
+    $zero = -not ($codes | Where-Object { $_ -ne 0 }) -and -not ($shutRc | Where-Object { $_ -ne 0 })
+    $clean = ($alive.Count -eq 0) -and $gone -and $zero
+    Stage 'exit' $(if ($clean) { 'PASS' } else { 'FAIL' }) "exit codes $($codes -join ','), shutdown rc $($shutRc -join ','), endpoints removed=$gone, still alive=$($alive -join ',')"
     Remove-Item -Recurse -Force $root -ErrorAction SilentlyContinue
 }
 $bad = @($results | Where-Object { $_[1] -eq 'FAIL' })

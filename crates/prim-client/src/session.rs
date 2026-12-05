@@ -244,7 +244,7 @@ pub fn spawn_session(room_socket: &Path) -> std::io::Result<()> {
         .stderr(log);
     // Own session, so nothing that happens to the launcher (its terminal, scope or process
     // group) reaches the session.
-    prim_sys::proc::detach(&mut c);
+    prim_sys::proc::survive_parent(&mut c);
     let mut child = c.spawn()?;
     // Reap it when it exits so a failed start does not leave a zombie in this process.
     std::thread::spawn(move || {

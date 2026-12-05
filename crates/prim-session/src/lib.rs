@@ -269,7 +269,7 @@ pub fn run(opts: Options) -> Result<()> {
             Err(_) => std::thread::sleep(Duration::from_millis(100)),
         }
     }
-    let _ = std::fs::remove_file(&ctl_path);
+    let _ = prim_sys::ipc::unlink(&ctl_path);
     Ok(())
 }
 
@@ -287,7 +287,7 @@ fn bind(path: &Path) -> Result<Listener> {
         if prim_sys::ipc::connect(path).is_ok() {
             anyhow::bail!("something already listens on {}", path.display());
         }
-        std::fs::remove_file(path)?;
+        prim_sys::ipc::unlink(path)?;
     }
     let l = prim_sys::ipc::bind(path).with_context(|| path.display().to_string())?;
     prim_sys::fs::restrict_file(path)?;

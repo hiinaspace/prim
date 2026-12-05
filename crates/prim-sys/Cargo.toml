@@ -7,17 +7,21 @@ publish = false
 description = "Platform seams for Prim's Rust side: local IPC endpoints, per-user directories, child-process lifetime, clocks, stop signals. One module per concern, so call sites carry no cfg."
 
 [dependencies]
-tokio = { version = "1", features = ["net", "io-util", "time", "signal"] }
+tokio = { version = "1", features = ["net", "io-util", "time", "signal", "macros", "rt", "sync"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 getrandom = "0.4"
+blake3 = { version = "1", default-features = false }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
     "Win32_System_Console",
+    "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_JobObjects",
     "Win32_System_Performance",
     "Win32_System_Pipes",
