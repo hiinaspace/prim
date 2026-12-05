@@ -307,6 +307,39 @@ infers state from launch arguments, pids or files (`--audio-status` is gone).
 - A voice process frozen with an unmute already queued applies it when it resumes; the session's
   withdrawing mute follows within about a second.
 
+## Devices and volumes
+
+Choice of speakers and microphone, the voice volume and one volume per person are set live and
+kept per profile.
+
+- **Request.** `RtMsg::VoiceSetting{req, setting}` (tag 0x8A) goes from the room daemon to voice;
+  `Setting` is `Input(id|default)`, `Output(id|default)`, `VoiceGain(cdb)`, `PersonGain(key, cdb)` or
+  `Rescan`. Voice answers with the `VoiceAudio` ack; `refused` carries the reason (it reaches
+  `prim ctl` and the menu as the error text). Entry points: `prim ctl voice devices|input ID|default|
+  output ID|default|volume 0-200|person-volume KEY 0-200`, and the menu through the session.
+- **State.** The device lists do not fit an rt message: voice writes `voice.audio.json` (beside
+  `room.sock`; `--audio-state`) with the lists (stable id, name, system-default mark), the
+  selection (`selected`: null follows the system default; `active`: the device really open), the
+  gains and a notice. The session reads it (max age 8 s) into `voice.audio` of its status.
+- **Switching.** The device is validated, then the stream is closed and reopened by the device
+  manager (about 100 ms). If it will not open, the previous device is put back and the reason is the
+  notice and the error. A direction with nothing open (microphone while muted, no meter) opens nothing:
+  the choice is used when it next opens. A saved device that is not connected is replaced by the
+  system default for this run, with a notice; the saved choice is kept.
+- **Persistence.** `audio.json` (`PRIM_AUDIO_SETTINGS`, default `$XDG_CONFIG_HOME/prim/audio.json`):
+  `input`, `output` (`{id, name}`), `voice_cdb` and `people` (member key in hex -> cdb). Other keys
+  are preserved by every writer. Settings of members who are not in the room are kept.
+- **Gain curve.** Slider position p in 0..=200. 0 is silent; 1..=100 is amplitude-linear
+  (`cdb = round(2000*log10(p/100))`: 50 is -6.02 dB, 10 is -20 dB, 1 is -40 dB), 100 is unity;
+  101..=200 adds 0.06 dB a step to +6 dB. Voice clamps to -45 dB (silent below) and +6 dB. The master and each person
+  glide to a new gain (20 % of the way per 10 ms block); while anything is boosted the mix passes a
+  soft limiter (identity up to 0.8, `0.8 + 0.2*tanh((|x|-0.8)/0.2)` above). Only the voice mix is
+  scaled; media is a separate stream.
+- **Faults for tests.** `PRIM_VOICE_TEST_FAULT` (`ignore-switch`, `no-persist`, `no-gain`,
+  `open-on-switch`, `no-rollback`) and `PRIM_VOICE_TEST_FAIL_OPEN=<id,...>` exist for
+  `tools/test-voice-devices.py`, which runs the whole thing on a private PipeWire and is run once
+  per fault to show it red.
+
 ## Microphone level and loopback test
 
 Two diagnostics for a person with a real microphone, added on top of the ownership contract
