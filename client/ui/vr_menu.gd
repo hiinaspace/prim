@@ -11,15 +11,20 @@ extends Node3D
 ## degrees above or below the head's own height, then stays where it is in the play space (it is a
 ## child of the XR origin, so a turn or a walk with the sticks takes it along but a head movement
 ## does not). If the head ends up further than 1.5 m away (walked away for real), it comes back
-## to the head. 0.75 x 0.51 m. The numbers are Basis's (reports/prim-architecture-2026-11/tactical/
-## basis-ui-conventions.md), the code is ours.
+## to the head. 0.75 x 0.51 m. The numbers follow what Basis's headset menu is known to use; the
+## code is ours.
 ##
 ## Pointer: a ray from each hand's aim pose, drawn as a thin line, with a dot where it meets the
 ## menu. The trigger is the click: pressed at 0.5, released at 0.4. It becomes mouse motion and the
 ## left button for the SubViewport (`push_input`), so every Control behaves as it does under a mouse,
 ## and a slider drags: while the trigger is held the pointer keeps following the ray (clamped to the
-## panel's edge), as a mouse that is held down does. One hand is in charge at a time: the one holding
-## the trigger, else the one that was, else whichever points at the menu.
+## panel's edge), as a mouse that is held down does. One hand owns the pointer from its press to
+## its release (the other hand's trigger does nothing meanwhile); the release lands where the owning
+## hand points, or is cancelled (pointer taken off the panel first) when that is off the menu or the
+## ray points away. With no press held, the hand that points at the menu (right first) hovers.
+##
+## Menu against walls: the quad, the beam and the dot are drawn without a depth test, so a wall
+## nearer than 0.6 m cannot hide a menu that the laser can still click.
 ##
 ## Text entry: there is no keyboard in the headset yet. The text fields are read-only here and say
 ## so when pressed (voice_panel.gd, `vr_mode`).
@@ -33,6 +38,7 @@ const PRESS := 0.5
 const RELEASE := 0.4
 const MAX_RAY := 120.0
 const STUB := 0.6 # the laser's length when it points at nothing
+const OUTSIDE := Vector2(-4096, -4096) # a pointer position off the panel
 
 class Hand:
 	extends RefCounted
@@ -42,6 +48,8 @@ class Hand:
 	var px := Vector2.ZERO # where on the panel, in texture pixels
 	var t := 0.0 # distance along the ray
 	var captured := false # the trigger went down on the menu and is still down
+	var tracked := false
+	var valid := false # the ray meets the menu's plane in front of the hand (inside the panel or not)
 	var by_prev := false
 	var ax_prev := false
 	var ax_blocked := false
@@ -56,6 +64,8 @@ var quad: MeshInstance3D
 var open := false
 var hands := {"left": Hand.new(), "right": Hand.new()}
 var active := "" # the hand whose pointer drives the Controls
+var owner_side := "" # the hand holding a press (from press to release)
+var _hovering := false
 var summons := 0 # how many times it has been placed (tests)
 var _last_px := Vector2(-1, -1)
 
@@ -67,7 +77,7 @@ func setup(r, p, owner_menu) -> void:
 	name = "VrMenu"
 	var logical: Vector2 = panel.logical_size
 	if logical.x <= 0.0:
-		logical = Vector2(804, 546)
+		logical = Vector2(830, 564)
 	viewport = SubViewport.new()
 	viewport.name = "MenuViewport"
 	viewport.size = Vector2i(roundi(logical.x * PX_PER_UNIT), roundi(logical.y * PX_PER_UNIT))
@@ -88,7 +98,15 @@ func setup(r, p, owner_menu) -> void:
 	var m := StandardMaterial3D.new()
 	m.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
 	m.albedo_texture = viewport.get_texture()
-	m.texture_filter = BaseMaterial3D.TEXTURE_FILTER_LINEAR_WITH_MIPMAPS_ANISOTROPIC
+	# A viewport texture has no mip chain, so plain bilinear (a mip filter would sample nothing
+	# extra). The panel is drawn at 2 texture pixels per logical unit to keep it near 1:1 or a little
+	# above the headset's resolution at 0.6 m.
+	m.texture_filter = BaseMaterial3D.TEXTURE_FILTER_LINEAR
+	# Drawn on top of the world: a wall closer than the menu would otherwise hide a quad that the
+	# laser can still hit. The beam and the dot go on top of the quad.
+	m.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	m.no_depth_test = true
+	m.render_priority = 10
 	quad.material_override = m
 	quad.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	quad.visible = false
@@ -114,6 +132,8 @@ func _glow_mesh(mesh: Mesh, color: Color) -> MeshInstance3D:
 	m.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
 	m.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
 	m.albedo_color = color
+	m.no_depth_test = true
+	m.render_priority = 11
 	mi.material_override = m
 	mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	mi.visible = false
@@ -129,10 +149,11 @@ func set_open(on: bool) -> void:
 	if on:
 		summon()
 	else:
+		if owner_side != "":
+			_cancel()
+		_hovering = false
 		for side in hands:
 			var h: Hand = hands[side]
-			if h.captured:
-				_send_button(_last_px, false)
 			h.captured = false
 			h.hit = false
 			h.laser.visible = false
@@ -205,12 +226,11 @@ func _node(side: String) -> XRController3D:
 
 
 func _pointers() -> void:
-	var pressed_now := []
-	var released_now := []
+	# 1. each hand: trigger with hysteresis, and where its ray meets the menu
+	var edges := {}
 	for side in hands:
 		var h: Hand = hands[side]
 		var node := _node(side)
-		h.hit = false
 		var tracked := open and node != null and node.get_has_tracking_data()
 		var trig := node.get_float("trigger") if node != null else 0.0
 		var was := h.down
@@ -218,17 +238,20 @@ func _pointers() -> void:
 			h.down = true
 		elif h.down and trig <= RELEASE:
 			h.down = false
+		edges[side] = [h.down and not was, was and not h.down]
+		h.tracked = tracked
+		h.hit = false
+		h.valid = false
 		h.laser.visible = tracked
 		h.dot.visible = false
 		if not tracked:
-			if was and not h.down and h.captured:
-				released_now.append(side)
 			continue
 		var tf := node.global_transform
 		var dir := -tf.basis.z
 		var r := ray_hit(tf.origin, dir)
 		var length := STUB
 		if not r.is_empty():
+			h.valid = true
 			h.hit = r["inside"]
 			h.px = r["px"]
 			h.t = r["t"]
@@ -238,35 +261,69 @@ func _pointers() -> void:
 				var n: Vector3 = quad.global_basis.z
 				h.dot.global_position = r["point"] + n * 0.004
 		_place_laser(h, tf.origin, dir, length)
-		if h.down and not was and h.hit:
-			pressed_now.append(side)
-		if was and not h.down and h.captured:
-			released_now.append(side)
 	if not open:
 		return
-	# who is in charge: a hand holding the trigger on the menu, else the last one, else a pointing one
-	for side in pressed_now:
-		active = side
-		hands[side].captured = true
-	var cur: Hand = hands.get(active)
-	if cur == null or not (cur.captured or cur.hit):
-		active = ""
+	# 2. one hand owns the pointer from its press to its release; the other's trigger is ignored
+	if owner_side == "":
+		for side in ["right", "left"]:
+			if edges[side][0] and hands[side].hit:
+				owner_side = side
+				active = side
+				hands[side].captured = true
+				break
+	var own: Hand = hands.get(owner_side)
+	if own != null:
+		if not own.tracked or not own.valid:
+			if edges[owner_side][1] or not own.down or not own.tracked:
+				_cancel()
+			# still held with the ray pointing away: the pointer stays where it was
+			return
+		var px := _clamped(own)
+		_send_motion(px, true)
+		if edges[owner_side][1] or not own.down:
+			# released: the click lands where the owning hand points now, or is cancelled when
+			# that is off the panel
+			if own.hit:
+				_send_button(px, false)
+				_hovering = true
+			else:
+				_cancel()
+			_end_hold()
+		return
+	# 3. no hold: hover follows the hand that points at the menu (the right one first)
+	var pick := ""
+	if active != "" and hands[active].hit:
+		pick = active
+	else:
 		for side in ["right", "left"]:
 			if hands[side].hit:
-				active = side
+				pick = side
 				break
-		cur = hands.get(active)
-	if cur == null:
+	active = pick
+	if pick == "":
+		if _hovering:
+			_send_motion(OUTSIDE, false) # nothing points at the menu: clear the hover
+			_hovering = false
 		return
-	var px := _clamped(cur)
-	if px != _last_px or cur.captured:
-		_send_motion(px, cur.captured)
-	if pressed_now.has(active):
-		_send_button(px, true)
-	for side in released_now:
-		if side == active or hands[side].captured:
-			_send_button(px, false)
+	var hp := _clamped(hands[pick])
+	if hp != _last_px or not _hovering:
+		_send_motion(hp, false)
+	_hovering = true
+
+
+func _end_hold() -> void:
+	owner_side = ""
+	for side in hands:
 		hands[side].captured = false
+
+
+## The held press is abandoned: the pointer leaves the panel first (so a button does not take
+## the release as a click), then the button goes up.
+func _cancel() -> void:
+	_send_motion(OUTSIDE, false)
+	_send_button(OUTSIDE, false)
+	_hovering = false
+	_end_hold()
 
 
 func _clamped(h: Hand) -> Vector2:
@@ -274,9 +331,11 @@ func _clamped(h: Hand) -> Vector2:
 	return Vector2(clampf(h.px.x, 0.0, s.x - 1.0), clampf(h.px.y, 0.0, s.y - 1.0))
 
 
+## The beam is a unit-long box along -Z, stretched to `length` and laid between the hand and
+## the hit point (any direction).
 func _place_laser(h: Hand, origin: Vector3, dir: Vector3, length: float) -> void:
 	var up := Vector3.UP if absf(dir.y) < 0.99 else Vector3.RIGHT
-	var b := Basis.looking_at(dir, up).scaled(Vector3(1, 1, length))
+	var b := Basis.looking_at(dir, up) * Basis.from_scale(Vector3(1, 1, length))
 	h.laser.global_transform = Transform3D(b, origin + dir * length * 0.5)
 
 

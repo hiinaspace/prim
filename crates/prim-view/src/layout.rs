@@ -7,21 +7,23 @@
 
 use crate::tree::*;
 
-/// 804 x 546 is the ratio of the menu panel Basis uses (1500 x 1020): the same shape fills about
+/// 830 x 564 is the ratio of the menu panel Basis uses (1500 x 1020): the same shape fills about
 /// three quarters of a desktop window's height and sits as 0.75 x 0.51 m in the headset.
-pub const WIDTH: i32 = 804;
+pub const WIDTH: i32 = 830;
 pub const PAD: i32 = 12;
 pub const GAP: i32 = 6;
 pub const NOTICE_H: i32 = 44;
 pub const TAB_H: i32 = 48;
-pub const ROW_H: i32 = 48;
+/// A row is 32 units: drawn at the 76%-of-the-window scale (about 1.45 at 1080p) that is about 48 px,
+/// Basis's row.
+pub const ROW_H: i32 = 32;
 pub const PAGER_H: i32 = 44;
 /// Rows per page.
-pub const ROWS: usize = 6;
+pub const ROWS: usize = 9;
 /// People on the first page of the volumes tab (it also holds the media and voice volumes) and on
 /// each later page.
-pub const PEOPLE_FIRST_PAGE: usize = 3;
-pub const PEOPLE_PER_PAGE: usize = 6;
+pub const PEOPLE_FIRST_PAGE: usize = ROWS - 3;
+pub const PEOPLE_PER_PAGE: usize = ROWS;
 
 pub fn height() -> i32 {
     // pad, notice, notice, tabs, rows, pager, pad, with gaps between

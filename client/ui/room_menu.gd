@@ -10,7 +10,7 @@ extends CanvasLayer
 ## except the small hint line and the non-interactive mute indicator (see hud).
 ##
 ## On the desktop the window is about 76% of the screen's height and 63% of its width at 16:9 (the
-## panel's own shape, 804 x 546, drawn at a scale that follows the window's height: the same text
+## panel's own shape, 830 x 564, drawn at a scale that follows the window's height: the same text
 ## and rows grow with it). In the headset (a `rig` with `xr_active`) the same panel is drawn into a
 ## SubViewport on a quad in the room (ui/vr_menu.gd), opened with the left B/Y button, and there is
 ## no shade, no Esc line and no screen icon: the mute icon rides on the head.
@@ -144,6 +144,14 @@ func _input(ev: InputEvent) -> void:
 		return
 	if ev is InputEventKey and ev.pressed and not ev.echo and ev.physical_keycode == KEY_ESCAPE:
 		set_open(not open)
+		get_viewport().set_input_as_handled()
+	elif ev is InputEventKey and ev.pressed and not ev.echo and ev.physical_keycode == KEY_V \
+			and not (ev.ctrl_pressed or ev.alt_pressed or ev.meta_pressed):
+		# V toggles the microphone, as in Basis, unless a text field has the keyboard
+		var f: Control = get_viewport().gui_get_focus_owner() if get_viewport() != null else null
+		if f is LineEdit or f is TextEdit:
+			return
+		voice_panel.toggle_mic()
 		get_viewport().set_input_as_handled()
 
 

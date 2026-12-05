@@ -11,7 +11,7 @@ extends Control
 ## Both are drawn at alpha 0.67 times the tree's opacity, red while the microphone is muted (the
 ## hint's reasons "speaking_muted" and "muted") and white for the "Mic on" moment. A slash
 ## through the microphone says "muted"; no slash says "on". The sizes and the place are the
-## ones Basis's own HUD uses (reports/prim-architecture-2026-11/tactical/basis-ui-conventions.md);
+## ones Basis's own HUD is known to use;
 ## the picture is drawn in code below, nothing borrowed.
 ##
 ## `dump_line()` reports what the Controls really are (visible, modulate alpha, the reason), in

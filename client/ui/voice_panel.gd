@@ -43,7 +43,7 @@ var session # RoomSession, or null (headless: reports come from inject())
 var video # RoomVideo or null; media volume is only wired when it can play
 var menu # PrimMenu (native)
 
-## Everything the tree lays out is in logical units (804 x 546); the Controls are drawn `ui_scale`
+## Everything the tree lays out is in logical units (830 x 564); the Controls are drawn `ui_scale`
 ## times bigger, so text stays sharp at any size (a Control's own `scale` would blur it). The dump
 ## reports logical units whatever the scale. Desktop: the window's height decides it
 ## (room_menu.gd); headset: the texture's size does (vr_menu.gd).
@@ -98,7 +98,7 @@ func _init() -> void:
 
 ## Draw everything `k` times its logical size.
 func set_ui_scale(k: float) -> void:
-	k = maxf(k, 0.25)
+	k = maxf(k, 0.05) # (a floor only so a zero-size window cannot make a zero scale)
 	if is_equal_approx(k, ui_scale):
 		return
 	ui_scale = k

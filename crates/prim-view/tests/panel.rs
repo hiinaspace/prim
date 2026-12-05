@@ -403,3 +403,12 @@ fn the_panel_has_the_shape_of_a_wide_menu() {
     let ratio = WIDTH as f64 / height() as f64;
     assert!((ratio - 1500.0 / 1020.0).abs() < 0.01, "ratio {ratio}");
 }
+
+#[test]
+fn a_row_is_about_basis_sized_at_a_76_percent_panel() {
+    // at 1080p the panel is 76% of the window's height; a row should come out near 48 px
+    let scale = 0.76 * 1080.0 / height() as f64;
+    let row = ROW_H as f64 * scale;
+    assert!((row - 48.0).abs() <= 3.0, "row {row} px at 1080p");
+    assert!(ROWS >= 9, "about nine rows per page");
+}

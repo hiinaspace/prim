@@ -7,7 +7,7 @@
 # XRControllerTracker that this script adds to the XRServer, and every button, stick, trigger and
 # pose goes in through that tracker (set_input / set_pose), the same values the OpenXR actions
 # deliver. What it cannot show is the real Index action map and the pixels the headset draws
-# (see reports/prim-architecture-2026-11/tactical/vr-basics.md for what was checked another way).
+# (the round's verdict sheet lists what was checked another way).
 #
 # On a commit that predates a feature the check says FAIL (each section tests that the thing is there
 # first), so the script is red on f2eca31 and green on this round's head.
