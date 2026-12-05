@@ -202,6 +202,13 @@ voice --SetState (peers)--> daemon       voice --VoiceReport{ack,state}--> daemo
   answers, 0 for a change the client made itself). `TrackingLease{held}` (0x88, daemon to
   client; sent on voice acquire with the current state and on every tracking acquire/release).
   The client sends `SetState` (the `member/<id>/voice` flags) and then `VoiceReport`.
+- **The mute hint holds a meter lease while you are muted.** The desktop client shows a small
+  "You are muted" pill when the microphone hears speech-level input while muted (prim-view `hud`).
+  To hear the level at all it holds a meter lease under its own requester id (`menu-<pid>-<n>-hud`)
+  whenever voice is ready and the microphone is muted, menu open or closed. That keeps the capture
+  stream (the OS's microphone-in-use indicator) open for as long as you are muted in a room; the
+  gate in front of the encoder stays closed, so nothing is sent. The `mute_hint` menu setting (on by
+  default) turns it off, and with it off a muted microphone is closed as before.
 - **Meter and test leases (one per requester).** The microphone's level meter and the loopback test
   are two requesters, and each holds its own lease, so neither can end or prolong the other. A
   *meter* lease is per `who` (`VoiceMonitor{on, who}`; "menu", "ctl-level-<pid>"): the session keeps
