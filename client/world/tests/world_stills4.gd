@@ -82,7 +82,8 @@ func _go() -> void:
 		["2-back", eye, eye + Vector3(0, 0.3, 10), 75.0, Vector3.UP],
 		["3-rock", Vector3(-2.801, 1.389, 0.948), Vector3(-3.272, 1.4, 0.781), 70.0, Vector3.UP],
 		["4-floor", Vector3(1.0, 1.7, 1.5), Vector3(1.0, 0.0, -0.2), 70.0, Vector3.UP],
-		["5-glow", Vector3(0.0, 1.7, 1.5), Vector3(2.8, 2.4, 6.0), 62.0, Vector3.UP]]
+		["5-glow", Vector3(0.0, 1.7, 1.5), Vector3(2.8, 2.4, 6.0), 62.0, Vector3.UP],
+		["6-graze", Vector3(2.4, 1.6, 0.0), Vector3(4.4, 1.8, 5.0), 70.0, Vector3.UP]]
 	var tex := _frame("warm")
 	sm.albedo_texture = tex
 	sm.albedo_color = Color.WHITE
@@ -93,11 +94,30 @@ func _go() -> void:
 		al.light_energy = float(info.light_energy) * 6.0
 		al.area_texture = tex
 	env.tonemap_mode = Environment.TONE_MAPPER_FILMIC
+	# iteration 7: frame time per view (viewport render time, vsync off), written to frametime.json
+	DisplayServer.window_set_vsync_mode(DisplayServer.VSYNC_DISABLED)
+	Engine.max_fps = 0
+	var vp := get_viewport().get_viewport_rid()
+	RenderingServer.viewport_set_measure_render_time(vp, true)
+	var ft := {}
 	for v in views:
 		cam.fov = v[3]
 		cam.global_position = v[1]
 		cam.look_at(v[2], v[4])
 		await _snap(v[0])
+		for i in 30:
+			await get_tree().process_frame
+		var gpu := 0.0
+		var cpu := 0.0
+		var t0 := Time.get_ticks_usec()
+		for i in 120:
+			await get_tree().process_frame
+			gpu += RenderingServer.viewport_get_measured_render_time_gpu(vp)
+			cpu += RenderingServer.viewport_get_measured_render_time_cpu(vp)
+		ft[v[0]] = {"gpu_ms": gpu / 120.0, "cpu_ms": cpu / 120.0, "wall_ms": float(Time.get_ticks_usec() - t0) / 120000.0}
+	var ff := FileAccess.open(dir.path_join("frametime.json"), FileAccess.WRITE)
+	ff.store_string(JSON.stringify(ft))
+	ff.close()
 	_done(0)
 
 

@@ -150,7 +150,7 @@ def make_fb():
     return tx.Solid(tx.band_noise_3d(128, 8.0, 40.0, seed=18), vox=0.0125)  # the same fb RockField builds (seed 17 + 1)
 
 
-def glow_strips(ch, rock, fb, log=log, subdiv=2, zmin=-2.4, step=1, minrun=0.08, clip=False):
+def glow_strips(ch, rock, fb, log=log, subdiv=2, zmin=-2.4, step=1, minrun=0.08, clip=False, clip_cfg=(0.015, 24.0, 22.0)):
     """Contours of the luminous strata on the rock mesh -> extruded strips. Returns pos, nrm, uv, idx, stats."""
     nb = ch.N[0] / np.linalg.norm(ch.N[0])
     P, N, T = _weld(rock["pos"].astype(np.float64), rock["nrm"].astype(np.float64), rock["idx"])
@@ -234,7 +234,7 @@ def glow_strips(ch, rock, fb, log=log, subdiv=2, zmin=-2.4, step=1, minrun=0.08,
                     gn = np.array([gl[k][0] for k in seq]); gn = gn * np.sign((gn * cn).sum(1))[:, None]
                     cre = np.zeros(len(cp), bool)
                     for i_, k in enumerate(seq):
-                        if len(gl[k]) > 1 and abs(float(gl[k][0] @ gl[k][1])) < np.cos(np.radians(22.0)):
+                        if len(gl[k]) > 1 and abs(float(gl[k][0] @ gl[k][1])) < np.cos(np.radians(clip_cfg[2])):
                             cre[i_] = True
                     tgc = np.gradient(cp, axis=0); tgc /= np.maximum(np.linalg.norm(tgc, axis=1), 1e-9)[:, None]
                     sdc = np.cross(cn, tgc); sdc /= np.maximum(np.linalg.norm(sdc, axis=1), 1e-9)[:, None]
@@ -245,7 +245,7 @@ def glow_strips(ch, rock, fb, log=log, subdiv=2, zmin=-2.4, step=1, minrun=0.08,
                         for sgn in (-1, 1):
                             q = cp + sgn * sdc * hwt * f
                             _, iq = ptree.query(q)
-                            okf &= (np.abs(((P[iq] - cp) * gn).sum(1)) < 0.015) & (np.abs((N[iq] * gn).sum(1)) > np.cos(np.radians(24.0)))
+                            okf &= (np.abs(((P[iq] - cp) * gn).sum(1)) < clip_cfg[0]) & (np.abs((N[iq] * gn).sum(1)) > np.cos(np.radians(clip_cfg[1])))
                         scale = np.where(okf, f, scale)
                     clipped += int(((scale > 0) & (scale < 1) & (w > 0)).sum()); dropped += int(((scale == 0) & (w > 0)).sum() + (cre & (w > 0)).sum())
                     w = w * scale * (~cre)
