@@ -50,6 +50,64 @@ pub fn daemon_alive(socket: &Path) -> bool {
     prim_sys::ipc::alive(socket)
 }
 
+/// Asks "is the daemon there?" on a worker thread, so the window never waits on a
+/// connect (a stale endpoint can make one take seconds). One probe at a time; a probe that
+/// finds the endpoint provably stale (no daemon owns it) removes the leftover file.
+pub struct AliveProbe {
+    rx: Option<std::sync::mpsc::Receiver<bool>>,
+}
+
+impl AliveProbe {
+    pub fn new() -> Self {
+        Self { rx: None }
+    }
+
+    pub fn in_flight(&self) -> bool {
+        self.rx.is_some()
+    }
+
+    /// Start a probe unless one is already running. Returns at once.
+    pub fn begin(&mut self, socket: &Path) {
+        if self.rx.is_some() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let socket = socket.to_path_buf();
+        self.rx = Some(rx);
+        let spawned = std::thread::Builder::new().name("daemon-probe".into()).spawn(move || {
+            let alive = daemon_alive(&socket);
+            if !alive {
+                prim_sys::ipc::clean_stale(&socket);
+            }
+            let _ = tx.send(alive);
+        });
+        if spawned.is_err() {
+            self.rx = None;
+        }
+    }
+
+    /// The finished probe's answer, if there is one. Never blocks.
+    pub fn poll(&mut self) -> Option<bool> {
+        match self.rx.as_ref()?.try_recv() {
+            Ok(v) => {
+                self.rx = None;
+                Some(v)
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.rx = None;
+                None
+            }
+        }
+    }
+}
+
+impl Default for AliveProbe {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 fn log_file(name: &str) -> Result<File> {
     let mut f = std::fs::OpenOptions::new()
         .create(true)
@@ -168,16 +226,9 @@ impl Supervised {
 
     pub fn start(&mut self, args: &[String]) -> Result<()> {
         self.stop(); // never overwrite (and so orphan) a live child
-        let mut cmd = command(args, &format!("{}.log", self.id))?;
-        // Helpers started from the window go away with it, even if it dies abruptly.
-        prim_sys::proc::tie_to_parent(&mut cmd, false)?;
-        let mut c = cmd.spawn()?;
-        if let Err(e) = prim_sys::proc::adopt(&c) {
-            // Never drop a live child we could not tie down.
-            let _ = c.kill();
-            let _ = c.wait();
-            return Err(e.into());
-        }
+        // Not tied to the window: `prim watch` has its own life (it follows the room and
+        // stops itself), and before the Windows port it survived a closed or crashed window.
+        let c = command(args, &format!("{}.log", self.id))?.spawn()?;
         self.child = Some(c);
         self.state = ProcState::Running;
         Ok(())
@@ -320,11 +371,13 @@ impl Voice {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
     use std::io::{BufRead, BufReader};
 
+    #[cfg(target_os = "linux")]
     /// The window starts `prim watch` through `Supervised`. Before the Windows port it
     /// ran in its own process group and survived the window; it must still.
     #[test]
@@ -362,5 +415,36 @@ mod tests {
         // SAFETY: a signal to a process this test started.
         unsafe { libc::kill(pid, libc::SIGKILL) };
         assert!(matches!(state_of, Some(c) if c != 'Z'), "the helper died with the window (state {state_of:?})");
+    }
+
+    /// The window asks about the daemon every second or so: asking must never wait on the
+    /// answer, even when nothing answers for a long time.
+    #[test]
+    fn the_liveness_probe_never_blocks_the_caller() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("room.sock");
+        // A "daemon" that accepts and never speaks (a listener, or a stale port taken by another program).
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        #[cfg(windows)]
+        {
+            std::fs::write(&sock, format!("prim-ipc1 {} {}\n", l.local_addr().unwrap(), "ab".repeat(32))).unwrap();
+            std::fs::write(dir.path().join("room.sock.bind"), b"").unwrap();
+        }
+        let mut probe = AliveProbe::new();
+        let t = Instant::now();
+        probe.begin(&sock);
+        assert!(probe.in_flight() || probe.poll().is_some());
+        let _ = probe.poll();
+        assert!(t.elapsed() < Duration::from_millis(200), "begin/poll waited {:?}", t.elapsed());
+        let end = Instant::now() + Duration::from_secs(6);
+        let answer = loop {
+            if let Some(a) = probe.poll() {
+                break a;
+            }
+            assert!(Instant::now() < end, "the probe never finished");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert!(!answer);
+        drop(l);
     }
 }

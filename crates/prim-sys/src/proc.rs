@@ -8,10 +8,12 @@
 //!
 //! Linux: `setsid`, `PR_SET_PDEATHSIG` (fires when the forking *thread* exits, so tie from a
 //! thread that lives as long as the process). Windows: `CREATE_NO_WINDOW |
-//! CREATE_NEW_PROCESS_GROUP`, and one kill-on-close Job Object per process that every tied
-//! child is assigned to right after spawn; closing the last handle to the job (the process
-//! exiting or crashing) terminates the children. A child can in principle do work between
-//! `CreateProcess` and the assignment; tied children here do none that matters.
+//! CREATE_NEW_PROCESS_GROUP`, and one kill-on-close Job Object per process. Tied children
+//! are created suspended, assigned to the job, then resumed, so they never run outside it
+//! and the launcher itself is never in the job (what it starts to outlive itself is not
+//! caught); closing the last handle to the job (the process exiting or crashing) terminates
+//! the children. A launcher that dies between spawn and adopt leaves its child suspended,
+//! never running.
 
 use std::io;
 use std::process::{Child, Command};
@@ -31,24 +33,22 @@ pub fn own_group(cmd: &mut Command) {
 /// asked to stop (Linux `SIGTERM`; Windows has only the hard form). Call [`adopt`] on the
 /// spawned child as well.
 ///
-/// Fallible, and meant to be called before `spawn`: on Windows it puts *this process* in
-/// the kill-on-close job (once), so everything it starts afterwards is in the job from the
-/// moment it exists; there is no window in which the supervisor can die with the child
-/// unprotected. If that is refused (an enclosing job that does not allow nesting) the
-/// error says so and the caller must not start the helper.
+/// Fallible, and meant to be called before `spawn`, after `detach`/`own_group`: on Windows
+/// it makes the child start suspended, and [`adopt`] puts it in the kill-on-close job and
+/// lets it run. If the job cannot be made the error says so and the helper must not start.
 pub fn tie_to_parent(cmd: &mut Command, hard: bool) -> io::Result<()> {
     imp::tie_to_parent(cmd, hard)
 }
 
-/// Second half of [`tie_to_parent`], after `spawn`: confirms the child really is inside
-/// the job. On `Err` the caller must kill and wait for the child. A no-op on Linux.
+/// Second half of [`tie_to_parent`], after `spawn`: puts the child in the job and starts it
+/// (Windows). On `Err` the caller must kill and wait for the child. A no-op on Linux.
 pub fn adopt(child: &Child) -> io::Result<()> {
     imp::adopt(child)
 }
 
 /// Start `cmd` so that it keeps running after this process ends (the session a client
-/// launches). Like [`detach`], and on Windows it also breaks away from this process's
-/// kill-on-close job if there is one it may break away from.
+/// launches). Like [`detach`]; on Windows it never joins this process's kill-on-close job
+/// because that job only ever holds tied children.
 pub fn survive_parent(cmd: &mut Command) {
     imp::survive_parent(cmd)
 }
@@ -138,17 +138,19 @@ mod imp {
     use super::*;
     use std::os::windows::io::AsRawHandle;
     use std::os::windows::process::CommandExt;
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::OnceLock;
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
+    };
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, JobObjectExtendedLimitInformation,
         SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_BREAKAWAY_OK,
         JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     };
     use windows_sys::Win32::System::Threading::{
-        GetCurrentProcess, GetExitCodeProcess, OpenProcess, TerminateProcess, CREATE_BREAKAWAY_FROM_JOB,
-        CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW,
+        GetExitCodeProcess, OpenProcess, OpenThread, ResumeThread, TerminateProcess, CREATE_NEW_PROCESS_GROUP,
+        CREATE_NO_WINDOW, CREATE_SUSPENDED, THREAD_SUSPEND_RESUME,
         PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
     };
 
@@ -163,21 +165,15 @@ mod imp {
         cmd.creation_flags(FLAGS);
     }
 
-    /// True once this process is inside our kill-on-close job; true too when it was already
-    /// in some other job first (then the job chain decides whether breakaway is allowed).
-    static IN_JOB: AtomicBool = AtomicBool::new(false);
-    static OUTER_JOB: AtomicBool = AtomicBool::new(false);
-
+    /// The session a window starts must outlive it. The launcher is never in the
+    /// kill-on-close job (only tied children are), so there is nothing to break away from.
     pub fn survive_parent(cmd: &mut Command) {
-        // Our own job allows breakaway; an enclosing one we did not make may not, and asking
-        // would fail the spawn, so then the child simply stays where it is.
-        let breakaway = IN_JOB.load(Ordering::SeqCst) && !OUTER_JOB.load(Ordering::SeqCst);
-        cmd.creation_flags(if breakaway { FLAGS | CREATE_BREAKAWAY_FROM_JOB } else { FLAGS });
+        cmd.creation_flags(FLAGS);
     }
 
     /// The process-wide kill-on-close job. The handle is never closed: it closes when the
-    /// process ends, which kills everything in it. This process joins it the first time a
-    /// child is tied, so children are born inside it.
+    /// process ends, which kills everything in it. Only tied children are put in it;
+    /// this process never joins.
     fn job() -> io::Result<HANDLE> {
         static JOB: OnceLock<Result<usize, i32>> = OnceLock::new();
         let r = JOB.get_or_init(|| {
@@ -209,45 +205,65 @@ mod imp {
         }
     }
 
-    fn join_self() -> Result<(), i32> {
-        static JOINED: OnceLock<Result<(), i32>> = OnceLock::new();
-        *JOINED.get_or_init(|| {
-            let job = job().map_err(|e| e.raw_os_error().unwrap_or(-1))?;
-            // SAFETY: the pseudo handle of this process is always valid.
-            unsafe {
-                let me = GetCurrentProcess();
-                let mut already = 0i32;
-                if IsProcessInJob(me, std::ptr::null_mut(), &mut already) != 0 && already != 0 {
-                    OUTER_JOB.store(true, Ordering::SeqCst);
-                }
-                if AssignProcessToJobObject(job, me) == 0 {
-                    return Err(io::Error::last_os_error().raw_os_error().unwrap_or(-1));
-                }
-            }
-            IN_JOB.store(true, Ordering::SeqCst);
-            Ok(())
-        })
-    }
-
-    pub fn tie_to_parent(_: &mut Command, _: bool) -> io::Result<()> {
-        join_self().map_err(|code| {
-            let e = io::Error::from_raw_os_error(code);
-            io::Error::new(
-                e.kind(),
-                format!("cannot put this process in a Job Object to supervise helpers (an enclosing job that forbids nesting?): {e}"),
-            )
-        })
+    /// Create the child suspended (call this after `detach`/`own_group`: the flags are
+    /// set, not merged). [`adopt`] puts it in the job and only then lets it run, so a tied
+    /// child never executes a single instruction outside the job, and the launcher itself
+    /// stays out of the job.
+    pub fn tie_to_parent(cmd: &mut Command, _: bool) -> io::Result<()> {
+        job().map_err(|e| {
+            io::Error::new(e.kind(), format!("cannot create the Job Object that supervises helpers: {e}"))
+        })?;
+        cmd.creation_flags(FLAGS | CREATE_SUSPENDED);
+        Ok(())
     }
 
     pub fn adopt(child: &Child) -> io::Result<()> {
         let job = job()?;
-        let mut inside = 0i32;
         // SAFETY: both handles are valid; the child handle is owned by `child`.
-        if unsafe { IsProcessInJob(child.as_raw_handle() as HANDLE, job, &mut inside) } == 0 {
-            return Err(io::Error::last_os_error());
+        unsafe {
+            if AssignProcessToJobObject(job, child.as_raw_handle() as HANDLE) == 0 {
+                return Err(io::Error::new(
+                    io::Error::last_os_error().kind(),
+                    format!("could not put the helper in the kill-on-close job (an enclosing job that forbids nesting?): {}", io::Error::last_os_error()),
+                ));
+            }
+            let mut inside = 0i32;
+            if IsProcessInJob(child.as_raw_handle() as HANDLE, job, &mut inside) == 0 || inside == 0 {
+                return Err(io::Error::other("the helper process is not inside the kill-on-close job"));
+            }
         }
-        if inside == 0 {
-            return Err(io::Error::other("the helper process is not inside the kill-on-close job"));
+        resume(child.id())
+    }
+
+    /// Let a suspended child's threads run (a new process has exactly one).
+    fn resume(pid: u32) -> io::Result<()> {
+        // SAFETY: the snapshot and thread handles are closed below; the entry is zeroed POD
+        // with its size set as the API requires.
+        unsafe {
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+            if snap as isize == -1 || snap.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            let mut e: THREADENTRY32 = std::mem::zeroed();
+            e.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
+            let mut resumed = 0;
+            let mut ok = Thread32First(snap, &mut e);
+            while ok != 0 {
+                if e.th32OwnerProcessID == pid {
+                    let t = OpenThread(THREAD_SUSPEND_RESUME, 0, e.th32ThreadID);
+                    if !t.is_null() {
+                        if ResumeThread(t) != u32::MAX {
+                            resumed += 1;
+                        }
+                        CloseHandle(t);
+                    }
+                }
+                ok = Thread32Next(snap, &mut e);
+            }
+            CloseHandle(snap);
+            if resumed == 0 {
+                return Err(io::Error::other("could not start the helper after tying it to the job"));
+            }
         }
         Ok(())
     }
@@ -316,9 +332,13 @@ mod tests {
                 std::io::stdout().flush().unwrap();
                 std::thread::sleep(Duration::from_secs(120));
             }
+            Ok("marker") => {
+                std::fs::write(std::env::var("PRIM_SYS_MARK").unwrap(), b"ran").unwrap();
+                std::thread::sleep(Duration::from_secs(120));
+            }
             Ok("middle_noadopt") => {
                 // As "middle", but the supervisor never gets to call `adopt`: it dies first.
-                let mut c = me("sleeper");
+                let mut c = me("marker");
                 c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
                 tie_to_parent(&mut c, true).unwrap();
                 let child = c.spawn().unwrap();
@@ -394,11 +414,17 @@ mod tests {
         assert!(wait_until(10, || !pid_alive(pid)), "tied child {pid} outlived its parent");
     }
 
-    /// The supervisor can die between `spawn` and `adopt`; the child must still not outlive it.
+    /// The supervisor can die between `spawn` and `adopt`. On Windows the child is created
+    /// suspended, so it must not have run a single instruction outside the job.
+    #[cfg(windows)]
     #[test]
-    fn a_tied_child_dies_with_its_parent_even_if_the_parent_never_adopted_it() {
+    fn a_tied_child_that_was_never_adopted_never_runs() {
+        let dir = std::env::temp_dir().join(format!("prim-sys-mark-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mark = dir.join("ran");
         let mut c = me("middle_noadopt");
-        c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+        c.env("PRIM_SYS_MARK", &mark).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
         detach(&mut c);
         let mut middle = c.spawn().unwrap();
         let mut lines = BufReader::new(middle.stdout.take().unwrap()).lines();
@@ -408,15 +434,15 @@ mod tests {
                 break p.trim().parse().unwrap();
             }
         };
-        assert!(pid_alive(pid));
+        std::thread::sleep(Duration::from_millis(1000));
+        let ran = mark.exists();
         kill(middle.id());
         middle.wait().unwrap();
-        assert!(wait_until(10, || !pid_alive(pid)), "tied child {pid} outlived its parent");
+        kill(pid); // the suspended orphan: only this test's own pid
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!ran, "a tied child ran before it was put in the job");
     }
 
-    /// A window that was itself started inside some job (cargo, an IDE terminal) and has
-    /// tied a helper must still be able to start a session that outlives it: the session
-    /// may not end up in the window's kill-on-close job.
     #[cfg(windows)]
     #[test]
     fn a_survive_parent_child_outlives_a_launcher_that_tied_a_helper_even_inside_an_outer_job() {

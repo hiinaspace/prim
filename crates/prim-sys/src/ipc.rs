@@ -39,6 +39,14 @@ mod imp {
         Listener::bind(path)
     }
 
+    pub fn alive(path: &Path) -> bool {
+        connect(path).is_ok()
+    }
+
+    pub fn clean_stale(_: &Path) -> bool {
+        false
+    }
+
     pub fn unlink(path: &Path) -> io::Result<()> {
         std::fs::remove_file(path)
     }
@@ -64,7 +72,7 @@ mod imp {
     use super::*;
     use std::io::{Read, Write};
     use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
@@ -77,8 +85,48 @@ mod imp {
     const MAC: usize = 32;
     /// The whole handshake, both directions, must finish inside this.
     const HANDSHAKE_TOTAL: Duration = Duration::from_secs(3);
-    /// Connections still being authenticated; more are dropped unanswered.
+    /// A peer must send its first 16 bytes within this, or it is a stall, not a client.
+    const HELLO: Duration = Duration::from_secs(1);
+    /// Connections still being authenticated. When the table is full the oldest one that
+    /// has not even said hello is cut off to make room (then the oldest of the rest), so
+    /// a flood of silent connections can never keep a real client out: a real client is
+    /// through the handshake in milliseconds and is always the newest entry.
     const MAX_PENDING: usize = 32;
+
+    pub struct Pending {
+        id: u64,
+        hello: Arc<AtomicBool>,
+        kill: Box<dyn Fn() + Send>,
+    }
+
+    #[derive(Default)]
+    pub struct Table {
+        next: std::sync::atomic::AtomicU64,
+        v: Mutex<Vec<Pending>>,
+    }
+
+    impl Table {
+        pub fn admit(&self, hello: Arc<AtomicBool>, kill: Box<dyn Fn() + Send>) -> u64 {
+            let id = self.next.fetch_add(1, Ordering::SeqCst);
+            let victim = {
+                let mut v = self.v.lock().unwrap();
+                let victim = (v.len() >= MAX_PENDING).then(|| {
+                    let i = v.iter().position(|p| !p.hello.load(Ordering::SeqCst)).unwrap_or(0);
+                    v.remove(i)
+                });
+                v.push(Pending { id, hello, kill });
+                victim
+            };
+            if let Some(p) = victim {
+                (p.kill)();
+            }
+            id
+        }
+
+        fn done(&self, id: u64) {
+            self.v.lock().unwrap().retain(|p| p.id != id);
+        }
+    }
 
     // ---- the handshake ------------------------------------------------------------------
     //
@@ -167,9 +215,10 @@ mod imp {
         s.set_write_timeout(None)
     }
 
-    fn server_handshake(s: &mut TcpStream, key: &[u8; 32], deadline: Instant) -> io::Result<()> {
+    fn server_handshake(s: &mut TcpStream, key: &[u8; 32], deadline: Instant, hello: &AtomicBool) -> io::Result<()> {
         let mut cn = [0u8; NONCE];
-        read_by(s, &mut cn, deadline)?;
+        read_by(s, &mut cn, deadline.min(Instant::now() + HELLO))?;
+        hello.store(true, Ordering::SeqCst);
         let mut sn = [0u8; NONCE];
         random(&mut sn)?;
         let mut reply = Vec::with_capacity(NONCE + MAC);
@@ -236,8 +285,38 @@ mod imp {
         Ok((addr, secret))
     }
 
+    /// Does a live daemon hold this endpoint? Its lifetime lock is held exactly while it
+    /// runs (the OS drops it on a crash), so a free lock proves the file is stale without
+    /// dialling a port that something else may have taken since.
+    fn owner_running(path: &Path) -> bool {
+        crate::fs::is_locked(&lock_path(path))
+    }
+
+    fn no_owner(path: &Path) -> io::Error {
+        io::Error::new(io::ErrorKind::NotFound, format!("no daemon owns {}", path.display()))
+    }
+
+    pub fn alive(path: &Path) -> bool {
+        owner_running(path) && connect(path).is_ok()
+    }
+
+    /// Remove an endpoint file whose owner is provably gone: its lifetime lock is free, and
+    /// we hold it while removing, so a daemon starting right now cannot have published.
+    pub fn clean_stale(path: &Path) -> bool {
+        if owner_running(path) || !path.exists() {
+            return false;
+        }
+        match crate::fs::lock_exclusive(&lock_path(path)) {
+            Some(_lock) => std::fs::remove_file(path).is_ok(),
+            None => false,
+        }
+    }
+
     pub fn connect(path: &Path) -> io::Result<Stream> {
         let (addr, secret) = read_endpoint(path)?;
+        if !owner_running(path) {
+            return Err(no_owner(path));
+        }
         let key = key_of(&secret)?;
         let deadline = Instant::now() + HANDSHAKE_TOTAL;
         let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(2))?;
@@ -291,9 +370,6 @@ mod imp {
         stop: Arc<AtomicBool>,
         addr: SocketAddr,
         acceptor: Option<std::thread::JoinHandle<()>>,
-        /// Test seam: make the wake-up connect in `drop` do nothing, as if it had failed.
-        #[cfg(test)]
-        pub(crate) break_wake: AtomicBool,
         // Dropped in this order: the endpoint file goes before the lock that guards it.
         _owned: Owned,
         _lock: std::fs::File,
@@ -305,14 +381,13 @@ mod imp {
         let addr = tcp.local_addr()?;
         let (tx, rx) = channel();
         let stop = Arc::new(AtomicBool::new(false));
-        let pending = Arc::new(AtomicUsize::new(0));
+        tcp.set_nonblocking(true)?;
         let acceptor = {
             let stop = stop.clone();
-            std::thread::Builder::new().name("ipc-accept".into()).spawn(move || accept_loop(tcp, key, tx, stop, pending))?
+            std::thread::Builder::new().name("ipc-accept".into()).spawn(move || accept_loop(tcp, key, tx, stop))?
         };
         if let Err(e) = write_endpoint(path, addr, &secret) {
             stop.store(true, Ordering::SeqCst);
-            let _ = TcpStream::connect(addr);
             let _ = acceptor.join();
             return Err(e);
         }
@@ -322,41 +397,48 @@ mod imp {
             stop,
             addr,
             acceptor: Some(acceptor),
-            #[cfg(test)]
-            break_wake: AtomicBool::new(false),
             _owned: Owned { path: path.to_path_buf(), secret },
             _lock: lock,
         })
     }
 
     /// Accept raw connections and authenticate each on its own thread under a total
-    /// deadline, so a client that connects and stalls costs nobody else anything.
-    fn accept_loop(tcp: TcpListener, key: [u8; 32], tx: Sender<(Stream, SocketAddr)>, stop: Arc<AtomicBool>, pending: Arc<AtomicUsize>) {
-        for conn in tcp.incoming() {
-            if stop.load(Ordering::SeqCst) {
-                return;
-            }
-            let Ok(mut s) = conn else {
-                std::thread::sleep(Duration::from_millis(20));
-                continue;
+    /// deadline, so a client that connects and stalls costs nobody else anything. The
+    /// listener is polled (not blocked in `accept`), so `stop` always takes effect.
+    fn accept_loop(tcp: TcpListener, key: [u8; 32], tx: Sender<(Stream, SocketAddr)>, stop: Arc<AtomicBool>) {
+        let table = Arc::new(Table::default());
+        while !stop.load(Ordering::SeqCst) {
+            let mut s = match tcp.accept() {
+                Ok((s, _)) => s,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
+                Err(_) => {
+                    std::thread::sleep(Duration::from_millis(20));
+                    continue;
+                }
             };
-            if pending.fetch_add(1, Ordering::SeqCst) >= MAX_PENDING {
-                pending.fetch_sub(1, Ordering::SeqCst);
-                continue; // dropped unanswered
+            if s.set_nonblocking(false).is_err() {
+                continue;
             }
-            let (tx, pending2) = (tx.clone(), pending.clone());
+            let hello = Arc::new(AtomicBool::new(false));
+            let Ok(killer) = s.try_clone() else { continue };
+            let id = table.admit(hello.clone(), Box::new(move || {
+                let _ = killer.shutdown(Shutdown::Both);
+            }));
+            let (tx, table2) = (tx.clone(), table.clone());
             let spawned = std::thread::Builder::new().name("ipc-auth".into()).spawn(move || {
                 let peer = s.peer_addr();
-                let ok = s.set_nonblocking(false).is_ok()
-                    && server_handshake(&mut s, &key, Instant::now() + HANDSHAKE_TOTAL).is_ok()
+                let ok = server_handshake(&mut s, &key, Instant::now() + HANDSHAKE_TOTAL, &hello).is_ok()
                     && s.set_nodelay(true).is_ok();
                 if let (true, Ok(peer)) = (ok, peer) {
                     let _ = tx.send((s, peer));
                 }
-                pending2.fetch_sub(1, Ordering::SeqCst);
+                table2.done(id);
             });
             if spawned.is_err() {
-                pending.fetch_sub(1, Ordering::SeqCst);
+                table.done(id);
             }
         }
     }
@@ -384,20 +466,24 @@ mod imp {
 
     impl Drop for Listener {
         fn drop(&mut self) {
+            // The acceptor polls `stop`, so it ends within a few milliseconds and its port
+            // closes with it. Wait for that, but never indefinitely.
             self.stop.store(true, Ordering::SeqCst);
-            // Wake the blocked accept so the port is really closed when drop returns.
-            #[cfg(test)]
-            if self.break_wake.load(Ordering::SeqCst) {
-                if let Some(t) = self.acceptor.take() {
+            if let Some(t) = self.acceptor.take() {
+                let end = Instant::now() + Duration::from_secs(2);
+                while !t.is_finished() && Instant::now() < end {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                if t.is_finished() {
                     let _ = t.join();
                 }
-                return;
-            }
-            let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(500)).map(|s| s.shutdown(Shutdown::Both));
-            if let Some(t) = self.acceptor.take() {
-                let _ = t.join();
             }
         }
+    }
+
+    #[cfg(test)]
+    pub fn __pending_table_for_tests() -> Table {
+        Table::default()
     }
 
     #[cfg(test)]
@@ -436,9 +522,12 @@ mod imp {
             s.write_all(mac(key, "client", &cn, sn).as_bytes()).await
         }
 
-        async fn server_hs(s: &mut Stream, key: &[u8; 32]) -> io::Result<()> {
+        async fn server_hs(s: &mut Stream, key: &[u8; 32], hello: &AtomicBool) -> io::Result<()> {
             let mut cn = [0u8; NONCE];
-            s.read_exact(&mut cn).await?;
+            tokio::time::timeout(HELLO, s.read_exact(&mut cn))
+                .await
+                .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
+            hello.store(true, Ordering::SeqCst);
             let mut sn = [0u8; NONCE];
             random(&mut sn)?;
             let mut reply = Vec::with_capacity(NONCE + MAC);
@@ -455,6 +544,9 @@ mod imp {
 
         pub async fn connect(path: &Path) -> io::Result<Stream> {
             let (addr, secret) = read_endpoint(path)?;
+            if !owner_running(path) {
+                return Err(no_owner(path));
+            }
             let key = key_of(&secret)?;
             let timed = |_| io::Error::new(io::ErrorKind::TimedOut, "endpoint did not answer in time");
             tokio::time::timeout(HANDSHAKE_TOTAL, async {
@@ -483,25 +575,32 @@ mod imp {
             let tcp = tokio::net::TcpListener::from_std(std_l)?;
             write_endpoint(path, addr, &secret)?;
             let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-            let pending = Arc::new(AtomicUsize::new(0));
+            let table = Arc::new(Table::default());
             let acceptor = tokio::spawn(async move {
                 loop {
                     let Ok((mut s, peer)) = tcp.accept().await else {
                         tokio::time::sleep(Duration::from_millis(20)).await;
                         continue;
                     };
-                    if pending.fetch_add(1, Ordering::SeqCst) >= MAX_PENDING {
-                        pending.fetch_sub(1, Ordering::SeqCst);
-                        continue;
-                    }
-                    let (tx, pending2) = (tx.clone(), pending.clone());
+                    let hello = Arc::new(AtomicBool::new(false));
+                    let cut = Arc::new(tokio::sync::Notify::new());
+                    let cut2 = cut.clone();
+                    let id = table.admit(hello.clone(), Box::new(move || cut2.notify_one()));
+                    let (tx, table2) = (tx.clone(), table.clone());
                     tokio::spawn(async move {
-                        let ok = matches!(tokio::time::timeout(HANDSHAKE_TOTAL, server_hs(&mut s, &key)).await, Ok(Ok(())))
-                            && s.set_nodelay(true).is_ok();
+                        let ok = {
+                            let hs = async {
+                                matches!(tokio::time::timeout(HANDSHAKE_TOTAL, server_hs(&mut s, &key, &hello)).await, Ok(Ok(())))
+                            };
+                            tokio::select! {
+                                ok = hs => ok,
+                                _ = cut.notified() => false,
+                            }
+                        } && s.set_nodelay(true).is_ok();
                         if ok {
                             let _ = tx.send((s, peer));
                         }
-                        pending2.fetch_sub(1, Ordering::SeqCst);
+                        table2.done(id);
                     });
                 }
             });
@@ -537,9 +636,18 @@ pub fn unlink(path: &Path) -> io::Result<()> {
     imp::unlink(path)
 }
 
-/// Does something answer at `path` right now?
+/// Does something answer at `path` right now? On Windows a stale endpoint (its daemon
+/// is gone) is recognised without dialling, so this does not wait on a reused port.
 pub fn alive(path: &Path) -> bool {
-    connect(path).is_ok()
+    imp::alive(path)
+}
+
+/// Remove an endpoint file whose daemon is provably gone. Returns whether it removed one.
+/// Linux: false, a stale socket is replaced by the next `bind`. Windows: only when the
+/// endpoint's lifetime lock is free, and under that lock, so a daemon starting at that
+/// moment is never affected.
+pub fn clean_stale(path: &Path) -> bool {
+    imp::clean_stale(path)
 }
 
 #[cfg(test)]
@@ -1019,18 +1127,55 @@ mod hardening_tests {
         std::fs::remove_dir_all(p.parent().unwrap()).unwrap();
     }
 
-    /// Dropping a listener must finish even if the wake-up connection could not be made.
+    /// Dropping a listener must finish, and close the port, without relying on any
+    /// wake-up connection reaching it.
     #[test]
-    fn dropping_a_blocking_listener_is_bounded_even_if_the_wake_up_fails() {
+    fn dropping_a_blocking_listener_is_bounded_and_closes_the_port() {
         let p = endpoint("dropb");
         let l = bind(&p).unwrap();
-        l.break_wake.store(true, std::sync::atomic::Ordering::SeqCst);
+        let (addr, _) = super::imp::__read_endpoint_for_tests(&p).unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             drop(l);
             let _ = tx.send(());
         });
         assert!(rx.recv_timeout(Duration::from_secs(3)).is_ok(), "Listener::drop hung");
+        assert!(TcpStream::connect_timeout(&addr, Duration::from_millis(500)).is_err(), "the port is still open");
         let _ = std::fs::remove_dir_all(p.parent().unwrap());
     }
+
+    #[test]
+    fn clean_stale_removes_only_a_provably_stale_endpoint() {
+        let p = endpoint("clean");
+        let l = bind(&p).unwrap();
+        assert!(!clean_stale(&p), "removed the endpoint of a running daemon");
+        assert!(p.exists());
+        let text = std::fs::read_to_string(&p).unwrap();
+        drop(l);
+        std::fs::write(&p, &text).unwrap(); // what a crash leaves
+        assert!(clean_stale(&p));
+        assert!(!p.exists());
+        assert!(!clean_stale(&p));
+        // And a new daemon can start in the same place afterwards.
+        drop(bind(&p).unwrap());
+        std::fs::remove_dir_all(p.parent().unwrap()).unwrap();
+    }
+
+    /// The table makes room by cutting off silent connections first, oldest first.
+    #[test]
+    fn the_pending_table_evicts_silent_connections_before_progressing_ones() {
+        let t = super::imp::__pending_table_for_tests();
+        let cut = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let mut hellos = Vec::new();
+        for i in 0..32u64 {
+            let hello = Arc::new(std::sync::atomic::AtomicBool::new(i % 2 == 0)); // evens said hello
+            hellos.push(hello.clone());
+            let cut = cut.clone();
+            t.admit(hello, Box::new(move || cut.lock().unwrap().push(i)));
+        }
+        let hello = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        t.admit(hello, Box::new(|| {}));
+        assert_eq!(*cut.lock().unwrap(), vec![1], "the oldest silent one goes first");
+    }
 }
+

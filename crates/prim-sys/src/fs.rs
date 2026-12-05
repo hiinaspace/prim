@@ -45,6 +45,12 @@ pub fn lock_exclusive(path: &Path) -> Option<File> {
     imp::lock_exclusive(path)
 }
 
+/// Is `path` locked by another holder right now? (False when it does not exist.) Opening
+/// to look never disturbs the holder, and a free lock is not taken.
+pub fn is_locked(path: &Path) -> bool {
+    imp::is_locked(path)
+}
+
 /// Fill `buf` from `file` at `offset`, without moving a shared cursor.
 pub fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
     imp::read_exact_at(file, buf, offset)
@@ -87,6 +93,13 @@ mod imp {
         (unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0).then_some(f)
     }
 
+    pub fn is_locked(path: &Path) -> bool {
+        use std::os::fd::AsRawFd;
+        let Ok(f) = OpenOptions::new().read(true).open(path) else { return false };
+        // SAFETY: flock on a descriptor we own; a lock we win is released when `f` drops.
+        unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) != 0 }
+    }
+
     pub fn read_exact_at(f: &File, buf: &mut [u8], off: u64) -> io::Result<()> {
         f.read_exact_at(buf, off)
     }
@@ -115,7 +128,8 @@ mod imp {
             std::fs::create_dir_all(parent)?;
         }
         match acl::create_owner_only_dir(dir) {
-            Ok(()) => Ok(()),
+            // Ours, with our DACL; what remains is whether its ancestors can be abused.
+            Ok(()) => acl::verify_ancestors(dir, &acl::user_sid()?),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => acl::verify_private_dir(dir),
             Err(e) => Err(e),
         }
@@ -129,12 +143,32 @@ mod imp {
         o
     }
 
-    /// Opening with share mode 0 refuses every other open of the file while ours lives.
+    /// Try to lock byte 0 of `f` exclusively without waiting. `LockFileEx` locks belong to
+    /// the handle, die with it (including when the process crashes), and do not stop
+    /// anyone else merely opening or reading the file, as a scanner or backup tool does.
+    fn try_lock(f: &File) -> bool {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{LockFileEx, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY};
+        use windows_sys::Win32::System::IO::OVERLAPPED;
+        // SAFETY: a valid file handle and a zeroed OVERLAPPED (offset 0), which LockFileEx
+        // only reads when the call is synchronous.
+        unsafe {
+            let mut ov: OVERLAPPED = std::mem::zeroed();
+            LockFileEx(f.as_raw_handle() as _, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &mut ov) != 0
+        }
+    }
+
     pub fn lock_exclusive(path: &Path) -> Option<File> {
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        OpenOptions::new().create(true).truncate(false).write(true).share_mode(0).open(path).ok()
+        let f = OpenOptions::new().create(true).truncate(false).read(true).write(true).share_mode(7).open(path).ok()?;
+        try_lock(&f).then_some(f)
+    }
+
+    pub fn is_locked(path: &Path) -> bool {
+        let Ok(f) = OpenOptions::new().read(true).share_mode(7).open(path) else { return false };
+        !try_lock(&f)
     }
 
     pub fn read_exact_at(f: &File, mut buf: &mut [u8], mut off: u64) -> io::Result<()> {
@@ -178,7 +212,7 @@ mod acl {
     };
     use windows_sys::Win32::Security::{
         GetAce, GetAclInformation, GetSecurityDescriptorDacl, GetTokenInformation, TokenUser,
-        AclSizeInformation, ACL, ACL_SIZE_INFORMATION, DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
+        AclSizeInformation, ACL, ACL_SIZE_INFORMATION, DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
         PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
     };
     use windows_sys::Win32::Storage::FileSystem::{CreateDirectoryW, CreateFileW, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ};
@@ -311,58 +345,137 @@ mod acl {
         | 0x40 /* delete child */ | 0x1_0000 /* delete */ | 0x4_0000 /* write DAC */ | 0x8_0000 /* write owner */
         | 0x1000_0000 /* generic all */ | 0x4000_0000 /* generic write */ | 0x8000_0000 /* generic read */;
 
-    /// Refuse a directory in which any account besides the user, SYSTEM and Administrators
-    /// (and CREATOR OWNER) holds an allow entry with a sensitive right.
-    pub fn verify_private_dir(dir: &Path) -> io::Result<()> {
-        let me = user_sid()?;
-        let w = wide(dir.as_os_str());
+    /// For an ancestor: rights that let an account replace or rename what is below it, or
+    /// grant itself such rights. Adding siblings (0x2, 0x4) or listing (0x1) is harmless.
+    const ANCESTOR_SENSITIVE: u32 = 0x40 /* delete child */ | 0x1_0000 /* delete */ | 0x4_0000 | 0x8_0000
+        | 0x1000_0000 | 0x4000_0000;
+
+    /// One access-control entry reduced to what the judgement needs.
+    pub struct Ace {
+        pub kind: u8,
+        pub flags: u8,
+        pub mask: u32,
+        pub sid: String,
+    }
+
+    fn trusted(sid: &str, me: &str) -> bool {
+        sid == me || sid == "S-1-5-18" || sid == "S-1-5-32-544" || sid == "S-1-3-0" || sid.starts_with("S-1-5-80-")
+    }
+
+    /// The rule, free of any OS call so it can be tested with made-up descriptors: the
+    /// directory (or ancestor) must be owned by us, SYSTEM, Administrators or
+    /// TrustedInstaller, and no other account may hold an allow entry (of any allow type,
+    /// effective on this object) with a sensitive right.
+    pub fn judge(owner: &str, aces: &[Ace], me: &str, ancestor: bool) -> Result<(), String> {
+        if !trusted(owner, me) {
+            return Err(format!("owned by {owner}"));
+        }
+        let sensitive = if ancestor { ANCESTOR_SENSITIVE } else { SENSITIVE };
+        for a in aces {
+            // Allow, compound, object, callback and callback-object ACEs grant; deny and audit do not.
+            let allows = matches!(a.kind, 0 | 4 | 5 | 9 | 11);
+            let inherit_only = a.flags & 0x08 != 0;
+            if allows && !inherit_only && a.mask & sensitive != 0 && !trusted(&a.sid, me) {
+                return Err(format!("{} holds rights 0x{:x}", a.sid, a.mask));
+            }
+        }
+        Ok(())
+    }
+
+    /// Read owner and entries of `path`.
+    fn read_security(path: &Path) -> io::Result<(String, Vec<Ace>)> {
+        let w = wide(path.as_os_str());
         let mut dacl: *mut ACL = std::ptr::null_mut();
+        let mut owner: *mut std::ffi::c_void = std::ptr::null_mut();
         let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
         // SAFETY: NUL-terminated name; valid out pointers; `sd` freed below.
         let err = unsafe {
-            GetNamedSecurityInfoW(w.as_ptr(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, std::ptr::null_mut(), std::ptr::null_mut(), &mut dacl, std::ptr::null_mut(), &mut sd)
+            GetNamedSecurityInfoW(
+                w.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | OWNER_SECURITY_INFORMATION,
+                &mut owner,
+                std::ptr::null_mut(),
+                &mut dacl,
+                std::ptr::null_mut(),
+                &mut sd,
+            )
         };
         if err != 0 {
             return Err(io::Error::from_raw_os_error(err as i32));
         }
-        let refuse = |who: &str| {
-            io::Error::new(io::ErrorKind::PermissionDenied, format!("{} is accessible to {who}: refusing to keep a secret there", dir.display()))
-        };
-        let result = (|| {
+        let r = (|| {
+            if owner.is_null() {
+                return Err(io::Error::new(io::ErrorKind::PermissionDenied, "no owner"));
+            }
+            // SAFETY: a valid owner SID inside `sd`.
+            let owner = unsafe { sid_string(owner)? };
             if dacl.is_null() {
-                return Err(refuse("everyone (no DACL)"));
+                // No DACL: everyone has every right.
+                return Ok((owner, vec![Ace { kind: 0, flags: 0, mask: 0x1000_0000, sid: "S-1-1-0".into() }]));
             }
             let mut info = ACL_SIZE_INFORMATION { AceCount: 0, AclBytesInUse: 0, AclBytesFree: 0 };
             // SAFETY: `dacl` is a valid ACL from the call above; `info` is the matching struct.
             if unsafe { GetAclInformation(dacl, &mut info as *mut _ as *mut _, std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32, AclSizeInformation) } == 0 {
                 return Err(last());
             }
+            let mut aces = Vec::new();
             for i in 0..info.AceCount {
                 let mut ace: *mut std::ffi::c_void = std::ptr::null_mut();
                 // SAFETY: index is below AceCount.
                 if unsafe { GetAce(dacl, i, &mut ace) } == 0 {
                     return Err(last());
                 }
-                // SAFETY: an ACE starts with its header; allow ACEs (type 0) are
-                // {header u32, mask u32, sid...}.
-                let (kind, mask, sid) = unsafe {
+                // SAFETY: an ACE is {type u8, flags u8, size u16, mask u32, ...}; the SID
+                // follows at an offset that depends on the type. Object ACEs carry a flags
+                // word and up to two GUIDs first; compound ACEs a header and the server SID.
+                let (kind, flags, mask, sid) = unsafe {
                     let p = ace as *const u8;
-                    (*p, *(p.add(4) as *const u32), p.add(8) as *mut std::ffi::c_void)
+                    let kind = *p;
+                    let mut off = 8usize;
+                    if kind == 5 || kind == 11 {
+                        let f = *(p.add(8) as *const u32);
+                        off = 12 + if f & 1 != 0 { 16 } else { 0 } + if f & 2 != 0 { 16 } else { 0 };
+                    } else if kind == 4 {
+                        off = 12;
+                    }
+                    (kind, *p.add(1), *(p.add(4) as *const u32), p.add(off) as *mut std::ffi::c_void)
                 };
-                if kind != 0 || mask & SENSITIVE == 0 {
-                    continue;
-                }
-                // SAFETY: the SID follows the mask inside the ACE.
-                let s = unsafe { sid_string(sid)? };
-                if s != me && s != "S-1-5-18" && s != "S-1-5-32-544" && s != "S-1-3-0" {
-                    return Err(refuse(&s));
-                }
+                // SAFETY: the SID lies inside the ACE.
+                let sid = unsafe { sid_string(sid)? };
+                aces.push(Ace { kind, flags, mask, sid });
             }
-            Ok(())
+            Ok((owner, aces))
         })();
         // SAFETY: allocated by GetNamedSecurityInfoW.
         unsafe { LocalFree(sd as _) };
-        result
+        r
+    }
+
+    fn check(path: &Path, me: &str, ancestor: bool) -> io::Result<()> {
+        let (owner, aces) = read_security(path)?;
+        judge(&owner, &aces, me, ancestor).map_err(|why| {
+            io::Error::new(io::ErrorKind::PermissionDenied, format!("{} is not private ({why}): refusing to keep a secret there", path.display()))
+        })
+    }
+
+    /// Refuse a directory that others own or can read or change, and one whose ancestors
+    /// others can use to replace it. The directory itself is checked for secrecy as well.
+    pub fn verify_private_dir(dir: &Path) -> io::Result<()> {
+        let me = user_sid()?;
+        check(dir, &me, false)?;
+        verify_ancestors(dir, &me)
+    }
+
+    pub fn verify_ancestors(dir: &Path, me: &str) -> io::Result<()> {
+        let abs = std::path::absolute(dir)?;
+        for anc in abs.ancestors().skip(1) {
+            if anc.as_os_str().is_empty() {
+                continue;
+            }
+            check(anc, me, true)?;
+        }
+        Ok(())
     }
 }
 
@@ -398,6 +511,12 @@ mod tests {
         assert!(lock_exclusive(&p).is_none(), "second holder must be refused");
         drop(first);
         assert!(lock_exclusive(&p).is_some(), "free again after the holder is gone");
+        let held = lock_exclusive(&p).unwrap();
+        assert!(is_locked(&p), "a held lock must be seen as held");
+        drop(held);
+        assert!(!is_locked(&p), "a free lock must be seen as free, and must not stay taken by the probe");
+        assert!(lock_exclusive(&p).is_some());
+        assert!(!is_locked(&d.join("missing")));
         std::fs::remove_dir_all(&d).unwrap();
     }
 
@@ -458,6 +577,37 @@ mod win_tests {
         let r = private_dir(&d.join("prim"));
         assert!(r.is_err(), "a new private dir under a world-writable parent was accepted");
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    fn ace(kind: u8, flags: u8, mask: u32, sid: &str) -> acl::Ace {
+        acl::Ace { kind, flags, mask, sid: sid.into() }
+    }
+    const ME: &str = "S-1-5-21-1-2-3-1001";
+    const OTHER: &str = "S-1-5-21-1-2-3-1002";
+
+    #[test]
+    fn a_directory_owned_by_someone_else_is_refused() {
+        assert!(acl::judge(OTHER, &[ace(0, 0, 0x1f01ff, ME)], ME, false).is_err());
+        assert!(acl::judge(ME, &[ace(0, 0, 0x1f01ff, ME)], ME, false).is_ok());
+        assert!(acl::judge("S-1-5-32-544", &[ace(0, 0, 0x1f01ff, "S-1-5-18")], ME, false).is_ok());
+        assert!(acl::judge("S-1-5-80-956008885-1", &[], ME, true).is_ok());
+    }
+
+    #[test]
+    fn every_kind_of_allow_entry_counts_but_deny_and_inherit_only_do_not() {
+        for kind in [0u8, 4, 5, 9, 11] {
+            assert!(acl::judge(ME, &[ace(kind, 0, 0x1, OTHER)], ME, false).is_err(), "allow kind {kind} ignored");
+        }
+        assert!(acl::judge(ME, &[ace(1, 0, 0x1f01ff, OTHER)], ME, false).is_ok(), "a deny entry grants nothing");
+        assert!(acl::judge(ME, &[ace(0, 0x08, 0x1f01ff, OTHER)], ME, false).is_ok(), "inherit-only does not apply to this object");
+    }
+
+    #[test]
+    fn an_ancestor_others_can_only_add_siblings_to_is_fine_but_one_they_can_delete_in_is_not() {
+        assert!(acl::judge(ME, &[ace(0, 0, 0x2 | 0x4 | 0x1, OTHER)], ME, true).is_ok());
+        assert!(acl::judge(ME, &[ace(0, 0, 0x40, OTHER)], ME, true).is_err());
+        assert!(acl::judge(ME, &[ace(0, 0, 0x4_0000, OTHER)], ME, true).is_err());
+        assert!(acl::judge(OTHER, &[], ME, true).is_err(), "an ancestor owned by a stranger lets them re-ACL it");
     }
 
     #[test]
