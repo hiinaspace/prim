@@ -33,12 +33,12 @@ in pkgs.stdenv.mkDerivation {
   buildPhase = ''
     runHook preBuild
     export MINGW_PREFIX=${toolchain}
-    # gcc 15's mingw runtime uses mcfgthread: its headers and import library are not on the default path.
-    export CPATH=${mingw.windows.mcfgthreads.dev}/include
-    export LIBRARY_PATH=${mingw.windows.mcfgthreads}/lib
+    # gcc 15's mingw runtime uses mcfgthread: its headers and import library are passed explicitly
+    # (scons drops the environment the Nix compiler wrapper reads).
     scons -j$NIX_BUILD_CORES platform=windows arch=x86_64 target=template_debug \
       use_mingw=yes use_static_cpp=yes d3d12=no opengl3=yes debug_symbols=no lto=none \
-      production=no module_mono_enabled=false precision=single
+      production=no module_mono_enabled=false precision=single \
+      ccflags="-I${mingw.windows.mcfgthreads.dev}/include" linkflags="-L${mingw.windows.mcfgthreads}/lib"
     runHook postBuild
   '';
   installPhase = ''
