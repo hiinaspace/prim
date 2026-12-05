@@ -45,7 +45,7 @@ func _visible_controls(menu: Node) -> Array:
 		for c in n.get_children():
 			stack.append(c)
 			if c is Control and c.is_visible_in_tree():
-				out.append(c.name)
+				out.append(str(c.name))
 	return out
 
 

@@ -96,6 +96,8 @@ func hud_reports(t: int, db, mic := false) -> Dictionary:
 		r["level_at_ms"] = t
 	return r
 
+# (the tab buttons share the tab bar's width, so they are 3 or 4 wide with the client's capability: a
+# client that can play video always has four, in every state; the bar itself must not move)
 func slot_signature(lines: PackedStringArray) -> Array:
 	# The panel's size and the rectangle of every slot that has to stay put.
 	var sig := []
@@ -105,7 +107,7 @@ func slot_signature(lines: PackedStringArray) -> Array:
 			sig.append("panel " + p[1])
 			continue
 		var id: String = p[0]
-		if id in ["voice", "voice.status", "notice.voice", "notice.action", "voice.tabs", "tab.room", "tab.own", "tab.volumes", "voice.page", "voice.pager", "pager.prev", "pager.label", "pager.next"] or id.begins_with("row."):
+		if id in ["voice", "voice.status", "notice.voice", "notice.action", "voice.tabs", "voice.page", "voice.pager", "pager.prev", "pager.label", "pager.next"] or id.begins_with("row."):
 			sig.append(id + " " + p[5])
 	return sig
 
