@@ -967,6 +967,7 @@ async fn voice_reply(req: &Request, rt: &Option<RtShared>) -> ReplyJson {
             let op = match (test.as_deref(), seconds) {
                 (None, None) => TestOp::Leave,
                 (Some("cancel"), None) => TestOp::Cancel,
+                (Some("renew"), None) => TestOp::Renew,
                 (Some("start"), s) if s.unwrap_or(0) <= MAX_SECONDS => TestOp::Start {
                     seconds: s.unwrap_or(0),
                 },

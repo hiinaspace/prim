@@ -229,6 +229,19 @@ func _start(op: String, arg: String, kind: String) -> void:
 		_apply_session(d))
 
 
+## A request to the session (see PrimClient.session_request for the ops); `cb` gets its answer.
+func call_session(op: String, arg: String, extra, cb: Callable) -> void:
+	if client == null:
+		cb.call({"ok": false, "error": "not connected"})
+		return
+	_request(op, arg, extra, cb)
+
+
+## How long ago the current `voice` snapshot arrived (ms); the panel's staleness rule needs it.
+func voice_age_ms() -> int:
+	return maxi(0, Time.get_ticks_msec() - _voice_at)
+
+
 func _request(op: String, arg: String, extra, cb: Callable) -> void:
 	var id := client.session_request(op, arg, PackedStringArray(extra))
 	_req_n += 1

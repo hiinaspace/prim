@@ -77,7 +77,7 @@ func setup(s) -> void:
 	add_child(player)
 	var out := AudioStreamPlayer.new()
 	out.name = "ScreenAudio"
-	out.bus = "Master"
+	out.bus = _media_bus()
 	add_child(out)
 	player.set_stereo_audio_target(player.get_path_to(out))
 	player.set_direct_stereo(true)
@@ -149,6 +149,23 @@ func seek_to(t: float) -> void:
 func seek_by(dt: float) -> void:
 	if available:
 		cowatch.user_seek_by(dt)
+
+
+## The bus all film sound plays on (stereo and speakers), so one slider scales it and nothing else.
+func _media_bus() -> String:
+	if AudioServer.get_bus_index("Media") < 0:
+		AudioServer.add_bus()
+		var i := AudioServer.bus_count - 1
+		AudioServer.set_bus_name(i, "Media")
+		AudioServer.set_bus_send(i, "Master")
+	return "Media"
+
+
+## Media volume in percent (100 = as recorded), from the voice and audio menu.
+func set_media_volume(percent: float) -> void:
+	var i := AudioServer.get_bus_index("Media")
+	if i >= 0:
+		AudioServer.set_bus_volume_db(i, linear_to_db(maxf(percent, 0.0) / 100.0))
 
 
 ## Film sound from the room's speakers (true) or plain stereo (false); saved for next time.

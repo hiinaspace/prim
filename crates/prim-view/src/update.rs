@@ -1,0 +1,275 @@
+//! `update(ui, reports, event) -> (ui, intents)`: what a click does, and the request rules.
+//!
+//! Rules (each has a test that is red without it, see `rules.rs`):
+//! - one request per control in flight; a click while one is out only records the wish;
+//! - the latest wish wins: it goes out when the answer to the one in flight arrives;
+//! - an answer for any request but the one in flight is dropped (stale);
+//! - an unconfirmed unmute (and un-deafen) is withdrawn after 1.5 s, and the panel says so;
+//! - a press on a microphone whose state is unknown (voice is not answering) only ever mutes;
+//! - tabs and pager buttons are local: they change which page shows and send nothing;
+//! - a disabled control, when pressed, explains itself in the notice slot instead of doing nothing.
+//!
+//! The shown value never moves on a click: only the owner's report moves it.
+
+use crate::model::*;
+use crate::rule;
+use crate::rules::*;
+use crate::tree::Value;
+use crate::view::view;
+
+pub fn update(mut ui: UiState, r: &Reports, ev: Event) -> (UiState, Vec<Intent>) {
+    let mut out = vec![];
+    match ev {
+        Event::Activate { id } => activate(&mut ui, r, &id, &mut out),
+        Event::SetValue { id, value } => set_value(&mut ui, r, &id, value, &mut out),
+        Event::Select { id, option } => select(&mut ui, r, &id, option, &mut out),
+        Event::Reply { control, seq, outcome, reason } => reply(&mut ui, r, control, seq, outcome, reason, &mut out),
+        Event::Tick { now_ms } => tick(&mut ui, r, now_ms, &mut out),
+        Event::Note { text } => explain(&mut ui, r, text),
+        Event::SetText { id, text } => set_text(&mut ui, r, &id, text),
+    }
+    (ui, out)
+}
+
+fn explain(ui: &mut UiState, r: &Reports, text: String) {
+    ui.notice = Some(Transient { text, until_ms: r.now_ms + NOTICE_MS });
+}
+
+fn set_text(ui: &mut UiState, r: &Reports, id: &str, text: String) {
+    let t = view(r, ui);
+    if t.find(id).is_some_and(|n| n.role == crate::tree::Role::Field && n.actions.contains(&crate::tree::Action::SetText)) {
+        ui.fields.insert(id.to_string(), text);
+    }
+}
+
+fn shown_bool(r: &Reports, c: Control) -> bool {
+    let v = r.voice.clone().unwrap_or_default();
+    match c {
+        Control::Mic => v.mic,
+        Control::Deaf => v.deaf,
+        _ => false,
+    }
+}
+
+fn intent_for(c: Control, seq: u64, w: &Want) -> Intent {
+    match (c, w) {
+        (Control::Mic, Want::Bool(on)) => Intent::SetMic { seq, on: *on },
+        (Control::Deaf, Want::Bool(on)) => Intent::SetDeaf { seq, on: *on },
+        (Control::Input, Want::Device(id)) => Intent::SetInput { seq, id: id.clone() },
+        (Control::Output, Want::Device(id)) => Intent::SetOutput { seq, id: id.clone() },
+        _ => unreachable!("control and wish kinds always agree"),
+    }
+}
+
+/// The one place a request starts, and the place the one-in-flight and latest-wins rules live.
+fn request(ui: &mut UiState, r: &Reports, c: Control, want: Want, out: &mut Vec<Intent>) {
+    let busy = ui.slot(c).in_flight.is_some();
+    if busy && rule!(inflight) {
+        if rule!(latest) {
+            ui.slots.entry(c).or_default().queued = Some(want);
+        }
+        return;
+    }
+    send(ui, r, c, want, out);
+}
+
+fn send(ui: &mut UiState, r: &Reports, c: Control, want: Want, out: &mut Vec<Intent>) {
+    ui.seq += 1;
+    let seq = ui.seq;
+    let s = ui.slots.entry(c).or_default();
+    s.in_flight = Some(InFlight { seq, want: want.clone(), sent_ms: r.now_ms });
+    s.queued = None;
+    out.push(intent_for(c, seq, &want));
+}
+
+fn go_tab(ui: &mut UiState, tab: Tab) {
+    if ui.tab != tab {
+        ui.tab = tab;
+        ui.page = 0;
+    }
+}
+
+fn activate(ui: &mut UiState, r: &Reports, id: &str, out: &mut Vec<Intent>) {
+    match id {
+        "tab.room" => return go_tab(ui, Tab::Room),
+        "tab.theater" => return go_tab(ui, Tab::Theater),
+        "tab.own" => return go_tab(ui, Tab::Own),
+        "tab.volumes" => return go_tab(ui, Tab::Volumes),
+        "pager.prev" | "pager.next" => {
+            let t = view(r, ui);
+            let node = t.find(id);
+            if node.is_some_and(|n| n.enabled) {
+                ui.page = if id == "pager.prev" { t.page.saturating_sub(1) } else { (t.page + 1).min(t.pages - 1) };
+            }
+            return;
+        }
+        _ => {}
+    }
+    let tree = view(r, ui);
+    let Some(node) = tree.find(id) else { return };
+    if !node.enabled {
+        let why = node.disabled_reason.clone().unwrap_or_else(|| "That isn't available right now.".into());
+        explain(ui, r, why);
+        return;
+    }
+    match id {
+        "voice.mic" | "voice.deaf" => {
+            let c = if id == "voice.mic" { Control::Mic } else { Control::Deaf };
+            // When the owner's state is not known (it is not answering) the microphone may be
+            // live: a press means mute, the safe way, never unmute.
+            if c == Control::Mic && matches!(node.value, Value::Unknown) {
+                request(ui, r, c, Want::Bool(false), out);
+                return;
+            }
+            let base = match ui.slot(c).target() {
+                Some(Want::Bool(b)) => *b,
+                _ => shown_bool(r, c),
+            };
+            request(ui, r, c, Want::Bool(!base), out);
+        }
+        "voice.test" => {
+            let active = r.voice.as_ref().is_some_and(|v| matches!(v.loopback.state.as_str(), "recording" | "playing"));
+            out.push(Intent::MicTest { action: if active { TestAction::Cancel } else { TestAction::Start } });
+        }
+        "room.setname" | "room.host" | "room.join" | "room.cancel" | "room.invite" | "room.copy" | "room.paste" | "room.leave" | "room.quit" => {
+            let name = ui.fields.get("room.name").cloned().unwrap_or_else(|| r.room.name.clone()).trim().to_string();
+            out.push(match id {
+                "room.setname" => Intent::RoomSetName { name },
+                "room.host" => Intent::RoomHost { name },
+                "room.join" => Intent::RoomJoin { token: ui.fields.get("room.token").cloned().unwrap_or_default().trim().to_string(), name },
+                "room.cancel" => Intent::RoomCancel,
+                "room.invite" => Intent::RoomInvite,
+                "room.copy" => Intent::RoomCopyInvite { text: r.room.invite.clone() },
+                "room.paste" => Intent::RoomPaste,
+                "room.leave" => Intent::RoomLeave,
+                _ => Intent::RoomQuit,
+            });
+        }
+        "theater.load" => out.push(Intent::WatchLoad { source: ui.fields.get("theater.source").cloned().unwrap_or_default() }),
+        "theater.back30" => out.push(Intent::WatchSeek { secs: -30.0 }),
+        "theater.back10" => out.push(Intent::WatchSeek { secs: -10.0 }),
+        "theater.fwd10" => out.push(Intent::WatchSeek { secs: 10.0 }),
+        "theater.fwd30" => out.push(Intent::WatchSeek { secs: 30.0 }),
+        "theater.play" => out.push(Intent::WatchToggle),
+        "theater.spatial" => out.push(Intent::WatchSpatial { on: !r.watch.as_ref().is_some_and(|w| w.spatial) }),
+        _ => {
+            if let Some(pid) = id.strip_prefix("person.").and_then(|s| s.strip_suffix(".mute")) {
+                let e = ui.settings.people.entry(pid.to_string()).or_insert(PersonVol { vol: 100.0, premute: None });
+                if e.vol > 0.0 {
+                    e.premute = Some(e.vol);
+                    e.vol = 0.0;
+                } else {
+                    e.vol = e.premute.take().filter(|p| *p > 0.0).unwrap_or(100.0);
+                }
+                out.push(Intent::SetPersonVolume { id: pid.to_string(), percent: e.vol });
+            }
+        }
+    }
+}
+
+fn set_value(ui: &mut UiState, r: &Reports, id: &str, value: f64, out: &mut Vec<Intent>) {
+    let tree = view(r, ui);
+    let Some(node) = tree.find(id) else { return };
+    if !node.enabled {
+        let why = node.disabled_reason.clone().unwrap_or_default();
+        explain(ui, r, why);
+        return;
+    }
+    let max = node.range.as_ref().map_or(100.0, |g| g.max);
+    let v = (value.clamp(0.0, max) / 5.0).round() * 5.0;
+    match id {
+        "volume.media" => {
+            ui.settings.media = v;
+            out.push(Intent::SetMediaVolume { percent: v });
+        }
+        "volume.voice" => {
+            ui.settings.voice = v;
+            out.push(Intent::SetVoiceVolume { percent: v });
+        }
+        _ => {
+            if let Some(pid) = id.strip_prefix("person.").and_then(|s| s.strip_suffix(".volume")) {
+                let e = ui.settings.people.entry(pid.to_string()).or_insert(PersonVol { vol: 100.0, premute: None });
+                e.vol = v;
+                // Moving the slider is a new choice: the old pre-mute value no longer applies.
+                e.premute = None;
+                out.push(Intent::SetPersonVolume { id: pid.to_string(), percent: v });
+            }
+        }
+    }
+}
+
+fn select(ui: &mut UiState, r: &Reports, id: &str, option: String, out: &mut Vec<Intent>) {
+    let tree = view(r, ui);
+    let Some(node) = tree.find(id) else { return };
+    if !node.enabled {
+        let why = node.disabled_reason.clone().unwrap_or_default();
+        explain(ui, r, why);
+        return;
+    }
+    if !node.options.iter().any(|o| o.id == option) {
+        return;
+    }
+    let c = if id == "voice.input" { Control::Input } else if id == "voice.output" { Control::Output } else { return };
+    request(ui, r, c, Want::Device(option), out);
+}
+
+fn reply(ui: &mut UiState, r: &Reports, c: Control, seq: u64, outcome: Outcome, reason: Option<String>, out: &mut Vec<Intent>) {
+    let cur = ui.slot(c).in_flight.as_ref().map(|f| f.seq);
+    // A late answer to a request that was withdrawn or replaced must not touch the current one.
+    if rule!(stale_reply) && cur != Some(seq) {
+        return;
+    }
+    let slot = ui.slots.entry(c).or_default();
+    let flight = slot.in_flight.take();
+    let queued = slot.queued.take();
+    if outcome == Outcome::Refused {
+        let name = match c {
+            Control::Mic => "Microphone",
+            Control::Deaf => "Deafen",
+            Control::Input => "Microphone device",
+            Control::Output => "Speakers",
+        };
+        let why = reason.unwrap_or_else(|| "voice refused".into());
+        explain(ui, r, format!("{name} unchanged: {}.", why.trim_end_matches('.')));
+        return;
+    }
+    let _ = flight;
+    if let Some(w) = queued {
+        // Latest wish, if it still differs from what the owner now reports.
+        let differs = match (&w, c) {
+            (Want::Bool(b), Control::Mic | Control::Deaf) => *b != shown_bool(r, c),
+            (Want::Device(d), Control::Input) => r.devices.input.as_deref() != Some(d.as_str()),
+            (Want::Device(d), Control::Output) => r.devices.output.as_deref() != Some(d.as_str()),
+            _ => true,
+        };
+        if differs {
+            send(ui, r, c, w, out);
+        }
+    }
+}
+
+/// Time passes: withdraw what was not confirmed in time, on the unsafe side only.
+fn tick(ui: &mut UiState, r: &Reports, now_ms: u64, out: &mut Vec<Intent>) {
+    crate::hud::tick(ui, r, now_ms);
+    if !rule!(withdraw) {
+        return;
+    }
+    for (c, words) in [
+        (Control::Mic, "Unmute wasn't confirmed, so your microphone is still muted."),
+        (Control::Deaf, "Un-deafen wasn't confirmed, so you are still deafened."),
+    ] {
+        let Some(f) = ui.slot(c).in_flight else { continue };
+        // Unmuting and un-deafening are the directions that must not fire late.
+        let unsafe_dir = matches!((c, &f.want), (Control::Mic, Want::Bool(true)) | (Control::Deaf, Want::Bool(false)));
+        if unsafe_dir && now_ms.saturating_sub(f.sent_ms) >= WITHDRAW_AFTER_MS {
+            ui.slots.entry(c).or_default().queued = None;
+            ui.slots.entry(c).or_default().in_flight = None;
+            ui.notice = Some(Transient { text: words.into(), until_ms: now_ms + NOTICE_MS });
+            // Say the safe thing again, as a request of its own with its own number.
+            let safe = Want::Bool(c == Control::Deaf);
+            let mut rr = r.clone();
+            rr.now_ms = now_ms;
+            send(ui, &rr, c, safe, out);
+        }
+    }
+}

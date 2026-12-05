@@ -235,21 +235,21 @@ def mic_peak(levels: Path, secs: float = 1.5) -> float:
 
 
 class Click:
-    """The real room menu in headless Godot, talking to the real session (tools/test-voice-click.gd)."""
+    """The real voice panel in headless Godot, talking to the real session (tools/test-voice-click.gd)."""
 
-    def __init__(self, rig: ht.Rig, godot: str, client: Path, senv: dict, out: Path):
-        self.dir = out / "click"
+    def __init__(self, rig: ht.Rig, godot: str, client: Path, senv: dict, out: Path, name: str = "click"):
+        self.dir = out / name
         self.dir.mkdir()
         self.n = 0
         genv = senv | {"XDG_DATA_HOME": str(Path(senv["XDG_RUNTIME_DIR"]) / "godot-data")}
         Path(genv["XDG_DATA_HOME"]).mkdir(exist_ok=True)
         script = ROOT / "tools/test-voice-click.gd"
-        self.proc = rig.spawn("godot-menu", [godot, "--headless", "--audio-driver", "Dummy", "--path", client,
+        self.proc = rig.spawn("godot-" + ("menu" if name == "click" else name), [godot, "--headless", "--audio-driver", "Dummy", "--path", client,
                                              "--script", script, "--", self.dir], genv)
 
-    def do(self, op: str, on: bool = False, wait: float = 12.0) -> dict:
+    def do(self, op: str, on: bool = False, wait: float = 12.0, node: str = "") -> dict:
         self.n += 1
-        (self.dir / "cmd").write_text(json.dumps({"id": self.n, "op": op, "on": on}))
+        (self.dir / "cmd").write_text(json.dumps({"id": self.n, "op": op, "on": on, "node": node}))
         res = self.dir / f"res.{self.n}.json"
         if not wait_for(res.exists, wait):
             return {}

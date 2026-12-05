@@ -71,6 +71,8 @@ pub struct Owner {
     m: Mutex<Inner>,
     kick: Condvar,
     done: Condvar,
+    /// Who is watching the microphone level, each with a lease of their own.
+    meter: Mutex<MeterLeases>,
 }
 
 impl Owner {
@@ -93,7 +95,13 @@ impl Owner {
             }),
             kick: Condvar::new(),
             done: Condvar::new(),
+            meter: Mutex::new(MeterLeases::default()),
         })
+    }
+
+    /// A watcher's renewal or letting go; what (if anything) to tell voice (`MeterLeases::request`).
+    pub fn meter_request(&self, who: &str, on: bool) -> Option<bool> {
+        self.meter.lock().unwrap_or_else(|e| e.into_inner()).request(who, on, Instant::now())
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
@@ -397,10 +405,22 @@ impl Voice {
                 (want_mic, want_deaf, false, why)
             }
         };
+        let running = self.running();
+        let phase = phase_of(
+            running,
+            fresh.is_some(),
+            self.owner.has_ever_answered(),
+            audio_open,
+            &audio_error,
+            self.state,
+            &self.detail,
+        )
+        .to_string();
         VoiceState {
             audio_open,
             audio_error,
-            running: self.running(),
+            phase,
+            running,
             wanted: self.wanted,
             mic,
             deaf,
@@ -604,9 +624,69 @@ fn explain_exit(code: i32, log: &str) -> String {
     format!("{what}: {cause}")
 }
 
+/// The one place that turns voice's state into a phase for front ends (see `VoiceState::phase`).
+/// `fresh`: voice answered within the last moment. A voice that died because no device would
+/// open is a device problem, and the fix (another device) is in the menu.
+pub fn phase_of(
+    running: bool,
+    fresh: bool,
+    ever_answered: bool,
+    audio_open: bool,
+    audio_error: &str,
+    state: &str,
+    detail: &str,
+) -> &'static str {
+    if !running {
+        if detail.starts_with("no usable audio") || detail.starts_with("the audio device") {
+            return "device_error";
+        }
+        return match state {
+            "restarting" => "restarting",
+            "busy" => "busy",
+            _ => "off",
+        };
+    }
+    if !fresh {
+        return if ever_answered { "unavailable" } else { "starting" };
+    }
+    if audio_open {
+        "ready"
+    } else if audio_error.is_empty() || audio_error == "opening the audio devices" {
+        "starting"
+    } else {
+        "device_error"
+    }
+}
+
+/// How long a meter requester's lease holds the microphone open (voice's own is the same).
+const METER_LEASE: Duration = Duration::from_secs(3);
+
+/// Meter leases, one per requester. Voice holds one lease for "somebody is watching"; this is
+/// what decides when the last watcher has really gone, so one watcher exiting never closes the
+/// microphone under another, and one that dies without a word lapses on its own.
+#[derive(Default)]
+pub struct MeterLeases {
+    held: std::collections::HashMap<String, Instant>,
+}
+
+impl MeterLeases {
+    /// A watcher renewed (`on`) or let go. What to tell voice: `Some(true)` renews its lease,
+    /// `Some(false)` ends it, `None` leaves it (another watcher still holds the microphone).
+    pub fn request(&mut self, who: &str, on: bool, now: Instant) -> Option<bool> {
+        self.held.retain(|_, at| now.saturating_duration_since(*at) < METER_LEASE);
+        if on {
+            self.held.insert(who.to_string(), now);
+            Some(true)
+        } else {
+            self.held.remove(who);
+            self.held.is_empty().then_some(false)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{explain_exit, Voice};
+    use super::{explain_exit, phase_of, MeterLeases, Voice};
     use prim_client::wire::VoiceStatus;
     use std::time::{Duration, Instant};
 
@@ -620,6 +700,42 @@ mod tests {
             ..Default::default()
         };
         v.owner.lock().report = Some((Instant::now() - age, st));
+    }
+
+    #[test]
+    fn one_watcher_letting_go_leaves_the_others_lease_alone() {
+        let t0 = Instant::now();
+        let mut l = MeterLeases::default();
+        assert_eq!(l.request("menu", true, t0), Some(true));
+        assert_eq!(l.request("ctl", true, t0), Some(true));
+        assert_eq!(l.request("ctl", false, t0 + Duration::from_secs(1)), None, "the menu still watches");
+        assert_eq!(l.request("menu", false, t0 + Duration::from_secs(1)), Some(false), "the last one out closes it");
+    }
+
+    #[test]
+    fn a_watcher_that_died_does_not_hold_the_microphone_for_the_others_exit() {
+        let t0 = Instant::now();
+        let mut l = MeterLeases::default();
+        l.request("dead", true, t0);
+        l.request("menu", true, t0 + Duration::from_secs(5));
+        assert_eq!(l.request("menu", false, t0 + Duration::from_secs(5)), Some(false), "a lapsed lease no longer counts");
+    }
+
+    #[test]
+    fn the_phase_is_decided_here() {
+        // running, fresh, devices open
+        assert_eq!(phase_of(true, true, true, true, "", "running", ""), "ready");
+        assert_eq!(phase_of(true, true, true, false, "opening the audio devices", "running", ""), "starting");
+        assert_eq!(phase_of(true, true, true, false, "", "running", ""), "starting");
+        assert_eq!(phase_of(true, true, true, false, "no input device", "running", ""), "device_error");
+        // running but silent: unavailable once it has answered, starting before
+        assert_eq!(phase_of(true, false, true, false, "voice is not answering", "running", ""), "unavailable");
+        assert_eq!(phase_of(true, false, false, false, "starting voice", "running", ""), "starting");
+        // not running
+        assert_eq!(phase_of(false, false, true, false, "", "busy", ""), "busy");
+        assert_eq!(phase_of(false, false, true, false, "", "restarting", "lost its lease; restarting"), "restarting");
+        assert_eq!(phase_of(false, false, false, false, "", "failed", "no usable audio output (speakers): x"), "device_error");
+        assert_eq!(phase_of(false, false, false, false, "", "off", ""), "off");
     }
 
     #[test]

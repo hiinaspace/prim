@@ -33,6 +33,7 @@ func run(main, r: String, d: String) -> void:
 	app = main
 	session = main.session
 	menu = main.menu
+	menu.set_open(true) # the Room page's controls exist while the menu is open
 	role = r
 	dir = d
 	_go.call_deferred()

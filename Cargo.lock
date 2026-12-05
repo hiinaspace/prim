@@ -4411,6 +4411,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "prim-view"
+version = "0.1.0"
+dependencies = [
+ "prim-client",
+ "proptest",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "prim-voice"
 version = "0.1.0"
 dependencies = [
@@ -4458,6 +4468,7 @@ dependencies = [
  "prim-cowatch",
  "prim-events",
  "prim-movie",
+ "prim-view",
  "prim-watch",
  "rustfft",
  "serde",

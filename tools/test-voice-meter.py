@@ -113,7 +113,7 @@ def analyse(xs: list[float], rate: int = 48000) -> tuple[float, float, float, fl
     return db(rms), db(peak), on, off
 
 
-def run(rig, prim: Path, env: dict, out: Path, leak: bool) -> None:
+def run(rig, prim: Path, env: dict, out: Path, leak: bool, godot: str | None = None, client: Path | None = None) -> None:
     r = Rigged(rig, prim, env, out, leak)
     rig.spawn("session", [prim, "session", "--socket", r.sock], r.senv)
     if not wait_for(lambda: (r.sock.parent / "session.sock").exists(), 10):
@@ -144,7 +144,7 @@ def run(rig, prim: Path, env: dict, out: Path, leak: bool) -> None:
     # --- tone while muted: within 1 dB, nothing sent ------------------------------------------
     wav = out / "talk.wav"
     vda.write_tone_wav(wav, secs=120, freq=TONE_HZ)
-    vda.start_feeder(rig, env, wav, SOURCE)
+    feeder = vda.start_feeder(rig, env, wav, SOURCE)
     # The feeder is a separate process: wait until its tone is in the source, then settle.
     wait_for(lambda: r.level_once()[1].get("rms_db", -100) > -30, 15, 0.3)
     time.sleep(1.0)
@@ -290,6 +290,187 @@ def run(rig, prim: Path, env: dict, out: Path, leak: bool) -> None:
           repr(r.voice().get("loopback")))
     check(not r.voice().get("mic"), "the mute state is as it was (muted)")
 
+    # --- one lease per requester: a meter and a test do not end or prolong each other ----------
+    # (microphone muted here). Each of these was wrong while both shared one monitor lease.
+    pm = r.popen_ctl("voice", "level", "--json")  # a meter that goes on renewing its own lease
+    time.sleep(0.5)
+    pk = r.popen_ctl("voice", "test", "--seconds", "10")
+    wait_for(lambda: r.voice().get("loopback", {}).get("state") == "recording", 8)
+    pk.kill()
+    pk.communicate()
+    t0 = time.time()
+    idle = wait_for(lambda: r.voice().get("loopback", {}).get("state") == "idle", 7)
+    check(bool(idle) and time.time() - t0 < 6.5,
+          "the test's requester is killed while a meter still renews: the recording is abandoned all the same",
+          f"state {r.voice().get('loopback')} after {time.time() - t0:.1f} s")
+    pm.send_signal(signal.SIGINT)
+    pm.communicate(timeout=10)
+    wait_for(lambda: r.captures() == [], 6)
+
+    pt = r.popen_ctl("voice", "test", "--seconds", "6")
+    wait_for(lambda: r.voice().get("loopback", {}).get("state") == "recording", 8)
+    time.sleep(0.5)
+    code, _lv = r.level_once()  # a meter comes and goes during the recording
+    time.sleep(1.5)
+    still = r.voice().get("loopback", {}).get("state")
+    try:
+        so, se = pt.communicate(timeout=30)
+    except subprocess.TimeoutExpired:
+        pt.kill()
+        so, se = pt.communicate()
+    check(still == "recording" and pt.returncode == 0 and "done" in so,
+          "a meter that comes and goes during a test does not cancel it: it records, plays and says done",
+          f"state after the meter left {still!r}; exit {pt.returncode} {se.strip()[:120]!r}")
+    wait_for(lambda: r.captures() == [], 6)
+
+    pt = r.popen_ctl("voice", "test", "--seconds", "4")
+    wait_for(lambda: r.voice().get("loopback", {}).get("state") == "playing", 12)
+    time.sleep(1.2)  # the session's report lags; the recording ended, the microphone need with it
+    during = r.captures()
+    state = r.voice().get("loopback", {}).get("state")
+    try:
+        pt.communicate(timeout=30)
+    except subprocess.TimeoutExpired:
+        pt.kill()
+        pt.communicate()
+    check(state == "playing" and during == [],
+          "muted test: the microphone is closed while the recording plays back, not held through playback and after",
+          f"state {state!r}, capture streams {during}")
+
+    # --- the real voice panel (headless Godot) on this session ------------------------------------
+    # The meter shows the tone while muted, holds the microphone only while it is on screen, the test
+    # goes recording -> playing -> done, and muting during a test sends nothing to the room.
+    if godot is None:
+        print("  skip panel checks (no --godot)")
+    else:
+        click = vda.Click(rig, godot, client, r.senv, out)
+
+        def line(snap: dict, node: str) -> list[str]:
+            return next((l.split("|") for l in snap.get("dump", []) if l.startswith(node + "|")), [])
+
+        def note(snap: dict) -> str:
+            f = line(snap, "voice.test.note")
+            return f[4] if len(f) > 4 else ""
+
+        click.do("show", True, wait=60)  # the popup is open: that is what holds the meter
+        snap = click.do("snapshot", wait=60)
+        check(bool(snap) and snap["dump"][0].split("|")[2] == "own", "the panel opens on its first tab, connected to the session", snap["dump"][0] if snap else "no answer")
+        r.ctl("session", "mic", "off")
+        wait_for(lambda: not r.voice().get("mic"), 5)
+        sent_p = r.sent()
+
+        def meter_value():
+            f = line(click.do("snapshot"), "voice.meter")
+            try:
+                return float(f[3])
+            except (IndexError, ValueError):
+                return None
+
+        got = wait_for(lambda: (lambda x: x if x is not None and abs(x - TONE_RMS_DB) <= 3.0 else None)(meter_value()), 15, 0.3)
+        check(got is not None, f"the panel's meter tracks the injected tone while muted (within 3 dB of {TONE_RMS_DB:.1f})", f"reads {meter_value()}")
+        check(not r.voice().get("mic") and r.sent() == sent_p, "the meter moved while muted and nothing was sent to the room",
+              f"mic={r.voice().get('mic')} sent {sent_p} -> {r.sent()}")
+        check(r.captures() != [], "while the meter is on screen the microphone stream is held open (muted)", ", ".join(r.captures()))
+        click.do("press", node="tab.volumes")
+        # The tab's own meter lease is let go (test-room-menu.gd checks that against the session), but
+        # while muted the mute hint holds the stream by its own requester id, so it stays open.
+        time.sleep(4.5)  # past the 3 s lease
+        check(r.captures() != [], "the volumes tab shows no meter, but the mute hint still holds the muted microphone open (its own lease)", ", ".join(r.captures()))
+        click.do("press", node="tab.own")
+        check(bool(wait_for(lambda: r.captures() != [], 6)), "back on the first tab the meter holds it again")
+
+        # --- the mute hint, with the menu closed: muted + speech shows it, silence fades it, unmuted shows nothing
+        def hint():
+            f = line(click.do("snapshot"), "hud")
+            return (f[2] == "1", f[4]) if len(f) > 4 else (False, "")
+
+        click.do("show", False)  # the menu is closed: only the hint is on screen
+        sent_h = r.sent()
+        shown = wait_for(lambda: hint() == (True, "speaking_muted") or None, 8, 0.2)
+        check(bool(shown), "muted, menu closed, speech-level input: the hint is visible (You are muted)", f"hint {hint()}")
+        check(r.captures() != [] and not r.voice().get("mic"), "the hint holds the capture stream open while muted (the answer to: is the device already open)", ", ".join(r.captures()))
+        check(r.sent() == sent_h, "nothing reached the room while the hint showed", f"sent {sent_h} -> {r.sent()}")
+        feeder.kill()
+        t_stop = time.time()
+        gone = wait_for(lambda: (not hint()[0]) or None, 6, 0.1)
+        took = time.time() - t_stop
+        check(bool(gone) and took <= 3.0, "the speech stops: the hint is gone within 3 s (hold 0.8 s + fade 0.6 s + level and frame latency)", f"after {took:.1f} s, hint {hint()}")
+        time.sleep(1.5)
+        check(r.captures() != [], "with no speech and still muted the stream stays open for the hint (this is what the owner is asked about)", ", ".join(r.captures()))
+        check(r.sent() == sent_h, "and still nothing was sent", f"sent {sent_h} -> {r.sent()}")
+        feeder = vda.start_feeder(rig, env, wav, SOURCE)
+        click.do("mic", True)  # unmute with the tone in
+        # A change of mute shows the hint on purpose ("Mic on", 1.5 s): assert that pulse, then that
+        # speech-level input while unmuted never shows "You are muted".
+        pulse = wait_for(lambda: hint() == (True, "unmuted") or None, 3, 0.1)
+        check(bool(pulse), "unmuting shows the one-off change pulse (Mic on), as intended", f"hint {hint()}")
+        gone_p = wait_for(lambda: (not hint()[0]) or None, 5, 0.1)
+        check(bool(gone_p), "the pulse ends by itself while the speech goes on", f"hint {hint()}")
+        seen = set()
+        end = time.time() + 2.0
+        while time.time() < end:
+            seen.add(hint())
+            time.sleep(0.1)
+        check(seen == {(False, "")}, "unmuted with speech-level input: no hint after the pulse", f"saw {sorted(seen)}")
+        click.do("mic", False)
+        wait_for(lambda: not r.voice().get("mic"), 10)
+        click.do("show", True, wait=60)
+
+        # live, then a test, then mute during it
+        click.do("mic", True)
+        wait_for(lambda: r.voice().get("mic") and r.captures() != [], 15)
+        s1 = r.sent()
+        time.sleep(1.0)
+        check(r.sent() > s1, "control: live with a tone in, the room is sent audio", f"sent {s1} -> {r.sent()}")
+        click.do("press", node="voice.test")
+        seq: list[str] = []
+        sent_during: list[tuple[str, int]] = []
+        muted_at = None
+        end = time.time() + 25
+        while time.time() < end:
+            sn = click.do("snapshot")
+            n = note(sn)
+            kind = "recording" if n.startswith("Recording") else "playing" if n.startswith("Playing") else "done" if n.startswith("Done") else ""
+            if kind and (not seq or seq[-1] != kind):
+                seq.append(kind)
+            if kind in ("recording", "playing"):
+                sent_during.append((kind, r.sent()))
+            if kind == "recording" and muted_at is None:
+                rm = click.do("mic", False)  # mute while the test runs
+                muted_at = len(sent_during)
+            if kind == "done":
+                break
+            time.sleep(0.1)
+        check(seq == ["recording", "playing", "done"], "the test button goes recording, playing, done", " -> ".join(seq))
+        steady = [v for _, v in sent_during[(muted_at or 0) + 3:]]
+        check(len(steady) >= 4 and len(set(steady)) == 1, "muting during the test: nothing is sent to the room while it records and plays back",
+              f"{len(steady)} samples, sent values {sorted(set(steady))}")
+        v = r.voice()
+        check(not v.get("mic"), "after the test the microphone is muted, as the person left it", f"mic={v.get('mic')}")
+        sn = click.do("snapshot")
+        check(line(sn, "voice.test")[3:5] == ["", "Test mic"], "the test button is back to Test mic", repr(line(sn, "voice.test")))
+        # Two clients of the same kind: a second panel (another process) holds the meter too; the
+        # first one closing must not take the second's lease with it (they ask under different names).
+        click2 = vda.Click(rig, godot, client, r.senv, out, name="click2")
+        click2.do("show", True, wait=60)
+        click2.do("snapshot", wait=60)
+        time.sleep(1.5)  # its first lease is in
+        click.do("free")
+        gaps = 0
+        for _ in range(25):
+            if r.captures() == []:
+                gaps += 1
+            time.sleep(0.1)
+        check(gaps == 0, "one client closing its menu does not take the other's meter lease with it", f"{gaps} samples with no capture stream")
+        # leaving: the panel process ends, its meter lease is RELEASED (not left to lapse: the lease
+        # lasts 3 s, so a stream that is closed in well under that was let go on the way out)
+        t0 = time.time()
+        click2.do("quit", wait=1)  # (no answer comes: the process ends; this waits its full second)
+        closed = wait_for(lambda: r.captures() == [], 8, 0.05)
+        took = time.time() - t0
+        check(bool(closed) and took < 2.0, "the panel exits: its meter lease is released at once, not left to expire in 3 s",
+              f"after {took:.1f} s: {', '.join(r.captures())}")
+
     # --- no device ---------------------------------------------------------------------------
     server = next(p for p in rig.procs if getattr(p, "pname", "") == "pipewire-pulse")
     server.terminate()
@@ -310,6 +491,8 @@ def main() -> int:
     ap.add_argument("--prim", default=str(vda.ROOT / "target/debug/prim"))
     ap.add_argument("--out", default=None)
     ap.add_argument("--keep", action="store_true")
+    ap.add_argument("--godot", default=None, help="a Godot binary: also drive the real voice panel (needs the native extension staged in --client)")
+    ap.add_argument("--client", default=str(vda.ROOT / "client"), help="the Godot project directory (default: the repo's client/)")
     ap.add_argument("--leak", action="store_true", help="deliberate fault: the loopback leaks the microphone to the room")
     a = ap.parse_args()
     prim = Path(a.prim).resolve()
@@ -341,7 +524,7 @@ def main() -> int:
     print(f"voice meter and loopback test{' (LEAK FAULT ON)' if a.leak else ''}: {prim}")
     try:
         if vda.start_servers(rig, env):
-            run(rig, prim, env, out, a.leak)
+            run(rig, prim, env, out, a.leak, a.godot, Path(a.client))
     finally:
         try:
             rig.teardown(prim=prim)

@@ -518,7 +518,8 @@ async fn voice_level(socket: &std::path::Path, args: &Args) -> Result<ExitCode> 
         return Ok(ExitCode::FAILURE);
     }
     let path = prim_client::paths::voice_levels(socket);
-    let lease = |on| session.call(&SessionRequest::VoiceMonitor { on });
+    let who = format!("ctl-level-{}", std::process::id());
+    let lease = |on| session.call(&SessionRequest::VoiceMonitor { on, who: who.clone() });
     if let Err(e) = lease(true) {
         eprintln!("prim ctl: the session did not take it: {e}");
         return Ok(ExitCode::FAILURE);
@@ -644,7 +645,7 @@ fn voice_test(socket: &std::path::Path, args: &Args) -> Result<ExitCode> {
         },
     };
     if args.has("cancel") {
-        return match session.call(&SessionRequest::VoiceTest { seconds: 0, cancel: true }) {
+        return match session.call(&SessionRequest::VoiceTest { seconds: 0, cancel: true, renew: false }) {
             Ok(_) => {
                 println!("cancelled");
                 Ok(ExitCode::SUCCESS)
@@ -655,7 +656,7 @@ fn voice_test(socket: &std::path::Path, args: &Args) -> Result<ExitCode> {
             }
         };
     }
-    let mut st = match session.call(&SessionRequest::VoiceTest { seconds, cancel: false }) {
+    let mut st = match session.call(&SessionRequest::VoiceTest { seconds, cancel: false, renew: false }) {
         Ok(st) => st,
         Err(e) => {
             eprintln!("prim ctl: the test was not started: {e}");
@@ -705,8 +706,9 @@ fn voice_test(socket: &std::path::Path, args: &Args) -> Result<ExitCode> {
         }
         std::thread::sleep(Duration::from_millis(250));
         polls += 1;
-        // The recording is held only while this process says it is still here.
-        st = match if polls % 4 == 0 { session.call(&SessionRequest::VoiceMonitor { on: true }) } else { session.call(&SessionRequest::Status) } {
+        // The recording is held only while this process says it is still here: the test's own
+        // lease, not a meter's.
+        st = match if polls % 4 == 0 { session.call(&SessionRequest::VoiceTest { seconds: 0, cancel: false, renew: true }) } else { session.call(&SessionRequest::Status) } {
             Ok(st) => st,
             Err(e) => {
                 eprintln!("prim ctl: {e}");

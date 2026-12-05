@@ -295,7 +295,7 @@ impl PrimMovieSpeakers {
         }
         let mut p = AudioStreamPlayer::new_alloc();
         p.set_name("Out");
-        p.set_bus("Master");
+        p.set_bus("Media"); // a bus room_video.gd adds; Godot falls back to Master without it
         p.set_stream(&self.stream.clone().upcast::<AudioStream>());
         self.base_mut().add_child(&p);
         self.player = Some(p.clone());

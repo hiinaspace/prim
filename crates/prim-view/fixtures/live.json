@@ -1,0 +1,97 @@
+{
+ "name": "live",
+ "title": "Microphone live",
+ "source": "captured from a real prim session (CI bundle) on a private sound-server graph by tools/record-voice-states.py; `phase` added offline by the session's phase_of rule (re-record with tools/record-voice-states.py once the session emits it)",
+ "frames": [
+  {
+   "t_ms": 0,
+   "ok": true,
+   "voice": {
+    "running": true,
+    "wanted": true,
+    "mic": false,
+    "deaf": false,
+    "state": "running",
+    "detail": "",
+    "pid": 2393273,
+    "starts": 1,
+    "audio_open": true,
+    "audio_error": "",
+    "phase": "ready"
+   }
+  },
+  {
+   "t_ms": 500,
+   "ok": true,
+   "voice": {
+    "running": true,
+    "wanted": true,
+    "mic": true,
+    "deaf": false,
+    "state": "running",
+    "detail": "",
+    "pid": 2393273,
+    "starts": 1,
+    "audio_open": false,
+    "audio_error": "opening the audio devices",
+    "phase": "starting"
+   }
+  },
+  {
+   "t_ms": 1000,
+   "ok": true,
+   "voice": {
+    "running": true,
+    "wanted": true,
+    "mic": true,
+    "deaf": false,
+    "state": "running",
+    "detail": "",
+    "pid": 2393273,
+    "starts": 1,
+    "audio_open": true,
+    "audio_error": "",
+    "phase": "ready"
+   }
+  },
+  {
+   "t_ms": 2501,
+   "ok": true,
+   "voice": {
+    "running": true,
+    "wanted": true,
+    "mic": true,
+    "deaf": false,
+    "state": "running",
+    "detail": "",
+    "pid": 2393273,
+    "starts": 1,
+    "audio_open": true,
+    "audio_error": "",
+    "phase": "ready"
+   }
+  },
+  {
+   "t_ms": 3751,
+   "ok": true,
+   "voice": {
+    "running": true,
+    "wanted": true,
+    "mic": true,
+    "deaf": false,
+    "state": "running",
+    "detail": "",
+    "pid": 2393273,
+    "starts": 1,
+    "audio_open": true,
+    "audio_error": "",
+    "phase": "ready"
+   }
+  }
+ ],
+ "phases": [
+  "ready",
+  "starting",
+  "ready"
+ ]
+}

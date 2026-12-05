@@ -122,6 +122,9 @@ pub enum TestOp {
     Cancel,
     /// Record this many seconds (0: the default) then play them back.
     Start { seconds: u8 },
+    /// The requester is still here: keeps a running test's lease (it lapses about 3 s after
+    /// the last start or renewal, and a recording nobody waits for is abandoned).
+    Renew,
 }
 
 /// The microphone level as the client measured it: RMS and peak in hundredths of a dBFS
@@ -430,6 +433,7 @@ impl RtMsg {
                     TestOp::Leave => (0u8, 0u8),
                     TestOp::Cancel => (1, 0),
                     TestOp::Start { seconds } => (2, *seconds),
+                    TestOp::Renew => (3, 0),
                 };
                 w.u8(0x89).u32(*req).u8(tri(*monitor)).u8(op).u8(secs);
             }
@@ -568,6 +572,7 @@ impl RtMsg {
                 let test = match (op, seconds) {
                     (0, 0) => TestOp::Leave,
                     (1, 0) => TestOp::Cancel,
+                    (3, 0) => TestOp::Renew,
                     (2, s) if s <= loopback::MAX_SECONDS => TestOp::Start { seconds: s },
                     _ => return Err(DecodeError::Field("test op")),
                 };
@@ -667,6 +672,11 @@ mod tests {
                 monitor: None,
                 test: TestOp::Cancel,
             },
+            RtMsg::VoiceAudioControl {
+                req: 6,
+                monitor: Some(false),
+                test: TestOp::Renew,
+            },
             RtMsg::VoiceAudio {
                 ack: 4,
                 mic: Some(MicLevel {
@@ -719,7 +729,8 @@ mod tests {
             vec![0x87, 1, 0, 0, 0, 1, 1],
             // audio control: req 0, unknown op, a seconds value on a cancel, too long a test
             vec![0x89, 0, 0, 0, 0, 0, 0, 0],
-            vec![0x89, 1, 0, 0, 0, 0, 3, 0],
+            vec![0x89, 1, 0, 0, 0, 0, 4, 0],
+            vec![0x89, 1, 0, 0, 0, 0, 3, 2],
             vec![0x89, 1, 0, 0, 0, 0, 1, 4],
             vec![0x89, 1, 0, 0, 0, 0, 2, 11],
             // audio report: absent level with numbers, unknown state, a reason that is not text

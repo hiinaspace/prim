@@ -101,6 +101,9 @@ func toggle_chase() -> void:
 
 
 func _unhandled_key_input(ev: InputEvent) -> void:
+	# The desktop menu is open (it joins this group): its keys are not the avatar's.
+	if get_tree().get_nodes_in_group("menu_open").size() > 0:
+		return
 	if ev is InputEventKey and ev.pressed and not ev.echo:
 		if ev.keycode == KEY_F2:
 			toggle_drive()
