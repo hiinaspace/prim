@@ -48,6 +48,10 @@ func run(main, m: String, d: String) -> void:
 		var ws := preload("res://world/tests/world_stills.gd").new()
 		add_child(ws)
 		ws.run(main, d)
+	elif mode == "worldstills4":
+		var ws4 := preload("res://world/tests/world_stills4.gd").new()
+		add_child(ws4)
+		ws4.run(main, d)
 	elif mode == "worldstills3":
 		var ws3 := preload("res://world/tests/world_stills3.gd").new()
 		add_child(ws3)
