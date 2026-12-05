@@ -181,8 +181,8 @@ func _desktop_size() -> void:
 		var h1080: float = sz.y / 1080.0
 		check(body >= roundi(16.0 * h1080) and body <= roundi(18.0 * h1080) + 1, "%dx%d: body text %d px (Basis-sized: 16-18 at 1080 high, scaled)" % [sz.x, sz.y, body])
 		check(ctl >= roundi(21.0 * h1080) - 1 and ctl <= roundi(24.0 * h1080) + 1, "%dx%d: button and tab text %d px (21-24 at 1080 high, scaled)" % [sz.x, sz.y, ctl])
-		var row: Control = panel._controls["tab.room"]
-		check(row.size.y >= 48.0 * h1080 - 1.0, "%dx%d: rows are at least Basis's 48 px at 1080 (tab row %d px)" % [sz.x, sz.y, row.size.y])
+		var row: Control = panel._controls["room.name"]
+		check(absf(row.size.y - 48.0 * h1080) <= 3.0 * h1080, "%dx%d: a row is about Basis's 48 px at 1080 (%.1f px)" % [sz.x, sz.y, row.size.y])
 		check(panel.size.x <= sz.x and panel.size.y <= sz.y, "%dx%d: the whole window is on screen" % [sz.x, sz.y])
 		menu.set_open(false)
 	# a narrow window shrinks it to fit rather than overflowing
@@ -191,6 +191,21 @@ func _desktop_size() -> void:
 		menu.set_open(true)
 		await frames()
 		check(menu.window_rect().size.x <= 600.0, "a narrow 600x1000 window: the menu fits (%.0f px wide)" % menu.window_rect().size.x)
+		var wr: Rect2 = menu.window_rect()
+		var shape: float = menu.voice_panel.logical_size.x / menu.voice_panel.logical_size.y
+		check(absf(wr.size.x / wr.size.y - shape) < 0.02, "and keeps its shape (%.3f vs %.3f)" % [wr.size.x / wr.size.y, shape])
+		menu.set_open(false)
+		for tiny in [Vector2(150, 150), Vector2(80, 400), Vector2(1280, 800)]:
+			menu.view_override = tiny
+			menu.set_open(true)
+			await frames()
+			var tr: Rect2 = menu.window_rect()
+			check(tr.size.x <= tiny.x + 0.5 and tr.size.y <= tiny.y + 0.5 and tr.position.x >= -0.5, "%s window: the menu never exceeds it (%s)" % [tiny, tr.size])
+			menu.set_open(false)
+		menu.view_override = Vector2(1280, 800)
+		menu.set_open(true)
+		await frames()
+		check(absf(menu.window_rect().size.y / 800.0 - 0.76) < 0.02, "16:10 (1280x800): about 76%% of the height (%.3f)" % (menu.window_rect().size.y / 800.0))
 		menu.set_open(false)
 	menu.queue_free()
 	s.queue_free()
@@ -240,6 +255,28 @@ func _desktop_icon() -> void:
 	menu.set_open(false)
 	await frames()
 	check(hud.icon_visible(), "the menu closed again: it is back")
+	# the V key toggles the microphone, but not while a text field has the keyboard
+	var kev := InputEventKey.new()
+	kev.physical_keycode = KEY_V
+	kev.keycode = KEY_V
+	kev.pressed = true
+	var mics0: int = s.count("mic_on") + s.count("mic_off")
+	if menu.has_method("_input"):
+		menu._input(kev)
+	await frames()
+	check(s.count("mic_on") + s.count("mic_off") == mics0 + 1, "V toggles the microphone from the desktop")
+	menu.set_open(true)
+	await frames()
+	var name_edit: LineEdit = menu.voice_panel._controls.get("room.name")
+	if name_edit != null:
+		name_edit.grab_focus()
+		await frames()
+		menu._input(kev)
+		await frames()
+		check(s.count("mic_on") + s.count("mic_off") == mics0 + 1, "V typed into a text field does not toggle it")
+		name_edit.release_focus()
+	menu.set_open(false)
+	await frames()
 	# the fade: a few ticks after the speech stops, the icon is dimmer and still red
 	var t := 30000 + 1000
 	var seen_dim := false
@@ -478,6 +515,99 @@ func _vr() -> void:
 	check(absf(v3 - v2) < 0.5, "released: pointing around no longer moves it (%.0f)" % v3)
 	check(s.count("voice_gain") > 0, "and the volume reached the session (%d voice_gain calls)" % s.count("voice_gain"))
 
+	# -- two triggers: the hand that pressed owns the pointer until it lets go
+	var vs0: float = float(menu.voice_panel._controls["volume.voice"].get_node("Bar").value)
+	aim("right", p0 + n * 0.35, p0)
+	await frames()
+	pull("right", 1.0)
+	await frames()
+	check(vr.owner_side == "right", "the right hand owns the pointer after its press")
+	aim("right", p1 + n * 0.35, p1)
+	await frames()
+	point_at(menu, "left", "tab.room")
+	await frames()
+	pull("left", 1.0)
+	await frames()
+	check(vr.owner_side == "right" and not vr.hands["left"].captured, "a second trigger on a control is ignored while the first is held")
+	check(tab_of(menu) == "volumes", "and clicks nothing")
+	pull("right", 0.0)
+	await frames()
+	var vh := float(menu.voice_panel._controls["volume.voice"].get_node("Bar").value)
+	check(absf(vh - 150.0) <= 6.0 and vr.owner_side == "", "the first hand's release lands at its own position (%.0f) and frees the pointer" % vh)
+	pull("left", 0.0)
+	await frames()
+	check(tab_of(menu) == "volumes", "the other hand's later release does not click the tab it was pressed over")
+	aim("left", Vector3(-0.5, 1.4, -0.2), Vector3(-2, 1.4, -3))
+	await frames()
+
+	# -- a release with no hit cancels instead of clicking
+	var tab_own: Button = menu.voice_panel._controls["tab.own"]
+	point_at(menu, "right", "tab.own")
+	await frames()
+	check(tab_own.is_hovered(), "pointing at a tab hovers it")
+	pull("right", 1.0)
+	await frames()
+	var ro: Vector3 = rig.hand_nodes["right"].global_position
+	aim("right", ro, ro + vr.quad.global_basis.x) # now parallel to the panel
+	await frames()
+	pull("right", 0.0)
+	await frames()
+	check(tab_of(menu) == "volumes", "the ray turned parallel to the panel, then released: the press is cancelled, no click")
+	check(vr.owner_side == "" and not tab_own.is_hovered(), "and the hover is gone")
+	point_at(menu, "right", "tab.own")
+	await frames()
+	pull("right", 1.0)
+	await frames()
+	aim("right", ro, ro - vr.quad.global_basis.z * 3.0) # pointing away from the panel (into the room)
+	await frames()
+	pull("right", 0.0)
+	await frames()
+	check(tab_of(menu) == "volumes", "pointing away, then released: no click either")
+	point_at(menu, "right", "tab.own")
+	await frames()
+	check(tab_own.is_hovered(), "hovering again")
+	aim("right", ro, ro + vr.quad.global_basis.x * 2.0)
+	await frames()
+	check(not tab_own.is_hovered(), "the ray leaves the menu with nothing held: the hover clears")
+	# pressed on a tab and released off the panel's edge (ray still hits the plane): cancelled
+	point_at(menu, "right", "tab.own")
+	await frames()
+	pull("right", 1.0)
+	await frames()
+	var off: Vector3 = panel_point(vr, Vector2(vr.viewport.size.x + 300, 100))
+	aim("right", off + n * 0.35, off)
+	await frames()
+	pull("right", 0.0)
+	await frames()
+	check(tab_of(menu) == "volumes", "released past the panel's edge: cancelled")
+
+	# -- the beam runs from the hand to the dot, whatever the direction
+	var hand_pos := Vector3(0.45, 1.25, -0.1)
+	var tgt: Vector3 = panel_point(vr, center_px(menu, "tab.volumes"))
+	aim("right", hand_pos, tgt)
+	await frames()
+	var lz: MeshInstance3D = vr.hands["right"].laser
+	var e0: Vector3 = lz.global_transform * Vector3(0, 0, -0.5)
+	var e1: Vector3 = lz.global_transform * Vector3(0, 0, 0.5)
+	var ends_ok: bool = (e0.distance_to(hand_pos) < 0.002 and e1.distance_to(tgt) < 0.002) or (e1.distance_to(hand_pos) < 0.002 and e0.distance_to(tgt) < 0.002)
+	check(ends_ok, "a slanted ray: the beam's two ends are the hand and the hit point (%s %s)" % [e0, e1])
+	check(absf(e0.distance_to(e1) - hand_pos.distance_to(tgt)) < 0.002, "and its length is the distance to the hit")
+	# a ray along the room's X, with the hit 0.35 m away: the old scaling left it 1 m long
+	var hx := Vector3(-0.2, 1.3, -0.3)
+	var rx_hit: Dictionary = vr.ray_hit(hx, Vector3.RIGHT)
+	var ps_len := vr.STUB
+	aim("right", hx, hx + Vector3.RIGHT)
+	await frames()
+	var e2: Vector3 = lz.global_transform * Vector3(0, 0, -0.5)
+	var e3: Vector3 = lz.global_transform * Vector3(0, 0, 0.5)
+	check(absf(e2.distance_to(e3) - (float(rx_hit["t"]) if (not rx_hit.is_empty() and rx_hit["inside"]) else ps_len)) < 0.002, "a ray along the room's X: the beam is as long as its stub or hit, not a metre (%.3f)" % e2.distance_to(e3))
+
+	# -- the menu is drawn over the world
+	var qm: StandardMaterial3D = vr.quad.material_override
+	check(qm.no_depth_test and qm.render_priority > 0, "the menu quad is drawn without a depth test: a wall nearer than the menu cannot hide it")
+	check((vr.hands["right"].laser.material_override as StandardMaterial3D).no_depth_test and (vr.hands["right"].dot.material_override as StandardMaterial3D).no_depth_test, "so are the beam and the dot")
+	check(qm.texture_filter == BaseMaterial3D.TEXTURE_FILTER_LINEAR, "the viewport texture has no mip chain, so the material uses plain bilinear")
+
 	# -- text fields are not usable, and say so
 	point_at(menu, "right", "tab.room")
 	await frames()
@@ -550,14 +680,30 @@ func _vr() -> void:
 	lb.rig = rig
 	lb.chase = Camera3D.new()
 	rig.add_child(lb.chase)
-	put("left", "ax_button", true)
-	await frames()
+	var mic_ops: int = s.count("mic_on") + s.count("mic_off")
+	var menu_state: bool = menu.open
+	put("left", "ax_touch", true)
+	put("left", "by_touch", true)
+	await frames(2)
 	var smp: Dictionary = lb.sample()
-	check(absf(float(smp["curls"][0]) - 0.7) < 0.01, "A/X down: the left thumb is raised in the body pose (curl %.2f)" % float(smp["curls"][0]))
-	put("left", "ax_button", false)
-	await frames()
+	check(absf(float(smp["curls"][0]) - 0.7) < 0.01, "a thumb resting on A/X and B/Y: raised in the body pose (curl %.2f)" % float(smp["curls"][0]))
+	put("left", "ax_touch", false)
+	put("left", "by_touch", false)
+	put("left", "primary_touch", true)
+	await frames(2)
 	smp = lb.sample()
-	check(absf(float(smp["curls"][0])) < 0.01, "and relaxed when it is released")
+	check(absf(float(smp["curls"][0]) - 0.7) < 0.01, "or on the stick")
+	put("left", "primary_touch", false)
+	await frames(2)
+	smp = lb.sample()
+	check(absf(float(smp["curls"][0])) < 0.01, "and relaxed when it is lifted")
+	check(s.count("mic_on") + s.count("mic_off") == mic_ops and menu.open == menu_state, "posing the thumb (touch only) never toggled the microphone or the menu")
+	put("left", "ax_button", true)
+	await frames(2)
+	smp = lb.sample()
+	check(absf(float(smp["curls"][0])) < 0.01, "a click alone (no touch) does not raise the thumb: the pose reads the touch sensors")
+	put("left", "ax_button", false)
+	await frames(2)
 	# not the menu's laser: the hand pose handed to the body is the controller's
 	check(((smp["left"] as Transform3D).origin).distance_to(rig.hand_nodes["left"].global_position) < 0.001, "the body gets the controller's own pose")
 
