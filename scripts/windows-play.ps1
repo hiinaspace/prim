@@ -1,13 +1,13 @@
 # One command: the Prim daemon plus the desktop client window, then a clean stop of both.
 #
 #   powershell -ExecutionPolicy Bypass -File windows-play.ps1 [-Join <invite>] [-Name <name>]
-#              [-Dir <folder>] [-Socket <path>] [-Headless]
+#              [-Dir <folder>] [-Socket <path>] [-Headless] [-RoomArgs <extra `prim room` options>]
 #
 # <folder> (default: this script's folder) holds prim.exe, prim-client.exe (the engine),
 # prim-client.pck (the game), prim_native.dll. Without -Join this founds a room (print an
 # invite with `prim.exe ctl invite`); with -Join it joins that room. Closing the window stops
 # the daemon through the protocol and checks that nothing started here is left running.
-param([string]$Join, [string]$Name = $env:USERNAME, [string]$Dir = $PSScriptRoot, [string]$Socket, [switch]$Headless)
+param([string]$Join, [string]$Name = $env:USERNAME, [string]$Dir = $PSScriptRoot, [string]$Socket, [switch]$Headless, [string[]]$RoomArgs)
 $ErrorActionPreference = 'Stop'
 $prim = Join-Path $Dir 'prim.exe'; $engine = Join-Path $Dir 'prim-client.exe'
 foreach ($f in $prim, $engine, (Join-Path $Dir 'prim-client.pck'), (Join-Path $Dir 'prim_native.dll')) {
@@ -17,6 +17,7 @@ function Quote([string]$a) { '"' + ($a -replace '(\\*)"', '$1$1\"' -replace '(\\
 $mode = if ($Join) { @('join', $Join) } else { @('found') }
 $argv = @('room') + $mode
 if ($Socket) { $argv += @('--socket', $Socket) }
+if ($RoomArgs) { $argv += $RoomArgs }
 $out = Join-Path ([IO.Path]::GetTempPath()) ("prim-play-" + [guid]::NewGuid().ToString('N').Substring(0, 8) + '.log')
 $d = Start-Process -FilePath $prim -ArgumentList ($argv | ForEach-Object { Quote $_ }) -PassThru -WindowStyle Hidden -RedirectStandardOutput $out -RedirectStandardError "$out.err"
 $null = $d.Handle

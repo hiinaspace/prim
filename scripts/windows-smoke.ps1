@@ -7,7 +7,7 @@
 # (both daemons stop through the protocol, endpoint files are gone, no process we started
 # is left). Exit code 0 unless a stage FAILed. Runs in a private temp directory and
 # redirects the per-user directories into it. Signals only PIDs this script started.
-param([Parameter(Mandatory = $true)][string]$Prim, [string]$Engine, [string]$Bot, [string]$ClientDir)
+param([Parameter(Mandatory = $true)][string]$Prim, [string]$Engine, [string]$Bot, [string]$ClientDir, [string]$Remote, [string]$RemotePeer)
 $ErrorActionPreference = 'Stop'
 $Prim = (Resolve-Path $Prim).Path
 $root = Join-Path ([IO.Path]::GetTempPath()) ("prim-smoke-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
@@ -52,35 +52,47 @@ function Members($d) {
 
 $daemons = @()
 try {
-    $A = Start-Daemon 'a' @('found'); $daemons += $A
-    if (-not (Wait-Ready $A 60)) { Stage 'found' 'FAIL' ("no ready: " + (Get-Content $A.Out, $A.Err -ErrorAction SilentlyContinue | Out-String)); throw 'stop' }
-    Stage 'found' 'PASS' "pid $($A.Proc.Id)"
+    if ($Remote) {
+        # Remote mode: this machine's daemon joins a room hosted elsewhere (a Linux machine; its
+        # daemon has a bot publishing a moving pose), and the desktop client attaches to ours.
+        $ja = @('join', $Remote, '--relay', 'none'); if ($RemotePeer) { $ja += @('--peer-addr', $RemotePeer) }
+        $A = Start-Daemon 'a' $ja; $daemons += $A
+        if (-not (Wait-Ready $A 90)) { Stage 'join' 'FAIL' ("no ready: " + (Get-Content $A.Out, $A.Err -ErrorAction SilentlyContinue | Out-String)); throw 'stop' }
+        $ok = $false
+        for ($i = 0; $i -lt 120 -and -not $ok; $i++) { $m = Members $A; $ok = $m -and @($m.members).Count -ge 2; if (-not $ok) { Start-Sleep -Milliseconds 500 } }
+        if ($ok) { Stage 'join' 'PASS' 'joined the remote room, 2 members' } else { Stage 'join' 'FAIL' 'the remote room never showed a second member'; throw 'stop' }
+        $B = $null
+    } else {
+        $A = Start-Daemon 'a' @('found'); $daemons += $A
+        if (-not (Wait-Ready $A 60)) { Stage 'found' 'FAIL' ("no ready: " + (Get-Content $A.Out, $A.Err -ErrorAction SilentlyContinue | Out-String)); throw 'stop' }
+        Stage 'found' 'PASS' "pid $($A.Proc.Id)"
 
-    $st = $null
-    for ($i = 0; $i -lt 40 -and -not $st; $i++) { $st = Members $A; if (-not $st) { Start-Sleep -Milliseconds 500 } }
-    if (-not $st -or $st.lifecycle -ne 'open' -or @($st.members).Count -ne 1) { Stage 'ctl' 'FAIL' ($st | ConvertTo-Json -Depth 3 -Compress); throw 'stop' }
-    Stage 'ctl' 'PASS' 'open, 1 member'
+        $st = $null
+        for ($i = 0; $i -lt 40 -and -not $st; $i++) { $st = Members $A; if (-not $st) { Start-Sleep -Milliseconds 500 } }
+        if (-not $st -or $st.lifecycle -ne 'open' -or @($st.members).Count -ne 1) { Stage 'ctl' 'FAIL' ($st | ConvertTo-Json -Depth 3 -Compress); throw 'stop' }
+        Stage 'ctl' 'PASS' 'open, 1 member'
 
-    $inv = Ctl $A @('invite')
-    if ($inv.Rc -ne 0 -or -not $inv.Out) { Stage 'join' 'FAIL' "invite: $($inv.Out)"; throw 'stop' }
-    $B = Start-Daemon 'b' @('join', $inv.Out); $daemons += $B
-    if (-not (Wait-Ready $B 60)) { Stage 'join' 'FAIL' 'joiner not ready'; throw 'stop' }
-    $ok = $false
-    for ($i = 0; $i -lt 120 -and -not $ok; $i++) {
-        $ma = Members $A; $mb = Members $B
-        $ok = $ma -and $mb -and @($ma.members).Count -eq 2 -and @($mb.members).Count -eq 2
-        if (-not $ok) { Start-Sleep -Milliseconds 500 }
+        $inv = Ctl $A @('invite')
+        if ($inv.Rc -ne 0 -or -not $inv.Out) { Stage 'join' 'FAIL' "invite: $($inv.Out)"; throw 'stop' }
+        $B = Start-Daemon 'b' @('join', $inv.Out); $daemons += $B
+        if (-not (Wait-Ready $B 60)) { Stage 'join' 'FAIL' 'joiner not ready'; throw 'stop' }
+        $ok = $false
+        for ($i = 0; $i -lt 120 -and -not $ok; $i++) {
+            $ma = Members $A; $mb = Members $B
+            $ok = $ma -and $mb -and @($ma.members).Count -eq 2 -and @($mb.members).Count -eq 2
+            if (-not $ok) { Start-Sleep -Milliseconds 500 }
+        }
+        if ($ok) { Stage 'join' 'PASS' 'both daemons see 2 members' } else { Stage 'join' 'FAIL' 'member lists differ after 60 s' }
+
     }
-    if ($ok) { Stage 'join' 'PASS' 'both daemons see 2 members' } else { Stage 'join' 'FAIL' 'member lists differ after 60 s' }
-
     if ($Engine) {
         # The desktop client attaches to daemon A; a bot on daemon B publishes a known moving
         # pose (tools/test-pose.py runs the same scenario on Linux). The client checks that the
         # avatar tracks it and writes <test dir>\main.report.json.
-        if (-not $Bot) { Stage 'pose' 'FAIL' '-Engine needs -Bot'; throw 'stop' }
+        if (-not $Bot -and -not $Remote) { Stage 'pose' 'FAIL' '-Engine needs -Bot'; throw 'stop' }
         $td = Join-Path $root 'pose'; New-Item -ItemType Directory -Force (Join-Path $td 'data') | Out-Null
-        $botp = Start-Process -FilePath $Bot -ArgumentList (@('--socket', $B.Sock, '--name', 'pose-bot', '--watch', (Join-Path $td 'watch.jsonl')) | ForEach-Object { Quote $_ }) -PassThru -WindowStyle Hidden -RedirectStandardOutput (Join-Path $td 'bot.out') -RedirectStandardError (Join-Path $td 'bot.err')
-        $null = $botp.Handle
+        $botp = $null; if (-not $Remote) { $botp = Start-Process -FilePath $Bot -ArgumentList (@('--socket', $B.Sock, '--name', 'pose-bot', '--watch', (Join-Path $td 'watch.jsonl')) | ForEach-Object { Quote $_ }) -PassThru -WindowStyle Hidden -RedirectStandardOutput (Join-Path $td 'bot.out') -RedirectStandardError (Join-Path $td 'bot.err')
+        $null = $botp.Handle }
         $env:XDG_RUNTIME_DIR = Join-Path (Join-Path $root 'a') 'xdg_runtime_dir'
         $env:XDG_DATA_HOME = Join-Path $td 'data'
         $env:PRIM_BIN = $Prim
@@ -98,7 +110,7 @@ try {
             } else { Stage 'pose' 'FAIL' ("engine exit $($e.ExitCode), no report; " + ((Get-Content (Join-Path $td 'godot.out') -Tail 8 -ErrorAction SilentlyContinue) -join ' | ')) }
         }
         if ($results[-1][1] -eq 'FAIL') { foreach ($f in 'godot.out', 'godot.err', 'bot.err') { Write-Host "--- pose/$f"; Get-Content (Join-Path $td $f) -Tail 25 -ErrorAction SilentlyContinue | Write-Host } }
-        if (-not $botp.HasExited) { Stop-Process -Id $botp.Id -Force -ErrorAction SilentlyContinue }   # our own child
+        if ($botp -and -not $botp.HasExited) { Stop-Process -Id $botp.Id -Force -ErrorAction SilentlyContinue }   # our own child
     } else { Stage 'pose' 'SKIP' 'no -Engine given (no Windows engine build exists yet)' }
 } catch { if ($_.Exception.Message -ne 'stop') { Stage 'scenario' 'FAIL' $_.Exception.Message } }
 finally {
