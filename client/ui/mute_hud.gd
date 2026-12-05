@@ -32,6 +32,11 @@ const TEX_PX := 128
 const Drift := preload("res://ui/hud_drift.gd")
 
 static var _tex := {}
+## The clocks the drift reads (seams for tests): the wall clock once, when the icon is put on the
+## head, to start at a different place each launch; then only the steady tick counter, so a
+## correction of the system clock cannot make the icon jump.
+static var wall_clock: Callable = Callable(Time, "get_unix_time_from_system")
+static var ticks_msec: Callable = Callable(Time, "get_ticks_msec")
 
 var kind := "mute"
 var reason := ""
@@ -45,6 +50,8 @@ var view_override := Vector2.ZERO # (tests: a headless window is 64 x 64)
 ## The clock (seconds) that the headset icon's slow drift reads (ui/hud_drift.gd); negative means
 ## the wall clock. Tests set it.
 var drift_t := -1.0
+var _drift_phase := 0.0
+var _drift_start_ms := 0
 var _icon: TextureRect
 var _head: MeshInstance3D
 var _head_mat: StandardMaterial3D
@@ -121,6 +128,8 @@ static func _slash_distance(p: Vector2) -> float:
 
 ## Put the icon on the camera (the headset): a small unshaded quad, drawn over the world.
 func setup_head(camera: Node3D) -> void:
+	_drift_phase = float(wall_clock.call())
+	_drift_start_ms = int(ticks_msec.call())
 	_head = MeshInstance3D.new()
 	_head.name = "MuteIcon"
 	var q := QuadMesh.new()
@@ -195,7 +204,7 @@ func _layout() -> void:
 func _drift_frame() -> void:
 	if _head == null or not is_instance_valid(_head):
 		return
-	var t := drift_t if drift_t >= 0.0 else Time.get_unix_time_from_system()
+	var t := drift_t if drift_t >= 0.0 else _drift_phase + float(int(ticks_msec.call()) - _drift_start_ms) / 1000.0
 	_head.position = Drift.shift(HEAD_OFFSET, t)
 
 

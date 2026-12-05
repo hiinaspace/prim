@@ -44,6 +44,7 @@ const MAX_RAY := 120.0
 const STUB := 0.6 # the laser's length when it points at nothing
 const OUTSIDE := Vector2(-4096, -4096) # a pointer position off the panel
 const KB_GAP := 0.02 # metres between the menu's lower edge and the keyboard's upper edge
+const FLOOR_CLEAR := 0.05 # the keyboard's bottom corners stay at least this far above the floor
 
 const Keyboard := preload("res://ui/vr_keyboard.gd")
 
@@ -218,17 +219,19 @@ func summon() -> void:
 	var x := Vector3.UP.cross(z).normalized()
 	var y := z.cross(x)
 	quad.transform = Transform3D(Basis(x, y, z), pos)
+	# Crouched or looking down, the keyboard under the menu would hang below the floor: the menu
+	# and the keyboard go up together (the keyboard's place is kept for it even while closed).
+	var low := _kb_low(_kb_transform(quad.transform, head))
+	if low < FLOOR_CLEAR:
+		quad.position.y += FLOOR_CLEAR - low
 	summons += 1
 	if kb.open:
 		_place_keyboard()
 
 
-## The keyboard sits right under the menu, centred, turned to face the head (so it is tilted
-## toward you from the menu's plane).
-func _place_keyboard() -> void:
-	var origin: Node3D = get_parent()
-	var head: Vector3 = origin.global_transform.affine_inverse() * rig.xr_camera.global_position
-	var mq: Transform3D = quad.transform
+## Where the keyboard sits for a menu at `mq`: right under its lower edge, centred, turned to
+## face the head (so it is tilted toward you from the menu's plane).
+func _kb_transform(mq: Transform3D, head: Vector3) -> Transform3D:
 	var mh: float = (quad.mesh as QuadMesh).size.y
 	var kh: float = (kb.quad.mesh as QuadMesh).size.y
 	var pos: Vector3 = mq.origin - mq.basis.y * (mh / 2.0 + KB_GAP + kh / 2.0)
@@ -236,7 +239,19 @@ func _place_keyboard() -> void:
 	var x := Vector3.UP.cross(z)
 	x = x.normalized() if x.length() > 0.001 else mq.basis.x
 	var y := z.cross(x)
-	kb.quad.transform = Transform3D(Basis(x, y, z), pos)
+	return Transform3D(Basis(x, y, z), pos)
+
+
+## The lowest height (in the play space, whose floor is 0) of the keyboard's bottom corners.
+func _kb_low(kt: Transform3D) -> float:
+	var ks: Vector2 = (kb.quad.mesh as QuadMesh).size
+	return minf((kt * Vector3(-ks.x / 2.0, -ks.y / 2.0, 0.0)).y, (kt * Vector3(ks.x / 2.0, -ks.y / 2.0, 0.0)).y)
+
+
+func _place_keyboard() -> void:
+	var origin: Node3D = get_parent()
+	var head: Vector3 = origin.global_transform.affine_inverse() * rig.xr_camera.global_position
+	kb.quad.transform = _kb_transform(quad.transform, head)
 
 
 func _field_requested(id: String, label: String, text: String) -> void:
@@ -368,6 +383,10 @@ func _pointers() -> void:
 	var own: Hand = hands.get(owner_side)
 	if own != null:
 		var r: Dictionary = own.res.get(owner_surf, {})
+		if owner_surf == kb_surf and not r.is_empty() and r["inside"]:
+			kb.hold_check(_clamped(r["px"], kb_surf))
+		else:
+			kb.hold_check(OUTSIDE) # the ray is off the keyboard: a held Del lets go
 		if not own.tracked or r.is_empty():
 			if edges[owner_side][1] or not own.down or not own.tracked:
 				_cancel()
@@ -388,6 +407,7 @@ func _pointers() -> void:
 				_cancel()
 			_end_hold()
 		return
+	kb.hold_check(OUTSIDE)
 	# 3. no hold: hover follows the hand that points at a surface (the right one first)
 	var pick := ""
 	if active != "" and hands[active].hit:

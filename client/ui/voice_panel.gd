@@ -541,12 +541,20 @@ func _make(n: Dictionary) -> Control:
 			var le := LineEdit.new()
 			le.clip_contents = true
 			le.text_changed.connect(func(t): _field_changed(id, t))
+			# In the headset a field asks for the keyboard on a completed click: the press arms it,
+			# the release on the field fires it (a click taken off the field does nothing).
+			var armed := [false]
 			le.gui_input.connect(func(e):
-				if vr_mode and e is InputEventMouseButton and e.pressed and e.button_index == MOUSE_BUTTON_LEFT:
-					if le.get_meta("tree_editable", false):
-						field_edit_requested.emit(id, le.placeholder_text, le.text)
-					else:
-						menu.note("That field is read-only."))
+				if vr_mode and e is InputEventMouseButton and e.button_index == MOUSE_BUTTON_LEFT:
+					if e.pressed:
+						armed[0] = true
+					elif armed[0]:
+						armed[0] = false
+						if Rect2(Vector2.ZERO, le.size).has_point(e.position):
+							if le.get_meta("tree_editable", false):
+								field_edit_requested.emit(id, le.placeholder_text, le.text)
+							else:
+								menu.note("That field is read-only."))
 			return le
 		"select":
 			var c := Control.new()
