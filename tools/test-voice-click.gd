@@ -105,11 +105,14 @@ func _process(dt: float) -> bool:
 				menu.activate("voice.deaf")
 		"deaf":
 			blocked = _press("voice.deaf", bool(c.get("on", false)))
+		"show":
+			# Open or close the popup, as a person would: the meter is held only while it is open.
+			menu.visible = bool(c.get("on", false))
 		"press":
 			# Any control by node id, as a click: a disabled one answers in the notice instead.
 			blocked = _off(str(c.get("node", "")))
 			menu.activate(str(c.get("node", "")))
 	pending = {"id": int(c.get("id", 0)), "blocked": blocked}
 	# Let the session's reply and a couple of status polls reach the menu.
-	settle = 0.1 if str(c.get("op", "")) in ["snapshot", "press"] else 1.2
+	settle = 0.1 if str(c.get("op", "")) in ["snapshot", "press", "show"] else 1.2
 	return false

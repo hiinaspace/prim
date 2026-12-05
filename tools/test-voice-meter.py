@@ -352,6 +352,7 @@ def run(rig, prim: Path, env: dict, out: Path, leak: bool, godot: str | None = N
             f = line(snap, "voice.test.note")
             return f[4] if len(f) > 4 else ""
 
+        click.do("show", True, wait=60)  # the popup is open: that is what holds the meter
         snap = click.do("snapshot", wait=60)
         check(bool(snap) and snap["dump"][0].split("|")[2] == "own", "the panel opens on its first tab, connected to the session", snap["dump"][0] if snap else "no answer")
         r.ctl("session", "mic", "off")
