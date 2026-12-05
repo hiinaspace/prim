@@ -49,6 +49,13 @@ class _Session extends Node:
 	func _apply_session(_d) -> void: pass
 
 
+class _Video extends Node:
+	var available := true
+	var status_text := "Nothing loaded."
+	func is_spatial() -> bool: return false
+	func load_source(_s) -> void: pass
+
+
 class _Rig extends Node3D:
 	var camera: Camera3D
 	var xr_active := true
@@ -153,6 +160,8 @@ func _initialize() -> void:
 	await _desktop_icon()
 	await _vr()
 	await _vr_keyboard()
+	await _vr_keyboard_fix()
+	await _vr_keyboard_media()
 	await _desktop_no_keyboard()
 	await _drift()
 	print("test-vr-basics: %s" % ("FAILED (%d)" % bad if bad > 0 else "all passed"))
@@ -861,8 +870,9 @@ func kb_type(vr, side: String, s: String) -> void:
 
 
 ## A fresh headset rig with the menu open on the Room page (name field) and a session.
-func vr_rig() -> Dictionary:
+func vr_rig(phase := "in_room", with_video := false) -> Dictionary:
 	var s := _Session.new()
+	s.phase = phase
 	s.voice = ready_voice()
 	root.add_child(s)
 	var rig := _Rig.new()
@@ -886,8 +896,12 @@ func vr_rig() -> Dictionary:
 	menu.settings_path = "/tmp/prim-vrkb-test-settings.json"
 	root.add_child(menu)
 	menu.rig = rig
-	menu.setup(s, null)
-	return {"s": s, "rig": rig, "menu": menu, "cam": cam}
+	var vid = null
+	if with_video:
+		vid = _Video.new()
+		root.add_child(vid)
+	menu.setup(s, vid)
+	return {"vid": vid, "s": s, "rig": rig, "menu": menu, "cam": cam}
 
 
 func field_dump(menu, id: String) -> String:
@@ -1012,15 +1026,10 @@ func _vr_keyboard() -> void:
 	check(kb.buffer == "Aa b", "space")
 
 	# -- copy and paste go through the system clipboard
-	var real_clip := DisplayServer.has_feature(DisplayServer.FEATURE_CLIPBOARD)
-	if real_clip:
-		DisplayServer.clipboard_set("probe-1")
-		real_clip = DisplayServer.clipboard_get() == "probe-1"
-	if not real_clip:
-		var store := {"t": ""}
-		kb.clip_get = func(): return store["t"]
-		kb.clip_set = func(t): store["t"] = t
-	print("note: the clipboard in this run is %s" % ("the real DisplayServer one" if real_clip else "a stand-in (the headless display server has none)"))
+	# (always a stand-in: the routine suite never touches the operator's real clipboard)
+	var store := {"t": ""}
+	kb.clip_get = func(): return store["t"]
+	kb.clip_set = func(t): store["t"] = t
 	await kb_click(vr, "right", "copy")
 	check(kb.clip_get.call() == "Aa b", "Copy puts the line on the clipboard: '%s'" % kb.clip_get.call())
 	kb.clip_set.call("  https://example.org/v?x=1\n")
@@ -1114,9 +1123,12 @@ func _vr_keyboard() -> void:
 	check(not kb.open, "reopening the menu: the keyboard stays closed")
 	# -- re-summon takes the keyboard along
 	await kb_click_menu(menu, "right", "room.name")
+	await kb_type(vr, "right", "zq")
+	var draft_before: String = kb.buffer
 	w["cam"].position = Vector3(2.5, 1.6, 0.0)
 	await frames(3)
 	check(kb.quad.global_position.distance_to(w["cam"].global_position) < 1.0 and kb.open, "the menu coming back to the head brings the open keyboard with it")
+	check(kb.buffer == draft_before and kb.field_id == "room.name" and not kb.holding(), "and it keeps the draft ('%s') with no key held" % kb.buffer)
 	w["cam"].position = Vector3(0, 1.6, 0)
 	menu.set_open(false)
 	await frames(2)
@@ -1265,4 +1277,257 @@ func _drift() -> void:
 	check(dh.icon_center() == c0, "the desktop icon does not move with the clock")
 	for n in [dm, s2, menu, w["rig"], w["s"]]:
 		n.queue_free()
+	await frames(2)
+
+
+# ---- the keyboard, fix round -----------------------------------------------------------------
+
+func away(side: String) -> void:
+	aim(side, Vector3(0.2, 1.2, -0.3), Vector3(0.2, 3.0, -0.3))
+
+
+func type_any(vr, side: String, str_: String) -> void:
+	for ch in str_:
+		if vr.kb.needs_sym(ch):
+			await kb_click(vr, side, "sym")
+		await kb_click(vr, side, ch)
+
+
+func _vr_keyboard_fix() -> void:
+	var w := vr_rig("choose")
+	var menu = w["menu"]
+	var vr = menu.vr
+	var cam: Camera3D = w["cam"]
+	var kb = vr.get("kb")
+	if kb == null:
+		check(false, "fix round: the keyboard exists")
+		return
+	var store := {"t": ""}
+	kb.clip_get = func(): return store["t"]
+	kb.clip_set = func(t): store["t"] = t
+	for side in ["left", "right"]:
+		pose(side, Transform3D(Basis.IDENTITY, Vector3(side == "left" and -0.2 or 0.2, 1.2, -0.3)))
+		put(side, "trigger", 0.0)
+	menu.set_open(true)
+	await frames(3)
+
+	# 1. a held backspace stops repeating the moment the ray is off Del
+	for mode in ["misses the plane", "off the edge", "over the menu"]:
+		await kb_click_menu(menu, "right", "room.name")
+		await kb_click(vr, "right", "clear")
+		await kb_type(vr, "right", "abcdefghijklmnop")
+		kb_point(vr, "right", "back")
+		await frames()
+		pull("right", 1.0)
+		await frames()
+		kb.tick(0.6)
+		var n0: int = kb.buffer.length()
+		check(n0 < 16 and kb.holding(), "(%s) held Del repeats while the ray is on it (%d left)" % [mode, n0])
+		if mode == "misses the plane":
+			away("right")
+		elif mode == "off the edge":
+			aim("right", Vector3(0.2, 1.2, -0.3), Vector3(5.0, 1.2, -0.3))
+		else:
+			point_at(menu, "right", "tab.room")
+		await frames()
+		check(not kb.holding(), "(%s) repeat stops as soon as the ray leaves Del" % mode)
+		kb.tick(2.0)
+		check(kb.buffer.length() == n0, "(%s) and a second more deletes nothing (%d)" % [mode, kb.buffer.length()])
+		pull("right", 0.0)
+		await frames(2)
+		check(kb.buffer.length() == n0, "(%s) the release deletes nothing either" % mode)
+		kb.cancel()
+		await frames()
+
+	# 4. every RFC 3986 reserved and unreserved character can be typed, and every key is big
+	var rfc := ":/?#[]@!$&'()*+,;=-._~%"
+	for ch in rfc:
+		check(kb.key_control(ch) != null, "the character '%s' has a key" % ch)
+	var smallest := 99.0
+	for id in kb.key_ids():
+		var sz: Vector2 = kb.key_world_size(id)
+		smallest = minf(smallest, minf(sz.x, sz.y))
+	check(smallest >= 0.04, "with the symbols page every key is still at least 4 cm (%.1f)" % (smallest * 100.0))
+	await kb_click_menu(menu, "right", "room.token")
+	await kb_click(vr, "right", "clear")
+	await kb_click(vr, "right", "sym")
+	check(kb.sym, "Sym shows the symbols page")
+	await kb_click(vr, "right", "~")
+	check(kb.buffer == "~" and not kb.sym, "a symbol is typed and the page goes back by itself")
+	await kb_type(vr, "right", "prim1ab")
+	await kb_click(vr, "right", "enter")
+	var tok_vr := field_dump(menu, "room.token")
+	var te: LineEdit = menu.voice_panel._controls["room.token"]
+	te.text = ""
+	te.text_changed.emit("")
+	te.text = "~prim1ab"
+	te.text_changed.emit("~prim1ab")
+	check(field_dump(menu, "room.token") == tok_vr and "~prim1ab" in tok_vr, "room address: the commit equals the desktop path")
+	te.text = ""
+	te.text_changed.emit("")
+
+	# 3. a field opens on a completed click only
+	await kb_click_menu(menu, "right", "room.name")
+	await kb_click(vr, "right", "clear")
+	await kb_type(vr, "right", "zz")
+	point_at(menu, "right", "room.token")
+	await frames()
+	pull("right", 1.0)
+	await frames()
+	away("right")
+	await frames()
+	pull("right", 0.0)
+	await frames(3)
+	check(kb.open and kb.field_id == "room.name" and kb.buffer == "zz", "a cancelled click on another field leaves the draft alone (field %s, '%s')" % [kb.field_id, kb.buffer])
+	point_at(menu, "right", "room.token")
+	await frames()
+	pull("right", 1.0)
+	await frames()
+	check(kb.field_id == "room.name" and kb.buffer == "zz", "the press alone changes nothing")
+	pull("right", 0.0)
+	await frames(3)
+	check(kb.field_id == "room.token" and kb.buffer == te.text, "a completed click on another field opens that one (the first draft is dropped)")
+	kb.cancel()
+
+	# 7. paste takes the first non-empty line and says so; delete removes a whole character
+	store["t"] = "\n  https://a.example/\r\nhttps://b.example/\n"
+	await kb_click_menu(menu, "right", "room.name")
+	await kb_click(vr, "right", "clear")
+	await kb_click(vr, "right", "paste")
+	check(kb.buffer == "https://a.example/", "Paste with several lines takes the first one: '%s'" % kb.buffer)
+	check("first line" in kb.hint_text(), "and the keyboard says so: '%s'" % kb.hint_text())
+	await kb_click(vr, "right", "clear")
+	store["t"] = "e" + String.chr(0x301)
+	await kb_click(vr, "right", "paste")
+	await kb_click(vr, "right", "back")
+	check(kb.buffer == "", "Del removes a letter with its accent in one press (%d left)" % kb.buffer.length())
+	store["t"] = "a" + String.chr(0x1F468) + String.chr(0x200D) + String.chr(0x1F469)
+	await kb_click(vr, "right", "paste")
+	await kb_click(vr, "right", "back")
+	check(kb.buffer == "a", "and a joined emoji whole (%d left)" % kb.buffer.length())
+	# a long paste does not stall the UI, and the line shows the end with the caret, unclipped
+	await kb_click(vr, "right", "clear")
+	store["t"] = "x".repeat(20000)
+	await kb_click(vr, "right", "paste")
+	var t0 := Time.get_ticks_usec()
+	var shown: String = kb._fit(kb.line_text())
+	var ms := (Time.get_ticks_usec() - t0) / 1000.0
+	check(ms < 50.0, "fitting a 20000-character line took %.1f ms" % ms)
+	check(shown.ends_with("|") and kb.line_fits(), "the rendered line ends with the caret and fits its box")
+	await kb_click(vr, "right", "clear")
+	await kb_type(vr, "right", "short")
+	check(kb.line_fits() and kb.rendered_line() == "short|", "a short line is shown whole: '%s'" % kb.rendered_line())
+	kb.cancel()
+
+	# 5. crouched, looking down: the keyboard stays above the floor
+	menu.set_open(false)
+	await frames(2)
+	cam.position = Vector3(0, 0.7, 0)
+	cam.rotation = Vector3(deg_to_rad(-70.0), 0, 0)
+	menu.set_open(true)
+	await frames(3)
+	await kb_click_menu(menu, "right", "room.name")
+	check(kb.open, "(crouched) the keyboard opens")
+	var kq: Transform3D = kb.quad.global_transform
+	var kqs: Vector2 = (kb.quad.mesh as QuadMesh).size
+	var low := 99.0
+	for sx in [-0.5, 0.5]:
+		low = minf(low, (kq * Vector3(kqs.x * sx, -kqs.y / 2.0, 0)).y)
+	check(low >= 0.04, "(crouched) the keyboard's bottom corners are %.2f m above the floor" % low)
+	var mq: Transform3D = vr.quad.global_transform
+	var mqs: Vector2 = (vr.quad.mesh as QuadMesh).size
+	var gap: float = (mq.affine_inverse() * (kq * Vector3(0, kqs.y / 2.0, 0))).y + mqs.y / 2.0
+	check(gap < 0.001, "(crouched) it still does not overlap the menu")
+	cam.position = Vector3(0, 1.6, 0)
+	cam.rotation = Vector3.ZERO
+	menu.set_open(false)
+	await frames(2)
+	for victim in [menu, w["rig"], w["s"]]:
+		victim.queue_free()
+	await frames(2)
+
+	# 6. the drift follows a steady clock: a step of the wall clock does not move the icon
+	var MH = load("res://ui/mute_hud.gd")
+	if not ("wall_clock" in MH):
+		check(false, "the mute hud reads its clocks through seams (wall_clock, ticks_msec)")
+		return
+	var wall := {"t": 1000.0}
+	var ticks := {"ms": 5000}
+	MH.wall_clock = func(): return wall["t"]
+	MH.ticks_msec = func(): return ticks["ms"]
+	var w2 := vr_rig()
+	await frames(2)
+	var hud = w2["menu"].hud()
+	var icon: MeshInstance3D = hud.head_icon()
+	var base := Vector3(-0.175, -0.17, -0.5)
+	var hd = load("res://ui/hud_drift.gd")
+	ticks["ms"] = 15000
+	await frames(2)
+	check(icon.position.distance_to(hd.shift(base, 1010.0)) < 1e-5, "10 s after the start it is where the path says for start + 10 s")
+	wall["t"] = 99999.0
+	await frames(2)
+	check(icon.position.distance_to(hd.shift(base, 1010.0)) < 1e-5, "the wall clock jumping a day does not move it")
+	wall["t"] = 5.0
+	ticks["ms"] = 16000
+	await frames(2)
+	check(icon.position.distance_to(hd.shift(base, 1011.0)) < 1e-5, "nor going backwards; one more second of steady time moves it by the path's own step")
+	MH.wall_clock = func(): return Time.get_unix_time_from_system()
+	MH.ticks_msec = func(): return Time.get_ticks_msec()
+	for victim in [w2["menu"], w2["rig"], w2["s"]]:
+		victim.queue_free()
+	await frames(2)
+
+
+func _vr_keyboard_media() -> void:
+	var w := vr_rig("in_room", true)
+	var menu = w["menu"]
+	var vr = menu.vr
+	var kb = vr.get("kb")
+	if kb == null:
+		check(false, "media: the keyboard exists")
+		return
+	var store := {"t": ""}
+	kb.clip_get = func(): return store["t"]
+	kb.clip_set = func(t): store["t"] = t
+	for side in ["left", "right"]:
+		pose(side, Transform3D(Basis.IDENTITY, Vector3(side == "left" and -0.2 or 0.2, 1.2, -0.3)))
+		put(side, "trigger", 0.0)
+	menu.set_open(true)
+	await frames(3)
+	# 2. a long value is never changed by opening it, copying it or pressing Enter
+	menu.voice_panel.activate("tab.theater")
+	await frames(3)
+	var long := "https://cdn.example.org/v/clip.mp4?sig=" + "a1B2".repeat(400) + "&exp=17"
+	check(long.length() > 1024, "(the test URL is %d characters)" % long.length())
+	check(menu.voice_panel.commit_field("theater.source", long), "the long URL is in the media field")
+	var dump_long := field_dump(menu, "theater.source")
+	await kb_click_menu(menu, "right", "theater.source")
+	check(kb.open and kb.buffer == long, "opening it: the draft is the whole value (%d of %d)" % [kb.buffer.length(), long.length()])
+	await kb_click(vr, "right", "copy")
+	check(store["t"] == long, "Copy gives the whole value")
+	await kb_click(vr, "right", "enter")
+	check(field_dump(menu, "theater.source") == dump_long, "Enter on an untouched long value leaves the tree exactly as it was")
+	await kb_click_menu(menu, "right", "theater.source")
+	await kb_click(vr, "right", "clear")
+	await kb_click(vr, "right", "paste")
+	check(kb.buffer == long, "Paste of the long value is not cut (%d)" % kb.buffer.length())
+	kb.cancel()
+	# the media URL typed through the keyboard reaches the tree as the desktop path does
+	var ml: LineEdit = menu.voice_panel._controls["theater.source"]
+	await kb_click_menu(menu, "right", "theater.source")
+	await kb_click(vr, "right", "clear")
+	await type_any(vr, "right", "http://[::1]:8080/a+b?c=d")
+	check(kb.buffer == "http://[::1]:8080/a+b?c=d", "an IPv6 literal with a plus is typed with the keys: '%s'" % kb.buffer)
+	await kb_click(vr, "right", "enter")
+	var vr_media := field_dump(menu, "theater.source")
+	ml.text = ""
+	ml.text_changed.emit("")
+	ml.text = "http://[::1]:8080/a+b?c=d"
+	ml.text_changed.emit("http://[::1]:8080/a+b?c=d")
+	check(field_dump(menu, "theater.source") == vr_media and "[::1]" in vr_media, "media URL: the commit equals the desktop path")
+	ml.text = ""
+	ml.text_changed.emit("")
+
+	for victim in [menu, w["rig"], w["s"]]:
+		victim.queue_free()
 	await frames(2)
