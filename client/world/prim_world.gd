@@ -152,7 +152,73 @@ static func _apply(root: Node3D, placement: Dictionary) -> void:
 	var shadows := bool(env.get("shadows", true))
 	for l in root.find_children("*", "DirectionalLight3D", true, false):
 		(l as DirectionalLight3D).shadow_enabled = shadows # glTF has no shadow flag
+	var mats = rootmeta_materials(root)
+	if mats is Dictionary and not (mats as Dictionary).is_empty():
+		for w in apply_material_markup(root, mats, root.get_meta("prim_world_textures", [])):
+			(placement.warnings as Array).append(w)
 	_filter_textures(root)
+
+
+static func rootmeta_materials(root: Node) -> Variant:
+	var rm: Dictionary = root.get_meta("prim_world_root", {})
+	return rm.get("materials", null)
+
+
+## `PRIM_world.materials` (docs/PRIM_WORLD.md): {material name: {detail: {uv, normal, albedo, albedo_gain, blend}, clearcoat, clearcoat_roughness}}.
+## Maps glTF-inexpressible features onto built-in StandardMaterial3D settings only. Returns warnings (a named material that no mesh uses).
+static func apply_material_markup(root: Node, markup: Dictionary, textures: Array) -> Array:
+	var seen := {}
+	for mi in root.find_children("*", "MeshInstance3D", true, false):
+		var mesh: Mesh = (mi as MeshInstance3D).mesh
+		if mesh == null:
+			continue
+		for i in mesh.get_surface_count():
+			var m := mesh.surface_get_material(i) as BaseMaterial3D
+			if m == null or seen.has(m) or not markup.has(m.resource_name):
+				continue
+			seen[m] = true
+			_configure_material(m, markup[m.resource_name], textures)
+	var warns := []
+	for name in markup:
+		if not _has_material(seen, name):
+			warns.append("materials markup names '%s', which no mesh uses" % name)
+	return warns
+
+
+static func _has_material(seen: Dictionary, name: String) -> bool:
+	for m in seen:
+		if (m as Material).resource_name == name:
+			return true
+	return false
+
+
+static func _configure_material(m: BaseMaterial3D, cfg, textures: Array) -> void:
+	if not cfg is Dictionary:
+		return
+	var d = cfg.get("detail", null)
+	if d is Dictionary:
+		var n = d.get("normal", null)
+		if n is String and n == "normalTexture":
+			m.detail_normal = m.normal_texture # the glTF normal texture is the detail's (its TEXCOORD_1 tiles; Godot reads it on UV1, so move it)
+			m.normal_texture = null
+			m.normal_enabled = false
+		elif n != null and int(n) >= 0 and int(n) < textures.size():
+			m.detail_normal = textures[int(n)]
+		var a = d.get("albedo", null)
+		if a != null and int(a) >= 0 and int(a) < textures.size():
+			m.detail_albedo = textures[int(a)]
+		m.detail_uv_layer = BaseMaterial3D.DETAIL_UV_2 if int(d.get("uv", 1)) == 1 else BaseMaterial3D.DETAIL_UV_1
+		m.detail_blend_mode = {"mix": BaseMaterial3D.BLEND_MODE_MIX, "add": BaseMaterial3D.BLEND_MODE_ADD,
+			"sub": BaseMaterial3D.BLEND_MODE_SUB, "mul": BaseMaterial3D.BLEND_MODE_MUL}.get(str(d.get("blend", "mul")), BaseMaterial3D.BLEND_MODE_MUL)
+		m.detail_enabled = true
+	var gain := float(cfg.get("albedo_gain", 1.0))
+	if gain != 1.0:
+		var lin := m.albedo_color.srgb_to_linear()
+		m.albedo_color = Color(lin.r * gain, lin.g * gain, lin.b * gain, lin.a).linear_to_srgb()
+	if cfg.has("clearcoat"):
+		m.clearcoat_enabled = float(cfg.clearcoat) > 0.0
+		m.clearcoat = float(cfg.clearcoat)
+		m.clearcoat_roughness = float(cfg.get("clearcoat_roughness", 0.5))
 
 
 ## Optional `light` on the screen role ({energy, range}): an AreaLight3D the size of the screen, facing the room (the screen quad faces +Z, a
@@ -183,18 +249,24 @@ static func _filter_textures(root: Node) -> void:
 			if m == null:
 				continue
 			m.texture_filter = BaseMaterial3D.TEXTURE_FILTER_LINEAR_WITH_MIPMAPS_ANISOTROPIC
-			var t := m.albedo_texture
-			if t == null:
-				continue
-			if not done.has(t):
-				var img := t.get_image()
-				if img != null and not img.has_mipmaps():
-					img = img.duplicate()
-					img.generate_mipmaps()
-					done[t] = ImageTexture.create_from_image(img)
-				else:
-					done[t] = t
-			m.albedo_texture = done[t]
+			m.albedo_texture = _mipped(m.albedo_texture, done, false)
+			if m.detail_enabled: # a tiling detail set at ~1000 texels/m aliases without mips
+				m.detail_albedo = _mipped(m.detail_albedo, done, false)
+				m.detail_normal = _mipped(m.detail_normal, done, true)
+
+
+static func _mipped(t: Texture2D, done: Dictionary, normal_map: bool) -> Texture2D:
+	if t == null:
+		return null
+	if not done.has(t):
+		var img := t.get_image()
+		if img != null and not img.has_mipmaps():
+			img = img.duplicate()
+			img.generate_mipmaps(normal_map)
+			done[t] = ImageTexture.create_from_image(img)
+		else:
+			done[t] = t
+	return done[t]
 
 
 static func _color(v, fallback: Color) -> Color:
