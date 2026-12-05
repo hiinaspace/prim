@@ -19,6 +19,7 @@ waitfor() { local secs=$1; shift; for _ in $(seq 1 $((secs*4))); do "$@" >/dev/n
 open_room() { ctl "$1" status --json 2>/dev/null | grep -q '"lifecycle": *"open"'; }
 session_up() { ctl "$1" session status >/dev/null 2>&1; }
 session_down() { ! session_up "$1"; }
+voice_audio() { ctl "$1" session status 2>/dev/null | tr -d ' \n' | grep -q '"running":true.*"audio_open":true'; }
 have_json() { [[ -s $1 ]]; }
 if [[ ${WINDOWED:-0} == 1 ]]; then
     Xvfb :77 -screen 0 1280x720x24 -nolisten tcp >"$OUT/xvfb.log" 2>&1 &
@@ -34,6 +35,8 @@ echo "== host check and help"; "$P" play --help 2>&1 | head -2
 
 case ${CASE:-pair} in
 pair)
+    # voice stays ON, against ALSA's null device (silence in, nothing out): no real microphone or speaker is opened
+    printf 'pcm.!default { type null }\nctl.!default { type hw card 0 }\n' >"$HOME/.asoundrc"
     # a: cold start, no session. The menu opens by itself; its own "Host a room" button makes the room.
     "$P" play --profile a "${HEAD[@]}" --no-update -- --menu-test "$OUT/menu-a.json" --menu-host --menu-keep --no-publish >"$OUT/win-a1.log" 2>&1 &
     A1=$!
@@ -45,11 +48,11 @@ pair)
     "$P" play --profile b "${HEAD[@]}" --no-update -- --menu-test "$OUT/menu-b.json" --menu-keep --no-publish >"$OUT/win-b1.log" 2>&1 &
     B1=$!
     waitfor 60 have_json "$OUT/menu-b.json" || { log "FAIL b: the menu test wrote nothing"; exit 3; }
-    ctl b session voice off >/dev/null 2>&1; ctl a session voice off >/dev/null 2>&1
     ctl b session join "$tok" >"$OUT/join.txt" 2>&1 || { log "FAIL join"; cat "$OUT/join.txt"; exit 3; }
     waitfor 40 open_room b || { log "FAIL b has no open room"; exit 3; }
     log "both profiles are in the room"
     # the running version, from the processes themselves
+    waitfor 30 voice_audio a && log "a: voice running with an open audio device (null)" || log "FAIL a: voice has no open audio device"
     ctl a session status > "$OUT/session-status-a.json" 2>&1
     # second windows of the same profiles: the verify oracles, as prim-try --pair --check
     pids=()
