@@ -49,12 +49,15 @@ vda = importlib.util.module_from_spec(_spec)
 sys.modules["vda"] = vda
 _spec.loader.exec_module(vda)
 
-SINK, SINK2, BADSINK = vda.SINK, "prim-test-sink2", "prim-test-sinkbad"
-SRC, SRC2, BADSRC = vda.SOURCE, "prim-test-source2", "prim-test-sourcebad"
-vda.NODES[SINK2] = ("Audio/Sink", 2000, None)
-vda.NODES[SRC2] = ("Audio/Source/Virtual", 2000, None)
-vda.NODES[BADSINK] = ("Audio/Sink", 1000, None)
-vda.NODES[BADSRC] = ("Audio/Source/Virtual", 1000, None)
+N_SINK2, N_SRC2, N_BADSINK, N_BADSRC = "prim-test-sink2", "prim-test-source2", "prim-test-sinkbad", "prim-test-sourcebad"
+vda.NODES[N_SINK2] = ("Audio/Sink", 2000, None)
+vda.NODES[N_SRC2] = ("Audio/Source/Virtual", 2000, None)
+vda.NODES[N_BADSINK] = ("Audio/Sink", 1000, None)
+vda.NODES[N_BADSRC] = ("Audio/Source/Virtual", 1000, None)
+# voice's stable ids are the backend's: "pulseaudio:" and the node name.
+ID = "pulseaudio:"
+SINK, SINK2, BADSINK = ID + vda.SINK, ID + N_SINK2, ID + N_BADSINK
+SRC, SRC2, BADSRC = ID + vda.SOURCE, ID + N_SRC2, ID + N_BADSRC
 # Keep the 24-bit source out of the way of "the default": it is not used here.
 F_A, F_B, F_C = 523.0, 880.0, 330.0  # microphone 1, microphone 2, the media stand-in
 TALK = 440.0  # what B says
@@ -78,7 +81,7 @@ class Rec:
         self.path = Path(rig.rt) / f"rec-{src}.f32"
         f = open(self.path, "wb")
         p = subprocess.Popen(["parec", f"--device={src}.monitor", "--raw", "--format=float32le", f"--rate={RATE}",
-                              "--channels=1"], env=rig.env(penv), stdout=f, stderr=subprocess.DEVNULL,
+                              "--channels=1", "--latency-msec=20"], env=rig.env(penv), stdout=f, stderr=subprocess.DEVNULL,
                              stdin=subprocess.DEVNULL, start_new_session=True)
         p.pname = "parec"
         rig.procs.append(p)
@@ -112,6 +115,31 @@ def wav_tail(path: Path, secs: float = 0.6):
         return []
     fr = struct.unpack(f"<{2 * k}f", body[(n - k) * 8: n * 8])
     return list(fr[0::2])
+
+
+def silence_wav(path: Path, secs: int = 300) -> None:
+    """Zeros: a stream that keeps a null sink running, so its monitor always carries fresh samples."""
+    import wave
+    with wave.open(str(path), "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(RATE)
+        w.writeframes(b"\0\0" * RATE * secs)
+
+
+def feed(rig, env, wav: Path, name: str, target: str):
+    """Play `wav` into the null source `target`, as a node of its own name (two feeders must not share port names)."""
+    rig.spawn(name, ["pw-cat", "--playback", "-P", "{ node.autoconnect = false node.name = %s }" % name, wav], env)
+    if not vda.wait_for(lambda: f"{name}:output_MONO" in vda.sh(["pw-link", "-o"], env).stdout, 10):
+        return False
+    for ch in ("FL", "FR"):
+        vda.sh(["pw-link", f"{name}:output_MONO", f"{target}:input_{ch}"], env)
+    return True
+
+
+def caps(penv) -> list[str]:
+    """Sources the voice process captures from, as voice's ids (the test's own recorders read monitors: not counted)."""
+    return [ID + n for n in vda.source_of_capture(penv) if not n.endswith(".monitor")]
 
 
 def main() -> int:
@@ -231,10 +259,13 @@ exec {real} "$@"
     vda.write_tone_wav(f1, 120, F_A)
     vda.write_tone_wav(f2, 120, F_B)
     # The feeders use the same pw-cat port names: link one at a time.
-    vda.start_feeder(rig, env, f1, SRC)
-    time.sleep(0.5)
-    vda.start_feeder(rig, env, f2, SRC2)
-    recs = {SINK: Rec(rig, penv, SINK), SINK2: Rec(rig, penv, SINK2)}
+    feed(rig, env, f1, "feed-mic1", vda.SOURCE)
+    feed(rig, env, f2, "feed-mic2", N_SRC2)
+    z = out / "zero.wav"
+    silence_wav(z)
+    for n in (vda.SINK, N_SINK2):  # keep both sinks running (a suspended null sink's monitor goes stale)
+        rig.spawn(f"keep-{n}", ["pw-cat", "--playback", "--target", n, z], env)
+    recs = {SINK: Rec(rig, penv, vda.SINK), SINK2: Rec(rig, penv, N_SINK2)}
 
     # --- the room ----------------------------------------------------------------------------
     for n in ("a", "b"):
@@ -260,9 +291,30 @@ exec {real} "$@"
     ctl_json("b", "session", "join", tok, *off, *peer)
     stb = wait_open("b")
     ctl("b", "voice", "unmute")
-    a_self = {m["key"] for m in sta["members"] if m.get("self")}
-    keys = sorted(m["key"] for m in stb["members"])
-    key_b = next((k for k in keys if k not in a_self), keys[-1])
+    (out / "status-a.json").write_text(json.dumps(sta, indent=1))
+    (out / "status-b.json").write_text(json.dumps(stb, indent=1))
+
+    def me_of(st):
+        """This session's own member key, from a status (`self`/`me` as a key, or a member flagged self)."""
+        for f in ("self", "me"):
+            if isinstance(st.get(f), str):
+                return st[f]
+            if isinstance(st.get(f), dict) and st[f].get("key"):
+                return st[f]["key"]
+        return next((m["key"] for m in st["members"] if m.get("self")), None)
+
+    key_a, key_b = me_of(sta), me_of(stb)
+    if not key_b or key_b == key_a:
+        key_b = next((m["key"] for m in sta["members"] if m["key"] != key_a), None)
+    def a_members():
+        try:
+            return json.loads(ctl("a", "status", "--json").stdout)["members"]
+        except (ValueError, KeyError):
+            return []
+
+    wait_ = vda.wait_for(lambda: any(m["key"] == key_b for m in a_members()), 20)
+    check(bool(key_b) and key_b != key_a and bool(wait_),
+          "room: A sees B as another member", f"A {key_a}, B {key_b}")
     wait = vda.wait_for
 
     # 1. devices -----------------------------------------------------------------------------
@@ -299,14 +351,14 @@ exec {real} "$@"
     # 3. input switch (microphone on) ---------------------------------------------------------
     bw = out / "b.wav"
     ctl("a", "voice", "unmute")
-    wait(lambda: vda.source_of_capture(penv), 15)
-    first = vda.source_of_capture(penv)
+    wait(lambda: caps(penv), 15)
+    first = caps(penv)
     heard1 = wait(lambda: amp(wav_tail(bw), F_A) > 0.03, 15)
     check(first == [SRC] and bool(heard1), "input: the default microphone is metered and sent (B hears 523 Hz)",
           f"capture on {first}, B hears {amp(wav_tail(bw), F_A):.3f} @523, {amp(wav_tail(bw), F_B):.3f} @880")
     r = ctl("a", "voice", "input", SRC2)
     heard2 = wait(lambda: amp(wav_tail(bw, 0.4), F_B) > 0.03 and amp(wav_tail(bw, 0.4), F_A) < 0.01, 4.0, 0.1)
-    now = vda.source_of_capture(penv)
+    now = caps(penv)
     check(r.returncode == 0 and now == [SRC2] and bool(heard2),
           "input: after the switch the new microphone is the one captured and sent",
           f"rc={r.returncode} capture on {now}, B hears {amp(wav_tail(bw, 0.4), F_A):.3f} @523, {amp(wav_tail(bw, 0.4), F_B):.3f} @880")
@@ -316,7 +368,7 @@ exec {real} "$@"
     # 4. volumes ------------------------------------------------------------------------------
     media = out / "media.wav"
     vda.write_tone_wav(media, 120, F_C)
-    rig.spawn("media", ["pw-cat", "--playback", "--target", SINK2, media], env)
+    rig.spawn("media", ["pw-cat", "--playback", "--target", N_SINK2, media], env)
     time.sleep(1.5)
 
     def settle_level(freq, secs=0.6):
@@ -357,6 +409,7 @@ exec {real} "$@"
     ctl("a", "voice", "person-volume", key_b, "25")
 
     # 5. a failed switch leaves the old device working ---------------------------------------------
+    time.sleep(1.0)
     before = recs[SINK2].level(TALK, 0.6)
     r = ctl("a", "voice", "output", BADSINK)
     time.sleep(1.0)
@@ -371,20 +424,20 @@ exec {real} "$@"
     r = ctl("a", "voice", "input", BADSRC)
     time.sleep(0.8)
     d = devs()
-    check(r.returncode != 0 and d.get("input", {}).get("selected") == SRC2 and vda.source_of_capture(penv) == [SRC2]
+    check(r.returncode != 0 and d.get("input", {}).get("selected") == SRC2 and caps(penv) == [SRC2]
           and amp(wav_tail(bw, 0.4), F_B) > 0.03,
           "failed: a microphone that will not open leaves the old one captured and sent",
-          f"rc={r.returncode} selected {d.get('input', {}).get('selected')} capture {vda.source_of_capture(penv)}")
+          f"rc={r.returncode} selected {d.get('input', {}).get('selected')} capture {caps(penv)}")
 
     # 6. muted: switching the microphone sends nothing and opens nothing -----------------------
     ctl("a", "voice", "mute")
-    wait(lambda: vda.source_of_capture(penv) == [], 8)
+    wait(lambda: caps(penv) == [], 8)
     time.sleep(1.0)
     quiet0 = max(amp(wav_tail(bw, 0.5), F_A), amp(wav_tail(bw, 0.5), F_B))
     seen: list[list[str]] = []
     r = ctl("a", "voice", "input", SRC)
     for _ in range(12):
-        seen.append(vda.source_of_capture(penv))
+        seen.append(caps(penv))
         time.sleep(0.15)
     quiet1 = max(amp(wav_tail(bw, 0.5), F_A), amp(wav_tail(bw, 0.5), F_B))
     check(r.returncode == 0 and all(s == [] for s in seen) and devs().get("input", {}).get("selected") == SRC,
@@ -410,11 +463,13 @@ exec {real} "$@"
         c = line.split("\t")
         if len(c) > 1:
             sinks[c[0]] = c[1]
+    (out / "sink-inputs.txt").write_text(vda.sh(["pactl", "list", "sink-inputs"], penv).stdout)
     on_sink = []
-    for line in vda.sh(["pactl", "list", "sink-inputs"], penv).stdout.splitlines():
-        m = re.match(r"\s*Sink:\s*(\d+)", line)
-        if m:
-            on_sink.append(sinks.get(m.group(1), "?"))
+    for blk in vda.sh(["pactl", "list", "sink-inputs"], penv).stdout.split("Sink Input #")[1:]:
+        m = re.search(r"^\s*Sink:\s*(\d+)", blk, re.M)
+        # Voice's own stream: any that the test's own pw-cat players did not make.
+        if m and "pw-cat" not in blk:
+            on_sink.append(ID + sinks.get(m.group(1), "?"))
     from_pct = lambda p: round(2000 * math.log10(p / 100))
     check(d.get("output", {}).get("selected") == SINK2 and d.get("input", {}).get("selected") == SRC
           and d.get("voice_cdb") == from_pct(70) and d.get("people", {}).get(key_b) == from_pct(25),
