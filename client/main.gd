@@ -4,7 +4,7 @@ extends Node3D
 ##
 ## User args (after `--`): --socket PATH  --desktop  --verify  --hold SECS
 ##   --name DISPLAY_NAME  (C1) --role host|guest|forged|replay|expired --test-dir DIR
-##   --report FILE  --screenshot FILE
+##   --report FILE  --screenshot FILE  --walk SECS (desktop: strafe left/right, for tests)
 ## Env: PRIM_SOCKET, PRIM_EVENT_LOG (JSONL event sink), PRIM_FAULT (views1: attach the
 ##   eye probe to a mono viewport, which must trip "render views == scene views").
 
@@ -50,13 +50,17 @@ var model := RoomModel.new()
 var view: Node3D
 var camera: Camera3D
 var xr_camera: XRCamera3D
+var mover: Node # desktop_move.gd, desktop only
 var xr_active := false
 var xrprobe: XRProbe
 var probe_vp: SubViewport
 var session # RoomSession (net/room_session.gd): host/join/invite/identity/profile
 var menu # RoomMenu (ui/room_menu.gd)
+var video # RoomVideo (media/room_video.gd): the screen's video, kept in step by prim-cowatch
 var avatars # AvatarManager (avatar/avatar_manager.gd): remote members' heads and hands
+var local_body # LocalBody (avatar/local_body.gd): my own Alicia, its IK, the solved-body sender, tracking
 var publisher # PosePublisher (avatar/pose_publisher.gd): my head and hands, 20 Hz
+var listener_sender # ListenerSender (avatar/listener_sender.gd): my head to voice, every frame
 var hand_nodes := {} # "left"/"right" -> XRController3D when in VR
 var sub_pose := -1
 var sub_profile := -1
@@ -70,11 +74,41 @@ var _checks: Array = []
 var _verify_started := false
 
 
+## Every 5 s: how many frames this process ran in that time and whether its window has focus,
+## so a run's event log shows whether an unfocused or covered window really slows down.
+var _fps_last_frames := 0
+var _fps_last_ms := 0
+var _fps_max_gap_ms := 0
+var _fps_prev_us := 0
+
+
+func _start_fps_log() -> void:
+	_fps_last_frames = Engine.get_process_frames()
+	_fps_last_ms = Time.get_ticks_msec()
+	var t := Timer.new()
+	t.wait_time = 5.0
+	t.timeout.connect(func():
+		var now := Time.get_ticks_msec()
+		var frames := Engine.get_process_frames()
+		var dt := maxf(0.001, (now - _fps_last_ms) / 1000.0)
+		PrimEvents.emit("fps", JSON.stringify({"fps": snappedf((frames - _fps_last_frames) / dt, 0.1),
+			"focused": get_window().has_focus(), "seconds": snappedf(dt, 0.1),
+			"max_gap_ms": _fps_max_gap_ms,
+			"visible": get_window().visible and get_window().mode != Window.MODE_MINIMIZED}))
+		_fps_max_gap_ms = 0
+		_fps_last_frames = frames
+		_fps_last_ms = now)
+	add_child(t)
+	t.start()
+
+
 func _ready() -> void:
 	_parse_args()
 	PrimEvents.emit("spawn", JSON.stringify({"what": "godot", "xr": want_xr}))
+	_start_fps_log()
 	_setup_camera()
 	_load_view()
+	_place_at_spawn()
 	client = PrimClient.new()
 	client.name = "PrimClient"
 	add_child(client)
@@ -89,17 +123,38 @@ func _ready() -> void:
 	session.name = "RoomSession"
 	add_child(session)
 	session.setup(client, sock, str(args.get("name", OS.get_environment("PRIM_NAME"))))
+	var who := str(args.get("name", OS.get_environment("PRIM_NAME")))
+	if who != "" and DisplayServer.get_name() != "headless":
+		get_window().title = "Prim — %s" % who
+	video = preload("res://media/room_video.gd").new()
+	video.name = "RoomVideo"
+	add_child(video)
+	video.setup(session)
 	menu = preload("res://ui/room_menu.gd").new()
 	menu.name = "RoomMenu"
 	add_child(menu)
-	menu.setup(session)
+	menu.setup(session, video if video.available else null)
 	avatars = preload("res://avatar/avatar_manager.gd").new()
 	add_child(avatars)
 	avatars.setup(client, func(): return session.me, func(k): return session.names.get(k, ""))
 	avatars.sample.connect(_on_avatar_sample)
+	local_body = preload("res://avatar/local_body.gd").new()
+	add_child(local_body)
+	local_body.setup(self, client, avatars, func(): return session.lifecycle == "open" and session.me != "")
+	if args.has("drive"):
+		local_body.start_drive(str(args["drive"]))
+	if args.has("no-avatars"):
+		avatars.set_drawing(false)
+	if args.has("sent-log"):
+		local_body.log_path = str(args["sent-log"])
+	if args.has("body-log"):
+		avatars.body_log_path = str(args["body-log"])
 	publisher = preload("res://avatar/pose_publisher.gd").new()
 	add_child(publisher)
 	publisher.setup(client, self, func(): return session.lifecycle == "open" and session.me != "")
+	listener_sender = preload("res://avatar/listener_sender.gd").new()
+	add_child(listener_sender)
+	listener_sender.setup(self, _rt_socket_path(sock))
 	if OS.get_environment("PRIM_FAULT") == "stale":
 		avatars.stale_s = 0.05 # the fault: avatars expire faster than poses arrive
 	if args.has("pose-test"):
@@ -107,6 +162,21 @@ func _ready() -> void:
 		pt.name = "PoseTest"
 		add_child(pt)
 		pt.run(self, args["pose-test"], args.get("test-dir", ""))
+	if args.has("video-test"):
+		var vt = preload("res://media/video_test.gd").new()
+		vt.name = "VideoTest"
+		add_child(vt)
+		vt.run(self, video, args["video-test"])
+	if args.has("voice-test"):
+		var vt = preload("res://avatar/voice_seat_test.gd").new()
+		vt.name = "VoiceSeatTest"
+		add_child(vt)
+		vt.run(self, args["voice-test"], args.get("test-dir", ""))
+	if args.has("avatar-test"):
+		var at = preload("res://avatar/avatar_test.gd").new()
+		at.name = "AvatarTest"
+		add_child(at)
+		at.run(self, args["avatar-test"], args.get("test-dir", ""))
 	if args.has("role"):
 		var t = preload("res://net/room_test.gd").new()
 		t.name = "RoomTest"
@@ -118,18 +188,65 @@ func _ready() -> void:
 		_verify.call_deferred()
 
 
+## The daemon's realtime socket: `--rt-socket`, else `rt.sock` beside the room socket (the
+## session supervisor's layout), else the default runtime directory's.
+func _rt_socket_path(sock: String) -> String:
+	if args.has("rt-socket"):
+		return str(args["rt-socket"])
+	if sock != "":
+		return sock.get_base_dir().path_join("rt.sock")
+	# The same defaults as crates/prim-client/src/paths.rs: $XDG_RUNTIME_DIR/prim/rt.sock, else
+	# /tmp/prim-<uid>/rt.sock (no prim/ subdirectory there).
+	var xdg := OS.get_environment("XDG_RUNTIME_DIR")
+	if xdg != "":
+		return xdg.path_join("prim/rt.sock")
+	if OS.get_name() == "Windows":
+		# Windows, as prim-sys: %LOCALAPPDATA%\prim\run, else the temp directory.
+		var base := OS.get_environment("LOCALAPPDATA")
+		if base == "":
+			base = OS.get_environment("TEMP")
+		if base != "":
+			return base.path_join("prim/run/rt.sock")
+	return "/tmp/prim-%s/rt.sock" % _uid()
+
+
+## The real uid, as paths.rs reads it (the owner of /proc/self); Godot has no call for it.
+func _uid() -> String:
+	var f := FileAccess.open("/proc/self/status", FileAccess.READ)
+	if f != null:
+		for line in f.get_as_text().split("\n"):
+			if line.begins_with("Uid:"):
+				return line.split("\t", false)[1] if "\t" in line else line.substr(4).strip_edges().split(" ")[0]
+	return "0"
+
+
 func _parse_args() -> void:
 	var a := OS.get_cmdline_user_args()
 	var i := 0
 	while i < a.size():
 		var k: String = a[i]
-		if k in ["--socket", "--hold", "--report", "--screenshot", "--name", "--role", "--test-dir", "--pose-test"]:
+		if k in ["--socket", "--hold", "--report", "--screenshot", "--name", "--walk", "--role", "--test-dir", "--pose-test", "--rt-socket", "--voice-test", "--drive", "--sent-log", "--body-log", "--avatar-test", "--video-test"]:
 			args[k.substr(2)] = a[i + 1]
 			i += 2
 		else:
 			args[k.substr(2)] = true
 			i += 1
 	want_xr = not args.has("desktop")
+
+
+var desk_dx := 0.0 # this desktop client's sideways offset from the spawn point
+var xr_origin: XROrigin3D
+
+
+## Stands the viewer on the world's spawn point (set once the room view has loaded the world): the
+## XR origin there facing its -Z; on the desktop an eye-height camera beside it, looking at the screen.
+func _place_at_spawn() -> void:
+	var sp: Transform3D = view.spawn_transform()
+	if xr_active:
+		xr_origin.transform = sp
+	else:
+		camera.global_transform = sp * Transform3D(Basis.IDENTITY, Vector3(desk_dx, 1.7, 0.0)) # facing the spawn's -Z
+		mover.setup(camera) # re-read the look angles
 
 
 func _setup_camera() -> void:
@@ -140,9 +257,11 @@ func _setup_camera() -> void:
 			xr_active = true
 	var origin := XROrigin3D.new()
 	origin.name = "XROrigin3D"
+	xr_origin = origin
 	add_child(origin)
 	if xr_active:
 		xr_camera = XRCamera3D.new()
+		xr_camera.cull_mask = 0xFFFFF & ~(1 << 18)
 		xr_camera.position = Vector3(0, 1.6, 0)
 		origin.add_child(xr_camera)
 		camera = xr_camera
@@ -153,10 +272,24 @@ func _setup_camera() -> void:
 			hand_nodes[hand.trim_suffix("_hand")] = c
 	else:
 		camera = Camera3D.new()
-		camera.position = Vector3(0, 1.7, 3.5)
+		camera.cull_mask = 0xFFFFF & ~(1 << 18) # not the third-person variant of my own body (see avatar/body.gd)
+		# Spread desktop clients along the back row so two on one machine do not start
+		# inside each other: $PRIM_SPAWN_X (prim-try --pair sets it), else a stable hash
+		# of this client's room socket.
+		var sock: String = args.get("socket", OS.get_environment("PRIM_SOCKET"))
+		var dx := 0.0
+		if OS.get_environment("PRIM_SPAWN_X").is_valid_float():
+			dx = OS.get_environment("PRIM_SPAWN_X").to_float()
+		elif sock != "":
+			dx = (float(absi(sock.hash()) % 7) - 3.0) * 0.6
+		desk_dx = dx
 		add_child(camera)
-		camera.look_at(Vector3(0, 1.1, -1.0))
 		camera.current = true
+		mover = preload("res://desktop_move.gd").new()
+		add_child(mover)
+		mover.setup(camera)
+		if args.has("walk"):
+			mover.walk(float(args["walk"]))
 
 
 func _load_view() -> void:
@@ -183,6 +316,10 @@ func _snapshot_mtimes() -> bool:
 
 
 func _process(dt: float) -> void:
+	var us := Time.get_ticks_usec()
+	if _fps_prev_us != 0:
+		_fps_max_gap_ms = maxi(_fps_max_gap_ms, int((us - _fps_prev_us) / 1000))
+	_fps_prev_us = us
 	_status_timer -= dt
 	if _status_timer <= 0.0:
 		_status_timer = 0.5

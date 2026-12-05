@@ -511,6 +511,7 @@ fn playing_alone(faults: Faults) -> (Cowatch, u32) {
         position_s: 0.0,
         duration_s: 100.0,
         paused: true,
+        sample_us: None,
     };
     a.handle(S + 400_000, Event::Player(r));
     (a, token)
@@ -525,6 +526,7 @@ fn end_at(a: &mut Cowatch, token: u32, pos: f64, dur: f64, t: u64) -> Vec<Action
             position_s: pos,
             duration_s: dur,
             paused: false,
+            sample_us: None,
         }),
     )
 }
@@ -569,6 +571,7 @@ fn an_end_more_than_three_seconds_early_reloads_with_backoff_and_never_finishes(
                 position_s: 0.0,
                 duration_s: 0.0,
                 paused: true,
+                sample_us: None,
             }),
         );
         if has_notice(&acts, Notice::Failed) {
@@ -1007,4 +1010,164 @@ fn the_player_is_not_driven_before_synced() {
     assert!(load_sources(&acts).is_empty());
     let acts = a.handle(30_000, Event::Synced);
     assert_eq!(load_sources(&acts), vec![b"https://x.test/b".to_vec()]);
+}
+
+// ---------------------------------------------------------------------------------
+// Reports with a sample time (a host whose frames stall reports a position read earlier)
+// ---------------------------------------------------------------------------------
+
+fn sampled(state: PlayerState, pos: f64, paused: bool, sample_us: Option<u64>) -> PlayerReport {
+    PlayerReport { token: 1, state, position_s: pos, duration_s: 100.0, paused, sample_us }
+}
+
+#[test]
+fn a_playing_sample_is_brought_up_to_now() {
+    let p = sampled(PlayerState::Ready, 1.0, false, Some(2_000_000));
+    assert!((project_report(p, 10_000_000, 1.0, 0).position_s - 9.0).abs() < 1e-9);
+    // 8 s old: mpv kept playing while the host's frames stalled
+    assert!((project_report(p, 10_000_000, 1.0, 0).position_s - 9.0).abs() < 1e-9);
+}
+
+#[test]
+fn projection_follows_the_commanded_speed() {
+    let p = sampled(PlayerState::Ready, 1.0, false, Some(2_000_000));
+    assert!((project_report(p, 10_000_000, 1.03, 0).position_s - (1.0 + 8.0 * 1.03)).abs() < 1e-9);
+}
+
+#[test]
+fn a_paused_buffering_or_seeking_report_is_not_moved() {
+    for (state, paused) in [(PlayerState::Ready, true), (PlayerState::Buffering, false), (PlayerState::Seeking, false), (PlayerState::Loading, false)] {
+        let p = sampled(state, 5.0, paused, Some(2_000_000));
+        assert_eq!(project_report(p, 10_000_000, 1.0, 0).position_s, 5.0, "{state:?} paused={paused}");
+    }
+}
+
+#[test]
+fn a_sample_from_before_a_seek_is_never_carried_across_it() {
+    let before = sampled(PlayerState::Ready, 5.0, false, Some(2_000_000));
+    assert_eq!(project_report(before, 10_000_000, 1.0, 6_000_000).position_s, 5.0);
+    assert_eq!(project_report(before, 10_000_000, 1.0, 2_000_000).position_s, 5.0, "at the command time counts as before");
+    let after = sampled(PlayerState::Ready, 20.0, false, Some(7_000_000));
+    assert!((project_report(after, 10_000_000, 1.0, 6_000_000).position_s - 23.0).abs() < 1e-9);
+}
+
+#[test]
+fn projection_stops_at_the_longest_age_and_unstamped_reports_are_as_they_were() {
+    let old = sampled(PlayerState::Ready, 1.0, false, Some(1));
+    let moved = project_report(old, 1_000_000_000, 1.0, 0).position_s;
+    assert!((moved - (1.0 + PROJECT_MAX_AGE_US as f64 / 1e6)).abs() < 1e-9, "{moved}");
+    let none = sampled(PlayerState::Ready, 1.0, false, None);
+    assert_eq!(project_report(none, 1_000_000_000, 1.0, 0).position_s, 1.0);
+}
+
+/// One exchange of the playing member A, `behind` s behind the room: the seek it issues, then the
+/// reports a host with `frame` us between frames sends while mpv takes `took` s to land (a
+/// Seeking report one frame after the command, a Ready report one frame later, the sample
+/// saying where the player was when read). Returns every seek the machine issued, as the time
+/// it was issued and where it aimed.
+fn one_seek(a: &mut Cowatch, token: u32, t: u64, play_at: u64, behind: f64, frame: u64, took: f64) -> Vec<(u64, f64)> {
+    let feed = |a: &mut Cowatch, at: u64, ev: Event| -> Vec<(u64, f64)> {
+        a.handle(at, ev)
+            .into_iter()
+            .filter_map(|x| if let Action::Player(PlayerCmd::Seek(to)) = x { Some((at, to)) } else { None })
+            .collect()
+    };
+    let now_pos = (t - play_at) as f64 / 1e6;
+    let mut seeks = feed(a, t, Event::Player(sampled_tok(token, PlayerState::Ready, (now_pos - behind).max(0.0), false, Some(t))));
+    seeks.extend(feed(a, t + 100_000, Event::Tick));
+    let to = seeks.first().expect("a seek").1;
+    let mut u = t + frame;
+    seeks.extend(feed(a, u, Event::Player(sampled_tok(token, PlayerState::Seeking, to, false, Some(u)))));
+    u += frame;
+    let played = ((u - t) as f64 / 1e6 - took).max(0.0);
+    seeks.extend(feed(a, u, Event::Player(sampled_tok(token, PlayerState::Ready, to + played, false, Some(u)))));
+    seeks.extend(feed(a, u + 100_000, Event::Tick));
+    seeks
+}
+
+fn sampled_tok(token: u32, state: PlayerState, pos: f64, paused: bool, sample_us: Option<u64>) -> PlayerReport {
+    PlayerReport { token, ..sampled(state, pos, paused, sample_us) }
+}
+
+fn playing_alone_from(play_at: u64) -> (Cowatch, u32) {
+    let (mut a, token) = playing_alone(Faults::default());
+    a.handle(play_at, Event::Command(UserCommand::Play));
+    (a, token)
+}
+
+#[test]
+fn the_learned_seek_lead_is_how_long_mpv_took_not_how_often_the_host_looked() {
+    // mpv lands in 0.2 s; the host's frames are 1 s or 2 s apart (a 1 fps or stalled window).
+    // The first seeks have little learned yet (the lead moves halfway to what was measured each
+    // time) and may need a correction; from the fourth on each exchange is one seek aimed 0.1-0.2 s
+    // ahead of the room, not a frame period.
+    for frame in [1_000_000u64, 2_000_000] {
+        let play_at = S + 1_000_000;
+        let (mut a, token) = playing_alone_from(play_at);
+        let mut t = play_at + 10_000_000;
+        let mut base = None;
+        let mut leads = vec![];
+        for i in 0..7 {
+            let seeks = one_seek(&mut a, token, t, play_at, 3.0, frame, 0.2);
+            let (at0, to0) = seeks[0];
+            let b = *base.get_or_insert(to0 - (at0 - play_at) as f64 / 1e6); // the first aims with no lead
+            if i > 0 {
+                if i >= 4 {
+                    assert_eq!(seeks.len(), 1, "frame {frame}, exchange {i}: {seeks:?}");
+                }
+                leads.push(to0 - (at0 - play_at) as f64 / 1e6 - b);
+            }
+            t += 10_000_000;
+        }
+        assert!(leads.iter().all(|l| *l > -0.05 && *l < 0.3), "frame {frame}: leads {leads:?}");
+    }
+}
+
+#[test]
+fn red_a_report_without_a_sample_teaches_the_frame_period_as_the_seek_time() {
+    let play_at = S + 1_000_000;
+    let (mut a, token) = playing_alone_from(play_at);
+    let mut t = play_at + 10_000_000;
+    let mut extra = 0;
+    for _ in 0..5 {
+        // the same exchange, but the host gives no sample times
+        let mut seeks = 0;
+        let mut feed = |a: &mut Cowatch, at: u64, ev: Event| -> Option<f64> {
+            let mut to = None;
+            for x in a.handle(at, ev) {
+                if let Action::Player(PlayerCmd::Seek(v)) = x {
+                    seeks += 1;
+                    to = Some(v);
+                }
+            }
+            to
+        };
+        let now_pos = (t - play_at) as f64 / 1e6;
+        let to = feed(&mut a, t, Event::Player(sampled_tok(token, PlayerState::Ready, now_pos - 3.0, false, None)))
+            .or(feed(&mut a, t + 100_000, Event::Tick))
+            .expect("a seek");
+        feed(&mut a, t + 1_000_000, Event::Player(sampled_tok(token, PlayerState::Seeking, to, false, None)));
+        feed(&mut a, t + 2_000_000, Event::Player(sampled_tok(token, PlayerState::Ready, to + 1.8, false, None)));
+        feed(&mut a, t + 2_100_000, Event::Tick);
+        extra += seeks - 1;
+        t += 10_000_000;
+    }
+    assert!(extra >= 3, "without samples the lead grows to the frame period and the landing is overshot: {extra} extra seeks");
+}
+
+#[test]
+fn noting_a_report_decides_nothing_and_is_seen_by_the_next_event() {
+    // After a stall the fresh report goes in first; a decision on it alone would be made against
+    // the room as it was before the queued events, and seek the wrong way.
+    let play_at = S + 1_000_000;
+    let (mut a, token) = playing_alone_from(play_at);
+    let t = play_at + 20_000_000;
+    let behind = sampled_tok(token, PlayerState::Ready, 1.0, false, Some(t));
+    assert!(a.note_player(t, behind), "an ordinary report is only noted");
+    // the tick that follows decides, with that report in hand
+    let seeks = a.handle(t + 100_000, Event::Tick).into_iter().filter(|x| matches!(x, Action::Player(PlayerCmd::Seek(_)))).count();
+    assert_eq!(seeks, 1);
+    // Ended needs actions: it goes through the ordinary path
+    let ended = sampled_tok(token, PlayerState::Ended, 1.0, false, Some(t));
+    assert!(!a.note_player(t, ended));
 }

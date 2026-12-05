@@ -8,7 +8,6 @@
 //! This file is the protocol; the server lives in `crates/prim-session`.
 
 use std::io::{Read, Write};
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -51,13 +50,55 @@ pub enum SessionRequest {
     SetMic { on: bool },
     /// Silence what you hear on/off.
     SetDeafen { on: bool },
+    /// Hold the microphone open for a level meter while it is muted. A lease of a few
+    /// seconds: send `on` about once a second while watching, `off` when done. The mute
+    /// gate is untouched, so nothing is sent to the room. The smooth meter is the levels
+    /// file (`prim_client::levels`); the status carries the same reading at the poll rate.
+    ///
+    /// Every requester holds its own lease, named by `who` (a short word that is the same
+    /// on every call of one watcher: "menu", "ctl-level-1234"): one watcher ending or
+    /// dying never closes the microphone under another. Empty `who` is one shared name.
+    VoiceMonitor {
+        on: bool,
+        #[serde(default)]
+        who: String,
+    },
+    /// The loopback test: record `seconds` (0: the default 4, at most 10) from the
+    /// microphone, then play it back through the speakers. Nothing goes to the room and
+    /// the mute state is unchanged. `cancel` stops a running test. An error reply says why
+    /// the request was not taken (a test already runs).
+    ///
+    /// The requester keeps the test with `renew: true` about once a second (its own lease,
+    /// apart from every meter's): a requester that stops lets a recording go within about
+    /// three seconds. `renew` starts and cancels nothing.
+    VoiceTest {
+        #[serde(default)]
+        seconds: u8,
+        #[serde(default)]
+        cancel: bool,
+        #[serde(default)]
+        renew: bool,
+    },
+    /// A device or gain choice in the voice client. `what`: `input` or `output` (`id` the
+    /// device, absent: the system default), `voice_gain`, `person_gain` (`key`, a member's key
+    /// in hex) or `rescan`. `cdb`: hundredths of a dB, absent for silence. An error reply says why
+    /// the choice was not taken (a device that is not connected, one that would not open).
+    VoiceSetting {
+        what: String,
+        #[serde(default)]
+        id: Option<String>,
+        #[serde(default)]
+        key: Option<String>,
+        #[serde(default)]
+        cdb: Option<i32>,
+    },
     /// Stop voice, the room daemon and the session itself.
     Quit,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
 pub struct VoiceState {
-    /// A voice client process is running.
+    /// A voice client process is running (not necessarily answering: see `audio_error`).
     pub running: bool,
     /// Someone asked for voice (it runs once there is a room).
     pub wanted: bool,
@@ -68,11 +109,37 @@ pub struct VoiceState {
     /// What went wrong, for "failed" and "restarting".
     #[serde(default)]
     pub detail: String,
-    /// Process id of the voice client; changes whenever voice is replaced.
+    /// Process id of the voice client; it changes only when the process is restarted after it stopped.
     #[serde(default)]
     pub pid: Option<u32>,
-    /// How many voice clients this session has started (adoption does not count).
+    /// How many voice clients this session has started.
     pub starts: u32,
+    /// The client has its speakers (and microphone, when unmuted) open right now. A client
+    /// that is starting, or lost its device, reports false; `audio_error` says why.
+    #[serde(default)]
+    pub audio_open: bool,
+    /// The latest reason the devices are not open; empty once they are.
+    #[serde(default)]
+    pub audio_error: String,
+    /// What a front end should treat voice as, decided here and nowhere else:
+    /// "ready" (devices open), "starting", "device_error" (`audio_error`/`detail` say why),
+    /// "unavailable" (running but not answering), "restarting", "busy" (another program holds
+    /// the lease) or "off". Front ends read this, never `audio_error` text.
+    #[serde(default)]
+    pub phase: String,
+    /// The microphone level in dBFS over voice's last ~50 ms, measured before the mute gate;
+    /// `None` (absent, not zero) when no microphone stream is delivering samples, and
+    /// whenever voice's answer is not fresh. Coarse here (the 0.5 s poll): see
+    /// `prim_client::levels` for the smooth stream.
+    #[serde(default)]
+    pub mic_level: Option<crate::wire::MicLevel>,
+    /// The loopback test as voice reports it (idle while voice does not answer).
+    #[serde(default)]
+    pub loopback: crate::wire::Loopback,
+    /// The device lists, the selection and the gains, as voice publishes them; `None` while
+    /// voice is not running or has not published yet.
+    #[serde(default)]
+    pub audio: Option<crate::audiostate::AudioState>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
@@ -126,7 +193,7 @@ impl SessionClient {
     }
 
     pub fn call(&self, req: &SessionRequest) -> std::io::Result<SessionStatus> {
-        let mut s = UnixStream::connect(&self.socket)?;
+        let mut s = prim_sys::ipc::connect(&self.socket)?;
         s.set_read_timeout(Some(self.timeout))?;
         s.set_write_timeout(Some(Duration::from_secs(5)))?;
         write_msg(&mut s, req)?;
@@ -164,7 +231,6 @@ impl SessionClient {
 
 /// Start `prim session --socket ...` detached. Does not wait.
 pub fn spawn_session(room_socket: &Path) -> std::io::Result<()> {
-    use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
     let log = std::fs::OpenOptions::new()
         .create(true)
@@ -176,14 +242,9 @@ pub fn spawn_session(room_socket: &Path) -> std::io::Result<()> {
         .stdin(Stdio::null())
         .stdout(log.try_clone()?)
         .stderr(log);
-    // SAFETY: setsid is async-signal-safe; own session so nothing that happens to the
-    // launcher (its terminal, scope or process group) reaches the session.
-    unsafe {
-        c.pre_exec(|| {
-            libc::setsid();
-            Ok(())
-        });
-    }
+    // Own session, so nothing that happens to the launcher (its terminal, scope or process
+    // group) reaches the session.
+    prim_sys::proc::survive_parent(&mut c);
     let mut child = c.spawn()?;
     // Reap it when it exits so a failed start does not leave a zombie in this process.
     std::thread::spawn(move || {

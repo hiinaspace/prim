@@ -8,11 +8,14 @@
 //! daemon (and later on Windows); `tests/daemon.rs` runs it against the real daemon, so
 //! drift fails a test.
 
+pub mod audiostate;
 pub mod chat;
 pub mod client;
+pub mod levels;
 pub mod paths;
 pub mod pose;
 pub mod room;
+pub mod rt;
 pub mod session;
 pub mod transport;
 pub mod wire;

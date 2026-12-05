@@ -232,7 +232,7 @@ impl Daemon {
             l.stop();
         }
         if let Some(p) = &self.socket {
-            let _ = std::fs::remove_file(p);
+            let _ = prim_sys::ipc::unlink(p);
         }
     }
 }

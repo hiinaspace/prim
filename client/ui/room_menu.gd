@@ -1,198 +1,160 @@
 extends CanvasLayer
-## C1's minimal desktop screen over RoomSession: host, paste-an-invite join, who am I,
-## invite + copy, roster, leave. U1 replaces this with the real menu. Controls are
-## public members so tests can drive the same buttons a person clicks.
+## The desktop game menu: one centered, opaque window with pages (Room, Your voice, Volumes,
+## Theater), shown and hidden with Esc. It is the same VoicePanel Controls bound to prim-view's
+## tree as before; this script owns only the shell: the Esc key, the dim backdrop behind the
+## window, centering, and the mouse and movement rules while it is open.
+##
+## While open: the mouse is visible and free, the backdrop swallows clicks (nothing under the
+## menu is hit), and DesktopMove stops reading keys (it checks the "menu_open" group), so typing
+## a name or a link never walks the avatar into a wall. Closed: nothing of the menu is visible
+## except the small hint line and the non-interactive mute indicator (see hud).
+##
+## Test hooks (the Controls tests and room_test drive): the Room page's controls by their old names.
+
+signal opened(on: bool)
 
 var session
-var panel: PanelContainer
-var title: Label
-var identity: Label
-var name_edit: LineEdit
-var name_button: Button
-var host_button: Button
-var token_edit: LineEdit
-var paste_button: Button
-var join_button: Button
-var cancel_button: Button
-var invite_button: Button
-var invite_edit: LineEdit
-var copy_button: Button
-var leave_button: Button
-var mic_button: CheckButton
-var deafen_button: CheckButton
-var quit_button: Button
-var status: Label
-var error_label: Label
-var roster: RichTextLabel
-var _choose_box: VBoxContainer
-var _pending_box: VBoxContainer
-var _room_box: VBoxContainer
+var video # RoomVideo (media/room_video.gd), or null
+var voice_panel # VoicePanel (ui/voice_panel.gd)
+var open := false
+var _shade: ColorRect
+var _hint: Label
+var _hud_holder: Control
+var _first := true
 
 
-func setup(s) -> void:
+var settings_path := ""  # (tests point the saved settings elsewhere)
+
+
+func setup(s, v = null, sock := "") -> void:
 	session = s
+	video = v
 	layer = 10
-	panel = PanelContainer.new()
-	add_child(panel)
-	# Top right: the loop's own roster label (room_view.gd) owns the top left.
-	panel.set_anchors_preset(Control.PRESET_TOP_RIGHT)
-	panel.offset_left = -456
-	panel.offset_right = -16
-	panel.offset_top = 16
-	panel.grow_horizontal = Control.GROW_DIRECTION_BEGIN
-	var root := VBoxContainer.new()
-	root.add_theme_constant_override("separation", 8)
-	panel.add_child(root)
-	title = Label.new()
-	title.add_theme_font_size_override("font_size", 22)
-	root.add_child(title)
-	identity = Label.new()
-	root.add_child(identity)
-	var nrow := HBoxContainer.new()
-	root.add_child(nrow)
-	name_edit = LineEdit.new()
-	name_edit.placeholder_text = "Display name"
-	name_edit.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	name_edit.max_length = 40
-	nrow.add_child(name_edit)
-	name_button = Button.new()
-	name_button.text = "Set name"
-	name_button.pressed.connect(func(): session.set_display_name(name_edit.text))
-	name_edit.text_submitted.connect(func(t): session.set_display_name(t))
-	nrow.add_child(name_button)
-	error_label = Label.new()
-	error_label.add_theme_color_override("font_color", Color(1.0, 0.45, 0.4))
-	error_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	root.add_child(error_label)
-	status = Label.new()
-	status.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	root.add_child(status)
-
-	_choose_box = VBoxContainer.new()
-	_choose_box.add_theme_constant_override("separation", 8)
-	root.add_child(_choose_box)
-	host_button = Button.new()
-	host_button.text = "Host a room"
-	host_button.pressed.connect(func():
-		if name_edit.text.strip_edges() != "":
-			session.set_display_name(name_edit.text)
-		session.host_room())
-	_choose_box.add_child(host_button)
-	_choose_box.add_child(HSeparator.new())
-	var jl := Label.new()
-	jl.text = "Join a friend's room: paste the invite they sent you"
-	_choose_box.add_child(jl)
-	var jrow := HBoxContainer.new()
-	_choose_box.add_child(jrow)
-	token_edit = LineEdit.new()
-	token_edit.placeholder_text = "prim1…"
-	token_edit.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	jrow.add_child(token_edit)
-	paste_button = Button.new()
-	paste_button.text = "Paste"
-	paste_button.pressed.connect(func(): token_edit.text = DisplayServer.clipboard_get().strip_edges())
-	jrow.add_child(paste_button)
-	join_button = Button.new()
-	join_button.text = "Join"
-	join_button.pressed.connect(func():
-		if name_edit.text.strip_edges() != "":
-			session.set_display_name(name_edit.text)
-		session.join_room(token_edit.text))
-	jrow.add_child(join_button)
-
-	_pending_box = VBoxContainer.new()
-	root.add_child(_pending_box)
-	cancel_button = Button.new()
-	cancel_button.text = "Cancel"
-	cancel_button.pressed.connect(func(): session.cancel_start())
-	_pending_box.add_child(cancel_button)
-
-	_room_box = VBoxContainer.new()
-	_room_box.add_theme_constant_override("separation", 8)
-	root.add_child(_room_box)
-	invite_button = Button.new()
-	invite_button.text = "Invite a friend"
-	invite_button.pressed.connect(func(): session.make_invite())
-	_room_box.add_child(invite_button)
-	var irow := HBoxContainer.new()
-	_room_box.add_child(irow)
-	invite_edit = LineEdit.new()
-	invite_edit.editable = false
-	invite_edit.placeholder_text = "one-time invite appears here"
-	invite_edit.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	irow.add_child(invite_edit)
-	copy_button = Button.new()
-	copy_button.text = "Copy"
-	copy_button.pressed.connect(func():
-		DisplayServer.clipboard_set(invite_edit.text)
-		copy_button.text = "Copied")
-	irow.add_child(copy_button)
-	roster = RichTextLabel.new()
-	roster.bbcode_enabled = true
-	roster.fit_content = true
-	roster.scroll_active = false
-	_room_box.add_child(roster)
-	mic_button = CheckButton.new()
-	mic_button.text = "Microphone on"
-	mic_button.toggled.connect(func(on): if on != session.voice.get("mic", false): session.set_mic(on))
-	_room_box.add_child(mic_button)
-	deafen_button = CheckButton.new()
-	deafen_button.text = "Deafen (hear no one)"
-	deafen_button.toggled.connect(func(on): if on != session.voice.get("deaf", false): session.set_deafen(on))
-	_room_box.add_child(deafen_button)
-	leave_button = Button.new()
-	leave_button.text = "Leave room"
-	leave_button.pressed.connect(func(): session.leave_room())
-	_room_box.add_child(leave_button)
-	quit_button = Button.new()
-	quit_button.text = "Quit Prim (ends the room session and voice)"
-	quit_button.pressed.connect(func(): session.leave_and_quit())
-	root.add_child(quit_button)
-	session.changed.connect(refresh)
-	refresh()
+	name = "RoomMenu"
+	_shade = ColorRect.new()
+	_shade.name = "Shade"
+	_shade.color = Color(0, 0, 0, 0.45)
+	_shade.set_anchors_preset(Control.PRESET_FULL_RECT)
+	_shade.mouse_filter = Control.MOUSE_FILTER_STOP
+	_shade.visible = false
+	add_child(_shade)
+	voice_panel = preload("res://ui/voice_panel.gd").new()
+	voice_panel.visible = false
+	if settings_path != "":
+		voice_panel.settings_path = settings_path
+	add_child(voice_panel)
+	voice_panel.setup(session, video, sock, "room")
+	var sz: Vector2 = voice_panel.custom_minimum_size
+	voice_panel.set_anchors_preset(Control.PRESET_CENTER)
+	voice_panel.offset_left = -sz.x / 2.0
+	voice_panel.offset_right = sz.x / 2.0
+	voice_panel.offset_top = -sz.y / 2.0
+	voice_panel.offset_bottom = sz.y / 2.0
+	voice_panel.grow_horizontal = Control.GROW_DIRECTION_BOTH
+	voice_panel.grow_vertical = Control.GROW_DIRECTION_BOTH
+	# The mute hint lives beside the menu, not in it: drawn with the menu closed, hidden while it
+	# is open (the menu has the microphone toggle itself).
+	_hud_holder = Control.new()
+	_hud_holder.name = "HudHolder"
+	_hud_holder.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_hud_holder.set_anchors_preset(Control.PRESET_FULL_RECT)
+	add_child(_hud_holder)
+	_hud_holder.add_child(voice_panel.hud)
+	_hint = Label.new()
+	_hint.name = "Hint"
+	_hint.text = "Esc  menu"
+	_hint.modulate = Color(1, 1, 1, 0.45)
+	_hint.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_hint.set_anchors_preset(Control.PRESET_BOTTOM_RIGHT)
+	_hint.grow_horizontal = Control.GROW_DIRECTION_BEGIN
+	_hint.grow_vertical = Control.GROW_DIRECTION_BEGIN
+	_hint.offset_right = -16
+	_hint.offset_bottom = -12
+	add_child(_hint)
+	session.changed.connect(_session_changed)
 
 
-func refresh() -> void:
-	var s = session
-	var ph: String = s.phase
-	title.text = "Prim"
-	if s.me != "":
-		var nm: String = s.display_name()
-		identity.text = "You are %s  (id %s)" % [nm if nm != "" else "unnamed", s.short(s.me)]
+func _session_changed() -> void:
+	# A client with no room has nothing to look at but this menu: open it once, on the Room page.
+	if _first and session.phase in ["choose", "removed"]:
+		_first = false
+		set_open(true)
+	elif session.phase == "in_room":
+		_first = false
+
+
+func _input(ev: InputEvent) -> void:
+	if ev is InputEventKey and ev.pressed and not ev.echo and ev.physical_keycode == KEY_ESCAPE:
+		set_open(not open)
+		get_viewport().set_input_as_handled()
+
+
+func set_open(on: bool) -> void:
+	if on == open and voice_panel.visible == on:
+		return
+	open = on
+	_shade.visible = on
+	voice_panel.visible = on
+	_hint.visible = not on
+	_hud_holder.visible = not on
+	if on:
+		add_to_group("menu_open")
+		Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
 	else:
-		identity.text = "Your id appears once you are in a room."
-	if not name_edit.has_focus() and s.display_name() != "" and name_edit.text != s.display_name():
-		name_edit.text = s.display_name()
-	error_label.text = s.error
-	_choose_box.visible = ph == "choose" or ph == "removed"
-	_pending_box.visible = ph == "pending"
-	_room_box.visible = ph == "in_room"
-	match ph:
-		"connecting": status.text = "Looking for a running room…"
-		"choose": status.text = "No room yet."
-		"pending": status.text = "Joining… waiting for the room to answer. An invite that is used up, expired or revoked is refused; press Cancel to stop waiting." if s.starting_kind == "join" else "Starting the room…"
-		"in_room": status.text = "In the room (%s)%s" % [s.lifecycle, "  · attached to a running daemon" if s.attached else ""]
-		"removed": status.text = "You are not in a room."
-	if invite_edit.text != s.invite:
-		invite_edit.text = s.invite
-		copy_button.text = "Copy"
-	if mic_button.button_pressed != s.voice.get("mic", false):
-		mic_button.set_pressed_no_signal(s.voice.get("mic", false))
-	if deafen_button.button_pressed != s.voice.get("deaf", false):
-		deafen_button.set_pressed_no_signal(s.voice.get("deaf", false))
-	var vr: bool = s.voice.get("running", false)
-	mic_button.disabled = not s.voice.get("wanted", false) and not vr
-	deafen_button.disabled = mic_button.disabled
-	invite_button.disabled = s.lifecycle != "open"
-	copy_button.disabled = s.invite == ""
-	var lines := PackedStringArray()
-	lines.append("[b]In the room: %d[/b]" % s.members.size())
-	var keys: Array = s.members.keys()
-	keys.sort_custom(func(a, b): return (a == s.me) and (b != s.me))
-	for k in keys:
-		var nm2: String = s.names.get(k, "")
-		var on: bool = s.members[k].get("online", false)
-		lines.append("  %s%s  %s  [color=#888](%s)[/color]  %s" % [
-			nm2 if nm2 != "" else "unnamed", " (you)" if k == s.me else "", "", s.short(k),
-			"online" if on else "offline"])
-	roster.text = "\n".join(lines)
+		remove_from_group("menu_open")
+		var f := get_viewport().gui_get_focus_owner()
+		if f != null:
+			f.release_focus()
+	opened.emit(on)
+
+
+func is_open() -> bool:
+	return open
+
+
+## The mute hint, a Control (ui/mute_hud.gd) for tests to read.
+func hud():
+	return voice_panel.hud
+
+
+## True when something of the menu (the window or its shade) is on screen. The hint line and
+## the indicator are not the menu.
+func menu_visible() -> bool:
+	return _shade.visible or voice_panel.visible
+
+
+## The window's rectangle in the viewport, for the "centered" check.
+func window_rect() -> Rect2:
+	return Rect2(voice_panel.global_position, voice_panel.size)
+
+
+func _ctl(id: String):
+	return voice_panel._controls.get(id)
+
+
+# Compatibility names the old HUD had (room_test drives these). Null while the Room page is
+# not the page showing, as before for a control not in the current phase.
+var name_edit: LineEdit:
+	get: return _ctl("room.name")
+var name_button: Button:
+	get: return _ctl("room.setname")
+var host_button: Button:
+	get: return _ctl("room.host")
+var token_edit: LineEdit:
+	get: return _ctl("room.token")
+var paste_button: Button:
+	get: return _ctl("room.paste")
+var join_button: Button:
+	get: return _ctl("room.join")
+var cancel_button: Button:
+	get: return _ctl("room.cancel")
+var invite_button: Button:
+	get: return _ctl("room.invite")
+var invite_edit: LineEdit:
+	get: return _ctl("room.invitetext")
+var copy_button: Button:
+	get: return _ctl("room.copy")
+var leave_button: Button:
+	get: return _ctl("room.leave")
+var quit_button: Button:
+	get: return _ctl("room.quit")

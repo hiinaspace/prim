@@ -122,6 +122,35 @@ pub struct Mixer {
     /// Output gain of the deafen fade: 1 hearing, 0 deaf.
     deaf_gain: f32,
     deaf_flushed: bool,
+    /// The last head each talker's avatar was read at: reused when the pose map is busy (the
+    /// subscription thread is writing), so the audio thread never waits on it.
+    last_head: std::collections::HashMap<Key, Option<[f32; 3]>>,
+    /// The receive gains (`gains`) as last read: the version, the master target, each
+    /// member's target, and where the master and each member's gain is now (they move a
+    /// fraction of the way each block, so a slider drag does not click).
+    gains_ver: u64,
+    master_target: f32,
+    person_target: std::collections::HashMap<Key, f32>,
+    master: f32,
+    person: std::collections::HashMap<Key, f32>,
+    /// The talkers rendered in this block (their gains are the ones that count for the limiter).
+    heard: Vec<Key>,
+}
+
+/// Whether the voice mix needs the limiter this block: the master gain is above unity, or a
+/// talker being rendered is (a gain still cached for someone who left does not count).
+fn limiter_needed(master: f32, person: &std::collections::HashMap<Key, f32>, heard: &[Key]) -> bool {
+    master > 1.0 || heard.iter().any(|k| person.get(k).is_some_and(|g| *g > 1.0))
+}
+
+/// One block's step of a gain towards its target (about 40 ms to settle).
+fn glide(cur: f32, target: f32) -> f32 {
+    let n = cur + (target - cur) * 0.2;
+    if (n - target).abs() < 1e-4 {
+        target
+    } else {
+        n
+    }
 }
 
 /// Scale a stereo block by a gain that moves linearly from `g0` to `g1` across it (one
@@ -165,7 +194,34 @@ impl Mixer {
             tail_blocks,
             deaf_gain: 1.0,
             deaf_flushed: false,
+            last_head: std::collections::HashMap::new(),
+            gains_ver: 0,
+            master_target: 1.0,
+            person_target: std::collections::HashMap::new(),
+            master: 1.0,
+            person: std::collections::HashMap::new(),
+            heard: Vec::new(),
         }
+    }
+
+    /// Re-read the gains when they changed.
+    fn refresh_gains(&mut self, sh: &Shared) {
+        let Some(a) = sh.cfg.audio.as_ref() else { return };
+        let v = a.gains.version();
+        if v == self.gains_ver {
+            return;
+        }
+        self.gains_ver = v;
+        if crate::devstate::fault("no-gain") {
+            return;
+        }
+        self.master_target = crate::gains::linear(a.gains.voice_cdb());
+        self.person_target = a
+            .gains
+            .people_cdb()
+            .into_iter()
+            .filter_map(|(k, c)| Some((Key::from_hex(&k)?, crate::gains::linear(c))))
+            .collect();
     }
 
     /// Render one block into `self.inter` (interleaved stereo) and return it. Stage times
@@ -193,18 +249,23 @@ impl Mixer {
         } else if !skip_render {
             self.deaf_flushed = false;
         }
+        self.refresh_gains(sh);
         let (mut lock_ns, mut pull_ns, mut hrtf_ns) = (0u64, 0u64, 0u64);
         self.left.fill(0.0);
         self.right.fill(0.0);
 
         let pose = *timed(&sh.listener, &mut lock_ns);
+        let room = sh.cfg.room_frame;
         let (lpos, lrot) = match pose {
             Some(p) => (p.pose.pos, p.pose.rot),
+            // Room frame: a listener nobody is tracking sits on their own seat, facing the table.
+            None if room => timed(&sh.seats, &mut lock_ns).room_default_listener(),
             None => (
                 [0.0, crate::seats::HEAD_HEIGHT_M, 0.0],
                 [0.0, 0.0, 0.0, 1.0],
             ),
         };
+        let (mut at_avatar, mut at_seat) = (0u64, 0u64);
         if let Some(p) = pose {
             // The pose's own source stamp, to now: how stale the head is at this block.
             let age = now.saturating_sub(p.source_mono_us);
@@ -216,6 +277,7 @@ impl Mixer {
             }
         }
 
+        self.heard.clear();
         let list: Vec<(Key, _)> = timed(&sh.senders, &mut lock_ns)
             .map
             .iter()
@@ -307,15 +369,50 @@ impl Mixer {
                 continue;
             }
 
-            let seat = timed(&sh.seats, &mut lock_ns).position(&key);
-            let (dir, dist) = local_direction(lpos, lrot, seat);
+            let seat = if room {
+                // Where the talker's avatar is (their `member/<id>/pose`); a member with no
+                // fresh pose (their Godot is closed) is heard from their fixed seat.
+                let head = match sh.poses.try_head_at(&key, now) {
+                    Some(h) => {
+                        self.last_head.insert(key, h);
+                        h
+                    }
+                    None => self.last_head.get(&key).copied().flatten(),
+                };
+                match head {
+                    Some(h) => {
+                        at_avatar += 1;
+                        h
+                    }
+                    None => {
+                        at_seat += 1;
+                        let seats = timed(&sh.seats, &mut lock_ns);
+                        if sh.cfg.test_seat_shift {
+                            seats.room_position_shifted(&key)
+                        } else {
+                            seats.room_position(&key)
+                        }
+                    }
+                }
+            } else {
+                timed(&sh.seats, &mut lock_ns).position(&key)
+            };
+            let (mut dir, dist) = local_direction(lpos, lrot, seat);
+            if sh.cfg.test_flip_azimuth {
+                dir[0] = -dir[0];
+            }
             let t_hrtf = Instant::now();
+            let want = self.person_target.get(&key).copied().unwrap_or(1.0);
+            let cur = self.person.entry(key).or_insert(want);
+            *cur = glide(*cur, want);
+            let person = *cur;
+            self.heard.push(key);
             self.renderer.render_source(
                 slot,
                 &self.pull,
                 SourceParams {
                     direction: dir,
-                    gain: source_gain(dist),
+                    gain: source_gain(dist) * person,
                 },
                 &mut self.left,
                 &mut self.right,
@@ -324,10 +421,22 @@ impl Mixer {
         }
 
         let t_sum = Instant::now();
-        if g0 != 1.0 || g1 != 1.0 {
-            apply_gain_ramp(&mut self.left, &mut self.right, g0, g1);
+        // The master voice gain moves with the deafen fade; the limiter keeps a boost from
+        // clipping. Neither touches the loopback test or anything that is not a voice.
+        let (m0, m1) = (self.master, glide(self.master, self.master_target));
+        self.master = m1;
+        if g0 * m0 != 1.0 || g1 * m1 != 1.0 {
+            apply_gain_ramp(&mut self.left, &mut self.right, g0 * m0, g1 * m1);
         }
         self.deaf_gain = g1;
+        // Back to the exact path once nothing heard is boosted any more.
+        if limiter_needed(m1, &self.person, &self.heard) {
+            for s in self.left.iter_mut().chain(self.right.iter_mut()) {
+                *s = crate::gains::soft_limit(*s);
+            }
+        }
+        // The loopback test plays after the deafen fade: a person who asked for it hears it.
+        sh.loopback.mix(&mut self.left, &mut self.right);
         for i in 0..BLOCK {
             self.inter[2 * i] = self.left[i];
             self.inter[2 * i + 1] = self.right[i];
@@ -347,6 +456,8 @@ impl Mixer {
         *g.counters.entry("mixer_peer_blocks_rendered").or_insert(0) += rendered;
         *g.counters.entry("mixer_peer_blocks_tail").or_insert(0) += tail;
         *g.counters.entry("mixer_peer_blocks_skipped").or_insert(0) += skipped;
+        *g.counters.entry("mixer_blocks_at_avatar").or_insert(0) += at_avatar;
+        *g.counters.entry("mixer_blocks_at_seat").or_insert(0) += at_seat;
         drop(g);
         sh.ctl.mix_seen.store(ctl_version, Ordering::SeqCst);
         &self.inter
@@ -429,6 +540,19 @@ pub fn spawn(sh: Arc<Shared>) -> std::thread::JoinHandle<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_talker_who_left_does_not_keep_the_limiter_on() {
+        let key = |b: &str| Key::from_hex(&b.repeat(32)).unwrap();
+        let (b, c) = (key("0b"), key("0c"));
+        let mut person = std::collections::HashMap::new();
+        person.insert(b, 1.9f32); // boosted, then left: the last gain is still cached
+        person.insert(c, 1.0f32);
+        assert!(limiter_needed(1.0, &person, &[b, c]), "B is still here and boosted");
+        assert!(!limiter_needed(1.0, &person, &[c]), "only C is talking: C's peaks are not compressed");
+        assert!(limiter_needed(1.5, &person, &[c]), "the master boost still counts");
+        assert!(!limiter_needed(1.0, &person, &[]));
+    }
 
     #[test]
     fn deafen_ramp_is_linear_over_one_block() {

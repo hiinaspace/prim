@@ -1,6 +1,6 @@
 //! The provisional local API (CONTRACTS.md section 8 names the client session).
 //!
-//! A Unix socket, default `$XDG_RUNTIME_DIR/prim/room.sock`, in a 0700 directory. Every
+//! A Unix socket (on Windows a loopback endpoint, see `prim_sys::ipc`), default `$XDG_RUNTIME_DIR/prim/room.sock`, in a 0700 directory. Every
 //! message is `u32 LE length || JSON`. Requests mirror `LocalCommand` (plus `drain`);
 //! events mirror `LocalEvent` and `Update`. Keys are lowercase hex, payloads base64.
 //! One socket connection is one `ClientId`: `Attach` on accept, `Detach` on close.
@@ -10,7 +10,6 @@
 //! and the core keeps one value per key for it.
 
 use std::collections::BTreeSet;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use data_encoding::BASE64;
@@ -25,7 +24,7 @@ use room_core::record::Kind;
 use room_core::staterec::{Class, Lifetime, Scope};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::{UnixListener, UnixStream};
+use prim_sys::ipc::aio::{Listener, OwnedWriteHalf, Stream};
 
 use crate::driver::{ClientMsg, DriverHandle, RouteInfo};
 use crate::rt::RtShared;
@@ -35,18 +34,7 @@ pub const MAX_MESSAGE: usize = 1 << 20;
 pub const DRAIN_BATCH: usize = 64;
 
 pub fn default_socket_path() -> PathBuf {
-    match std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
-        Some(d) => PathBuf::from(d).join("prim").join("room.sock"),
-        None => PathBuf::from(format!("/tmp/prim-{}/room.sock", current_uid())),
-    }
-}
-
-fn current_uid() -> String {
-    // No libc dependency: the owner of /proc/self is this process's uid.
-    use std::os::unix::fs::MetadataExt;
-    std::fs::metadata("/proc/self")
-        .map(|m| m.uid().to_string())
-        .unwrap_or_else(|_| "0".into())
+    prim_sys::paths::default_room_socket()
 }
 
 // ---- wire types -------------------------------------------------------------------
@@ -154,6 +142,38 @@ pub enum Request {
     /// The voice client's last reported state (never a request to it).
     VoiceStatus {
         req: u64,
+    },
+    /// Hold the voice client's microphone open for a level meter even while muted
+    /// (`monitor: true` is a lease of a few seconds, renew it about once a second; `false`
+    /// ends it), and start (`test: "start"`, `seconds` 1 to 10, default 4) or cancel
+    /// (`"cancel"`) its loopback test. The reply is the client's report; its
+    /// `loopback.refused` says why a request was not taken. Errors as for `voice_control`,
+    /// and `bad_request` for an unknown `test` word or a length over 10 s.
+    VoiceAudio {
+        req: u64,
+        #[serde(default)]
+        monitor: Option<bool>,
+        #[serde(default)]
+        test: Option<String>,
+        #[serde(default)]
+        seconds: Option<u8>,
+    },
+    /// Change a device choice or a gain in the voice client; the client keeps it (its
+    /// per-profile `audio.json`). `op` is `input` or `output` (`id`: the device, empty or
+    /// absent for the system default), `voice_gain` (`cdb`: hundredths of a dB, absent or
+    /// `-32768` for silence), `person_gain` (`key` hex and `cdb`) or `rescan`. The reply is
+    /// the client's report; its `loopback.refused` says why a change was not taken (a device
+    /// that is not connected, one that would not open). Errors as for `voice_control`, and
+    /// `bad_request` for an unknown `op`, a bad key or a device id over 200 bytes.
+    VoiceSetting {
+        req: u64,
+        what: String,
+        #[serde(default)]
+        id: Option<String>,
+        #[serde(default)]
+        key: Option<String>,
+        #[serde(default)]
+        cdb: Option<i32>,
     },
     /// Stop this daemon: it replies `Ok`, saves state and exits (additive, ROOM.md).
     Shutdown {
@@ -450,6 +470,8 @@ impl Request {
             Request::Drain { .. }
             | Request::VoiceControl { .. }
             | Request::VoiceStatus { .. }
+            | Request::VoiceAudio { .. }
+            | Request::VoiceSetting { .. }
             | Request::Shutdown { .. } => return Ok(None),
         }))
     }
@@ -716,28 +738,27 @@ pub async fn read_raw<R: AsyncRead + Unpin>(r: &mut R) -> std::io::Result<Option
 
 /// Bind the socket: create its directory (0700), replace a stale socket file, refuse
 /// to steal a live one.
-pub async fn bind(path: &Path) -> std::io::Result<UnixListener> {
+pub async fn bind(path: &Path) -> std::io::Result<Listener> {
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        prim_sys::fs::private_dir(dir)?;
     }
     if path.exists() {
-        if UnixStream::connect(path).await.is_ok() {
+        if prim_sys::ipc::aio::connect(path).await.is_ok() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::AddrInUse,
                 format!("a daemon is already listening on {}", path.display()),
             ));
         }
-        std::fs::remove_file(path)?;
+        prim_sys::ipc::unlink(path)?;
     }
-    let l = UnixListener::bind(path)?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    let l = prim_sys::ipc::aio::bind(path)?;
+    prim_sys::fs::restrict_file(path)?;
     Ok(l)
 }
 
 /// Accept clients until the task is aborted.
 pub async fn serve(
-    listener: UnixListener,
+    listener: Listener,
     handle: DriverHandle,
     rt: Option<RtShared>,
     quit: std::sync::Arc<tokio::sync::Notify>,
@@ -763,7 +784,7 @@ pub async fn serve(
 }
 
 async fn client_task(
-    stream: UnixStream,
+    stream: Stream,
     handle: DriverHandle,
     rt: Option<RtShared>,
     quit: std::sync::Arc<tokio::sync::Notify>,
@@ -793,7 +814,7 @@ enum Input {
 }
 
 async fn client_loop(
-    wr: &mut tokio::net::unix::OwnedWriteHalf,
+    wr: &mut OwnedWriteHalf,
     handle: &DriverHandle,
     rt: &Option<RtShared>,
     client: u64,
@@ -867,7 +888,7 @@ async fn handle_request(
     handle: &DriverHandle,
     rt: &Option<RtShared>,
     client: u64,
-    wr: &mut tokio::net::unix::OwnedWriteHalf,
+    wr: &mut OwnedWriteHalf,
     quit: &std::sync::Arc<tokio::sync::Notify>,
 ) -> std::io::Result<()> {
     let req: Request = match serde_json::from_slice(body) {
@@ -882,7 +903,11 @@ async fn handle_request(
             .await
         }
     };
-    if let Request::VoiceControl { req: id, .. } | Request::VoiceStatus { req: id } = &req {
+    if let Request::VoiceControl { req: id, .. }
+    | Request::VoiceStatus { req: id }
+    | Request::VoiceAudio { req: id, .. }
+    | Request::VoiceSetting { req: id, .. } = &req
+    {
         let reply = voice_reply(&req, rt).await;
         return write_msg(wr, &Event::Reply { req: *id, reply }).await;
     }
@@ -932,10 +957,52 @@ async fn voice_reply(req: &Request, rt: &Option<RtShared>) -> ReplyJson {
             tray_live,
             ..
         } => {
-            if mic.is_none() && deaf.is_none() && tray_live.is_none() {
+            // Nothing to change is a question: the client answers with its report.
+            match rt.voice_control(*mic, *deaf, *tray_live).await {
+                Ok(voice) => ReplyJson::Voice { voice },
+                Err(code) => err(code),
+            }
+        }
+        Request::VoiceAudio {
+            monitor,
+            test,
+            seconds,
+            ..
+        } => {
+            use room_core::rt::{loopback::MAX_SECONDS, TestOp};
+            let op = match (test.as_deref(), seconds) {
+                (None, None) => TestOp::Leave,
+                (Some("cancel"), None) => TestOp::Cancel,
+                (Some("renew"), None) => TestOp::Renew,
+                (Some("start"), s) if s.unwrap_or(0) <= MAX_SECONDS => TestOp::Start {
+                    seconds: s.unwrap_or(0),
+                },
+                _ => return err("bad_request"),
+            };
+            match rt.voice_audio(*monitor, op).await {
+                Ok(voice) => ReplyJson::Voice { voice },
+                Err(code) => err(code),
+            }
+        }
+        Request::VoiceSetting { what, id, key, cdb, .. } => {
+            use room_core::rt::{Setting, DEVICE_ID_MAX, GAIN_SILENT};
+            let id = id.clone().filter(|i| !i.is_empty());
+            if id.as_ref().is_some_and(|i| i.len() > DEVICE_ID_MAX) {
                 return err("bad_request");
             }
-            match rt.voice_control(*mic, *deaf, *tray_live).await {
+            let gain = || cdb.map(|c| c.clamp(GAIN_SILENT as i32, i16::MAX as i32) as i16).unwrap_or(GAIN_SILENT);
+            let setting = match what.as_str() {
+                "input" => Setting::Input(id),
+                "output" => Setting::Output(id),
+                "voice_gain" => Setting::VoiceGain(gain()),
+                "person_gain" => match key.as_deref().and_then(room_core::ids::Key::from_hex) {
+                    Some(k) => Setting::PersonGain(k, gain()),
+                    None => return err("bad_request"),
+                },
+                "rescan" => Setting::Rescan,
+                _ => return err("bad_request"),
+            };
+            match rt.voice_setting(setting).await {
                 Ok(voice) => ReplyJson::Voice { voice },
                 Err(code) => err(code),
             }
@@ -948,7 +1015,7 @@ async fn voice_reply(req: &Request, rt: &Option<RtShared>) -> ReplyJson {
 
 /// A blocking-style client for `prim ctl` and tests.
 pub struct Client {
-    stream: UnixStream,
+    stream: Stream,
     next_req: u64,
     /// Events that arrived while waiting for a reply.
     pub backlog: std::collections::VecDeque<Event>,
@@ -957,7 +1024,7 @@ pub struct Client {
 impl Client {
     pub async fn connect(path: &Path) -> std::io::Result<Client> {
         Ok(Client {
-            stream: UnixStream::connect(path).await?,
+            stream: prim_sys::ipc::aio::connect(path).await?,
             next_req: 1,
             backlog: Default::default(),
         })

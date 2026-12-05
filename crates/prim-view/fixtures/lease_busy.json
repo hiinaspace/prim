@@ -1,0 +1,130 @@
+{
+ "name": "lease_busy",
+ "title": "Another program holds the voice lease",
+ "source": "captured from a real prim session (CI bundle) on a private sound-server graph by tools/record-voice-states.py; `phase` added offline by the session's phase_of rule (re-record with tools/record-voice-states.py once the session emits it)",
+ "frames": [
+  {
+   "t_ms": 0,
+   "ok": true,
+   "voice": {
+    "running": true,
+    "wanted": true,
+    "mic": false,
+    "deaf": false,
+    "state": "running",
+    "detail": "",
+    "pid": 2393790,
+    "starts": 2,
+    "audio_open": true,
+    "audio_error": "",
+    "phase": "ready"
+   }
+  },
+  {
+   "t_ms": 750,
+   "ok": true,
+   "voice": {
+    "running": false,
+    "wanted": true,
+    "mic": false,
+    "deaf": false,
+    "state": "busy",
+    "detail": "another program holds the voice lease",
+    "pid": null,
+    "starts": 3,
+    "audio_open": false,
+    "audio_error": "another program holds the voice lease",
+    "phase": "busy"
+   }
+  },
+  {
+   "t_ms": 2252,
+   "ok": true,
+   "voice": {
+    "running": false,
+    "wanted": true,
+    "mic": false,
+    "deaf": false,
+    "state": "busy",
+    "detail": "another program holds the voice lease",
+    "pid": null,
+    "starts": 3,
+    "audio_open": false,
+    "audio_error": "another program holds the voice lease",
+    "phase": "busy"
+   }
+  },
+  {
+   "t_ms": 3752,
+   "ok": true,
+   "voice": {
+    "running": false,
+    "wanted": true,
+    "mic": false,
+    "deaf": false,
+    "state": "busy",
+    "detail": "another program holds the voice lease",
+    "pid": null,
+    "starts": 3,
+    "audio_open": false,
+    "audio_error": "another program holds the voice lease",
+    "phase": "busy"
+   }
+  },
+  {
+   "t_ms": 5253,
+   "ok": true,
+   "voice": {
+    "running": false,
+    "wanted": true,
+    "mic": false,
+    "deaf": false,
+    "state": "busy",
+    "detail": "another program holds the voice lease",
+    "pid": null,
+    "starts": 3,
+    "audio_open": false,
+    "audio_error": "another program holds the voice lease",
+    "phase": "busy"
+   }
+  },
+  {
+   "t_ms": 6753,
+   "ok": true,
+   "voice": {
+    "running": false,
+    "wanted": true,
+    "mic": false,
+    "deaf": false,
+    "state": "busy",
+    "detail": "another program holds the voice lease",
+    "pid": null,
+    "starts": 3,
+    "audio_open": false,
+    "audio_error": "another program holds the voice lease",
+    "phase": "busy"
+   }
+  },
+  {
+   "t_ms": 8254,
+   "ok": true,
+   "voice": {
+    "running": false,
+    "wanted": true,
+    "mic": false,
+    "deaf": false,
+    "state": "busy",
+    "detail": "another program holds the voice lease",
+    "pid": null,
+    "starts": 3,
+    "audio_open": false,
+    "audio_error": "another program holds the voice lease",
+    "phase": "busy"
+   }
+  }
+ ],
+ "phases": [
+  "ready",
+  "off"
+ ]
+}

@@ -26,6 +26,9 @@ func setup(c: PrimClient, r, ready_callable: Callable) -> void:
 
 
 func current() -> Dictionary:
+	if rig.get("local_body") != null and not rig.local_body.tracking.is_empty():
+		var tr: Dictionary = rig.local_body.tracking # the same tracking the local body is posed from
+		return {"head": tr["head"], "left": tr["left"], "right": tr["right"], "flags": tr["flags"]}
 	var head: Transform3D = rig.camera.global_transform
 	var flags := PrimPose.FLAG_VR if rig.xr_active else 0
 	var l := head * Transform3D(Basis.IDENTITY, Vector3(-0.3, -0.5, -0.2))

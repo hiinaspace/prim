@@ -1,0 +1,560 @@
+{
+ "name": "many_devices",
+ "title": "Twenty-four microphones and speakers",
+ "source": "synthesized from the shape of the audio-state.json voice writes (crates/prim-voice/src/devstate.rs); tools/test-voice-devices.py exercises the real writer",
+ "frames": [
+  {
+   "t_ms": 0,
+   "ok": true,
+   "voice": {
+    "running": true,
+    "wanted": true,
+    "mic": false,
+    "deaf": false,
+    "state": "running",
+    "detail": "",
+    "pid": 4242,
+    "starts": 1,
+    "audio_open": true,
+    "audio_error": "",
+    "phase": "ready",
+    "audio": {
+     "inputs": [
+      {
+       "id": "alsa_input.pci-0000_00_1f.0.analog-stereo",
+       "name": "Capture device number 0",
+       "default": true
+      },
+      {
+       "id": "alsa_input.pci-0000_00_1f.1.analog-stereo",
+       "name": "Capture device number 1",
+       "default": false
+      },
+      {
+       "id": "alsa_input.pci-0000_00_1f.2.analog-stereo",
+       "name": "Capture device number 2",
+       "default": false
+      },
+      {
+       "id": "alsa_input.pci-0000_00_1f.3.analog-stereo",
+       "name": "Capture device number 3",
+       "default": false
+      },
+      {
+       "id": "alsa_input.pci-0000_00_1f.4.analog-stereo",
+       "name": "Capture device number 4",
+       "default": false
+      },
+      {
+       "id": "alsa_input.pci-0000_00_1f.5.analog-stereo",
+       "name": "Capture device number 5",
+       "default": false
+      },
+      {
+       "id": "alsa_input.pci-0000_00_1f.6.analog-stereo",
+       "name": "Capture device number 6",
+       "default": false
+      },
+      {
+       "id": "alsa_input.pci-0000_00_1f.7.analog-stereo",
+       "name": "Capture device number 7",
+       "default": false
+      },
+      {
+       "id": "alsa_input.pci-0000_00_1f.8.analog-stereo",
+       "name": "Capture device number 8",
+       "default": false
+      },
+      {
+       "id": "alsa_input.pci-0000_00_1f.9.analog-stereo",
+       "name": "Capture device number 9",
+       "default": false
+      },
+      {
+       "id": "alsa_input.pci-0000_00_1f.10.analog-stereo",
+       "name": "Capture device number 10",
+       "default": false
+      },
+      {
+       "id": "alsa_input.pci-0000_00_1f.11.analog-stereo",
+       "name": "Capture device number 11",
+       "default": false
+      },
+      {
+       "id": "alsa_input.pci-0000_00_1f.12.analog-stereo",
+       "name": "Capture device number 12",
+       "default": false
+      },
+      {
+       "id": "alsa_input.pci-0000_00_1f.13.analog-stereo",
+       "name": "Capture device number 13",
+       "default": false
+      },
+      {
+       "id": "alsa_input.pci-0000_00_1f.14.analog-stereo",
+       "name": "Capture device number 14",
+       "default": false
+      },
+      {
+       "id": "alsa_input.pci-0000_00_1f.15.analog-stereo",
+       "name": "Capture device number 15",
+       "default": false
+      },
+      {
+       "id": "alsa_input.pci-0000_00_1f.16.analog-stereo",
+       "name": "Capture device number 16",
+       "default": false
+      },
+      {
+       "id": "alsa_input.pci-0000_00_1f.17.analog-stereo",
+       "name": "Capture device number 17",
+       "default": false
+      },
+      {
+       "id": "alsa_input.pci-0000_00_1f.18.analog-stereo",
+       "name": "Capture device number 18",
+       "default": false
+      },
+      {
+       "id": "alsa_input.pci-0000_00_1f.19.analog-stereo",
+       "name": "Capture device number 19",
+       "default": false
+      },
+      {
+       "id": "alsa_input.pci-0000_00_1f.20.analog-stereo",
+       "name": "Capture device number 20",
+       "default": false
+      },
+      {
+       "id": "alsa_input.pci-0000_00_1f.21.analog-stereo",
+       "name": "Capture device number 21",
+       "default": false
+      },
+      {
+       "id": "alsa_input.pci-0000_00_1f.22.analog-stereo",
+       "name": "Capture device number 22",
+       "default": false
+      },
+      {
+       "id": "alsa_input.pci-0000_00_1f.23.analog-stereo",
+       "name": "Capture device number 23",
+       "default": false
+      }
+     ],
+     "outputs": [
+      {
+       "id": "alsa_output.pci-0000_00_1f.0.analog-stereo",
+       "name": "Playback device number 0",
+       "default": true
+      },
+      {
+       "id": "alsa_output.pci-0000_00_1f.1.analog-stereo",
+       "name": "Playback device number 1",
+       "default": false
+      },
+      {
+       "id": "alsa_output.pci-0000_00_1f.2.analog-stereo",
+       "name": "Playback device number 2",
+       "default": false
+      },
+      {
+       "id": "alsa_output.pci-0000_00_1f.3.analog-stereo",
+       "name": "Playback device number 3",
+       "default": false
+      },
+      {
+       "id": "alsa_output.pci-0000_00_1f.4.analog-stereo",
+       "name": "Playback device number 4",
+       "default": false
+      },
+      {
+       "id": "alsa_output.pci-0000_00_1f.5.analog-stereo",
+       "name": "Playback device number 5",
+       "default": false
+      },
+      {
+       "id": "alsa_output.pci-0000_00_1f.6.analog-stereo",
+       "name": "Playback device number 6",
+       "default": false
+      },
+      {
+       "id": "alsa_output.pci-0000_00_1f.7.analog-stereo",
+       "name": "Playback device number 7",
+       "default": false
+      },
+      {
+       "id": "alsa_output.pci-0000_00_1f.8.analog-stereo",
+       "name": "Playback device number 8",
+       "default": false
+      },
+      {
+       "id": "alsa_output.pci-0000_00_1f.9.analog-stereo",
+       "name": "Playback device number 9",
+       "default": false
+      },
+      {
+       "id": "alsa_output.pci-0000_00_1f.10.analog-stereo",
+       "name": "Playback device number 10",
+       "default": false
+      },
+      {
+       "id": "alsa_output.pci-0000_00_1f.11.analog-stereo",
+       "name": "Playback device number 11",
+       "default": false
+      },
+      {
+       "id": "alsa_output.pci-0000_00_1f.12.analog-stereo",
+       "name": "Playback device number 12",
+       "default": false
+      },
+      {
+       "id": "alsa_output.pci-0000_00_1f.13.analog-stereo",
+       "name": "Playback device number 13",
+       "default": false
+      },
+      {
+       "id": "alsa_output.pci-0000_00_1f.14.analog-stereo",
+       "name": "Playback device number 14",
+       "default": false
+      },
+      {
+       "id": "alsa_output.pci-0000_00_1f.15.analog-stereo",
+       "name": "Playback device number 15",
+       "default": false
+      },
+      {
+       "id": "alsa_output.pci-0000_00_1f.16.analog-stereo",
+       "name": "Playback device number 16",
+       "default": false
+      },
+      {
+       "id": "alsa_output.pci-0000_00_1f.17.analog-stereo",
+       "name": "Playback device number 17",
+       "default": false
+      },
+      {
+       "id": "alsa_output.pci-0000_00_1f.18.analog-stereo",
+       "name": "Playback device number 18",
+       "default": false
+      },
+      {
+       "id": "alsa_output.pci-0000_00_1f.19.analog-stereo",
+       "name": "Playback device number 19",
+       "default": false
+      },
+      {
+       "id": "alsa_output.pci-0000_00_1f.20.analog-stereo",
+       "name": "Playback device number 20",
+       "default": false
+      },
+      {
+       "id": "alsa_output.pci-0000_00_1f.21.analog-stereo",
+       "name": "Playback device number 21",
+       "default": false
+      },
+      {
+       "id": "alsa_output.pci-0000_00_1f.22.analog-stereo",
+       "name": "Playback device number 22",
+       "default": false
+      },
+      {
+       "id": "alsa_output.pci-0000_00_1f.23.analog-stereo",
+       "name": "Playback device number 23",
+       "default": false
+      }
+     ],
+     "input": {
+      "selected": null,
+      "active": "Capture device number 0"
+     },
+     "output": {
+      "selected": null,
+      "active": "Playback device number 0"
+     },
+     "voice_cdb": 0,
+     "people": {},
+     "notice": "",
+     "seq": 0
+    }
+   }
+  },
+  {
+   "t_ms": 1000,
+   "ok": true,
+   "voice": {
+    "running": true,
+    "wanted": true,
+    "mic": false,
+    "deaf": false,
+    "state": "running",
+    "detail": "",
+    "pid": 4242,
+    "starts": 1,
+    "audio_open": true,
+    "audio_error": "",
+    "phase": "ready",
+    "audio": {
+     "inputs": [
+      {
+       "id": "alsa_input.pci-0000_00_1f.0.analog-stereo",
+       "name": "Capture device number 0",
+       "default": true
+      },
+      {
+       "id": "alsa_input.pci-0000_00_1f.1.analog-stereo",
+       "name": "Capture device number 1",
+       "default": false
+      },
+      {
+       "id": "alsa_input.pci-0000_00_1f.2.analog-stereo",
+       "name": "Capture device number 2",
+       "default": false
+      },
+      {
+       "id": "alsa_input.pci-0000_00_1f.3.analog-stereo",
+       "name": "Capture device number 3",
+       "default": false
+      },
+      {
+       "id": "alsa_input.pci-0000_00_1f.4.analog-stereo",
+       "name": "Capture device number 4",
+       "default": false
+      },
+      {
+       "id": "alsa_input.pci-0000_00_1f.5.analog-stereo",
+       "name": "Capture device number 5",
+       "default": false
+      },
+      {
+       "id": "alsa_input.pci-0000_00_1f.6.analog-stereo",
+       "name": "Capture device number 6",
+       "default": false
+      },
+      {
+       "id": "alsa_input.pci-0000_00_1f.7.analog-stereo",
+       "name": "Capture device number 7",
+       "default": false
+      },
+      {
+       "id": "alsa_input.pci-0000_00_1f.8.analog-stereo",
+       "name": "Capture device number 8",
+       "default": false
+      },
+      {
+       "id": "alsa_input.pci-0000_00_1f.9.analog-stereo",
+       "name": "Capture device number 9",
+       "default": false
+      },
+      {
+       "id": "alsa_input.pci-0000_00_1f.10.analog-stereo",
+       "name": "Capture device number 10",
+       "default": false
+      },
+      {
+       "id": "alsa_input.pci-0000_00_1f.11.analog-stereo",
+       "name": "Capture device number 11",
+       "default": false
+      },
+      {
+       "id": "alsa_input.pci-0000_00_1f.12.analog-stereo",
+       "name": "Capture device number 12",
+       "default": false
+      },
+      {
+       "id": "alsa_input.pci-0000_00_1f.13.analog-stereo",
+       "name": "Capture device number 13",
+       "default": false
+      },
+      {
+       "id": "alsa_input.pci-0000_00_1f.14.analog-stereo",
+       "name": "Capture device number 14",
+       "default": false
+      },
+      {
+       "id": "alsa_input.pci-0000_00_1f.15.analog-stereo",
+       "name": "Capture device number 15",
+       "default": false
+      },
+      {
+       "id": "alsa_input.pci-0000_00_1f.16.analog-stereo",
+       "name": "Capture device number 16",
+       "default": false
+      },
+      {
+       "id": "alsa_input.pci-0000_00_1f.17.analog-stereo",
+       "name": "Capture device number 17",
+       "default": false
+      },
+      {
+       "id": "alsa_input.pci-0000_00_1f.18.analog-stereo",
+       "name": "Capture device number 18",
+       "default": false
+      },
+      {
+       "id": "alsa_input.pci-0000_00_1f.19.analog-stereo",
+       "name": "Capture device number 19",
+       "default": false
+      },
+      {
+       "id": "alsa_input.pci-0000_00_1f.20.analog-stereo",
+       "name": "Capture device number 20",
+       "default": false
+      },
+      {
+       "id": "alsa_input.pci-0000_00_1f.21.analog-stereo",
+       "name": "Capture device number 21",
+       "default": false
+      },
+      {
+       "id": "alsa_input.pci-0000_00_1f.22.analog-stereo",
+       "name": "Capture device number 22",
+       "default": false
+      },
+      {
+       "id": "alsa_input.pci-0000_00_1f.23.analog-stereo",
+       "name": "Capture device number 23",
+       "default": false
+      }
+     ],
+     "outputs": [
+      {
+       "id": "alsa_output.pci-0000_00_1f.0.analog-stereo",
+       "name": "Playback device number 0",
+       "default": true
+      },
+      {
+       "id": "alsa_output.pci-0000_00_1f.1.analog-stereo",
+       "name": "Playback device number 1",
+       "default": false
+      },
+      {
+       "id": "alsa_output.pci-0000_00_1f.2.analog-stereo",
+       "name": "Playback device number 2",
+       "default": false
+      },
+      {
+       "id": "alsa_output.pci-0000_00_1f.3.analog-stereo",
+       "name": "Playback device number 3",
+       "default": false
+      },
+      {
+       "id": "alsa_output.pci-0000_00_1f.4.analog-stereo",
+       "name": "Playback device number 4",
+       "default": false
+      },
+      {
+       "id": "alsa_output.pci-0000_00_1f.5.analog-stereo",
+       "name": "Playback device number 5",
+       "default": false
+      },
+      {
+       "id": "alsa_output.pci-0000_00_1f.6.analog-stereo",
+       "name": "Playback device number 6",
+       "default": false
+      },
+      {
+       "id": "alsa_output.pci-0000_00_1f.7.analog-stereo",
+       "name": "Playback device number 7",
+       "default": false
+      },
+      {
+       "id": "alsa_output.pci-0000_00_1f.8.analog-stereo",
+       "name": "Playback device number 8",
+       "default": false
+      },
+      {
+       "id": "alsa_output.pci-0000_00_1f.9.analog-stereo",
+       "name": "Playback device number 9",
+       "default": false
+      },
+      {
+       "id": "alsa_output.pci-0000_00_1f.10.analog-stereo",
+       "name": "Playback device number 10",
+       "default": false
+      },
+      {
+       "id": "alsa_output.pci-0000_00_1f.11.analog-stereo",
+       "name": "Playback device number 11",
+       "default": false
+      },
+      {
+       "id": "alsa_output.pci-0000_00_1f.12.analog-stereo",
+       "name": "Playback device number 12",
+       "default": false
+      },
+      {
+       "id": "alsa_output.pci-0000_00_1f.13.analog-stereo",
+       "name": "Playback device number 13",
+       "default": false
+      },
+      {
+       "id": "alsa_output.pci-0000_00_1f.14.analog-stereo",
+       "name": "Playback device number 14",
+       "default": false
+      },
+      {
+       "id": "alsa_output.pci-0000_00_1f.15.analog-stereo",
+       "name": "Playback device number 15",
+       "default": false
+      },
+      {
+       "id": "alsa_output.pci-0000_00_1f.16.analog-stereo",
+       "name": "Playback device number 16",
+       "default": false
+      },
+      {
+       "id": "alsa_output.pci-0000_00_1f.17.analog-stereo",
+       "name": "Playback device number 17",
+       "default": false
+      },
+      {
+       "id": "alsa_output.pci-0000_00_1f.18.analog-stereo",
+       "name": "Playback device number 18",
+       "default": false
+      },
+      {
+       "id": "alsa_output.pci-0000_00_1f.19.analog-stereo",
+       "name": "Playback device number 19",
+       "default": false
+      },
+      {
+       "id": "alsa_output.pci-0000_00_1f.20.analog-stereo",
+       "name": "Playback device number 20",
+       "default": false
+      },
+      {
+       "id": "alsa_output.pci-0000_00_1f.21.analog-stereo",
+       "name": "Playback device number 21",
+       "default": false
+      },
+      {
+       "id": "alsa_output.pci-0000_00_1f.22.analog-stereo",
+       "name": "Playback device number 22",
+       "default": false
+      },
+      {
+       "id": "alsa_output.pci-0000_00_1f.23.analog-stereo",
+       "name": "Playback device number 23",
+       "default": false
+      }
+     ],
+     "input": {
+      "selected": "alsa_input.pci-0000_00_1f.7.analog-stereo",
+      "active": "Capture device number 0"
+     },
+     "output": {
+      "selected": "alsa_output.pci-0000_00_1f.19.analog-stereo",
+      "active": "Playback device number 0"
+     },
+     "voice_cdb": 0,
+     "people": {},
+     "notice": "",
+     "seq": 2
+    }
+   }
+  }
+ ],
+ "phases": [
+  "ready"
+ ]
+}

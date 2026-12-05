@@ -14,6 +14,10 @@ config/custom_user_dir_name="prim-loop"
 window/size/viewport_width=1280
 window/size/viewport_height=720
 
+[audio]
+
+driver/mix_rate=48000
+
 [xr]
 openxr/enabled=true
 openxr/startup_alert=false

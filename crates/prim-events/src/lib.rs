@@ -35,15 +35,9 @@ pub mod ev {
 /// Env var naming the shared log file.
 pub const ENV_LOG: &str = "PRIM_EVENT_LOG";
 
-/// `CLOCK_MONOTONIC` in microseconds.
+/// Monotonic microseconds (`CLOCK_MONOTONIC`; `QueryPerformanceCounter` on Windows).
 pub fn mono_us() -> u64 {
-    let mut ts = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // SAFETY: ts is a valid out pointer.
-    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
-    ts.tv_sec as u64 * 1_000_000 + ts.tv_nsec as u64 / 1_000
+    prim_sys::clock::mono_us()
 }
 
 pub fn unix_ms() -> u64 {

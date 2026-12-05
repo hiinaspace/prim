@@ -1,0 +1,99 @@
+# Desktop-loop smoke for Prim on Windows, PowerShell edition (a clean Windows has no Python).
+#
+#   powershell -ExecutionPolicy Bypass -File scripts\windows-smoke.ps1 -Prim C:\path\prim.exe [-Engine C:\path\prim-client.exe]
+#
+# Stages: found, ctl (open room, 1 member), join (second daemon joins by invite; both see 2
+# members), pose (only with -Engine: the desktop client's --pose-test; else SKIP), exit
+# (both daemons stop through the protocol, endpoint files are gone, no process we started
+# is left). Exit code 0 unless a stage FAILed. Runs in a private temp directory and
+# redirects the per-user directories into it. Signals only PIDs this script started.
+param([Parameter(Mandatory = $true)][string]$Prim, [string]$Engine)
+$ErrorActionPreference = 'Stop'
+$Prim = (Resolve-Path $Prim).Path
+$root = Join-Path ([IO.Path]::GetTempPath()) ("prim-smoke-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
+New-Item -ItemType Directory -Force $root | Out-Null
+$results = @()
+# Start-Process joins an argument array with plain spaces, so a path with one (or a
+# non-ASCII character) arrives split. Quote every argument ourselves.
+function Quote([string]$a) { '"' + ($a -replace '(\\*)"', '$1$1\"' -replace '(\\+)$', '$1$1') + '"' }
+function Stage($name, $status, $detail = '') { $script:results += ,@($name, $status); Write-Host "[$status] $name $detail" }
+
+function Start-Daemon($tag, $mode) {
+    $d = Join-Path $root $tag
+    foreach ($k in 'state', 'run', 'xdg_state_home', 'xdg_config_home', 'xdg_runtime_dir') { New-Item -ItemType Directory -Force (Join-Path $d $k) | Out-Null }
+    $env:XDG_STATE_HOME = Join-Path $d 'xdg_state_home'
+    $env:XDG_CONFIG_HOME = Join-Path $d 'xdg_config_home'
+    $env:XDG_RUNTIME_DIR = Join-Path $d 'xdg_runtime_dir'
+    $sock = Join-Path $d 'run\room.sock'
+    $out = Join-Path $d 'out.txt'
+    $argv = @('room') + $mode + @('--state-dir', (Join-Path $d 'state'), '--socket', $sock)
+    $p = Start-Process -FilePath $Prim -ArgumentList ($argv | ForEach-Object { Quote $_ }) -PassThru -WindowStyle Hidden -RedirectStandardOutput $out -RedirectStandardError (Join-Path $d 'err.txt')
+    $null = $p.Handle   # keeps the handle open, so ExitCode is readable after exit
+    [pscustomobject]@{ Tag = $tag; Proc = $p; Sock = $sock; Out = $out; Err = (Join-Path $d 'err.txt') }
+}
+function Wait-Ready($d, $secs) {
+    $end = (Get-Date).AddSeconds($secs)
+    while ((Get-Date) -lt $end) {
+        if ((Test-Path $d.Out) -and (Select-String -Path $d.Out -Pattern '^ready' -Quiet)) { return $true }
+        if ($d.Proc.HasExited) { return $false }
+        Start-Sleep -Milliseconds 300
+    }
+    $false
+}
+function Ctl($d, [string[]]$a) {
+    $o = & $Prim ctl --socket $d.Sock @a 2>&1 | Out-String
+    [pscustomobject]@{ Rc = $LASTEXITCODE; Out = $o.Trim() }
+}
+function Members($d) {
+    $r = Ctl $d @('status', '--json')
+    if ($r.Rc -ne 0) { return $null }
+    try { ($r.Out | ConvertFrom-Json) } catch { $null }
+}
+
+$daemons = @()
+try {
+    $A = Start-Daemon 'a' @('found'); $daemons += $A
+    if (-not (Wait-Ready $A 60)) { Stage 'found' 'FAIL' ("no ready: " + (Get-Content $A.Out, $A.Err -ErrorAction SilentlyContinue | Out-String)); throw 'stop' }
+    Stage 'found' 'PASS' "pid $($A.Proc.Id)"
+
+    $st = $null
+    for ($i = 0; $i -lt 40 -and -not $st; $i++) { $st = Members $A; if (-not $st) { Start-Sleep -Milliseconds 500 } }
+    if (-not $st -or $st.lifecycle -ne 'open' -or @($st.members).Count -ne 1) { Stage 'ctl' 'FAIL' ($st | ConvertTo-Json -Depth 3 -Compress); throw 'stop' }
+    Stage 'ctl' 'PASS' 'open, 1 member'
+
+    $inv = Ctl $A @('invite')
+    if ($inv.Rc -ne 0 -or -not $inv.Out) { Stage 'join' 'FAIL' "invite: $($inv.Out)"; throw 'stop' }
+    $B = Start-Daemon 'b' @('join', $inv.Out); $daemons += $B
+    if (-not (Wait-Ready $B 60)) { Stage 'join' 'FAIL' 'joiner not ready'; throw 'stop' }
+    $ok = $false
+    for ($i = 0; $i -lt 120 -and -not $ok; $i++) {
+        $ma = Members $A; $mb = Members $B
+        $ok = $ma -and $mb -and @($ma.members).Count -eq 2 -and @($mb.members).Count -eq 2
+        if (-not $ok) { Start-Sleep -Milliseconds 500 }
+    }
+    if ($ok) { Stage 'join' 'PASS' 'both daemons see 2 members' } else { Stage 'join' 'FAIL' 'member lists differ after 60 s' }
+
+    if ($Engine) {
+        $env:PRIM_BIN = $Prim
+        $e = Start-Process -FilePath $Engine -ArgumentList (@('--headless', '--', '--socket', $B.Sock, '--pose-test', '1') | ForEach-Object { Quote $_ }) -PassThru -Wait -WindowStyle Hidden
+        if ($e.ExitCode -eq 0) { Stage 'pose' 'PASS' } else { Stage 'pose' 'FAIL' "engine exit $($e.ExitCode)" }
+    } else { Stage 'pose' 'SKIP' 'no -Engine given (no Windows engine build exists yet)' }
+} catch { if ($_.Exception.Message -ne 'stop') { Stage 'scenario' 'FAIL' $_.Exception.Message } }
+finally {
+    # Graceful stop through the protocol (Windows has no SIGTERM): ctl shutdown; then verify.
+    $shutRc = @()
+    foreach ($d in $daemons) { if (-not $d.Proc.HasExited) { $shutRc += (Ctl $d @('shutdown')).Rc } }
+    foreach ($d in $daemons) { [void]$d.Proc.WaitForExit(15000) }
+    $alive = @($daemons | Where-Object { -not $_.Proc.HasExited } | ForEach-Object { $_.Proc.Id })
+    $gone = -not ($daemons | Where-Object { Test-Path $_.Sock })
+    $codes = $daemons | ForEach-Object { if ($_.Proc.HasExited) { $_.Proc.ExitCode } else { 'running' } }
+    foreach ($id in $alive) { Stop-Process -Id $id -Force -ErrorAction SilentlyContinue }   # only our own children
+    # Every exit code must be zero: a daemon that was killed or crashed is not a clean stop.
+    $zero = -not ($codes | Where-Object { $_ -ne 0 }) -and -not ($shutRc | Where-Object { $_ -ne 0 })
+    $clean = ($alive.Count -eq 0) -and $gone -and $zero
+    Stage 'exit' $(if ($clean) { 'PASS' } else { 'FAIL' }) "exit codes $($codes -join ','), shutdown rc $($shutRc -join ','), endpoints removed=$gone, still alive=$($alive -join ',')"
+    Remove-Item -Recurse -Force $root -ErrorAction SilentlyContinue
+}
+$bad = @($results | Where-Object { $_[1] -eq 'FAIL' })
+Write-Host ("SMOKE " + $(if ($bad.Count) { 'FAIL' } else { 'OK' }))
+exit ($(if ($bad.Count) { 1 } else { 0 }))

@@ -282,6 +282,7 @@ impl Player {
             position_s: self.last_pos,
             duration_s: if self.load_pending || self.user_load_until.is_some() { 0.0 } else { self.duration },
             paused: self.pause,
+            sample_us: None,
         }
     }
 }

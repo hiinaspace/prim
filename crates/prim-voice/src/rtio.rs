@@ -3,7 +3,6 @@
 
 use std::fmt;
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::Path;
 use std::time::Duration;
 
@@ -11,10 +10,6 @@ use room_core::ids::Key;
 use room_core::rt::{refuse, Role, RtMsg, RT_MAX_MESSAGE, RT_PROTO};
 
 use crate::clock::mono_us;
-
-pub struct RtConn {
-    fd: OwnedFd,
-}
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum SendOutcome {
@@ -24,173 +19,206 @@ pub enum SendOutcome {
     Closed,
 }
 
-impl RtConn {
-    pub fn from_fd(fd: OwnedFd) -> RtConn {
-        RtConn { fd }
+#[cfg(unix)]
+mod conn {
+    use super::*;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    pub struct RtConn {
+        fd: OwnedFd,
     }
 
-    /// `$XDG_RUNTIME_DIR/prim/rt.sock`, next to the daemon's `room.sock`.
-    pub fn default_path() -> std::path::PathBuf {
-        match std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
-            Some(d) => std::path::PathBuf::from(d).join("prim").join("rt.sock"),
-            None => {
-                use std::os::unix::fs::MetadataExt;
-                let uid = std::fs::metadata("/proc/self")
-                    .map(|m| m.uid().to_string())
-                    .unwrap_or_else(|_| "0".into());
-                std::path::PathBuf::from(format!("/tmp/prim-{uid}/rt.sock"))
+    impl RtConn {
+        pub fn from_fd(fd: OwnedFd) -> RtConn {
+            RtConn { fd }
+        }
+
+        pub fn connect(path: &Path) -> io::Result<RtConn> {
+            use std::os::unix::ffi::OsStrExt;
+            let bytes = path.as_os_str().as_bytes();
+            // SAFETY: plain libc calls; the fd is wrapped immediately so it cannot leak.
+            unsafe {
+                let fd = libc::socket(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0);
+                if fd < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                let fd = OwnedFd::from_raw_fd(fd);
+                let mut addr: libc::sockaddr_un = std::mem::zeroed();
+                addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+                if bytes.len() >= addr.sun_path.len() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "socket path too long",
+                    ));
+                }
+                for (i, b) in bytes.iter().enumerate() {
+                    addr.sun_path[i] = *b as libc::c_char;
+                }
+                let len = std::mem::size_of::<libc::sa_family_t>() + bytes.len() + 1;
+                if libc::connect(
+                    fd.as_raw_fd(),
+                    &addr as *const _ as *const libc::sockaddr,
+                    len as libc::socklen_t,
+                ) < 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+                // The client-to-daemon bound is a documented 64 KiB, not the system default.
+                let buf: libc::c_int = 64 * 1024;
+                libc::setsockopt(
+                    fd.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_SNDBUF,
+                    &buf as *const _ as *const libc::c_void,
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                );
+                Ok(RtConn { fd })
             }
         }
-    }
 
-    pub fn connect(path: &Path) -> io::Result<RtConn> {
-        use std::os::unix::ffi::OsStrExt;
-        let bytes = path.as_os_str().as_bytes();
-        // SAFETY: plain libc calls; the fd is wrapped immediately so it cannot leak.
-        unsafe {
-            let fd = libc::socket(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0);
-            if fd < 0 {
-                return Err(io::Error::last_os_error());
+        /// A connected pair (tests: one end plays the daemon).
+        pub fn pair() -> io::Result<(RtConn, RtConn)> {
+            let mut fds = [0i32; 2];
+            // SAFETY: `fds` has room for the two descriptors socketpair writes.
+            unsafe {
+                if libc::socketpair(
+                    libc::AF_UNIX,
+                    libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC,
+                    0,
+                    fds.as_mut_ptr(),
+                ) < 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok((
+                    RtConn::from_fd(OwnedFd::from_raw_fd(fds[0])),
+                    RtConn::from_fd(OwnedFd::from_raw_fd(fds[1])),
+                ))
             }
-            let fd = OwnedFd::from_raw_fd(fd);
-            let mut addr: libc::sockaddr_un = std::mem::zeroed();
-            addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
-            if bytes.len() >= addr.sun_path.len() {
+        }
+
+        /// Half-close both directions so the peer sees the end and local senders fail.
+        pub fn shutdown(&self) {
+            // SAFETY: shutdown on an fd we own; errors (already closed) are irrelevant.
+            unsafe {
+                libc::shutdown(self.fd.as_raw_fd(), libc::SHUT_RDWR);
+            }
+        }
+
+        pub fn send(&self, m: &RtMsg) -> SendOutcome {
+            let b = m.encode();
+            // SAFETY: `b` is valid for `b.len()` bytes for the duration of the call.
+            let r = unsafe {
+                libc::send(
+                    self.fd.as_raw_fd(),
+                    b.as_ptr() as *const libc::c_void,
+                    b.len(),
+                    libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
+                )
+            };
+            if r >= 0 {
+                return SendOutcome::Sent;
+            }
+            match io::Error::last_os_error().kind() {
+                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted => SendOutcome::Full,
+                _ => SendOutcome::Closed,
+            }
+        }
+
+        /// Wait up to `timeout` for one message. `Ok(None)` is a timeout; a closed peer is
+        /// an error.
+        pub fn recv(&self, timeout: Duration) -> io::Result<Option<Vec<u8>>> {
+            let mut pfd = libc::pollfd {
+                fd: self.fd.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: one valid pollfd.
+            let n = unsafe {
+                libc::poll(
+                    &mut pfd,
+                    1,
+                    timeout.as_millis().min(i32::MAX as u128) as i32,
+                )
+            };
+            if n < 0 {
+                let e = io::Error::last_os_error();
+                return if e.kind() == io::ErrorKind::Interrupted {
+                    Ok(None)
+                } else {
+                    Err(e)
+                };
+            }
+            if n == 0 {
+                return Ok(None);
+            }
+            let mut buf = vec![0u8; RT_MAX_MESSAGE + 64];
+            // SAFETY: `buf` is valid for its length.
+            let r = unsafe {
+                libc::recv(
+                    self.fd.as_raw_fd(),
+                    buf.as_mut_ptr() as *mut libc::c_void,
+                    buf.len(),
+                    libc::MSG_DONTWAIT,
+                )
+            };
+            if r < 0 {
+                let e = io::Error::last_os_error();
+                return if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) {
+                    Ok(None)
+                } else {
+                    Err(e)
+                };
+            }
+            if r == 0 {
                 return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "socket path too long",
+                    io::ErrorKind::ConnectionAborted,
+                    "realtime socket closed",
                 ));
             }
-            for (i, b) in bytes.iter().enumerate() {
-                addr.sun_path[i] = *b as libc::c_char;
-            }
-            let len = std::mem::size_of::<libc::sa_family_t>() + bytes.len() + 1;
-            if libc::connect(
-                fd.as_raw_fd(),
-                &addr as *const _ as *const libc::sockaddr,
-                len as libc::socklen_t,
-            ) < 0
-            {
-                return Err(io::Error::last_os_error());
-            }
-            // The client-to-daemon bound is a documented 64 KiB, not the system default.
-            let buf: libc::c_int = 64 * 1024;
-            libc::setsockopt(
-                fd.as_raw_fd(),
-                libc::SOL_SOCKET,
-                libc::SO_SNDBUF,
-                &buf as *const _ as *const libc::c_void,
-                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-            );
-            Ok(RtConn { fd })
+            buf.truncate(r as usize);
+            Ok(Some(buf))
         }
     }
+}
 
-    /// A connected pair (tests: one end plays the daemon).
-    pub fn pair() -> io::Result<(RtConn, RtConn)> {
-        let mut fds = [0i32; 2];
-        // SAFETY: `fds` has room for the two descriptors socketpair writes.
-        unsafe {
-            if libc::socketpair(
-                libc::AF_UNIX,
-                libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC,
-                0,
-                fds.as_mut_ptr(),
-            ) < 0
-            {
-                return Err(io::Error::last_os_error());
-            }
-            Ok((
-                RtConn::from_fd(OwnedFd::from_raw_fd(fds[0])),
-                RtConn::from_fd(OwnedFd::from_raw_fd(fds[1])),
-            ))
-        }
+/// Windows: the realtime voice socket is not written yet (round W2).
+#[cfg(not(unix))]
+mod conn {
+    use super::*;
+
+    pub struct RtConn(());
+
+    fn unsupported() -> io::Error {
+        io::Error::new(io::ErrorKind::Unsupported, "the realtime voice socket is not available on Windows yet")
     }
 
-    /// Half-close both directions so the peer sees the end and local senders fail.
-    pub fn shutdown(&self) {
-        // SAFETY: shutdown on an fd we own; errors (already closed) are irrelevant.
-        unsafe {
-            libc::shutdown(self.fd.as_raw_fd(), libc::SHUT_RDWR);
+    impl RtConn {
+        pub fn connect(_: &Path) -> io::Result<RtConn> {
+            Err(unsupported())
+        }
+        pub fn pair() -> io::Result<(RtConn, RtConn)> {
+            Err(unsupported())
+        }
+        pub fn shutdown(&self) {}
+        pub fn send(&self, _: &RtMsg) -> SendOutcome {
+            SendOutcome::Closed
+        }
+        pub fn recv(&self, _: Duration) -> io::Result<Option<Vec<u8>>> {
+            Err(unsupported())
         }
     }
+}
 
-    pub fn send(&self, m: &RtMsg) -> SendOutcome {
-        let b = m.encode();
-        // SAFETY: `b` is valid for `b.len()` bytes for the duration of the call.
-        let r = unsafe {
-            libc::send(
-                self.fd.as_raw_fd(),
-                b.as_ptr() as *const libc::c_void,
-                b.len(),
-                libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
-            )
-        };
-        if r >= 0 {
-            return SendOutcome::Sent;
-        }
-        match io::Error::last_os_error().kind() {
-            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted => SendOutcome::Full,
-            _ => SendOutcome::Closed,
-        }
-    }
+pub use conn::RtConn;
 
-    /// Wait up to `timeout` for one message. `Ok(None)` is a timeout; a closed peer is
-    /// an error.
-    pub fn recv(&self, timeout: Duration) -> io::Result<Option<Vec<u8>>> {
-        let mut pfd = libc::pollfd {
-            fd: self.fd.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        // SAFETY: one valid pollfd.
-        let n = unsafe {
-            libc::poll(
-                &mut pfd,
-                1,
-                timeout.as_millis().min(i32::MAX as u128) as i32,
-            )
-        };
-        if n < 0 {
-            let e = io::Error::last_os_error();
-            return if e.kind() == io::ErrorKind::Interrupted {
-                Ok(None)
-            } else {
-                Err(e)
-            };
-        }
-        if n == 0 {
-            return Ok(None);
-        }
-        let mut buf = vec![0u8; RT_MAX_MESSAGE + 64];
-        // SAFETY: `buf` is valid for its length.
-        let r = unsafe {
-            libc::recv(
-                self.fd.as_raw_fd(),
-                buf.as_mut_ptr() as *mut libc::c_void,
-                buf.len(),
-                libc::MSG_DONTWAIT,
-            )
-        };
-        if r < 0 {
-            let e = io::Error::last_os_error();
-            return if matches!(
-                e.kind(),
-                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-            ) {
-                Ok(None)
-            } else {
-                Err(e)
-            };
-        }
-        if r == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::ConnectionAborted,
-                "realtime socket closed",
-            ));
-        }
-        buf.truncate(r as usize);
-        Ok(Some(buf))
+impl RtConn {
+    /// `$XDG_RUNTIME_DIR/prim/rt.sock`, next to the daemon's `room.sock`.
+    pub fn default_path() -> std::path::PathBuf {
+        prim_sys::paths::default_room_socket().with_file_name("rt.sock")
     }
 }
 
@@ -375,6 +403,7 @@ mod tests {
     /// A sender that took the old socket just before the swap fails on it afterwards. That
     /// failure belongs to the old connection: the new link stays up (otherwise the reader
     /// would reconnect again and hit BUSY against its own live session).
+    #[cfg(unix)]
     #[test]
     fn a_stale_send_error_does_not_take_down_the_new_link() {
         let (a, _a_peer) = RtConn::pair().unwrap();

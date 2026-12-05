@@ -8,7 +8,7 @@
 //! Also here: `PrimEvents`, the JSONL event sink for GDScript (see `prim-events`).
 
 use godot::prelude::*;
-use prim_client::transport::UnixTransport;
+use prim_client::transport::LocalTransport;
 use prim_client::wire::{unb64, Event, ReplyJson, UpdateJson};
 use prim_client::chat::Clients;
 use prim_client::room::{Room, RoomOpts};
@@ -170,7 +170,7 @@ impl PrimClient {
         prim_client::paths::room_socket().to_string_lossy().as_ref().into()
     }
 
-    /// Start the worker against a Unix socket. It connects (and reconnects) in the
+    /// Start the worker against the local endpoint (a Unix socket; on Windows an endpoint file). It connects (and reconnects) in the
     /// background; watch `connected`. Empty `path` = the default socket.
     #[func]
     fn connect_to(&mut self, path: GString) -> bool {
@@ -180,24 +180,16 @@ impl PrimClient {
             path.to_string()
         };
         self.room_socket = Some(std::path::PathBuf::from(&p));
-        #[cfg(unix)]
-        {
-            let name = (!self.default_name.is_empty()).then(|| self.default_name.clone());
-            self.room = Some(Room::start(
-                UnixTransport::new(p),
-                RoomOpts {
-                    default_name: name,
-                    chat: true,
-                    repaint: None,
-                },
-            ));
-            true
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = p;
-            false
-        }
+        let name = (!self.default_name.is_empty()).then(|| self.default_name.clone());
+        self.room = Some(Room::start(
+            LocalTransport::new(p),
+            RoomOpts {
+                default_name: name,
+                chat: true,
+                repaint: None,
+            },
+        ));
+        true
     }
 
     #[func]
@@ -452,6 +444,33 @@ impl PrimClient {
                 "mic_off" => SessionRequest::SetMic { on: false },
                 "deafen_on" => SessionRequest::SetDeafen { on: true },
                 "deafen_off" => SessionRequest::SetDeafen { on: false },
+                // The microphone's level meter: `arg` names the requester, one lease each.
+                "monitor_on" => SessionRequest::VoiceMonitor { on: true, who: arg },
+                "monitor_off" => SessionRequest::VoiceMonitor { on: false, who: arg },
+                // The loopback test: `arg` is the seconds ("" = the default).
+                "test_start" => SessionRequest::VoiceTest { seconds: arg.parse().unwrap_or(0), cancel: false, renew: false },
+                "test_cancel" => SessionRequest::VoiceTest { seconds: 0, cancel: true, renew: false },
+                "test_renew" => SessionRequest::VoiceTest { seconds: 0, cancel: false, renew: true },
+                // Devices and gains: `arg` is the device id ("" the system default) or the member's
+                // key; `args[0]` is the gain in hundredths of a dB.
+                "voice_input" | "voice_output" => SessionRequest::VoiceSetting {
+                    what: op.trim_start_matches("voice_").to_string(),
+                    id: (!arg.is_empty()).then_some(arg),
+                    key: None,
+                    cdb: None,
+                },
+                "voice_gain" | "person_gain" => {
+                    let Some(cdb) = args.first().and_then(|s| s.parse::<i32>().ok()) else {
+                        let _ = tx.send((id, Err("a gain needs a number".to_string())));
+                        return;
+                    };
+                    SessionRequest::VoiceSetting {
+                        what: op.clone(),
+                        id: None,
+                        key: (op == "person_gain").then_some(arg),
+                        cdb: Some(cdb),
+                    }
+                }
                 "quit" => SessionRequest::Quit,
                 other => {
                     let _ = tx.send((id, Err(format!("unknown session op {other:?}"))));

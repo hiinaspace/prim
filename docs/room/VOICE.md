@@ -187,20 +187,42 @@ voice --SetState (peers)--> daemon       voice --VoiceReport{ack,state}--> daemo
   = microphone live) and `voice_status {req}`. Both answer `{"kind":"voice","voice":{voice_running,
   session, incarnation, listening, mic, muted, deaf, tray_live, reported, tracking_held}}`;
   errors are `voice_not_running`, `voice_reconnecting`, `voice_no_ack` (no `VoiceReport`
-  within 1 s) and `bad_request` (nothing to change). A request with no voice client is **not
-  remembered**. `voice_reconnecting` means a voice lease ended less than 4 s ago, or ended
+  within 1 s) and `bad_request`. A request with no voice client is **not
+  remembered**. With none of `mic`/`deaf`/`tray_live` it is a *query*: voice answers with its
+  report (and counts it as a sign of life from its controller, see Ownership below). The reply also
+  carries `audio_open` and `audio_error`. `voice_reconnecting` means a voice lease ended less than 4 s ago, or ended
   while the request waited (so it may or may not have been applied): the process is
   reconnecting in place. **Do not restart voice on it** (a second launch would be refused
   BUSY or fight the first); wait a moment and repeat the command (controls are idempotent) or
   read `voice_status`. Only `voice_not_running` after the grace means start voice.
 - **rt messages.** `VoiceControl{req u32 != 0, mic, deaf, tray_live}` (0x87, daemon to
   client; each field is one byte: 0 leave, 1 false, 2 true). `VoiceReport{ack u32, state u8}`
-  (0x06, client to daemon; `state` bits: 1 muted, 2 deaf, 4 tray_live; `ack` is the request it
+  (0x06, client to daemon; `state` bits: 1 muted, 2 deaf, 4 tray_live, 8 audio open, bits 4-5 the
+  reason it is not (0 opening, 1 output, 2 input, 3 lost); `ack` is the request it
   answers, 0 for a change the client made itself). `TrackingLease{held}` (0x88, daemon to
   client; sent on voice acquire with the current state and on every tracking acquire/release).
   The client sends `SetState` (the `member/<id>/voice` flags) and then `VoiceReport`.
-- **Mute** drops frames before the encoder; capture keeps running (so the OS microphone
-  indicator stays on while muted). The gate cuts capture into 20 ms frames and reads the target
+- **The mute hint holds a meter lease while you are muted.** The desktop client shows a small
+  "You are muted" pill when the microphone hears speech-level input while muted (prim-view `hud`).
+  To hear the level at all it holds a meter lease under its own requester id (`menu-<pid>-<n>-hud`)
+  whenever voice is ready and the microphone is muted, menu open or closed. That keeps the capture
+  stream (the OS's microphone-in-use indicator) open for as long as you are muted in a room; the
+  gate in front of the encoder stays closed, so nothing is sent. The `mute_hint` menu setting (on by
+  default) turns it off, and with it off a muted microphone is closed as before.
+- **Meter and test leases (one per requester).** The microphone's level meter and the loopback test
+  are two requesters, and each holds its own lease, so neither can end or prolong the other. A
+  *meter* lease is per `who` (`VoiceMonitor{on, who}`; "menu", "ctl-level-<pid>"): the session keeps
+  one 3 s lease for each and tells voice to monitor while any is live, so a second watcher leaving
+  never closes the microphone under the first. The *test* has its own lease inside voice
+  (`TestOp::Renew`, session `VoiceTest{renew}`): a requester that stops renewing it lets a recording
+  go within about 3 s, and a meter that is still renewing does not keep it alive. The test's lease does
+  not hold the capture stream open; only the recording itself does. The session also writes a
+  structured `voice.phase` (ready, starting, device_error, unavailable, restarting, busy, off) so a
+  client reads the word and not the text of `audio_error`. The owner-state contract above is unchanged.
+- **Mute** drops frames before the encoder. With a real device the capture stream is closed
+  while muted (no OS microphone indicator, and a machine with no microphone can listen), unless
+  a meter lease holds it open (the desktop's mute hint does, while `mute_hint` is on; see above), and
+  opened again at unmute. The gate cuts capture into 20 ms frames and reads the target
   at each frame boundary: the first muted frame fades out over 10 ms, then whole frames are
   dropped. The first muted frame ends the talkspurt (END marker, consumes a seq with the
   timestamp of that frame); every dropped frame advances only the timestamp by 960, so seq is
@@ -220,13 +242,212 @@ voice --SetState (peers)--> daemon       voice --VoiceReport{ack,state}--> daemo
   back to the seat/origin pose (default head, identity rotation) at once. The daemon also drops
   its stale forwarded pose.
 - **Start flags:** `--start-muted`, `--start-deaf`, `--tray-live`. A supervisor should start
-  voice with `--capture device --output device --start-muted` and control it afterwards.
+  voice with `--supervised --capture device --output device` and control it afterwards.
+  `--supervised` starts muted whatever else is given and mutes the client by itself when no
+  `VoiceControl` (a query counts) arrives for 3 s.
 - **Acknowledgement.** The control thread sets the targets, waits up to 100 ms until the
   encoder and the mixer have each passed a frame boundary under the new version, then reports
   (`control_ack_timeouts` counts a miss). The rt reader never waits for it.
 - **CLI:** `prim ctl voice mute|unmute|deafen|undeafen|tray-live|no-tray|status` prints the
   client's report as JSON (exit 1 with `voice not running` or `no ack`).
 - **Oracles:** `tools/r0/oracles.py vc` (see "Oracles (R0)").
+
+## Ownership (round 3)
+
+Voice owns `mic_live`, `deafened`, `audio_open` and `audio_error`. The session keeps only what
+was asked for and pushes it with the `VoiceControl` fields over the existing channel; it never
+infers state from launch arguments, pids or files (`--audio-status` is gone).
+
+- Every voice process the session starts is `--supervised`: the microphone is not live until
+  the session says so, and the session pushes the wanted state (both fields) as soon as the
+  process answers with the incarnation the session gave it (`--incarnation`), which is also
+  how the session knows the answer is from its own child. A voice left by an older session is
+  never adopted or signalled.
+- `prim ctl voice mute|unmute|deafen|undeafen` goes through the session when one answers (one
+  write path, so a later replacement of voice cannot undo a mute); with no session it talks to
+  voice directly.
+- Muting wins: a mute the voice client makes itself (link loss, tracking loss) is adopted as
+  the wanted state; an unmute counts only when voice's report says so.
+- The session status is built from a report no older than 1.5 s. A client that does not answer
+  (frozen, starting, dead) shows as unavailable: `audio_open` false, microphone off, with a
+  reason. The setters wait up to 1.5 s for the confirmation, and the menu polls every 0.5 s.
+- A voice that hears nothing from its controller for 3 s mutes itself. Its lifetime is tied to
+  the session with `PR_SET_PDEATHSIG` (SIGTERM, set from one long-lived spawner thread because
+  the signal follows the forking *thread*). **Windows:** the same rule is a Job Object with
+  `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` holding the voice process; not built yet.
+- **Last click wins.** The menu sends the person's latest choice every time (it never compares
+  with a cached value) and keeps one request per toggle in flight, so clicks reach the session
+  in order. A mute click latches in the session at once; an unmute or un-deafen that voice did
+  not confirm within 1.5 s is dropped (the reply and the menu show it off, with the reason)
+  and the person clicks again once voice answers. While voice is silent the menu shows the
+  wanted state with "voice is not answering" and keeps the mute available. A snapshot the menu
+  has not refreshed for 2 s is shown as "the session is not answering". A supervised voice
+  checks its 3 s controller deadline where audio leaves (the encoder pass) and where a late
+  message would renew it (the reader), so it comes back from a stall muted.
+- Restarts back off: 1 s doubling to 60 s (a run that lasted 30 s starts over), 5 s doubling
+  for devices that would not open, none for a usage error (exit 2) or another program holding
+  the lease (exit 3). Only the last 8 KB of `voice.log` is read, and a log past 512 KB is
+  rotated to `voice.log.1`.
+
+### Known limits
+
+- Muting is a 10 ms fade, and one last packet may leave after voice reports muted; the capture
+  stream is closed a moment after the report, not before it.
+- A hand-run `prim voice` outside the session is not supervised (no muted start, no deadline), and
+  `prim ctl voice` with no session alive talks to voice directly: the session's wanted state does not
+  cover either.
+- A control message can reach a new lease holder before the session compares incarnations; the
+  session rejects the answer but the message was applied.
+- When the session dies, voice is asked to stop (SIGTERM through the parent-death signal), which a
+  wedged or stopped voice process may not act on at once.
+- Log rotation happens when a run starts, so a long-running voice can grow `voice.log` past 512 KB.
+- A numeric `mic_level` can outlive a closed capture stream by up to 300 ms (the presence window).
+- If a session-layer audio request times out while voice is still working on it, its late answer
+  is discarded by the next request, not delivered to it (concurrent requests no longer cross).
+- A voice process frozen with an unmute already queued applies it when it resumes; the session's
+  withdrawing mute follows within about a second.
+
+## Devices and volumes
+
+Choice of speakers and microphone, the voice volume and one volume per person are set live and
+kept per profile.
+
+- **Request.** `RtMsg::VoiceSetting{req, setting}` (tag 0x8A) goes from the room daemon to voice;
+  `Setting` is `Input(id|default)`, `Output(id|default)`, `VoiceGain(cdb)`, `PersonGain(key, cdb)` or
+  `Rescan`. Voice answers with the `VoiceAudio` ack; `refused` carries the reason (it reaches
+  `prim ctl` and the menu as the error text). Entry points: `prim ctl voice devices|input ID|default|
+  output ID|default|volume 0-200|person-volume KEY 0-200`, and the menu through the session.
+- **State.** The device lists do not fit an rt message: voice writes `voice.audio.json` (beside
+  `room.sock`; `--audio-state`) with the lists (stable id, name, system-default mark), the
+  selection (`selected`: null follows the system default; `active`: the device really open), the
+  gains and a notice. The session reads it (max age 8 s) into `voice.audio` of its status.
+- **Switching.** The device is validated, then the stream is closed and reopened by the device
+  manager (about 100 ms). If it will not open, the previous device is put back and the reason is the
+  notice and the error. A direction with nothing open (microphone while muted, no meter) opens nothing:
+  the choice is used when it next opens. If it then will not open, voice falls back to the system
+  default (the selection is reset and saved) and the notice says so: a choice made while closed cannot
+  wedge voice. A saved device that is not connected is replaced by the system default for this run,
+  with a notice (kept after the open that used the default); the saved choice is kept, and the panel
+  resolves the saved device as audio does (id, then a unique name). Device ids the room would refuse
+  (over 200 bytes) are not listed.
+- **Persistence.** `audio.json` (`PRIM_AUDIO_SETTINGS`, default `$XDG_CONFIG_HOME/prim/audio.json`):
+  `input`, `output` (`{id, name}`), `voice_cdb` and `people` (member key in hex -> cdb). Other keys
+  are preserved by every writer (read-modify-write, a temp file of its own per write; the separate
+  prim-ui audio window writes devices only after it picked one). A file that is not valid JSON is kept
+  as `audio.json.bad` before a fresh one is written, with one notice. A save that fails after a switch
+  shows as a notice. Settings of members who are not in the room are kept.
+- **Gain curve.** Slider position p in 0..=200. 0 is silent; 1..=100 is amplitude-linear
+  (`cdb = round(2000*log10(p/100))`: 50 is -6.02 dB, 10 is -20 dB, 1 is -40 dB), 100 is unity;
+  101..=200 adds 0.06 dB a step to +6 dB. Voice clamps to -45 dB (silent below) and +6 dB. The master and each person
+  glide to a new gain (20 % of the way per 10 ms block); while anything is boosted the mix passes a
+  soft limiter (identity up to 0.8, `0.8 + 0.2*tanh((|x|-0.8)/0.2)` above). Only the voice mix is
+  scaled; media is a separate stream. The limiter runs on the mix only while the master or a talker
+  heard in that block is boosted (a gain cached for someone who left does not count). Output
+  volume, voice and the loopback test all end under one more limiter in `condition_output`, the last
+  stage before the device, so no sample reaches the device callback's clamp.
+- **Faults for tests.** `PRIM_VOICE_TEST_FAULT` (`ignore-switch`, `no-persist`, `no-gain`,
+  `open-on-switch`, `no-rollback`) and `PRIM_VOICE_TEST_FAIL_OPEN=<id,...>` exist for
+  `tools/test-voice-devices.py`, which runs the whole thing on a private PipeWire and is run once
+  per fault to show it red.
+- **Mute hint row.** The Volumes tab's first page holds media, the voice slider, `Mute hint: on|off`
+  (`volume.hint`, intent `SetMuteHint`) and three people. On by default (the capture stream stays
+  open while muted, as VRChat's does). Off, the tree's `hud.monitor` is false, the panel releases the
+  hint's lease (`<who>-hud`) and the capture closes while muted and the menu is closed. Kept in
+  `prim-menu.json` as `mute_hint`, beside this profile's `audio.json` (the directory of `PRIM_AUDIO_SETTINGS`, else `$XDG_CONFIG_HOME/prim`), so a named profile has its own; nothing is migrated from the old `user://prim-menu.json`.
+- **Known gaps.** A person's volume is stored under their key in the room; the same person in a
+  different room (or after losing the room's state directory) is a different key and starts at unity.
+  The harnesses clean up after themselves on any normal exit or SIGTERM; a SIGKILL of the Python
+  harness alone leaves its helpers until the next run reaps them by token.
+- **Panel tests.** `tools/test-voice-panel.gd` (headless Godot, Control dump: forty devices page in the
+  fixed panel with no scroll, long names clip with the full name on the tooltip, a lost device and a
+  failed switch say so, the voice slider draws 0-200 with its notch at 100, boosted values, people's
+  saved values) and `tools/test-voice-panel-e2e.py` (the real panel drives a real session in the private
+  PipeWire: second output, second input, voice and person sliders, audio.json, the hint, and a
+  measurement of what a stream on "System default" does).
+- **System default.** A stream open on "System default" is opened on the host's default device
+  (no sink or source is named). Measured in the end-to-end run on PipeWire's pulse server: when the
+  system default changes the server moves the stream (output: the tone is on the new default sink
+  within about a second; input: the capture stream is on the new default source), both directions,
+  with nothing done by prim.
+
+## Microphone level and loopback test
+
+Two diagnostics for a person with a real microphone, added on top of the ownership contract
+above without changing it: voice still owns `mic_live`, `deafened` and `audio_open`, and the
+session still keeps only the wanted state. Nothing here is sent to the room.
+
+**Level.** Voice measures RMS and peak in dBFS (full scale 0, floor -100) over windows of about
+50 ms, on the conditioned input (after gain), before the mute gate, so it moves while muted.
+When no input stream is delivering samples (none open, or the device is lost) there is no level:
+it is absent, never zero. The first few windows after a stream opens (about 150 ms, the device is still
+filling) can read low; `prim ctl voice level --once` skips them.
+
+- *Smooth stream, no IPC:* the voice-owned `voice.levels` file beside `room.sock` (`LVL1`, 32
+  bytes), rewritten 20 times a second. Flags bit 0 (byte 24) is "a microphone stream is
+  delivering"; when clear the peak and RMS mean nothing. `prim_client::levels` reads it. This is
+  what `prim ctl voice level` prints, so the rate does not touch the daemon, the session or the
+  0.5 s poll.
+- *Coarse, in the owner report:* `VoiceAudio` (rt 0x07, client to daemon) carries the latest
+  window (`rms`, `peak` as centi-dBFS i16, or absent) with the loopback state, sent next to
+  every `VoiceReport`. It reaches the session at the 0.5 s poll, and `session status` shows it
+  as `voice.mic_level` (`{rms_db, peak_db}` or `null`, also `null` when voice's report is
+  older than 1.5 s) and `voice.loopback`. A front end that wants a smooth meter should read the
+  file; one that only wants a "mic works" light can use the status.
+- *Chosen:* polled-coarse plus file, not a subscribed stream. A stream through the daemon would
+  put 20 messages a second on the rt socket, the local API and the session for a number only the
+  machine that owns the microphone ever shows.
+- *Monitor lease:* the capture stream is closed while muted (no microphone indicator) unless a lease
+  holds it; the desktop client holds one for its mute hint by default (setting `mute_hint`).
+  To meter while muted, a front end holds a lease: `VoiceAudioControl{monitor: true}` (rt 0x89)
+  opens the stream without opening the gate, and it lapses 3 s after the last renewal (renew
+  about once a second), so a front end that dies cannot leave it open. It does not change
+  `mic_live`, the wanted state, or what peers hear. `prim ctl voice level` holds it while it
+  runs; the session API is `{"op":"voice_monitor","on":true}`.
+
+**Gate and controller.** The send decision is made for the samples of each encoder pass as they
+arrive: a test cuts the gate at once (no fade-out frame of test audio), and a partial frame left
+after a muted pass is dropped, so audio captured while muted (a meter holds the stream open)
+cannot ride out with the first frame after an unmute. A meter or test request is not the
+controller: it never renews the 3 s controller deadline, and an expired one is enforced before the
+request is looked at.
+
+**Freshness.** `voice.levels` counts only while its modification time is under 400 ms old
+(`prim_client::levels::read` sets `present` false otherwise), the same rule in `--once` and
+continuous mode; a dead voice's last sample is absent.
+
+**Loopback test.** `VoiceAudioControl{test: start{seconds}}` records `seconds` (default 4, at
+most 10) from the microphone, then plays the recording through the speakers (device output,
+not the room mix). States: `idle`, `recording`, `playing`, `done` (played to its end; the only
+success, held until the next request or a cancel), `failed`; the session reports `unknown` while
+voice's report is stale (a waiter keeps waiting, it does not read that as an end).
+
+- The recording is bounded by the length cap (10 s at the device rate, never more than 10 s of
+  samples kept) and freed when the test ends.
+- The encoder gate stays shut for the whole test whatever `mic_live` says: no packet leaves,
+  muted or live. If the microphone was muted the capture stream is opened for the test and
+  closed again; if it was live it stays as it was. `mic_live` and the wanted state are never
+  touched, so the mute state before equals the mute state after.
+- A request while a test runs is refused with a reason (`a loopback test is already running
+  (cancel it first)`) and the running test goes on. `cancel` stops either phase at once and
+  leaves `idle`. The requester renews the monitor lease (about once a second) while it waits;
+  a recording whose requester stops renewing is abandoned within the lease (3 s) and the
+  microphone closes again. `prim ctl voice test` succeeds only on `done`.
+- It fails (state `failed`, `reason` text, kept until the next request) when the microphone
+  will not open, delivers nothing for 2.5 s or stops for 1 s, or the speakers are not open.
+  With no sound server that is the whole story: `prim ctl voice test` exits 1 with the reason.
+- Memory: one recording at most (about 2 MB at 48 kHz), no allocation per callback beyond the
+  buffer growth already reserved at start.
+
+`session status` fields: `voice.mic_level` = `null | {rms_db, peak_db}`; `voice.loopback` =
+`{state, t, of, reason, refused}` (`t` and `of` in seconds, `reason` for `failed`, `refused`
+only in the reply to a refused request). Session requests: `voice_monitor{on}`,
+`voice_test{seconds, cancel}`.
+
+CLI: `prim ctl voice level [--once] [--json]` (live meter until Ctrl-C; exit 1 with `--once`
+when no stream is open), `prim ctl voice test [--seconds N] [--cancel]`. Both go through the
+session. Tests: `tools/test-voice-meter.py` (private PipeWire, tone in, sink captured);
+`PRIM_VOICE_TEST_LEAK_LOOPBACK=1` is the deliberate fault for it (the gate stays open during the
+test, and the "nothing reaches the room" checks must go red).
 
 ## `prim-voice`
 
@@ -244,13 +465,48 @@ Threads; the device callbacks only copy between preallocated ring buffers:
   `prim_hrtf::voice_gain(distance) × level_match`, sum. `level_match` is −4.7 dB:
   prim-hrtf runs that much louder than the Godot/Steam Audio path at equal gain
   (R2a), so the two match.
-- **output:** the device callback (cpal/ALSA → PipeWire), a WAV sink paced by the
-  wall clock for headless runs, or null.
+- **output:** the device callback (cpal), a WAV sink paced by the
+  wall clock for headless runs, or null. cpal's host is its PulseAudio client when a
+  server socket exists (PulseAudio, or PipeWire's pipewire-pulse: every PipeWire
+  desktop), else ALSA. `PRIM_AUDIO_HOST=alsa|pulse` forces one and is strict: a host that
+  cannot start, or a name this build does not know, is an error (voice exits and the menu
+  says so), never a quiet fall back to the automatic choice. The PulseAudio client
+  is pure Rust, so a bundle needs no sound library or ALSA plugin from the machine: the
+  Nix-built libasound in a bundle cannot load the system's `default -> pipewire` ALSA
+  plugin (`tools/test-voice-desktop-audio.py` reproduces and checks this). Pulse
+  streams ask for 40 ms output periods and 20 ms input fragments (the protocol default
+  is a buffer of about two seconds). A microphone whose native format the callback does
+  not read directly (packed 24-bit, 8-bit) is opened as `f32` and the server converts.
+  **Audio readiness.** Voice reports it in every `VoiceReport` (`audio_open`, plus the reason).
+  "Ready" means: the speakers are open (when the output is a device), and the microphone is
+  open only while it is live. Muted, the microphone is not needed, so with the microphone
+  muted *and* deafened the speakers must still be open to be ready (the output stays open when
+  deafened: the mixer renders silence). A stream is open only once it has called back; a stream
+  error, a stalled callback or a failed reopen reports not-open with the reason and retries
+  every 250 ms. When the devices will not open at all at start, voice exits with code 6 and
+  the session starts it again after 5 s, doubling to 60 s. The room menu shows "Voice off:
+  <reason>" and enables the deafen toggle only while ready; the microphone toggle also stays
+  enabled while the microphone is on, so muting is always possible. A saved device whose display
+  name matches more than one device (and whose id is gone) counts as missing, so the system
+  default is used rather than a guess.
 - **capture:** the device callback, or a WAV file paced by a clock (synthetic
   talkers, with an optional ppm skew). An encoder thread makes 20 ms Opus packets
   (`voice_core::VoiceEncoder`) and sends `VoiceOut`.
 - **Seats are fixed** in R0: seat angles around a table of radius 1.5 m, assigned by
   sorted member key, or given explicitly with `--seat KEY=AZIMUTH`.
+- **Voices come from avatars** (round V1, default when no `--seat`/`--seat-index`/`--seat-frame`):
+  `prim-voice` subscribes to `member/*/pose` on `room.sock` (`--room-socket`, default
+  `room.sock` beside `--rt-socket`) and places each talker at the head of their avatar,
+  sampled 100 ms behind arrival like the client draws it. A member with no fresh record (none,
+  or older than 2 s: Godot closed, or not in VR/desktop client) sits on a fixed seat of the
+  room-frame table: radius 1.5 m, head height 1.6 m, sorted-key order around the room origin;
+  an untracked listener sits on their own seat facing the centre (the same geometry as the R0
+  table). Stats: `mixer.blocks_at_avatar`, `blocks_at_seat`, `pose_records`. `--seat-frame`
+  keeps the R0 listener-frame geometry.
+- **The listener's head** reaches voice at frame rate: the Godot client holds the tracking
+  lease (`PrimRt` in `native/`, `client/avatar/listener_sender.gd`) and sends the camera pose
+  every rendered frame on `rt.sock`, stamped with CLOCK_MONOTONIC. Consequence: when Godot
+  exits, the lease is released and voice mutes unless started with `--tray-live`.
 - **Device change:** a stream error, SIGUSR1, or the watchdog reopens the stream. The watchdog (device manager thread) reopens when an open output or capture callback hasn't run for 300 ms (1.5 s if it never ran), counted `device_stall_reopen`; it restarts its baseline if its own thread was stopped. The reopen is in-process, so the routing env stays. The stream is reopened on the current default device; the
   device generation increments, the capture ring is flushed (stale mic samples are
   discarded), the encoder advances its timestamp over the gap, and the incarnation

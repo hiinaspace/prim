@@ -7,19 +7,18 @@
 //!
 //! - A second `prim session` finds the socket answering and just prints the first one's
 //!   status (single instance), so "start one if none is running" is safe from anywhere.
-//! - Everything it spawns gets its own process group and outlives it: quitting Godot or
-//!   even killing the session leaves the room and voice running, and a new session
-//!   adopts both (it finds the daemon on `room.sock` and the voice client in `/proc`).
-//! - Mic and deafen are restart-based for now: [`Control::set_voice_state`] is the one
-//!   function round VC replaces with an IPC call to the voice client.
+//! - The room daemon gets its own process group and outlives the session (quitting Godot
+//!   or killing the session leaves the room running; a new session finds it on
+//!   `room.sock`). The voice client does not: it dies with the session.
+//! - Mic and deafen are owned by the voice client; [`Control::set_voice_state`] is the one
+//!   function that changes them, by asking it.
 
 mod daemon;
 mod procs;
 pub mod tray;
 mod voice;
 
-use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::{UnixListener, UnixStream};
+use prim_sys::ipc::{Listener, Stream};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -116,18 +115,56 @@ impl Control {
         Ok(status_of(&s))
     }
 
-    /// The one place mic and deafen change. Today a change replaces the voice client
-    /// (`--takeover`); round VC makes it a request to the running client instead.
+    /// The one place mic and deafen change: it records what is wanted and pushes it to the
+    /// running voice client, which alone owns the real state (see `voice`).
     pub fn set_voice_state(&self, mic: Option<bool>, deaf: Option<bool>) -> Result<SessionStatus, String> {
-        let mut s = self.lock();
-        let (m, d) = (mic.unwrap_or(s.voice.mic), deaf.unwrap_or(s.voice.deaf));
-        if mic == Some(true) || deaf.is_some() {
-            s.voice.wanted = true;
+        let owner = {
+            let mut s = self.lock();
+            if mic == Some(true) || deaf.is_some() {
+                s.voice.wanted = true;
+            }
+            let room_up = s.room.phase() == "up";
+            let sock = s.room_socket.clone();
+            s.voice.ensure_running(room_up, &sock);
+            s.voice.owner.clone()
+        };
+        // Record the change and wait for voice to confirm it, without holding the lock the
+        // supervisor needs.
+        owner.set(mic, deaf);
+        Ok(self.status())
+    }
+
+    /// Ask the running voice client to hold its microphone open for a meter (`monitor`) or to
+    /// start or cancel the loopback test. Voice owns the answer: a refusal comes back as the
+    /// error. Nothing is remembered, so a voice that is not running just fails.
+    pub fn voice_audio(
+        &self,
+        monitor: Option<bool>,
+        test: Option<&'static str>,
+        seconds: Option<u8>,
+    ) -> Result<SessionStatus, String> {
+        let owner = self.lock().voice.owner.clone();
+        // A cancel carries no length.
+        let seconds = if matches!(test, Some("cancel" | "renew")) { None } else { seconds };
+        owner.audio(monitor, test, seconds)?;
+        Ok(self.status())
+    }
+
+    /// A watcher of the microphone level renews or lets go of its own lease. Voice hears of it
+    /// only when that changes whether anybody is watching.
+    pub fn voice_monitor(&self, who: &str, on: bool) -> Result<SessionStatus, String> {
+        let owner = self.lock().voice.owner.clone();
+        match owner.meter_request(who, on) {
+            Some(m) => self.voice_audio(Some(m), None, None),
+            None => Ok(self.status()),
         }
-        let room_up = s.room.phase() == "up";
-        let sock = s.room_socket.clone();
-        s.voice.set_state(m, d, room_up, &sock);
-        Ok(status_of(&s))
+    }
+
+    /// A device or gain choice for the voice client (see `SessionRequest::VoiceSetting`).
+    pub fn voice_setting(&self, op: &str, id: Option<String>, key: Option<String>, cdb: Option<i32>) -> Result<SessionStatus, String> {
+        let owner = self.lock().voice.owner.clone();
+        owner.setting(op, id, key, cdb)?;
+        Ok(self.status())
     }
 
     pub fn quit(&self) -> SessionStatus {
@@ -185,10 +222,14 @@ pub fn run(opts: Options) -> Result<()> {
     };
     let listener = bind(&ctl_path)?;
     let mut room = Room::new();
-    let mut voice = Voice::new(opts.voice);
-    // Adopt whatever an earlier session (or Godot of an older build) left running.
+    let voice = Voice::new(opts.voice);
+    // The room daemon outlives a session and is adopted. Voice does not: it dies with its
+    // session, and a voice an older build left is taken over by the next start.
     room.adopt(&opts.room_socket);
-    voice.adopt(&opts.room_socket);
+    {
+        let (owner, sock) = (voice.owner.clone(), opts.room_socket.clone());
+        std::thread::Builder::new().name("voice-link".into()).spawn(move || owner.run_link(sock))?;
+    }
     let state = Arc::new(Mutex::new(State {
         room_socket: opts.room_socket.clone(),
         room,
@@ -228,44 +269,32 @@ pub fn run(opts: Options) -> Result<()> {
             Err(_) => std::thread::sleep(Duration::from_millis(100)),
         }
     }
-    let _ = std::fs::remove_file(&ctl_path);
+    let _ = prim_sys::ipc::unlink(&ctl_path);
     Ok(())
 }
 
-/// An exclusive advisory lock on `<session.sock>.lock`, held for the life of the process.
+/// An exclusive lock on `<session.sock>.lock`, held for the life of the process.
 fn lock_single(ctl: &Path) -> Option<std::fs::File> {
-    use std::os::fd::AsRawFd;
-    if let Some(dir) = ctl.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    let f = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(ctl.with_extension("sock.lock"))
-        .ok()?;
-    // SAFETY: flock on a descriptor we own.
-    (unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0).then_some(f)
+    prim_sys::fs::lock_exclusive(&ctl.with_extension("sock.lock"))
 }
 
-fn bind(path: &Path) -> Result<UnixListener> {
+fn bind(path: &Path) -> Result<Listener> {
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        prim_sys::fs::private_dir(dir)?;
     }
     if path.exists() {
         // Only here when nobody answered a status request: the file is stale.
-        if UnixStream::connect(path).is_ok() {
+        if prim_sys::ipc::connect(path).is_ok() {
             anyhow::bail!("something already listens on {}", path.display());
         }
-        std::fs::remove_file(path)?;
+        prim_sys::ipc::unlink(path)?;
     }
-    let l = UnixListener::bind(path).with_context(|| path.display().to_string())?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    let l = prim_sys::ipc::bind(path).with_context(|| path.display().to_string())?;
+    prim_sys::fs::restrict_file(path)?;
     Ok(l)
 }
 
-fn serve_one(mut stream: UnixStream, c: &Control) -> std::io::Result<()> {
+fn serve_one(mut stream: Stream, c: &Control) -> std::io::Result<()> {
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     let Some(req) = read_request(&mut stream)? else {
@@ -296,6 +325,12 @@ fn handle(c: &Control, req: SessionRequest) -> Result<SessionStatus, String> {
         Voice { on } => c.set_voice_wanted(on),
         SetMic { on } => c.set_voice_state(Some(on), None),
         SetDeafen { on } => c.set_voice_state(None, Some(on)),
+        VoiceMonitor { on, who } => c.voice_monitor(&who, on),
+        VoiceTest { renew: true, .. } => c.voice_audio(None, Some("renew"), None),
+        VoiceTest { seconds, cancel, .. } => {
+            c.voice_audio(None, Some(if cancel { "cancel" } else { "start" }), Some(seconds))
+        }
+        VoiceSetting { what, id, key, cdb } => c.voice_setting(&what, id, key, cdb),
         Quit => Ok(c.quit()),
     }
 }

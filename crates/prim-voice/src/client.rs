@@ -11,12 +11,24 @@ use serde_json::Value;
 
 use crate::capture;
 use crate::clock::mono_us;
-use crate::config::{CaptureSpec, Config, OutputSpec};
+use crate::config::Config;
 use crate::control::Control;
 use crate::ring::Ring;
 use crate::rtio::{handshake, Link, RtConn};
 use crate::seats::Seats;
 use crate::shared::{ExitReason, GenSync, Senders, Shared, Stats, SAMPLE_RATE};
+
+/// The audio devices the settings need would not open at start (exit code 6).
+#[derive(Debug)]
+pub struct DeviceOpenError(pub String);
+
+impl std::fmt::Display for DeviceOpenError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl std::error::Error for DeviceOpenError {}
 
 pub struct Client {
     sh: Arc<Shared>,
@@ -59,6 +71,7 @@ impl Client {
             stats: Stats::new(),
             senders: Mutex::new(Senders::default()),
             seats: Mutex::new(seats),
+            poses: crate::poses::PoseBook::default(),
             listener: Mutex::new(None),
             tones: Mutex::new(Vec::new()),
             shutdown: AtomicBool::new(false),
@@ -72,10 +85,13 @@ impl Client {
                 reopen: AtomicBool::new(false),
                 out_cb_us: AtomicU64::new(0),
                 in_cb_us: AtomicU64::new(0),
+                last_error: Mutex::new(String::new()),
+                switch: Default::default(),
             },
             primed: AtomicBool::new(false),
             out_burst: AtomicUsize::new(0),
             last_send_us: AtomicU64::new(mono_us()),
+            loopback: crate::loopback::Loopback::new(std::env::var_os("PRIM_VOICE_TEST_LEAK_LOOPBACK").is_some()),
             cfg,
         });
 
@@ -97,7 +113,7 @@ impl Client {
                 for t in threads {
                     let _ = t.join();
                 }
-                anyhow::bail!("{e}");
+                return Err(anyhow::Error::new(DeviceOpenError(e)));
             }
             Err(_) => {
                 sh.stop(ExitReason::Stopped);
@@ -111,7 +127,14 @@ impl Client {
         sh.send_cmd(crate::control::Cmd::Announce);
         threads.push(crate::send::spawn(sh.clone()));
         threads.push(crate::recv::spawn(sh.clone()));
+        if let Some(path) = sh.cfg.room_socket.clone().filter(|_| sh.cfg.room_frame) {
+            sh.poses.set_keep_last(sh.cfg.test_keep_last_pose);
+            threads.push(crate::poses::spawn(sh.clone(), path)?);
+        }
         threads.push(crate::mixer::spawn(sh.clone()));
+        if let Some(path) = sh.cfg.audio_state.clone() {
+            threads.push(crate::devstate::spawn(sh.clone(), path)?);
+        }
         if crate::output::needs_pacer(&sh.cfg.output) {
             threads.push(crate::output::spawn_pacer(sh.clone())?);
         }
@@ -198,113 +221,320 @@ impl Client {
     }
 }
 
-/// Owns the cpal streams (which aren't `Send`) and reopens them on a stream error or a
-/// device-change request.
+/// One direction's stream and its watchdog state.
+struct Dir {
+    streams: Option<crate::device::Streams>,
+    /// Set by the first callback after opening (the stream is then really open).
+    opened_us: u64,
+    /// Earliest time to try opening again after a failure.
+    retry_us: u64,
+}
+
+impl Dir {
+    fn new() -> Dir {
+        Dir { streams: None, opened_us: 0, retry_us: 0 }
+    }
+}
+
+/// The capture stream should be open: see `Control::wants_capture_stream` and the loopback test.
+fn want_capture(sh: &Shared) -> bool {
+    sh.ctl.wants_capture_stream() || sh.loopback.recording()
+}
+
+const STALL_US: u64 = 300_000;
+const FIRST_US: u64 = 1_500_000;
+const TICK_GAP_US: u64 = 150_000;
+const RETRY_US: u64 = 250_000;
+
+/// Owns the cpal streams (which aren't `Send`). The output stream is open whenever the
+/// speakers are wanted; the input stream is open only while the microphone is live, so a
+/// muted person has no capture stream. Each direction's state is published to `Control`
+/// (and so to the session in every report). A failed open is retried every 250 ms without
+/// blocking the loop; a stream error or device-change request reopens whatever is open.
 fn device_manager(sh: Arc<Shared>, ready: std::sync::mpsc::Sender<Result<(), String>>) {
-    let wants_device = matches!(sh.cfg.capture, CaptureSpec::Device)
-        || matches!(sh.cfg.output, OutputSpec::Device);
-    let mut streams = match crate::device::open(&sh) {
-        Ok(s) => Some(s),
-        Err(e) => {
-            let _ = ready.send(Err(format!("{e:#}")));
-            return;
+    use crate::control::dev;
+    let mut out = Dir::new();
+    let mut inp = Dir::new();
+    // Startup: a device that is wanted and will not open at all ends the process (the
+    // supervisor retries with a back-off and shows the reason).
+    if sh.ctl.wants_output() {
+        match crate::device::open_output(&sh) {
+            Ok(s) => {
+                out.streams = Some(s);
+                out.opened_us = mono_us();
+                sh.ctl.audio_out.store(dev::OPENING, Ordering::SeqCst);
+            }
+            Err(e) => {
+                let _ = ready.send(Err(format!("{e:#}")));
+                return;
+            }
         }
-    };
+    }
+    if sh.ctl.wants_input() {
+        match crate::device::open_input(&sh) {
+            Ok(s) => {
+                inp.streams = Some(s);
+                inp.opened_us = mono_us();
+                sh.ctl.audio_in.store(dev::OPENING, Ordering::SeqCst);
+            }
+            Err(e) => {
+                let _ = ready.send(Err(format!("{e:#}")));
+                return;
+            }
+        }
+    }
     let _ = ready.send(Ok(()));
-    let mut watchdog = Watchdog::new(mono_us());
+    let mut last_tick = mono_us();
+    // A live device switch in flight: what the selection was before it (put back if the new
+    // device will not open).
+    let mut trial: [Option<Option<crate::audio::DeviceRef>>; 2] = [None, None];
+    // The `open-on-switch` fault's stream (see `devstate::fault`).
+    let mut leaked: Option<crate::device::Streams> = None;
     while !sh.is_shutdown() {
         std::thread::sleep(Duration::from_millis(20));
-        if streams.is_some() && watchdog.stalled(&sh, mono_us()) {
-            // The device went away without telling us (a sink unloaded, a graph node
-            // gone): reopen exactly as SIGUSR1 does. The process env still holds the
-            // routing, so the new streams land where the old ones did.
+        let now = mono_us();
+        // If this thread itself was stopped (SIGSTOP, a stalled host) the callbacks can't
+        // be blamed: the baselines restart.
+        let starved = now.saturating_sub(last_tick) > TICK_GAP_US;
+        last_tick = now;
+        if starved {
+            out.opened_us = now;
+            inp.opened_us = now;
+            sh.gen.out_cb_us.store(0, Ordering::Relaxed);
+            sh.gen.in_cb_us.store(0, Ordering::Relaxed);
+        }
+        let before = (sh.ctl.audio_out.load(Ordering::SeqCst), sh.ctl.audio_in.load(Ordering::SeqCst));
+        let mut flush = false;
+        let mut reopen = sh.gen.reopen.swap(false, Ordering::SeqCst);
+        // Watchdog: an open stream that stops calling back is reopened.
+        let stuck = |d: &Dir, cb: u64| {
+            d.streams.is_some()
+                && if cb == 0 {
+                    now.saturating_sub(d.opened_us) > FIRST_US
+                } else {
+                    now.saturating_sub(cb) > STALL_US
+                }
+        };
+        if !starved
+            && (stuck(&out, sh.gen.out_cb_us.load(Ordering::Relaxed))
+                || stuck(&inp, sh.gen.in_cb_us.load(Ordering::Relaxed)))
+        {
             sh.stats.bump("device_stall_reopen");
-            sh.gen.reopen.store(true, Ordering::SeqCst);
+            *sh.gen.last_error.lock().unwrap() = "the audio device stopped responding".into();
+            reopen = true;
         }
-        if !sh.gen.reopen.swap(false, Ordering::SeqCst) {
-            continue;
-        }
-        // Close the old streams first so nothing stale is produced or consumed, then
-        // let the encoder flush and acknowledge before new samples can arrive.
-        streams = None;
-        let g = sh.gen.device_gen.fetch_add(1, Ordering::SeqCst) + 1;
-        let deadline = mono_us() + 500_000;
-        while sh.gen.ack.load(Ordering::SeqCst) != g && mono_us() < deadline && !sh.is_shutdown() {
-            std::thread::sleep(Duration::from_millis(2));
-        }
-        if wants_device {
-            if matches!(sh.cfg.output, OutputSpec::Device) {
-                sh.out_ring.clear();
+        if reopen {
+            // Close the old streams first so nothing stale is produced or consumed; the
+            // encoder flushes and acknowledges before new samples can arrive.
+            let lost = |d: &Dir| d.streams.is_some();
+            if lost(&out) {
+                sh.ctl.audio_out.store(dev::LOST, Ordering::SeqCst);
             }
-            // Retry until a default device exists again.
-            while !sh.is_shutdown() {
-                match crate::device::open(&sh) {
+            if lost(&inp) {
+                sh.ctl.audio_in.store(dev::LOST, Ordering::SeqCst);
+            }
+            out.streams = None;
+            inp.streams = None;
+            out.retry_us = 0;
+            inp.retry_us = 0;
+            flush = true;
+        }
+        // A device switch asked for by the menu: close that direction's stream, so the open
+        // below picks the new selection.
+        if let Some(prev) = sh.gen.switch.take_pending(crate::devstate::OUT) {
+            if crate::devstate::fault("ignore-switch") {
+                settle_switch(&sh, None);
+                continue;
+            }
+            out.streams = None;
+            out.retry_us = 0;
+            if sh.ctl.wants_output() {
+                sh.ctl.audio_out.store(dev::OPENING, Ordering::SeqCst);
+                trial[1] = Some(prev);
+            } else {
+                settle_switch(&sh, None);
+            }
+        }
+        if let Some(prev) = sh.gen.switch.take_pending(crate::devstate::IN) {
+            if crate::devstate::fault("ignore-switch") {
+                settle_switch(&sh, None);
+                continue;
+            }
+            let was = inp.streams.take().is_some();
+            inp.retry_us = 0;
+            if want_capture(&sh) {
+                if was {
+                    sh.ctl.audio_in.store(dev::OPENING, Ordering::SeqCst);
+                    flush = true;
+                }
+                trial[0] = Some(prev);
+            } else {
+                // Nothing is open (muted, no meter): the new choice is used when it next opens,
+                // and no capture stream is made for the sake of a menu.
+                if crate::devstate::fault("open-on-switch") {
+                    leaked = crate::device::open_input(&sh).ok();
+                    std::hint::black_box(&leaked);
+                }
+                settle_switch(&sh, None);
+            }
+        }
+        // Output.
+        if sh.ctl.wants_output() {
+            if out.streams.is_none() && now >= out.retry_us {
+                if flush {
+                    wait_flush(&sh);
+                    flush = false;
+                }
+                sh.out_ring.clear();
+                sh.gen.out_cb_us.store(0, Ordering::Relaxed);
+                match crate::device::open_output(&sh) {
                     Ok(s) => {
-                        streams = Some(s);
-                        watchdog.reset(&sh, mono_us());
-                        break;
+                        out.streams = Some(s);
+                        out.opened_us = now;
+                        // Until it calls back, the reason it was lost still stands.
+                        if sh.ctl.audio_out.load(Ordering::SeqCst) != dev::LOST {
+                            sh.ctl.audio_out.store(dev::OPENING, Ordering::SeqCst);
+                        }
+                        if trial[1].take().is_some() {
+                            settle_switch(&sh, None);
+                        }
                     }
-                    Err(_) => {
+                    Err(e) => {
+                        if let Some(prev) = trial[1].take() {
+                            if let Some(a) = &sh.cfg.audio {
+                                let bad = a.output();
+                                if !crate::devstate::fault("no-rollback") {
+                                    a.set_output(prev);
+                                }
+                                settle_switch(&sh, Some(format!("could not use the speakers {}: {e:#}; kept the previous ones", bad.map(|d| d.name).unwrap_or_default())));
+                            }
+                            out.retry_us = 0;
+                            continue;
+                        }
+                        // A device chosen while its stream was closed is only tried now. One that will
+                        // not open must not wedge voice: use the system default and say so.
+                        if let Some(a) = &sh.cfg.audio {
+                            if let Some(bad) = a.output() {
+                                a.set_output(None);
+                                sh.gen.switch.set_notice(format!("could not use the speakers {}: {e:#}; using the system default speakers", bad.name));
+                                if let Err(pe) = a.persist() {
+                                    eprintln!("prim voice: could not save the audio choices: {pe:#}");
+                                }
+                                out.retry_us = 0;
+                                continue;
+                            }
+                        }
                         sh.stats.bump("device_open_failures");
-                        std::thread::sleep(Duration::from_millis(250));
+                        *sh.gen.last_error.lock().unwrap() = format!("{e:#}");
+                        sh.ctl.audio_out.store(dev::FAILED, Ordering::SeqCst);
+                        out.retry_us = now + RETRY_US;
                     }
                 }
             }
-        }
-    }
-    drop(streams);
-}
-
-/// Device-callback watchdog. A stream that stops calling back for `STALL_US` while it is
-/// open is reopened. Callbacks that never started get `FIRST_US` (stream start can be
-/// slow). If this thread itself was stopped or starved (SIGSTOP, a stalled host), the
-/// callbacks can't be blamed: the baseline restarts.
-struct Watchdog {
-    opened_us: u64,
-    last_tick_us: u64,
-}
-
-impl Watchdog {
-    const STALL_US: u64 = 300_000;
-    const FIRST_US: u64 = 1_500_000;
-    const TICK_GAP_US: u64 = 150_000;
-
-    fn new(now: u64) -> Watchdog {
-        Watchdog {
-            opened_us: now,
-            last_tick_us: now,
-        }
-    }
-
-    /// New streams were just opened: forget the old callbacks.
-    fn reset(&mut self, sh: &Shared, now: u64) {
-        sh.gen.out_cb_us.store(0, Ordering::Relaxed);
-        sh.gen.in_cb_us.store(0, Ordering::Relaxed);
-        self.opened_us = now;
-        self.last_tick_us = now;
-    }
-
-    fn stalled(&mut self, sh: &Shared, now: u64) -> bool {
-        let starved = now.saturating_sub(self.last_tick_us) > Self::TICK_GAP_US;
-        self.last_tick_us = now;
-        if starved {
-            self.opened_us = now;
-            // The callbacks' own stamps are as old as our pause; start them over.
-            sh.gen.out_cb_us.store(0, Ordering::Relaxed);
-            sh.gen.in_cb_us.store(0, Ordering::Relaxed);
-            return false;
-        }
-        let stuck = |last: u64| {
-            if last == 0 {
-                now.saturating_sub(self.opened_us) > Self::FIRST_US
-            } else {
-                now.saturating_sub(last) > Self::STALL_US
+            if out.streams.is_some() && sh.gen.out_cb_us.load(Ordering::Relaxed) != 0 {
+                sh.ctl.audio_out.store(dev::OPEN, Ordering::SeqCst);
             }
-        };
-        (matches!(sh.cfg.output, OutputSpec::Device)
-            && stuck(sh.gen.out_cb_us.load(Ordering::Relaxed)))
-            || (matches!(sh.cfg.capture, CaptureSpec::Device)
-                && stuck(sh.gen.in_cb_us.load(Ordering::Relaxed)))
+        } else if out.streams.take().is_some() {
+            sh.ctl.audio_out.store(dev::CLOSED, Ordering::SeqCst);
+        }
+        // Input: only while the microphone is live, a level meter is watching it, or the
+        // loopback test records from it.
+        if want_capture(&sh) {
+            if inp.streams.is_none() && now >= inp.retry_us {
+                // Stale samples from before are dropped by the generation change.
+                bump_gen(&sh);
+                sh.gen.in_cb_us.store(0, Ordering::Relaxed);
+                match crate::device::open_input(&sh) {
+                    Ok(s) => {
+                        inp.streams = Some(s);
+                        inp.opened_us = now;
+                        if sh.ctl.audio_in.load(Ordering::SeqCst) != dev::LOST {
+                            sh.ctl.audio_in.store(dev::OPENING, Ordering::SeqCst);
+                        }
+                        if trial[0].take().is_some() {
+                            settle_switch(&sh, None);
+                        }
+                    }
+                    Err(e) => {
+                        if let Some(prev) = trial[0].take() {
+                            if let Some(a) = &sh.cfg.audio {
+                                let bad = a.input();
+                                if !crate::devstate::fault("no-rollback") {
+                                    a.set_input(prev);
+                                }
+                                settle_switch(&sh, Some(format!("could not use the microphone {}: {e:#}; kept the previous one", bad.map(|d| d.name).unwrap_or_default())));
+                            }
+                            inp.retry_us = 0;
+                            continue;
+                        }
+                        if let Some(a) = &sh.cfg.audio {
+                            if let Some(bad) = a.input() {
+                                a.set_input(None);
+                                sh.gen.switch.set_notice(format!("could not use the microphone {}: {e:#}; using the system default microphone", bad.name));
+                                if let Err(pe) = a.persist() {
+                                    eprintln!("prim voice: could not save the audio choices: {pe:#}");
+                                }
+                                inp.retry_us = 0;
+                                continue;
+                            }
+                        }
+                        sh.stats.bump("device_open_failures");
+                        *sh.gen.last_error.lock().unwrap() = format!("{e:#}");
+                        sh.ctl.audio_in.store(dev::FAILED, Ordering::SeqCst);
+                        inp.retry_us = now + RETRY_US;
+                    }
+                }
+                flush = false;
+            }
+            if inp.streams.is_some() && sh.gen.in_cb_us.load(Ordering::Relaxed) != 0 {
+                sh.ctl.audio_in.store(dev::OPEN, Ordering::SeqCst);
+            }
+        } else if inp.streams.take().is_some() {
+            sh.ctl.audio_in.store(dev::CLOSED, Ordering::SeqCst);
+            flush = true;
+        } else if sh.ctl.audio_in.load(Ordering::SeqCst) != dev::CLOSED {
+            sh.ctl.audio_in.store(dev::CLOSED, Ordering::SeqCst);
+        }
+        if flush {
+            wait_flush(&sh);
+        }
+        let after = (sh.ctl.audio_out.load(Ordering::SeqCst), sh.ctl.audio_in.load(Ordering::SeqCst));
+        if after.0 == dev::OPEN && after.1 != dev::FAILED {
+            sh.gen.last_error.lock().unwrap().clear();
+        }
+        if before != after {
+            sh.send_cmd(crate::control::Cmd::Announce);
+        }
+    }
+}
+
+/// A live device switch is over: keep the new choice (write it down) or, on `Some(why)`, the
+/// manager has already put the old one back; either way the menu is told.
+fn settle_switch(sh: &Shared, err: Option<String>) {
+    if err.is_none() {
+        if let Some(a) = &sh.cfg.audio {
+            if let Err(e) = a.persist() {
+                eprintln!("prim voice: could not save the audio choices: {e:#}");
+                // The switch worked; what could not be kept is the choice for next time.
+                sh.gen.switch.settle(None);
+                sh.gen.switch.set_notice(format!("could not save the audio choices: {e:#}"));
+                return;
+            }
+        }
+    }
+    sh.gen.switch.settle(err);
+}
+
+fn bump_gen(sh: &Shared) -> u32 {
+    sh.gen.device_gen.fetch_add(1, Ordering::SeqCst) + 1
+}
+
+/// Bump the device generation and wait (briefly) for the encoder to flush and acknowledge.
+fn wait_flush(sh: &Shared) {
+    let g = bump_gen(sh);
+    let deadline = mono_us() + 500_000;
+    while sh.gen.ack.load(Ordering::SeqCst) != g && mono_us() < deadline && !sh.is_shutdown() {
+        std::thread::sleep(Duration::from_millis(2));
     }
 }
 

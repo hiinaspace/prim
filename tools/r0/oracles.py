@@ -525,7 +525,7 @@ class Node:
 
     def voice_argv(self, capture, output, skew=0, extra=()):
         a = [LISTENER_PRIM if (LISTENER_PRIM and self.name == "L") else self.cl.prim, "voice", "--rt-socket", self.rt, "--capture", capture, "--output", output,
-             "--stats", self.stats]
+             "--stats", self.stats, "--seat-frame"]  # R0 geometry; V1's room-frame voice has tools/test-voice-seats.py
         if skew:
             a += ["--skew-ppm", str(skew)]
         return a + list(extra)

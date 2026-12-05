@@ -42,9 +42,18 @@
       NIX_DONT_SET_RPATH_aarch64_unknown_linux_gnu = "1";
       NIX_NO_SELF_RPATH = "1";
     };
+    # WebAssembly shell for tools/ui-mockup: nixpkgs' rustc whose sysroot holds the wasm32-wasip1
+    # std, run by the host cargo (RUSTC below), plus lld to link it. Build with
+    # `nix develop .#wasm -c cargo build --release --target wasm32-wasip1 -p prim-view`.
+    devShells.x86_64-linux.wasm = pkgs.mkShell {
+      packages = with pkgs; [ cargo lld gcc nodejs python3 ];
+      RUSTC = "${pkgs.pkgsCross.wasi32.buildPackages.rustc}/bin/rustc";
+    };
     devShells.x86_64-linux.default = pkgs.mkShell {
       packages = with pkgs; [ cargo rustWithTools rustfmt clippy pkg-config cmake ninja
-        (python3.withPackages (ps: [ ps.jinja2 ps.mako ])) scons clang lld patchelf binutils ffmpeg mpv yt-dlp libpulseaudio meson zstd nasm vulkan-headers ];
+        (python3.withPackages (ps: [ ps.jinja2 ps.mako ])) scons clang lld patchelf binutils ffmpeg mpv yt-dlp libpulseaudio meson zstd nasm vulkan-headers
+        # Test runner for CI: one process per test, binaries in parallel (.config/nextest.toml).
+        cargo-nextest ];
       buildInputs = with pkgs; [ opus openssl alsa-lib ];
       LIBCLANG_PATH = "${pkgs.libclang.lib}/lib";
       # winit and glow dlopen these at run time (`prim ui`); NixOS has no global

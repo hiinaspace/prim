@@ -17,8 +17,11 @@ extends Node
 signal changed
 
 const POLL_S := 0.15
-const SESSION_POLL_S := 1.0
+const SESSION_POLL_S := 0.5
 const CONNECT_WAIT_S := 3.0
+const INTENT_WAIT_MS := 3000
+## A session snapshot older than this is not shown as current (the session may be stalled).
+const VOICE_STALE_MS := 2000
 
 var client: PrimClient
 var socket := ""
@@ -36,7 +39,7 @@ var daemon_pid := -1 # always -1: Godot does not own the daemon (kept for older 
 var max_members_seen := 0
 var removed_members: Array = [] # keys the daemon told us were removed
 var starting_kind := ""
-var voice := {} # last session voice state: running, wanted, mic, deaf, state, detail, pid, starts
+var voice := {} # last session voice state: running, wanted, mic, deaf, state, detail, pid, starts, audio_open, audio_error
 var session_ready := false
 var tray_live := false # the session has a tray icon (round T1); false until then
 var _t := 0.0
@@ -49,7 +52,12 @@ var _starting := false
 var _reviving := false
 var _session_room := "none"
 var _session_error := ""
-var _calls := {} # session request id -> Callable(data)
+var _calls := {} # session request id -> [Callable(data), request number]
+var _intents := {} # "mic" / "deafen" -> {want, dirty, sent_at}
+var _req_n := 0
+var _cur_n := 0 # request number of the reply being handled
+var _applied_n := 0 # newest request number whose reply was applied
+var _voice_at := 0 # when the current `voice` snapshot arrived (ms)
 
 
 func setup(c: PrimClient, sock: String, default_name: String) -> void:
@@ -60,7 +68,7 @@ func setup(c: PrimClient, sock: String, default_name: String) -> void:
 		extra_args = PackedStringArray(env_args.split(" ", false))
 	# The session spawns `prim` itself; point it at a dev build when there is one.
 	if OS.get_environment("PRIM_BIN") == "":
-		var dev := ProjectSettings.globalize_path("res://../target/debug/prim")
+		var dev := ProjectSettings.globalize_path("res://../target/debug/prim" + (".exe" if OS.get_name() == "Windows" else ""))
 		if FileAccess.file_exists(dev):
 			OS.set_environment("PRIM_BIN", dev)
 	# The name a member gets when it has none is written by PrimClient (prim-client).
@@ -122,12 +130,40 @@ func cancel_start() -> void:
 	_request("cancel", "", [], _apply_session)
 
 
+## A click always sends what the person last chose (never compared with a cached value), one
+## request at a time per toggle so they cannot reach the session out of order: while one is
+## waiting for its reply the newest choice waits behind it, and the last click wins.
 func set_mic(on: bool) -> void:
-	_request("mic_on" if on else "mic_off", "", [], _apply_session)
+	_intent("mic", on)
 
 
 func set_deafen(on: bool) -> void:
-	_request("deafen_on" if on else "deafen_off", "", [], _apply_session)
+	_intent("deafen", on)
+
+
+func _intent(which: String, on: bool) -> void:
+	var it: Dictionary = _intents.get(which, {"want": on, "dirty": false, "sent_at": -100000})
+	it["want"] = on
+	it["dirty"] = true
+	_intents[which] = it
+	_pump(which)
+
+
+func _pump(which: String) -> void:
+	var it: Dictionary = _intents[which]
+	if not it["dirty"]:
+		return
+	# A reply that never comes (the session died) frees the toggle after a while.
+	if Time.get_ticks_msec() - int(it["sent_at"]) < INTENT_WAIT_MS:
+		return
+	it["dirty"] = false
+	it["sent_at"] = Time.get_ticks_msec()
+	var on: bool = it["want"]
+	var op := ("mic_" if which == "mic" else "deafen_") + ("on" if on else "off")
+	_request(op, "", [], func(d):
+		it["sent_at"] = -100000
+		_apply_session(d)
+		_pump(which))
 
 
 func set_voice(on: bool) -> void:
@@ -193,21 +229,73 @@ func _start(op: String, arg: String, kind: String) -> void:
 		_apply_session(d))
 
 
+## A request to the session (see PrimClient.session_request for the ops); `cb` gets its answer.
+func call_session(op: String, arg: String, extra, cb: Callable) -> void:
+	if client == null:
+		cb.call({"ok": false, "error": "not connected"})
+		return
+	_request(op, arg, extra, cb)
+
+
+## How long ago the current `voice` snapshot arrived (ms); the panel's staleness rule needs it.
+func voice_age_ms() -> int:
+	return maxi(0, Time.get_ticks_msec() - _voice_at)
+
+
 func _request(op: String, arg: String, extra, cb: Callable) -> void:
 	var id := client.session_request(op, arg, PackedStringArray(extra))
-	_calls[id] = cb
+	_req_n += 1
+	_calls[id] = [cb, _req_n]
 
 
 func _on_session_reply(id: int, data: Dictionary) -> void:
-	var cb: Callable = _calls.get(id, Callable())
+	var entry = _calls.get(id, [Callable(), 0])
 	_calls.erase(id)
+	var cb: Callable = entry[0]
+	_cur_n = int(entry[1])
 	if cb.is_valid():
 		cb.call(data)
+	_cur_n = 0
+
+
+## True only while the voice process says its audio devices are open right now. The mic and
+## deafen toggles are live only then: a process that is starting, restarting, or lost its
+## device is not a reason to show controls that do nothing.
+func voice_ready() -> bool:
+	return voice.get("running", false) and voice.get("audio_open", false)
+
+
+## Why audio is not open, or "" while it is (see `voice_ready`). The room menu shows it as
+## "Voice off: ...", so a missing audio device reads as that and not as mute buttons that do
+## nothing.
+func voice_off_reason() -> String:
+	if voice_ready():
+		return ""
+	if voice.is_empty():
+		return "waiting for the session"
+	var detail: String = str(voice.get("detail", ""))
+	var err: String = str(voice.get("audio_error", ""))
+	if voice.get("running", false):
+		return err if err != "" else "opening the audio devices"
+	match str(voice.get("state", "off")):
+		"failed":
+			return detail if detail != "" else "the voice process stopped"
+		"busy":
+			return "another program holds the voice lease"
+		"restarting":
+			return detail if detail != "" else "restarting"
+		_:
+			if detail != "":
+				return detail
+			return "starting" if voice.get("wanted", false) else "not running"
 
 
 func _apply_session(d: Dictionary) -> void:
 	if not d.get("ok", false):
 		# The session went away (killed, crashed): bring one back, it adopts what is running.
+		# What it last said about voice is stale now; do not keep showing live controls.
+		voice = {}
+		_emit()
 		if session_ready and not _reviving:
 			session_ready = false
 			_reviving = true
@@ -217,7 +305,13 @@ func _apply_session(d: Dictionary) -> void:
 				if session_ready:
 					_apply_session(r))
 		return
+	# A reply older than one already applied (two requests in flight) is dropped.
+	if _cur_n != 0:
+		if _cur_n < _applied_n:
+			return
+		_applied_n = _cur_n
 	voice = d.get("voice", {})
+	_voice_at = Time.get_ticks_msec()
 	tray_live = d.get("tray_live", false)
 	_session_room = d.get("room", "none")
 	attached = d.get("kind", "") == "attached"
@@ -243,7 +337,20 @@ func _send_name() -> void:
 		_pending_name = ""
 
 
+## No answer from the session for a while: what it last said is not current. Say so (keeping a
+## live microphone's mute available) instead of leaving live-looking toggles.
+func _expire_voice(now_ms: int) -> void:
+	if voice.is_empty() or voice.get("stale", false) or now_ms - _voice_at < VOICE_STALE_MS:
+		return
+	voice = voice.duplicate()
+	voice["audio_open"] = false
+	voice["audio_error"] = "the session is not answering"
+	voice["stale"] = true
+	_emit()
+
+
 func _process(dt: float) -> void:
+	_expire_voice(Time.get_ticks_msec())
 	_t += dt
 	if client == null:
 		return

@@ -68,6 +68,12 @@ pub enum PlayerState {
     Error,
 }
 
+/// Longest sample age the machine projects across. mpv keeps playing while the host's main loop is
+/// stalled (a covered window: seconds, then 60 fps again), which is the case the projection is for;
+/// a sample older than this is no longer evidence of where the player is, so the position is
+/// projected only this far and the resulting drift is allowed to show.
+pub const PROJECT_MAX_AGE_US: u64 = 30_000_000;
+
 /// Report the host sends on every tick (at least every 250 ms).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PlayerReport {
@@ -78,6 +84,11 @@ pub struct PlayerReport {
     /// 0 when unknown (live, or not yet probed).
     pub duration_s: f64,
     pub paused: bool,
+    /// When `position_s` was read, on the same clock as the machine's `now_us`; None when it
+    /// was read at the moment of the report. A host that reports less often than it is polled
+    /// (a window whose frames are stalled) gives it so the machine can bring the position up
+    /// to the moment it compares it with the room's timeline.
+    pub sample_us: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -387,6 +398,11 @@ pub struct Cowatch {
     seek_started_us: Option<u64>,
     seen_seeking: bool,
     seek_lead_s: f64,
+    /// Where the last seek command aimed, and when it was issued (to tell a pre-seek sample from a landed one).
+    seek_target_s: f64,
+    last_seek_cmd_us: u64,
+    /// What the last seek was decided from (a trace aid).
+    pub last_seek_why: String,
     drift_over_since_us: Option<u64>,
     now_us: u64,
     probe_since_us: u64,
@@ -467,6 +483,9 @@ impl Cowatch {
             seek_started_us: None,
             seen_seeking: false,
             seek_lead_s: 0.0,
+            seek_target_s: 0.0,
+            last_seek_cmd_us: 0,
+            last_seek_why: String::new(),
             drift_over_since_us: None,
             now_us,
             probe_since_us: now_us,
@@ -533,6 +552,22 @@ impl Cowatch {
     }
 
     // ----- event entry -----------------------------------------------------
+
+    /// Take a player report in without deciding anything. A host whose frames stalled has client
+    /// events queued that the machine has not seen yet (a peer's seek, say): the fresh report
+    /// belongs in before they run, but a decision on it alone would be made against the old room
+    /// and seek the wrong way. Returns false for the reports that need actions (Error, Ended);
+    /// feed those as an ordinary event.
+    pub fn note_player(&mut self, now_us: u64, r: PlayerReport) -> bool {
+        if matches!(r.state, PlayerState::Error | PlayerState::Ended) {
+            return false;
+        }
+        self.now_us = now_us;
+        let mut out = Vec::new();
+        self.on_player(now_us, r, &mut out);
+        debug_assert!(out.is_empty());
+        true
+    }
 
     pub fn handle(&mut self, now_us: u64, ev: Event) -> Vec<Action> {
         let mut out = Vec::new();
@@ -894,7 +929,7 @@ impl Cowatch {
                     return;
                 }
                 // No timeline to project: hold where our own player is, else at the record.
-                let own = self.player.filter(|_| self.loaded).map(|p| p.position_s);
+                let own = self.player_now(now_us).filter(|_| self.loaded).map(|p| p.position_s);
                 (own.unwrap_or(base.position_ms as f64 / 1000.0), true)
             }
         };
@@ -1409,6 +1444,12 @@ impl Cowatch {
         self.usable().map_or(0.0, |i| i.duration_ms as f64 / 1000.0)
     }
 
+    /// The player's last report with its position brought up to `now_us` (see
+    /// `PlayerReport::sample_us`).
+    fn player_now(&self, now_us: u64) -> Option<PlayerReport> {
+        Some(project_report(self.player?, now_us, self.cmd_speed.unwrap_or(1.0), self.last_seek_cmd_us))
+    }
+
     /// Where the room is now: (position s, paused, rate). None without a usable record
     /// or without a clock estimate.
     fn target(&self, now_us: u64) -> Option<(f64, bool, f64)> {
@@ -1440,14 +1481,24 @@ impl Cowatch {
         if let Some(t0) = self.seek_started_us {
             if r.state == PlayerState::Seeking {
                 self.seen_seeking = true;
-            } else if self.seen_seeking || now_us.saturating_sub(t0) > 1_000_000 {
-                // The seek has landed: learn how long it takes, and check the landing.
-                let took = if self.seen_seeking {
-                    now_us.saturating_sub(t0) as f64 / 1e6
-                } else {
-                    0.0
-                };
-                self.seek_lead_s = (0.5 * self.seek_lead_s + 0.5 * took).min(1.0);
+            } else if self.seen_seeking
+                || (now_us.saturating_sub(t0) > 1_000_000 && r.sample_us.is_none_or(|t| t > t0))
+            {
+                // The seek has landed: learn how long it takes, and check the landing. How long
+                // mpv took, not how often the host looked: a host with 1 s between frames sees
+                // the landing up to a frame late. The sample says where the player was when it was
+                // read, so playback resumed about (position - target) / speed before that.
+                // (A landing the host never reported as in flight teaches nothing: a host at
+                // 1 fps can miss the whole seek between two frames.)
+                if self.seen_seeking {
+                    let took = if let Some(ts) = r.sample_us {
+                        let played = ((r.position_s - self.seek_target_s) / self.cmd_speed.unwrap_or(1.0)).max(0.0);
+                        ((ts as f64 / 1e6 - played) - t0 as f64 / 1e6).clamp(0.0, 2.0)
+                    } else {
+                        now_us.saturating_sub(t0) as f64 / 1e6
+                    };
+                    self.seek_lead_s = (0.5 * self.seek_lead_s + 0.5 * took).min(1.0);
+                }
                 self.seek_started_us = None;
                 self.seen_seeking = false;
                 self.force_next = true;
@@ -1664,7 +1715,7 @@ impl Cowatch {
         if !self.loaded || self.reload_at.is_some() || self.failed {
             return;
         }
-        let Some(p) = self.player else { return };
+        let Some(p) = self.player_now(now_us) else { return };
         if self.reload_attempts > 0 && now_us.saturating_sub(self.loaded_at_us) > 10_000_000 {
             self.reload_attempts = 0;
         }
@@ -1749,6 +1800,9 @@ impl Cowatch {
             };
             out.push(Action::Player(PlayerCmd::Seek(to)));
             self.seek_started_us = Some(now_us);
+            self.seek_target_s = to;
+            self.last_seek_cmd_us = now_us;
+            self.last_seek_why = format!("now={now_us} target={tpos:.3} pos={:.3} sample={:?} to={to:.3} lead={lead:.3} force={force} rate={rate:.3}", p.position_s, p.sample_us);
             self.seen_seeking = false;
             self.drift_over_since_us = None;
             self.awaiting_seek = false;
@@ -1777,7 +1831,7 @@ impl Cowatch {
     #[doc(hidden)]
     pub fn debug_state(&self) -> String {
         format!(
-            "src={:?} token={} loaded={} player={:?} reload_at={:?} failed={} finished={} usable={}",
+            "src={:?} token={} loaded={} player={:?} reload_at={:?} failed={} finished={} usable={} seek_lead_s={:.3} speed={:?}",
             self.player_src.as_ref().map(|s| s.1.len()),
             self.load_token,
             self.loaded,
@@ -1785,7 +1839,24 @@ impl Cowatch {
             self.reload_at,
             self.failed,
             self.finished,
-            self.usable().is_some()
+            self.usable().is_some(),
+            self.seek_lead_s,
+            self.cmd_speed
         )
     }
+}
+
+/// `p` with its position brought up from `p.sample_us` to `now_us`, at `speed`. Only a playing
+/// report is moved: not a paused one, not buffering (the position does not advance there), not a
+/// seek in flight, and not a sample taken at or before `last_seek_cmd_us` (it describes the
+/// timeline from before the discontinuity and must never be carried across it).
+#[doc(hidden)]
+pub fn project_report(mut p: PlayerReport, now_us: u64, speed: f64, last_seek_cmd_us: u64) -> PlayerReport {
+    if let Some(t) = p.sample_us {
+        if !p.paused && p.state == PlayerState::Ready && t > last_seek_cmd_us {
+            let age = now_us.saturating_sub(t).min(PROJECT_MAX_AGE_US);
+            p.position_s += age as f64 / 1e6 * speed;
+        }
+    }
+    p
 }

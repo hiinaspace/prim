@@ -1,0 +1,46 @@
+[package]
+name = "prim-view"
+version = "0.1.0"
+edition = "2021"
+license = "Unlicense"
+publish = false
+description = "Prim's UI as data: view(owner reports, local ui state) -> UiTree, update(ui state, event) -> intents. No Godot types, no I/O."
+
+[lib]
+# cdylib: the same crate compiled to WebAssembly drives tools/ui-mockup (C ABI in src/ffi.rs).
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+proptest = "1"
+# Drift guard: the mirrored report types must still read what the session writes.
+prim-client = { path = "../prim-client" }
+
+# Mutation switches. Each one turns a single rule off (see src/rules.rs); tools/ui-mockup/red-check.sh
+# runs the rule's test with its switch and requires it to fail, so a rule test that stays green
+# without the rule is caught.
+[features]
+mutant-inflight = []
+mutant-latest = []
+mutant-stale-reply = []
+mutant-optimistic = []
+mutant-withdraw = []
+mutant-stale-snapshot = []
+mutant-reason = []
+mutant-slots = []
+mutant-paging = []
+mutant-mute-unavailable = []
+mutant-monitor = []
+mutant-unwired = []
+mutant-phase-field = []
+mutant-opaque = []
+mutant-hud-hysteresis = []
+mutant-hud-attack = []
+mutant-hud-muted-only = []
+mutant-hud-fade = []
+mutant-room-pages = []
+mutant-adopt-hold = []
+mutant-clip = []

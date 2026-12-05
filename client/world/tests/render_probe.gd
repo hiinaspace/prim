@@ -2,14 +2,13 @@ extends SceneTree
 ## Renders a world from a fixed camera, saves a PNG, and probes the frame for the screen.
 ## Needs a real renderer (not --headless). Run:
 ##   godot --path client --script res://world/tests/render_probe.gd -- \
-##       --world res://room/theater.glb --out /tmp/new.png [--drop-screen] [--report r.json]
-##   --world res://room/theater.tscn renders the pre-glTF scene (no probe, no placement).
+##       --world res://room/greybox.glb --out /tmp/new.png [--drop-screen] [--report r.json]
 ## --drop-screen frees the screen node after placement is read: the fault the probe must catch.
 ## Exit code 1 if a probe fails.
 
 const PrimWorld := preload("res://world/prim_world.gd")
-const CAM_POS := Vector3(0, 1.7, 3.5) # same as main.gd's desktop camera
-const CAM_LOOK := Vector3(0, 1.1, -1.0)
+const CAM_POS := Vector3(0, 1.7, 0) # the desktop client's start: the world's spawn point, eye height
+const CAM_LOOK := Vector3(0, 1.7, -6.0)
 const TOL := 6.0 / 255.0
 
 var args := {}
@@ -28,7 +27,7 @@ func _init() -> void:
 	root.size = Vector2i(1280, 720)
 	var world: Node3D
 	var placement := {}
-	var path: String = args.get("world", "res://room/theater.glb")
+	var path: String = args.get("world", "res://room/greybox.glb")
 	if path.ends_with(".tscn"):
 		world = (load(path) as PackedScene).instantiate()
 	else:

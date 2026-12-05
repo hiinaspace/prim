@@ -1,15 +1,16 @@
 extends Node3D
 ## Visual side of the loop room, rebuilt on hot reload. Reads the shared model that
 ## main.gd keeps (roster, bot poses); owns no network state, so reloading this script or
-## theater.tscn never drops the daemon connection.
+## the world file never drops the daemon connection.
 ##
-## What it draws: the world (room/theater.glb, placed by PrimWorld), a roster on a board above the screen (also a 2D label in
+## What it draws: the world (room/greybox.glb, placed by PrimWorld), a roster on a board above the screen (also a 2D label in
 ## desktop mode). Remote members' avatars are avatar/avatar_manager.gd's, not drawn here.
 
 const PrimWorld := preload("res://world/prim_world.gd")
-const WORLD_FILE := "res://room/theater.glb"
+const ScaleMarks := preload("res://world/scale_marks.gd")
+const WORLD_FILE := "res://room/greybox.glb"
 
-var world: Node3D # the loaded PRIM_world glTF (room/theater.glb)
+var world: Node3D # the loaded PRIM_world glTF (room/greybox.glb)
 var placement := {} # PrimWorld.place() result: screen, speakers, spawn
 var model # main.gd's RoomModel
 var board: Label3D
@@ -27,6 +28,7 @@ func setup(m, desktop: bool) -> void:
 		add_child(world)
 		for w in placement.warnings:
 			push_warning("PRIM_world: %s" % w)
+		add_child(ScaleMarks.build(placement.scale_marks))
 	board = Label3D.new()
 	board.name = "RosterBoard"
 	# above the screen (falls back to the old fixed spot without one)

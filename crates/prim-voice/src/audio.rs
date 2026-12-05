@@ -13,10 +13,9 @@
 //! suppression, AGC or echo cancellation belong there, after gain and before the meter
 //! reads, so the meter and the loopback test show what others get.
 
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
@@ -40,6 +39,11 @@ pub struct Settings {
     pub gain_db: f32,
     /// Linear output volume, 0.0..=2.0.
     pub volume: f32,
+    /// Master gain on everyone's received voice, hundredths of a dB (`gains::SILENT`: off).
+    pub voice_cdb: i32,
+    /// Gain on one member's received voice, by the member's key in hex, hundredths of a dB.
+    /// Only members whose gain is not unity are kept; members who left are kept too.
+    pub people: std::collections::BTreeMap<String, i32>,
 }
 
 impl Default for Settings {
@@ -49,8 +53,15 @@ impl Default for Settings {
             output: None,
             gain_db: 0.0,
             volume: 1.0,
+            voice_cdb: 0,
+            people: Default::default(),
         }
     }
+}
+
+/// A gain from a file, into the range, without wrapping a value that does not fit 32 bits.
+fn clamp_i64_cdb(g: i64) -> i32 {
+    crate::gains::clamp_cdb(g.clamp(i32::MIN as i64, i32::MAX as i64) as i32)
 }
 
 pub const GAIN_DB_RANGE: (f32, f32) = (-20.0, 30.0);
@@ -74,11 +85,7 @@ impl Settings {
         if let Some(p) = std::env::var_os("PRIM_AUDIO_SETTINGS").filter(|v| !v.is_empty()) {
             return PathBuf::from(p);
         }
-        let base = std::env::var_os("XDG_CONFIG_HOME")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
-            .unwrap_or_else(|| PathBuf::from("."));
+        let base = prim_sys::paths::config_home();
         base.join("prim").join("audio.json")
     }
 
@@ -107,6 +114,16 @@ impl Settings {
                 .and_then(Value::as_f64)
                 .map(|g| (g as f32).clamp(0.0, 2.0))
                 .unwrap_or(1.0),
+            voice_cdb: v.get("voice_cdb").and_then(Value::as_i64).map(clamp_i64_cdb).unwrap_or(0),
+            people: v
+                .get("people")
+                .and_then(Value::as_object)
+                .map(|m| {
+                    m.iter()
+                        .filter_map(|(k, g)| Some((k.clone(), clamp_i64_cdb(g.as_i64()?))))
+                        .collect()
+                })
+                .unwrap_or_default(),
         }
     }
 
@@ -119,12 +136,55 @@ impl Settings {
             std::fs::create_dir_all(d)?;
         }
         let v = json!({"v": 1, "input": dev_to_json(&self.input), "output": dev_to_json(&self.output),
-                       "gain_db": self.gain_db, "volume": self.volume});
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(&v)?)?;
-        std::fs::rename(&tmp, path)?;
-        Ok(())
+                       "gain_db": self.gain_db, "volume": self.volume,
+                       "voice_cdb": self.voice_cdb, "people": self.people});
+        write_atomic(path, &v)
     }
+}
+
+/// Write `v` to `path` through a temp file of its own (process and counter in the name), so two
+/// writers never rename each other's bytes, and a leftover name does not stop a save.
+fn write_atomic(path: &Path, v: &Value) -> Result<()> {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let tmp = path.with_extension(format!("json.tmp.{}.{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+    let r = std::fs::write(&tmp, serde_json::to_vec_pretty(v)?).and_then(|_| std::fs::rename(&tmp, path));
+    if r.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    Ok(r?)
+}
+
+/// Read-modify-write: set `keys` in the JSON object at `path` and keep the rest. A file that
+/// is there but is not a JSON object is set aside as `<name>.bad` first (`Ok(true)`), so a
+/// fresh one never destroys what could still be read by hand.
+fn update_file(path: &Path, keys: &[(&str, Value)]) -> Result<bool> {
+    let mut set_aside = false;
+    let mut v = match std::fs::read_to_string(path) {
+        Ok(t) => match serde_json::from_str::<Value>(&t) {
+            Ok(v) if v.is_object() => v,
+            _ => {
+                let bad = path.with_extension("json.bad");
+                std::fs::rename(path, &bad).with_context(|| format!("keeping the unreadable {} as {}", path.display(), bad.display()))?;
+                set_aside = true;
+                json!({"v": 1})
+            }
+        },
+        Err(_) => json!({"v": 1}),
+    };
+    for (k, x) in keys {
+        v[*k] = x.clone();
+    }
+    if let Some(d) = path.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    write_atomic(path, &v)?;
+    Ok(set_aside)
+}
+
+/// The devices the room would accept a choice of: an id longer than `DEVICE_ID_MAX` bytes cannot
+/// be carried, so it is not offered.
+pub fn selectable(v: Vec<DeviceRef>) -> Vec<DeviceRef> {
+    v.into_iter().filter(|d| d.id.len() <= room_core::rt::DEVICE_ID_MAX).collect()
 }
 
 pub fn db_to_linear(db: f32) -> f32 {
@@ -151,7 +211,11 @@ pub fn resolve(want: &Option<DeviceRef>, avail: &[DeviceRef]) -> Resolved {
     if let Some(i) = avail.iter().position(|d| d.id == w.id) {
         return Resolved::Named(i);
     }
-    if let Some(i) = avail.iter().position(|d| d.name == w.name) {
+    // Names repeat (two hosts list the same card; two identical headsets): a name that
+    // matches more than one device does not say which, so it counts as missing and the
+    // system default is used instead of a guess.
+    let mut same = avail.iter().enumerate().filter(|(_, d)| d.name == w.name);
+    if let (Some((i, _)), None) = (same.next(), same.next()) {
         return Resolved::Named(i);
     }
     Resolved::Missing(w.name.clone())
@@ -162,14 +226,38 @@ pub fn resolve(want: &Option<DeviceRef>, avail: &[DeviceRef]) -> Resolved {
 pub struct Levels {
     /// Largest |sample| since the last `take_peak`, as f32 bits.
     in_peak: AtomicU32,
-    /// Sum of squares (f64 bits) and sample count since the last reading: the RMS is over
-    /// that window (~33 ms), not one callback block, so it does not jitter with block size.
-    in_sq: AtomicU64,
-    in_n: AtomicU64,
+    /// Sum of squares (f32 bits, high half) and sample count (low half) since the last
+    /// reading, in ONE word so a reading never pairs one callback's energy with another's
+    /// count (two words did, and gave a window that read 3 dB low). The RMS is over that
+    /// window (~50 ms), not one callback block, so it does not jitter with block size.
+    in_acc: AtomicU64,
     /// Samples at or above full scale since start.
     clips: AtomicU32,
     out_peak: AtomicU32,
+    /// `mono_us` of the latest input callback with samples (0: none yet).
+    last_in_us: AtomicU64,
+    /// The newest window's reading, published by the levels writer for reports: RMS and peak
+    /// as f32 bits, and whether samples are arriving at all.
+    pub_rms: AtomicU32,
+    pub_peak: AtomicU32,
+    pub_present: AtomicBool,
 }
+
+/// The floor of the dBFS scale: what silence reads.
+pub const DB_FLOOR: f32 = -100.0;
+
+/// A linear amplitude as dBFS, clamped to [`DB_FLOOR`].
+pub fn to_dbfs(lin: f32) -> f32 {
+    if lin <= 1e-5 {
+        DB_FLOOR
+    } else {
+        (20.0 * lin.log10()).max(DB_FLOOR)
+    }
+}
+
+/// How long after the last samples a microphone still counts as delivering them. A device
+/// callback is 10 to 40 ms apart; this is several missed ones.
+pub const PRESENT_US: u64 = 300_000;
 
 fn max_bits(a: &AtomicU32, v: f32) {
     let mut cur = a.load(Ordering::Relaxed);
@@ -183,22 +271,86 @@ fn max_bits(a: &AtomicU32, v: f32) {
 
 /// The live audio state shared by the callbacks, the levels writer and the settings watcher.
 pub struct Audio {
-    pub input: Option<DeviceRef>,
-    pub output: Option<DeviceRef>,
+    /// The chosen microphone and speakers (`None`: the system default). They change while
+    /// voice runs (`set_input`, `set_output`).
+    sel: Mutex<(Option<DeviceRef>, Option<DeviceRef>)>,
     gain: AtomicU32,
     volume: AtomicU32,
     pub levels: Levels,
+    /// Receive-mix gains, see `gains`.
+    pub gains: crate::gains::Gains,
+    /// Where the choices are kept (this profile's `audio.json`); `None` keeps nothing (tests).
+    store: Option<PathBuf>,
+    /// About the settings file itself (set aside as unreadable); empty when all is well.
+    file_notice: Mutex<String>,
 }
 
 impl Audio {
     pub fn new(s: &Settings) -> Audio {
         Audio {
-            input: s.input.clone(),
-            output: s.output.clone(),
+            sel: Mutex::new((s.input.clone(), s.output.clone())),
             gain: AtomicU32::new(db_to_linear(s.gain_db).to_bits()),
             volume: AtomicU32::new(s.volume.to_bits()),
             levels: Levels::default(),
+            gains: crate::gains::Gains::new(s.voice_cdb, &s.people),
+            store: None,
+            file_notice: Mutex::new(String::new()),
         }
+    }
+
+    /// As `new`, and every accepted change is written to `path`.
+    pub fn stored(s: &Settings, path: PathBuf) -> Audio {
+        let mut a = Audio::new(s);
+        a.store = Some(path);
+        a
+    }
+
+    pub fn input(&self) -> Option<DeviceRef> {
+        self.sel.lock().unwrap_or_else(|e| e.into_inner()).0.clone()
+    }
+
+    pub fn output(&self) -> Option<DeviceRef> {
+        self.sel.lock().unwrap_or_else(|e| e.into_inner()).1.clone()
+    }
+
+    pub fn set_input(&self, d: Option<DeviceRef>) {
+        self.sel.lock().unwrap_or_else(|e| e.into_inner()).0 = d;
+    }
+
+    pub fn set_output(&self, d: Option<DeviceRef>) {
+        self.sel.lock().unwrap_or_else(|e| e.into_inner()).1 = d;
+    }
+
+    /// Write what this client chose (devices and gains) into the profile's `audio.json`,
+    /// leaving every other key (`gain_db`, `volume`, anything newer) as the file has it.
+    pub fn persist(&self) -> Result<()> {
+        let Some(path) = &self.store else { return Ok(()) };
+        if crate::devstate::fault("no-persist") {
+            return Ok(());
+        }
+        let (i, o) = {
+            let g = self.sel.lock().unwrap_or_else(|e| e.into_inner());
+            (g.0.clone(), g.1.clone())
+        };
+        let set_aside = update_file(
+            path,
+            &[
+                ("input", dev_to_json(&i)),
+                ("output", dev_to_json(&o)),
+                ("voice_cdb", json!(self.gains.voice_cdb())),
+                ("people", json!(self.gains.people_cdb())),
+            ],
+        )?;
+        if set_aside {
+            *self.file_notice.lock().unwrap_or_else(|e| e.into_inner()) =
+                "The saved audio settings could not be read: kept as audio.json.bad and started a fresh file".into();
+        }
+        Ok(())
+    }
+
+    /// What to tell the person about the settings file itself (one line; empty when all is well).
+    pub fn file_notice(&self) -> String {
+        self.file_notice.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     pub fn set_gain_db(&self, db: f32) {
@@ -229,23 +381,28 @@ impl Audio {
             // Processing (noise suppression, AGC) would go here, per sample or per block.
         }
         if !buf.is_empty() {
+            self.levels.last_in_us.store(crate::clock::mono_us(), Ordering::Relaxed);
             max_bits(&self.levels.in_peak, peak);
-            let mut cur = self.levels.in_sq.load(Ordering::Relaxed);
+            let mut cur = self.levels.in_acc.load(Ordering::Relaxed);
             loop {
-                let new = (f64::from_bits(cur) + sq as f64).to_bits();
-                match self.levels.in_sq.compare_exchange_weak(cur, new, Ordering::Relaxed, Ordering::Relaxed) {
+                let sq_sum = f32::from_bits((cur >> 32) as u32) + sq;
+                let n = (cur as u32).saturating_add(buf.len() as u32);
+                let new = ((sq_sum.to_bits() as u64) << 32) | n as u64;
+                match self.levels.in_acc.compare_exchange_weak(cur, new, Ordering::Relaxed, Ordering::Relaxed) {
                     Ok(_) => break,
                     Err(c) => cur = c,
                 }
             }
-            self.levels.in_n.fetch_add(buf.len() as u64, Ordering::Relaxed);
             if clips > 0 {
                 self.levels.clips.fetch_add(clips, Ordering::Relaxed);
             }
         }
     }
 
-    /// Output volume and the output meter.
+    /// Output volume, then the limiter (identity up to 0.8, bends towards 1.0 above, never past
+    /// it), then the output meter. The last stage before the device: the voice mix, the
+    /// loopback test and an output volume above unity all end up under the same ceiling, so
+    /// nothing is hard-clipped by the device callback.
     pub fn condition_output(&self, buf: &mut [f32]) {
         let v = f32::from_bits(self.volume.load(Ordering::Relaxed));
         let mut peak = 0f32;
@@ -253,17 +410,57 @@ impl Audio {
             if v != 1.0 {
                 *s *= v;
             }
+            if s.abs() > 0.8 {
+                *s = crate::gains::soft_limit(*s);
+            }
             peak = peak.max(s.abs());
         }
         max_bits(&self.levels.out_peak, peak);
     }
 
-    fn snapshot(&self) -> (f32, f32, u32, f32) {
+    /// The microphone is delivering samples right now (a stream is open and calling back).
+    fn mic_present(&self) -> bool {
+        let t = self.levels.last_in_us.load(Ordering::Relaxed);
+        t != 0 && crate::clock::mono_us().saturating_sub(t) < PRESENT_US
+    }
+
+    /// The microphone level over the writer's last window, in dBFS (RMS, peak): `None` while
+    /// no microphone stream is delivering samples (closed, failed, not configured). Silence
+    /// from an open microphone reads [`DB_FLOOR`], which is not the same thing.
+    pub fn mic_level(&self) -> Option<(f32, f32)> {
+        let (peak, rms) = self.mic_level_linear()?;
+        Some((to_dbfs(rms), to_dbfs(peak)))
+    }
+
+    fn mic_level_linear(&self) -> Option<(f32, f32)> {
+        if !self.levels.pub_present.load(Ordering::Relaxed) {
+            return None;
+        }
+        Some((
+            f32::from_bits(self.levels.pub_peak.load(Ordering::Relaxed)),
+            f32::from_bits(self.levels.pub_rms.load(Ordering::Relaxed)),
+        ))
+    }
+
+    /// Fold the window into the published reading. Called once per writer tick. A window
+    /// with no samples (the callback was late) keeps the previous reading while the
+    /// microphone still counts as present.
+    fn publish(&self, peak: f32, rms: f32, n: u64) {
+        let present = self.mic_present();
+        if n > 0 {
+            self.levels.pub_rms.store(rms.to_bits(), Ordering::Relaxed);
+            self.levels.pub_peak.store(peak.to_bits(), Ordering::Relaxed);
+        }
+        self.levels.pub_present.store(present, Ordering::Relaxed);
+    }
+
+    fn snapshot(&self) -> (f32, f32, u32, f32, u64) {
         let peak = f32::from_bits(self.levels.in_peak.swap(0, Ordering::Relaxed));
-        let n = self.levels.in_n.swap(0, Ordering::Relaxed);
-        let sq = f64::from_bits(self.levels.in_sq.swap(0, Ordering::Relaxed));
+        let acc = self.levels.in_acc.swap(0, Ordering::Relaxed);
+        let n = acc & 0xffff_ffff;
+        let sq = f32::from_bits((acc >> 32) as u32);
         let rms = if n > 0 {
-            let r = ((sq / n as f64) as f32).sqrt();
+            let r = ((sq as f64 / n as f64) as f32).sqrt();
             r
         } else {
             // No samples this window (no source is running): silence.
@@ -271,7 +468,7 @@ impl Audio {
         };
         let clips = self.levels.clips.load(Ordering::Relaxed);
         let out = f32::from_bits(self.levels.out_peak.swap(0, Ordering::Relaxed));
-        (peak, rms, clips, out)
+        (peak, rms, clips, out, n)
     }
 }
 
@@ -279,6 +476,11 @@ impl Audio {
 
 pub const LEVELS_MAGIC: &[u8; 4] = b"LVL1";
 pub const LEVELS_LEN: usize = 32;
+/// Bit 0 of the flags word at byte 24: a microphone stream is delivering samples. The
+/// reader must treat the peak and RMS as absent, not zero, when it is clear.
+pub const LEVELS_MIC_PRESENT: u32 = 1;
+/// The levels writer's period: one window (about 50 ms, 20 readings a second).
+pub const LEVELS_PERIOD_MS: u64 = 50;
 
 /// One reading of the levels file.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -289,12 +491,14 @@ pub struct LevelsReading {
     pub rms: f32,
     pub clips: u32,
     pub out_peak: f32,
+    /// A microphone stream is delivering samples; when false `peak` and `rms` mean nothing.
+    pub mic_present: bool,
 }
 
 pub fn read_levels(path: &Path) -> Option<LevelsReading> {
     let f = std::fs::File::open(path).ok()?;
     let mut b = [0u8; LEVELS_LEN];
-    f.read_exact_at(&mut b, 0).ok()?;
+    prim_sys::fs::read_exact_at(&f, &mut b, 0).ok()?;
     if &b[0..4] != LEVELS_MAGIC {
         return None;
     }
@@ -306,11 +510,13 @@ pub fn read_levels(path: &Path) -> Option<LevelsReading> {
         rms: f(12),
         clips: u(16),
         out_peak: f(20),
+        mic_present: u(24) & LEVELS_MIC_PRESENT != 0,
     })
 }
 
-/// Rewrites the levels file ~30 times a second and re-reads gain and volume from the
-/// settings file twice a second. Ends when `stop` is set.
+/// Rewrites the levels file 20 times a second (one ~50 ms window each), publishes the same
+/// reading for reports, and re-reads gain and volume from the settings file twice a second.
+/// Ends when `stop` is set.
 pub fn spawn_levels_writer(
     audio: Arc<Audio>,
     path: Option<PathBuf>,
@@ -332,8 +538,14 @@ pub fn spawn_levels_writer(
             let mut tick = 0u32;
             let mut mtime = None;
             while !stop.load(Ordering::Relaxed) {
+                let (peak, rms, clips, out, n) = audio.snapshot();
+                audio.publish(peak, rms, n);
                 if let Some(f) = &file {
-                    let (peak, rms, clips, out) = audio.snapshot();
+                    // The published reading carries a late window over; with no microphone it is zeros and the flag says so.
+                    let (peak, rms) = match audio.mic_level_linear() {
+                        Some(v) => v,
+                        None => (0.0, 0.0),
+                    };
                     let mut b = [0u8; LEVELS_LEN];
                     b[0..4].copy_from_slice(LEVELS_MAGIC);
                     seq = seq.wrapping_add(1);
@@ -342,10 +554,12 @@ pub fn spawn_levels_writer(
                     b[12..16].copy_from_slice(&rms.to_bits().to_le_bytes());
                     b[16..20].copy_from_slice(&clips.to_le_bytes());
                     b[20..24].copy_from_slice(&out.to_bits().to_le_bytes());
-                    let _ = f.write_all_at(&b, 0);
+                    let flags = if audio.levels.pub_present.load(Ordering::Relaxed) { LEVELS_MIC_PRESENT } else { 0 };
+                    b[24..28].copy_from_slice(&flags.to_le_bytes());
+                    let _ = prim_sys::fs::write_all_at(&f, &b, 0);
                 }
                 tick += 1;
-                if tick % 15 == 0 {
+                if tick % 10 == 0 {
                     let m = std::fs::metadata(&settings_path).and_then(|m| m.modified()).ok();
                     if m != mtime {
                         mtime = m;
@@ -356,7 +570,7 @@ pub fn spawn_levels_writer(
                         }
                     }
                 }
-                std::thread::sleep(Duration::from_millis(33));
+                std::thread::sleep(Duration::from_millis(LEVELS_PERIOD_MS));
             }
         })
         .expect("spawn levels writer")
@@ -377,7 +591,7 @@ pub fn from_flags(f: &dyn Flags) -> Result<Arc<Audio>> {
     if let Some(v) = f.value("volume") {
         s.volume = v.parse().with_context(|| format!("--volume {v:?}"))?;
     }
-    Ok(Arc::new(Audio::new(&s)))
+    Ok(Arc::new(Audio::stored(&s, Settings::path())))
 }
 
 // ---- devices (cpal)
@@ -413,22 +627,66 @@ pub mod dev {
             .collect()
     }
 
+    /// The audio host. With a PulseAudio-protocol socket present (PulseAudio itself, or PipeWire's
+    /// pipewire-pulse, which is what every PipeWire desktop runs) it is cpal's pure-Rust PulseAudio
+    /// client: no ALSA plugin and no sound-server library has to exist on the machine, which the
+    /// bundle's own libasound could not rely on (it cannot load the system's `pcm.!default`
+    /// pipewire plugin). Otherwise ALSA. `PRIM_AUDIO_HOST=alsa|pulse` forces one.
+    /// A forced host is strict: if it cannot start, that is the error (no quiet fall back to
+    /// the automatic choice), and an unknown name is an error too.
+    pub fn host() -> Result<cpal::Host> {
+        match host_choice(std::env::var("PRIM_AUDIO_HOST").ok().as_deref())? {
+            Some((name, id)) => cpal::host_from_id(id)
+                .map_err(|e| anyhow::anyhow!("PRIM_AUDIO_HOST={name}: that audio host cannot start: {e}")),
+            None => Ok(cpal::default_host()),
+        }
+    }
+
+    /// What `PRIM_AUDIO_HOST` asks for: nothing (automatic), a host, or an error for a name
+    /// this build does not know.
+    pub(crate) fn host_choice(value: Option<&str>) -> Result<Option<(&'static str, cpal::HostId)>> {
+        Ok(match value {
+            None | Some("") | Some("auto") => None,
+            #[cfg(any(target_os = "linux", target_os = "dragonfly", target_os = "freebsd", target_os = "netbsd"))]
+            Some("alsa") => Some(("alsa", cpal::HostId::Alsa)),
+            #[cfg(target_os = "linux")]
+            Some("pulse") => Some(("pulse", cpal::HostId::PulseAudio)),
+            Some(other) => bail!("PRIM_AUDIO_HOST={other:?} is not an audio host this build has (alsa and pulse on Linux, or auto)"),
+        })
+    }
+
+    /// Stream buffering for `device`. The PulseAudio protocol's default is a buffer of about two
+    /// seconds, far too deep for voice: ask for 40 ms periods on output and 20 ms fragments on
+    /// input. ALSA keeps its own default.
+    pub fn buffer_size(device: &cpal::Device, rate: u32, output: bool) -> cpal::BufferSize {
+        match device.id() {
+            #[cfg(target_os = "linux")]
+            Ok(id) if id.host() == cpal::HostId::PulseAudio => {
+                cpal::BufferSize::Fixed(if output { rate / 25 } else { rate / 50 })
+            }
+            _ => {
+                let _ = (rate, output);
+                cpal::BufferSize::Default
+            }
+        }
+    }
+
     /// Enumerates without opening any stream (no microphone is touched).
-    pub fn list() -> Listing {
-        let host = cpal::default_host();
+    pub fn list() -> Result<Listing> {
+        let host = host()?;
         let inputs = host.input_devices().map(|i| i.filter_map(|d| info(&d)).collect()).unwrap_or_default();
         let outputs = host.output_devices().map(|i| i.filter_map(|d| info(&d)).collect()).unwrap_or_default();
-        Listing {
-            inputs: tidy(inputs),
-            outputs: tidy(outputs),
+        Ok(Listing {
+            inputs: super::selectable(tidy(inputs)),
+            outputs: super::selectable(tidy(outputs)),
             default_input: host.default_input_device().and_then(|d| info(&d)),
             default_output: host.default_output_device().and_then(|d| info(&d)),
-        }
+        })
     }
 
     /// The device to open, and whether a saved choice was missing (so the default is used).
     pub fn pick(input: bool, want: &Option<DeviceRef>) -> Result<(cpal::Device, Option<String>)> {
-        let host = cpal::default_host();
+        let host = host()?;
         let devices: Vec<cpal::Device> = if input {
             host.input_devices().map(|i| i.collect()).unwrap_or_default()
         } else {
@@ -458,7 +716,7 @@ pub mod dev {
 pub fn run_devices(_f: &dyn Flags) -> Result<()> {
     #[cfg(feature = "device")]
     {
-        let l = dev::list();
+        let l = dev::list()?;
         let j = |d: &DeviceRef| json!({"id": d.id, "name": d.name});
         let v = json!({
             "inputs": l.inputs.iter().map(j).collect::<Vec<_>>(),
@@ -533,13 +791,14 @@ pub fn open_source(f: &dyn Flags, audio: &Arc<Audio>, ring: &Arc<Ring>) -> Resul
 fn open_cpal_input(audio: &Arc<Audio>, ring: &Arc<Ring>) -> Result<(cpal::Stream, u32)> {
     use cpal::traits::{DeviceTrait, StreamTrait};
     use cpal::SampleFormat;
-    let (device, missing) = dev::pick(true, &audio.input)?;
+    let (device, missing) = dev::pick(true, &audio.input())?;
     if let Some(n) = missing {
         eprintln!("prim voice: saved microphone {n:?} is not connected; using the system default");
     }
     let sc = device.default_input_config().context("input config")?;
     let (fmt, channels, rate) = (sc.sample_format(), sc.channels() as usize, sc.sample_rate());
-    let cfg: cpal::StreamConfig = sc.into();
+    let mut cfg: cpal::StreamConfig = sc.into();
+    cfg.buffer_size = dev::buffer_size(&device, rate, false);
     fn build<T>(d: &cpal::Device, cfg: cpal::StreamConfig, ch: usize, a: Arc<Audio>, r: Arc<Ring>) -> Result<cpal::Stream, cpal::Error>
     where
         T: cpal::SizedSample,
@@ -563,7 +822,7 @@ fn open_cpal_input(audio: &Arc<Audio>, ring: &Arc<Ring>) -> Result<(cpal::Stream
         )
     }
     let (a, r) = (audio.clone(), ring.clone());
-    let stream = match fmt {
+    let stream = match crate::device::client_format(fmt) {
         SampleFormat::F32 => build::<f32>(&device, cfg, channels, a, r),
         SampleFormat::I16 => build::<i16>(&device, cfg, channels, a, r),
         SampleFormat::I32 => build::<i32>(&device, cfg, channels, a, r),
@@ -592,7 +851,7 @@ impl Playback {
                 #[cfg(feature = "device")]
                 {
                     use cpal::traits::{DeviceTrait, StreamTrait};
-                    let (device, missing) = dev::pick(false, &audio.output)?;
+                    let (device, missing) = dev::pick(false, &audio.output())?;
                     if let Some(n) = missing {
                         eprintln!("prim voice: saved speakers {n:?} are not connected; using the system default");
                     }
@@ -601,7 +860,7 @@ impl Playback {
                     let cfg = cpal::StreamConfig {
                         channels: 2,
                         sample_rate: crate::shared::SAMPLE_RATE,
-                        buffer_size: cpal::BufferSize::Default,
+                        buffer_size: dev::buffer_size(&device, crate::shared::SAMPLE_RATE, true),
                     };
                     let stream = device
                         .build_output_stream(
@@ -787,6 +1046,77 @@ mod tests {
         DeviceRef { id: id.into(), name: name.into() }
     }
 
+    fn scratch(tag: &str) -> PathBuf {
+        let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let p = std::env::temp_dir().join(format!("prim-audio-test-{tag}-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    #[test]
+    fn out_of_range_integers_are_clamped_before_they_narrow() {
+        let dir = scratch("clamp");
+        let p = dir.join("audio.json");
+        std::fs::write(&p, r#"{"voice_cdb": 4294967296, "people": {"aa": 4294967296, "bb": -4294967296, "cc": 100}}"#).unwrap();
+        let s = Settings::load_from(&p);
+        assert_eq!(s.voice_cdb, crate::gains::MAX_CDB);
+        assert_eq!(s.people["aa"], crate::gains::MAX_CDB);
+        assert_eq!(s.people["bb"], crate::gains::SILENT);
+        assert_eq!(s.people["cc"], 100);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_malformed_file_is_kept_as_bad_before_a_fresh_one_is_written() {
+        let dir = scratch("bad");
+        let p = dir.join("audio.json");
+        let broken = r#"{"input": {"id": "pulseaudio:x", "name": "Headset""#;
+        std::fs::write(&p, broken).unwrap();
+        let a = Audio::stored(&Settings::default(), p.clone());
+        a.gains.set_voice(-600);
+        a.persist().unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("audio.json.bad")).unwrap(), broken, "the old bytes are kept");
+        assert_eq!(Settings::load_from(&p).voice_cdb, -600, "and a fresh file holds the choice");
+        assert!(a.file_notice().contains("audio.json.bad"), "one notice says so: {:?}", a.file_notice());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_leftover_temp_name_does_not_stop_a_save() {
+        let dir = scratch("tmp");
+        let p = dir.join("audio.json");
+        std::fs::create_dir(dir.join("audio.json.tmp")).unwrap(); // whatever sits on the old fixed name
+        let a = Audio::stored(&Settings::default(), p.clone());
+        a.gains.set_voice(-300);
+        a.persist().expect("each write has a temp name of its own");
+        assert_eq!(Settings::load_from(&p).voice_cdb, -300);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_boosted_mix_never_leaves_the_output_above_full_scale() {
+        // Output volume at its top, a voice mix already limited, and a loopback added on top.
+        let a = Audio::new(&Settings { volume: 2.0, ..Default::default() });
+        let mut buf: Vec<f32> = (0..=100).map(|i| i as f32 / 100.0).collect();
+        a.condition_output(&mut buf);
+        assert!(buf.iter().all(|s| s.abs() <= 1.0), "peak {}", buf.iter().fold(0f32, |m, s| m.max(s.abs())));
+        assert!(buf[60..].windows(2).all(|w| w[1] > w[0]), "still rising at the top: a limiter bends, a clamp goes flat");
+        let a = Audio::new(&Settings::default());
+        let mut sum = [0.95f32 + 0.4, -(0.95 + 0.4), 0.3];
+        a.condition_output(&mut sum);
+        assert!(sum.iter().all(|s| s.abs() <= 1.0), "voice plus loopback: {sum:?}");
+        assert_eq!(sum[2], 0.3, "quiet samples are untouched");
+    }
+
+    #[test]
+    fn ids_the_room_would_refuse_are_not_listed() {
+        let max = room_core::rt::DEVICE_ID_MAX;
+        let long = d(&"x".repeat(max + 1), "Long");
+        let edge = d(&"y".repeat(max), "Edge");
+        let ids: Vec<String> = selectable(vec![d("a", "A"), long, edge.clone()]).into_iter().map(|x| x.id).collect();
+        assert_eq!(ids, vec!["a".to_string(), edge.id]);
+    }
+
     #[test]
     fn resolve_prefers_id_then_name_then_reports_missing() {
         let avail = vec![d("a", "Mic A"), d("b", "Mic B")];
@@ -797,10 +1127,31 @@ mod tests {
     }
 
     #[test]
+    fn a_name_that_matches_two_devices_counts_as_missing() {
+        let avail = vec![d("alsa:x", "Headset"), d("pulseaudio:y", "Headset"), d("z", "Mic B")];
+        assert_eq!(resolve(&Some(d("gone", "Headset")), &avail), Resolved::Missing("Headset".into()));
+        assert_eq!(resolve(&Some(d("pulseaudio:y", "Headset")), &avail), Resolved::Named(1), "the id still decides");
+    }
+
+    #[cfg(feature = "device")]
+    #[test]
+    fn the_audio_host_override_is_strict() {
+        use super::dev::host_choice;
+        assert!(host_choice(None).unwrap().is_none());
+        assert!(host_choice(Some("auto")).unwrap().is_none());
+        assert!(host_choice(Some("wasapi-typo")).is_err(), "an unknown name is an error, not automatic");
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(host_choice(Some("alsa")).unwrap().unwrap().0, "alsa");
+            assert_eq!(host_choice(Some("pulse")).unwrap().unwrap().0, "pulse");
+        }
+    }
+
+    #[test]
     fn settings_round_trip_and_clamp() {
         let dir = tempdir();
         let p = dir.join("audio.json");
-        let s = Settings { input: Some(d("i", "In")), output: None, gain_db: 6.5, volume: 0.5 };
+        let s = Settings { input: Some(d("i", "In")), output: None, gain_db: 6.5, volume: 0.5, voice_cdb: -600, people: [("ab".to_string(), 300)].into() };
         s.save_to(&p).unwrap();
         assert_eq!(Settings::load_from(&p), s);
         std::fs::write(&p, r#"{"gain_db": 99, "volume": -3}"#).unwrap();
@@ -815,13 +1166,46 @@ mod tests {
         let mut b = vec![0.25f32; 480];
         a.condition_input(&mut b);
         assert!((b[0] - 0.25 * db_to_linear(6.0)).abs() < 1e-6);
-        let (peak, rms, clips, _) = a.snapshot();
+        let (peak, rms, clips, _, _) = a.snapshot();
         assert!((peak - b[0]).abs() < 1e-6, "meter sees the amplified signal");
         assert!((rms - b[0]).abs() < 1e-5);
         assert_eq!(clips, 0);
         let mut hot = vec![0.9f32; 10];
         a.condition_input(&mut hot);
         assert_eq!(a.snapshot().2, 10, "clipping counted");
+    }
+
+    #[test]
+    fn the_window_rms_pairs_energy_and_count_across_callbacks() {
+        // Uneven blocks and concurrent readers: every reading of a steady tone is its RMS.
+        let a = std::sync::Arc::new(Audio::new(&Settings::default()));
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let w = {
+            let (a, stop) = (a.clone(), stop.clone());
+            std::thread::spawn(move || {
+                let mut i = 0usize;
+                while !stop.load(Ordering::Relaxed) {
+                    let n = 100 + (i % 7) * 37;
+                    let mut b: Vec<f32> = (0..n).map(|k| 0.5 * ((k + i) as f32 * 0.3).sin()).collect();
+                    a.condition_input(&mut b);
+                    i += 1;
+                }
+            })
+        };
+        let mut worst = 0f32;
+        let mut seen = 0;
+        for _ in 0..4000 {
+            let (_, rms, _, _, n) = a.snapshot();
+            if n > 300 {
+                worst = worst.max((rms - 0.5 / 2f32.sqrt()).abs());
+                seen += 1;
+            }
+            std::thread::sleep(std::time::Duration::from_micros(200));
+        }
+        stop.store(true, Ordering::Relaxed);
+        w.join().unwrap();
+        assert!(seen > 100, "readings with samples: {seen}");
+        assert!(worst < 0.04, "worst deviation from the tone's RMS: {worst}");
     }
 
     fn tempdir() -> PathBuf {

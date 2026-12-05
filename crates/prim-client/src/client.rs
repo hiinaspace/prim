@@ -421,6 +421,44 @@ impl Client {
         )
     }
 
+    /// Hold the voice client's microphone open for a meter while muted (`monitor`), and
+    /// start (`test: Some("start")`, `seconds` 0 for the default) or cancel (`Some("cancel")`)
+    /// the loopback test. Returns the client's report; `loopback.refused` says why a request
+    /// was not taken. The daemon waits at most 1 s for the client.
+    pub fn voice_audio(
+        &self,
+        monitor: Option<bool>,
+        test: Option<&str>,
+        seconds: Option<u8>,
+    ) -> std::result::Result<VoiceStatus, VoiceError> {
+        self.voice_call(|req| Request::VoiceAudio {
+            req,
+            monitor,
+            test: test.map(str::to_string),
+            seconds,
+        })
+    }
+
+    /// Change a device choice or a gain in the voice client: `op` is `input`, `output`
+    /// (`id`: the device, `None` the system default), `voice_gain`, `person_gain` (`key`) or
+    /// `rescan`; `cdb` is hundredths of a dB (`None`: silence). The reply is the client's
+    /// report: `loopback.refused` says why a change was not taken.
+    pub fn voice_setting(
+        &self,
+        op: &str,
+        id: Option<&str>,
+        key: Option<&str>,
+        cdb: Option<i32>,
+    ) -> std::result::Result<VoiceStatus, VoiceError> {
+        self.voice_call(|req| Request::VoiceSetting {
+            req,
+            what: op.to_string(),
+            id: id.map(str::to_string),
+            key: key.map(str::to_string),
+            cdb,
+        })
+    }
+
     /// The voice client's last reported state (`voice_running` false: no client holds the
     /// lease). Read it after reconnecting to learn what voice is doing.
     pub fn voice_status(&self) -> std::result::Result<VoiceStatus, VoiceError> {

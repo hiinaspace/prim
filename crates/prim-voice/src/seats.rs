@@ -87,6 +87,56 @@ impl Seats {
     }
 }
 
+impl Seats {
+    /// The fixed seat of `k` in the room frame (round V1), for a member with no avatar pose.
+    /// Everyone known, the listener included, sits on a circle of `TABLE_RADIUS_M` around the
+    /// room origin in sorted-key order, one place per member for every listener. Members go
+    /// clockwise seen from above (the angle decreases with the index), so the geometry matches
+    /// the R0 table: from a member's own seat facing the centre, the next key sits to the right.
+    pub fn room_position(&self, k: &Key) -> [f32; 3] {
+        let (j, n) = self.room_index(k);
+        room_seat(j, n)
+    }
+
+    /// Test-only fault: the seat of the next member along the table.
+    pub fn room_position_shifted(&self, k: &Key) -> [f32; 3] {
+        let (j, n) = self.room_index(k);
+        room_seat((j + 1) % n, n)
+    }
+
+    /// Where an untracked listener is: on their own seat, facing the table centre.
+    pub fn room_default_listener(&self) -> ([f32; 3], [f32; 4]) {
+        let (j, n) = self.room_index(&self.self_key);
+        let beta = room_angle(j, n);
+        let yaw = std::f32::consts::PI - beta;
+        (
+            room_seat(j, n),
+            [0.0, (yaw / 2.0).sin(), 0.0, (yaw / 2.0).cos()],
+        )
+    }
+
+    fn room_index(&self, k: &Key) -> (usize, usize) {
+        let mut all: Vec<Key> = self.others.iter().copied().collect();
+        all.push(self.self_key);
+        if !all.contains(k) {
+            all.push(*k);
+        }
+        all.sort();
+        all.dedup();
+        let j = all.iter().position(|x| x == k).unwrap_or(0);
+        (j, all.len())
+    }
+}
+
+fn room_angle(j: usize, n: usize) -> f32 {
+    -2.0 * std::f32::consts::PI * j as f32 / n.max(1) as f32
+}
+
+fn room_seat(j: usize, n: usize) -> [f32; 3] {
+    let b = room_angle(j, n);
+    [TABLE_RADIUS_M * b.sin(), HEAD_HEIGHT_M, -TABLE_RADIUS_M * b.cos()]
+}
+
 /// Rotate `v` by the inverse of unit quaternion `q = (x, y, z, w)`.
 pub fn rotate_inverse(q: [f32; 4], v: [f32; 3]) -> [f32; 3] {
     let n = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
@@ -156,6 +206,45 @@ mod tests {
         assert!((a[0] - TABLE_RADIUS_M).abs() < 1e-4 && a[2].abs() < 1e-4);
         let b = s.position(&k(3));
         assert!((b[0] + TABLE_RADIUS_M).abs() < 1e-4);
+    }
+
+    /// The room table is the R0 table moved: for every member count and every listener, the
+    /// direction and distance from a listener on their own seat to each other seat equal the
+    /// R0 listener-frame ones.
+    #[test]
+    fn the_room_table_matches_the_listener_frame_table() {
+        for n in 2..=6u8 {
+            for me in 1..=n {
+                let mut s = Seats::new(k(me), vec![]);
+                for o in 1..=n {
+                    s.add(k(o));
+                }
+                let (lp, lr) = s.room_default_listener();
+                for o in (1..=n).filter(|o| *o != me) {
+                    let (d_room, r_room) = local_direction(lp, lr, s.room_position(&k(o)));
+                    let (d_old, r_old) =
+                        local_direction([0.0, HEAD_HEIGHT_M, 0.0], [0.0, 0.0, 0.0, 1.0], s.position(&k(o)));
+                    assert!((r_room - r_old).abs() < 1e-3, "n={n} me={me} o={o} {r_room} {r_old}");
+                    for i in 0..3 {
+                        assert!(
+                            (d_room[i] - d_old[i]).abs() < 1e-3,
+                            "n={n} me={me} o={o} axis {i}: {d_room:?} vs {d_old:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_new_member_does_not_move_the_listener_off_their_seat_index_rule() {
+        // The seat of a key is a pure function of the sorted membership.
+        let mut s = Seats::new(k(1), vec![]);
+        s.add(k(2));
+        let a = s.room_position(&k(2));
+        let mut t = Seats::new(k(2), vec![]);
+        t.add(k(1));
+        assert_eq!(a, t.room_position(&k(2)));
     }
 
     #[test]

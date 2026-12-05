@@ -9,17 +9,7 @@ pub fn room_socket() -> PathBuf {
     if let Some(p) = std::env::var_os("PRIM_SOCKET").filter(|v| !v.is_empty()) {
         return PathBuf::from(p);
     }
-    match std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
-        Some(d) => PathBuf::from(d).join("prim").join("room.sock"),
-        None => PathBuf::from(format!("/tmp/prim-{}/room.sock", uid())),
-    }
-}
-
-fn uid() -> String {
-    use std::os::unix::fs::MetadataExt;
-    std::fs::metadata("/proc/self")
-        .map(|m| m.uid().to_string())
-        .unwrap_or_else(|_| "0".into())
+    prim_sys::paths::default_room_socket()
 }
 
 pub fn rt_socket(room_sock: &Path) -> PathBuf {
@@ -36,17 +26,20 @@ pub fn voice_levels(room_sock: &Path) -> PathBuf {
     room_sock.with_file_name("voice.levels")
 }
 
+/// Where `prim voice` publishes the device lists, selection and gains for the menu.
+pub fn voice_audio_state(room_sock: &Path) -> PathBuf {
+    room_sock.with_file_name("voice.audio.json")
+}
+
 /// Logs of what the session spawned (`room.log`, `voice.log`, `session.log`).
 pub fn log_dir() -> PathBuf {
-    let base = std::env::var_os("XDG_STATE_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))
-        .unwrap_or_else(|| PathBuf::from("."));
-    let d = base.join("prim").join("session");
+    let d = prim_sys::paths::state_home().join("prim").join("session");
     let _ = std::fs::create_dir_all(&d);
     d
 }
+
+/// The multi-call binary's file name on this platform.
+pub const PRIM_EXE_NAME: &str = if cfg!(windows) { "prim.exe" } else { "prim" };
 
 /// The `prim` binary to spawn: `$PRIM_BIN` (also the old `$PRIM_UI_EXE`), then a sibling
 /// of this executable, then `prim` on `PATH`.
@@ -57,12 +50,12 @@ pub fn prim_exe() -> PathBuf {
         }
     }
     if let Ok(me) = std::env::current_exe() {
-        if me.file_name().is_some_and(|n| n == "prim") {
+        if me.file_name().is_some_and(|n| n == PRIM_EXE_NAME) {
             return me;
         }
-        if let Some(sib) = me.parent().map(|d| d.join("prim")).filter(|p| p.exists()) {
+        if let Some(sib) = me.parent().map(|d| d.join(PRIM_EXE_NAME)).filter(|p| p.exists()) {
             return sib;
         }
     }
-    PathBuf::from("prim")
+    PathBuf::from(PRIM_EXE_NAME)
 }
