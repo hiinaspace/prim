@@ -203,7 +203,9 @@ func _init() -> void:
 	root.add_child(b)
 	a.setup(_Calls.new())
 	b.setup(_Calls.new())
-	check(a._who != "" and a._who != b._who, "two panels ask as different requesters: %s / %s" % [a._who, b._who])
+	var wa := str(a.get("_who"))
+	var wb := str(b.get("_who"))
+	check(wa not in ["", "null", "menu"] and wa != wb, "two panels ask as different requesters: %s / %s" % [wa, wb])
 	# A press on a disabled control says why, and sends nothing.
 	panel.inject(JSON.stringify(reports(ready_voice(), {"unwired": ["devices"]})))
 	panel.activate("voice.input")
@@ -235,7 +237,8 @@ class _Calls extends Node:
 func _draw_of(panel, id: String) -> String:
 	for l in panel.dump():
 		if l.begins_with(id + "|"):
-			return l.split("|")[6]
+			var p := l.split("|")
+			return p[6] if p.size() > 6 else "(no draw field)"
 	return "?"
 
 func _flat(n: Dictionary) -> Array:
