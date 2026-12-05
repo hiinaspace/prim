@@ -174,7 +174,8 @@ class Chamber:
         return (d + thr < 0).reshape(self.cell_r.shape)
 
     # ---- the field --------------------------------------------------------------------------------------------------------
-    def field(self, log=print):
+    def field(self, log=print, chips=None, redistance=True):
+        """chips: optional [(centre, radius)] to scoop instead of drawing new ones (so a finer grid reproduces a coarser grid's chips)."""
         C = self.C
         removed = self.cell_removed()
         nb = [len(b) - 1 for b in self.bounds]
@@ -216,35 +217,43 @@ class Chamber:
         f[:, 0], f[:, -1] = 1.0, 1.0
         f[:, :, 0], f[:, :, -1] = 1.0, 1.0
         self.f = f
-        self._chips(log)
+        self._chips(log, chips)
         self._connect(log)
-        self._redistance()
+        if redistance:
+            self._redistance()
         return f
 
-    def _chips(self, log):
+    def _chips(self, log, given=None):
         """Conchoidal chips: spheres scooped out of the fractured surface (outside the protected zone)."""
         C = self.C
         n = C["chips"]
+        self.chip_spec = []
         if n <= 0:
             return
         f = self.f
-        r = np.random.default_rng(C["seed"] + 3)
         X, Y, Z = self.ax
-        surf = np.argwhere((np.abs(f) < self.h * 0.6))
-        pts = np.stack([X[surf[:, 0]], Y[surf[:, 1]], Z[surf[:, 2]]], 1)
-        a = self.amp_mask(pts[:, 0], pts[:, 1], pts[:, 2])
-        ok = a > 0.9
-        pts, ij = pts[ok], surf[ok]
-        if len(pts) == 0:
-            return
-        sel = r.choice(len(pts), size=min(n, len(pts)), replace=False)
-        gx, gy, gz = np.gradient(f, self.h)
-        for s in sel:
-            i, j, k = ij[s]
-            g = np.array([gx[i, j, k], gy[i, j, k], gz[i, j, k]])
-            g /= np.linalg.norm(g) + 1e-9  # points into rock
-            rad = r.uniform(0.22, 0.5)
-            c = pts[s] + g * rad * r.uniform(0.86, 0.94)  # shallow dish: depth 6-14 % of the radius
+        if given is None:
+            r = np.random.default_rng(C["seed"] + 3)
+            surf = np.argwhere((np.abs(f) < self.h * 0.6))
+            pts = np.stack([X[surf[:, 0]], Y[surf[:, 1]], Z[surf[:, 2]]], 1)
+            a = self.amp_mask(pts[:, 0], pts[:, 1], pts[:, 2])
+            ok = a > 0.9
+            pts, ij = pts[ok], surf[ok]
+            if len(pts) == 0:
+                return
+            sel = r.choice(len(pts), size=min(n, len(pts)), replace=False)
+            gx, gy, gz = np.gradient(f, self.h)
+            spec = []
+            for s in sel:
+                i, j, k = ij[s]
+                g = np.array([gx[i, j, k], gy[i, j, k], gz[i, j, k]])
+                g /= np.linalg.norm(g) + 1e-9  # points into rock
+                rad = r.uniform(0.22, 0.5)
+                spec.append((pts[s] + g * rad * r.uniform(0.86, 0.94), rad))  # shallow dish: depth 6-14 % of the radius
+        else:
+            spec = list(given)
+        self.chip_spec = [(np.asarray(c, float), float(rad)) for c, rad in spec]
+        for c, rad in self.chip_spec:
             lo = np.maximum(((c - rad - 0.1 - GRID_LO) / self.h).astype(int), 0)
             hi = np.minimum(((c + rad + 0.1 - GRID_LO) / self.h).astype(int) + 2, np.array(self.shape))
             sl = (slice(lo[0], hi[0]), slice(lo[1], hi[1]), slice(lo[2], hi[2]))

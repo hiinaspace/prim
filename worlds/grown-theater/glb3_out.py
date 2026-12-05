@@ -28,6 +28,7 @@ class Glb3:
         self.buf = bytearray(); self.views = []; self.acc = []; self.meshes = []; self.mats = []; self.nodes = []
         self.images = []; self.textures = []; self.generator = generator; self.root = []
         self.image_bytes = 0
+        self.markup = None  # PRIM_world.materials (iteration 4)
 
     def _view(self, data, target=None):
         while len(self.buf) % 4:
@@ -141,7 +142,7 @@ class Glb3:
         gltf = {"asset": {"version": "2.0", "generator": self.generator},
                 "extensionsUsed": ["PRIM_world", "KHR_lights_punctual", "KHR_materials_unlit"],
                 "extensions": {"KHR_lights_punctual": {"lights": [{"type": "directional", "color": [1, 1, 1], "intensity": 0.3, "name": "Sun"}]},
-                               "PRIM_world": {"version": 1, "environment": self.env}},
+                               "PRIM_world": dict({"version": 1, "environment": self.env}, **({"materials": self.markup} if self.markup else {}))},
                 "scene": 0, "scenes": [{"name": scene_name, "nodes": self.root}],
                 "nodes": [{k: v for k, v in n.items() if v is not None} for n in self.nodes], "meshes": self.meshes, "materials": self.mats,
                 "accessors": self.acc, "bufferViews": self.views, "buffers": [{"byteLength": len(self.buf)}]}

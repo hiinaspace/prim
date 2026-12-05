@@ -1,0 +1,80 @@
+{
+ "A": {
+  "path": "/w/out/glb4-full/A-theater4.glb",
+  "bytes": 11883560,
+  "texture_bytes": 6421214,
+  "triangles": 98839,
+  "rock_tris": 42353,
+  "rib_tris": 56440,
+  "floor_tris": 46,
+  "rock_vertices": 33649,
+  "detail_texels_per_m": 1280.0,
+  "floor_detail_texels_per_m": 1024.0,
+  "uv1_stored_tile": 0.8
+ },
+ "A-viewer": {
+  "path": "/w/out/glb4/A-theater4-viewer.glb",
+  "bytes": 5351332,
+  "texture_bytes": 1534855,
+  "triangles": 98839,
+  "rock_tris": 42353,
+  "rib_tris": 56440,
+  "floor_tris": 46,
+  "rock_vertices": 33649,
+  "detail_texels_per_m": 1280.0,
+  "floor_detail_texels_per_m": 512.0,
+  "uv1_stored_tile": 0.8
+ },
+ "B": {
+  "path": "/w/out/glb4-full/B-theater4.glb",
+  "bytes": 11640132,
+  "texture_bytes": 6177790,
+  "triangles": 98839,
+  "rock_tris": 42353,
+  "rib_tris": 56440,
+  "floor_tris": 46,
+  "rock_vertices": 33649,
+  "detail_texels_per_m": 2048.0,
+  "floor_detail_texels_per_m": 1024.0,
+  "uv1_stored_tile": 0.8
+ },
+ "B-viewer": {
+  "path": "/w/out/glb4/B-theater4-viewer.glb",
+  "bytes": 5250712,
+  "texture_bytes": 1434233,
+  "triangles": 98839,
+  "rock_tris": 42353,
+  "rib_tris": 56440,
+  "floor_tris": 46,
+  "rock_vertices": 33649,
+  "detail_texels_per_m": 2048.0,
+  "floor_detail_texels_per_m": 512.0,
+  "uv1_stored_tile": 0.8
+ },
+ "C": {
+  "path": "/w/out/glb4-full/C-theater4.glb",
+  "bytes": 11883560,
+  "texture_bytes": 6421214,
+  "triangles": 98839,
+  "rock_tris": 42353,
+  "rib_tris": 56440,
+  "floor_tris": 46,
+  "rock_vertices": 33649,
+  "detail_texels_per_m": 1280.0,
+  "floor_detail_texels_per_m": 1024.0,
+  "uv1_stored_tile": 0.8
+ },
+ "C-viewer": {
+  "path": "/w/out/glb4/C-theater4-viewer.glb",
+  "bytes": 5351332,
+  "texture_bytes": 1534855,
+  "triangles": 98839,
+  "rock_tris": 42353,
+  "rib_tris": 56440,
+  "floor_tris": 46,
+  "rock_vertices": 33649,
+  "detail_texels_per_m": 1280.0,
+  "floor_detail_texels_per_m": 512.0,
+  "uv1_stored_tile": 0.8
+ }
+}
