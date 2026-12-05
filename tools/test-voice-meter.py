@@ -372,8 +372,10 @@ def run(rig, prim: Path, env: dict, out: Path, leak: bool, godot: str | None = N
               f"mic={r.voice().get('mic')} sent {sent_p} -> {r.sent()}")
         check(r.captures() != [], "while the meter is on screen the microphone stream is held open (muted)", ", ".join(r.captures()))
         click.do("press", node="tab.volumes")
-        gone = wait_for(lambda: r.captures() == [], 7)
-        check(bool(gone), "the volumes tab shows no meter: the panel lets the microphone go", ", ".join(r.captures()))
+        # The tab's own meter lease is let go (test-room-menu.gd checks that against the session), but
+        # while muted the mute hint holds the stream by its own requester id, so it stays open.
+        time.sleep(4.5)  # past the 3 s lease
+        check(r.captures() != [], "the volumes tab shows no meter, but the mute hint still holds the muted microphone open (its own lease)", ", ".join(r.captures()))
         click.do("press", node="tab.own")
         check(bool(wait_for(lambda: r.captures() != [], 6)), "back on the first tab the meter holds it again")
 
