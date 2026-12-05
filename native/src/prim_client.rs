@@ -459,6 +459,26 @@ impl PrimClient {
                 "test_start" => SessionRequest::VoiceTest { seconds: arg.parse().unwrap_or(0), cancel: false, renew: false },
                 "test_cancel" => SessionRequest::VoiceTest { seconds: 0, cancel: true, renew: false },
                 "test_renew" => SessionRequest::VoiceTest { seconds: 0, cancel: false, renew: true },
+                // Devices and gains: `arg` is the device id ("" the system default) or the member's
+                // key; `args[0]` is the gain in hundredths of a dB.
+                "voice_input" | "voice_output" => SessionRequest::VoiceSetting {
+                    what: op.trim_start_matches("voice_").to_string(),
+                    id: (!arg.is_empty()).then_some(arg),
+                    key: None,
+                    cdb: None,
+                },
+                "voice_gain" | "person_gain" => {
+                    let Some(cdb) = args.first().and_then(|s| s.parse::<i32>().ok()) else {
+                        let _ = tx.send((id, Err("a gain needs a number".to_string())));
+                        return;
+                    };
+                    SessionRequest::VoiceSetting {
+                        what: op.clone(),
+                        id: None,
+                        key: (op == "person_gain").then_some(arg),
+                        cdb: Some(cdb),
+                    }
+                }
                 "quit" => SessionRequest::Quit,
                 other => {
                     let _ = tx.send((id, Err(format!("unknown session op {other:?}"))));

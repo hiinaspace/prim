@@ -240,7 +240,7 @@ pub fn wire_flags(mic_live: bool, deaf: bool, has_capture: bool) -> u8 {
 }
 
 /// What the control thread is asked to do.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub enum Cmd {
     /// Apply the given targets; `req` is the daemon's request id (0: our own decision).
     Apply {
@@ -434,6 +434,16 @@ const SWITCH_WAIT: Duration = Duration::from_millis(900);
 
 /// Take a device or gain choice. Returns why it was refused (empty: taken).
 fn apply_setting(sh: &Shared, s: room_core::rt::Setting) -> String {
+    let relist = matches!(s, room_core::rt::Setting::Input(_) | room_core::rt::Setting::Output(_) | room_core::rt::Setting::Rescan);
+    let refused = apply_setting_inner(sh, s);
+    // The session reads the state file right after this answer: it must already say so.
+    if let Some(p) = &sh.cfg.audio_state {
+        crate::devstate::write_state(sh, p, relist);
+    }
+    refused
+}
+
+fn apply_setting_inner(sh: &Shared, s: room_core::rt::Setting) -> String {
     use room_core::rt::Setting;
     let Some(a) = sh.cfg.audio.as_ref() else {
         return "this client keeps no audio settings".into();

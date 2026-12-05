@@ -288,6 +288,8 @@ fn device_manager(sh: Arc<Shared>, ready: std::sync::mpsc::Sender<Result<(), Str
     // A live device switch in flight: what the selection was before it (put back if the new
     // device will not open).
     let mut trial: [Option<Option<crate::audio::DeviceRef>>; 2] = [None, None];
+    // The `open-on-switch` fault's stream (see `devstate::fault`).
+    let mut leaked: Option<crate::device::Streams> = None;
     while !sh.is_shutdown() {
         std::thread::sleep(Duration::from_millis(20));
         let now = mono_us();
@@ -340,6 +342,10 @@ fn device_manager(sh: Arc<Shared>, ready: std::sync::mpsc::Sender<Result<(), Str
         // A device switch asked for by the menu: close that direction's stream, so the open
         // below picks the new selection.
         if let Some(prev) = sh.gen.switch.take_pending(crate::devstate::OUT) {
+            if crate::devstate::fault("ignore-switch") {
+                settle_switch(&sh, None);
+                continue;
+            }
             out.streams = None;
             out.retry_us = 0;
             if sh.ctl.wants_output() {
@@ -350,6 +356,10 @@ fn device_manager(sh: Arc<Shared>, ready: std::sync::mpsc::Sender<Result<(), Str
             }
         }
         if let Some(prev) = sh.gen.switch.take_pending(crate::devstate::IN) {
+            if crate::devstate::fault("ignore-switch") {
+                settle_switch(&sh, None);
+                continue;
+            }
             let was = inp.streams.take().is_some();
             inp.retry_us = 0;
             if want_capture(&sh) {
@@ -361,6 +371,9 @@ fn device_manager(sh: Arc<Shared>, ready: std::sync::mpsc::Sender<Result<(), Str
             } else {
                 // Nothing is open (muted, no meter): the new choice is used when it next opens,
                 // and no capture stream is made for the sake of a menu.
+                if crate::devstate::fault("open-on-switch") {
+                    leaked = crate::device::open_input(&sh).ok();
+                }
                 settle_switch(&sh, None);
             }
         }
@@ -389,7 +402,9 @@ fn device_manager(sh: Arc<Shared>, ready: std::sync::mpsc::Sender<Result<(), Str
                         if let Some(prev) = trial[1].take() {
                             if let Some(a) = &sh.cfg.audio {
                                 let bad = a.output();
-                                a.set_output(prev);
+                                if !crate::devstate::fault("no-rollback") {
+                                    a.set_output(prev);
+                                }
                                 settle_switch(&sh, Some(format!("could not use the speakers {}: {e:#}; kept the previous ones", bad.map(|d| d.name).unwrap_or_default())));
                             }
                             out.retry_us = 0;
@@ -430,7 +445,9 @@ fn device_manager(sh: Arc<Shared>, ready: std::sync::mpsc::Sender<Result<(), Str
                         if let Some(prev) = trial[0].take() {
                             if let Some(a) = &sh.cfg.audio {
                                 let bad = a.input();
-                                a.set_input(prev);
+                                if !crate::devstate::fault("no-rollback") {
+                                    a.set_input(prev);
+                                }
                                 settle_switch(&sh, Some(format!("could not use the microphone {}: {e:#}; kept the previous one", bad.map(|d| d.name).unwrap_or_default())));
                             }
                             inp.retry_us = 0;

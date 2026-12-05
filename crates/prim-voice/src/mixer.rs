@@ -206,6 +206,9 @@ impl Mixer {
             return;
         }
         self.gains_ver = v;
+        if crate::devstate::fault("no-gain") {
+            return;
+        }
         self.master_target = crate::gains::linear(a.gains.voice_cdb());
         self.person_target = a
             .gains

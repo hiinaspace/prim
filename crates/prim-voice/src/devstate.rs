@@ -14,11 +14,23 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+/// Deliberate faults for the red-before-green runs of `tools/test-voice-devices.py`: a comma
+/// separated list in `PRIM_VOICE_TEST_FAULT`. `ignore-switch` (a device switch changes nothing
+/// that plays), `no-persist` (choices are not written down), `no-gain` (the gains do nothing),
+/// `open-on-switch` (switching the microphone while muted opens it), `no-rollback` (a switch
+/// that fails keeps the device that would not open). Never set in product use.
+pub fn fault(name: &str) -> bool {
+    static F: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    F.get_or_init(|| std::env::var("PRIM_VOICE_TEST_FAULT").unwrap_or_default().split(',').map(str::to_string).collect())
+        .iter()
+        .any(|f| f == name)
+}
+
 pub const IN: usize = 0;
 pub const OUT: usize = 1;
 
 #[derive(Default)]
-struct Inner {
+pub(crate) struct Inner {
     /// A switch asked for and not yet taken by the device manager: the selection before it.
     pending: [Option<Option<DeviceRef>>; 2],
     /// Why the latest switch failed ("" when it worked).
@@ -28,6 +40,9 @@ struct Inner {
     notice: String,
     /// Display name of the device each direction is really using.
     active: [String; 2],
+    /// The device lists as last enumerated (listing talks to the sound server, so a gain change
+    /// that only needs to republish does not repeat it).
+    lists: Option<(Vec<Value>, Vec<Value>)>,
 }
 
 #[derive(Default)]
@@ -40,7 +55,7 @@ pub struct Switch {
 }
 
 impl Switch {
-    fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
+    pub(crate) fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -114,17 +129,23 @@ fn dev_json(d: &DeviceRef, default: bool) -> Value {
     json!({"id": d.id, "name": d.name, "default": default})
 }
 
-/// The published state, as JSON.
-pub fn state_json(sh: &Shared) -> Value {
-    let (mut ins, mut outs) = (vec![], vec![]);
+/// The published state, as JSON. `relist`: enumerate the devices again (else the last listing).
+pub fn state_json(sh: &Shared, relist: bool) -> Value {
+    #[allow(unused_mut)]
+    let mut lists = sh.gen.switch.lock().lists.clone();
     #[cfg(feature = "device")]
-    if let Ok(l) = crate::audio::dev::list() {
-        let mark = |v: &[DeviceRef], def: &Option<DeviceRef>| -> Vec<Value> {
-            v.iter().map(|d| dev_json(d, def.as_ref().is_some_and(|x| x.id == d.id))).collect()
-        };
-        ins = mark(&l.inputs, &l.default_input);
-        outs = mark(&l.outputs, &l.default_output);
+    if relist || lists.is_none() {
+        if let Ok(l) = crate::audio::dev::list() {
+            let mark = |v: &[DeviceRef], def: &Option<DeviceRef>| -> Vec<Value> {
+                v.iter().map(|d| dev_json(d, def.as_ref().is_some_and(|x| x.id == d.id))).collect()
+            };
+            let fresh = (mark(&l.inputs, &l.default_input), mark(&l.outputs, &l.default_output));
+            sh.gen.switch.lock().lists = Some(fresh.clone());
+            lists = Some(fresh);
+        }
     }
+    let _ = relist;
+    let (ins, outs) = lists.unwrap_or_default();
     let a = sh.cfg.audio.as_ref();
     let sel = |d: Option<DeviceRef>| d.map(|d| Value::String(d.id)).unwrap_or(Value::Null);
     json!({
@@ -141,9 +162,9 @@ pub fn state_json(sh: &Shared) -> Value {
     })
 }
 
-pub fn write_state(sh: &Shared, path: &std::path::Path) {
+pub fn write_state(sh: &Shared, path: &std::path::Path, relist: bool) {
     let tmp = path.with_extension("json.tmp");
-    let Ok(bytes) = serde_json::to_vec(&state_json(sh)) else { return };
+    let Ok(bytes) = serde_json::to_vec(&state_json(sh, relist)) else { return };
     if std::fs::write(&tmp, bytes).is_ok() {
         let _ = std::fs::rename(&tmp, path);
     }
@@ -156,8 +177,10 @@ pub fn spawn(sh: Arc<Shared>, path: std::path::PathBuf) -> std::io::Result<std::
         let mut next = 0u64;
         while !sh.is_shutdown() {
             let now = mono_us();
-            if sh.gen.switch.dirty.swap(false, Ordering::SeqCst) || now >= next {
-                write_state(&sh, &path);
+            let dirty = sh.gen.switch.dirty.swap(false, Ordering::SeqCst);
+            if dirty || now >= next {
+                // The lists are looked at again every 2 s (a headset may be plugged in).
+                write_state(&sh, &path, now >= next);
                 next = mono_us() + 2_000_000;
             }
             std::thread::sleep(Duration::from_millis(40));

@@ -129,6 +129,8 @@ impl PrimMenu {
         self.reports.voice_at_ms = self.reports.voice.as_ref().map(|_| now.saturating_sub(age_ms.max(0) as u64));
         self.reports.people = parse("people", &people_json);
         self.reports.unwired = parse("unwired", &unwired_json);
+        // The sliders show the gains voice keeps (its file survives a restart).
+        prim_view::adopt(&mut self.ui, &self.reports);
         self.read_level();
     }
 

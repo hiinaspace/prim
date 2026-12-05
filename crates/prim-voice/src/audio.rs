@@ -299,6 +299,9 @@ impl Audio {
     /// leaving every other key (`gain_db`, `volume`, anything newer) as the file has it.
     pub fn persist(&self) -> Result<()> {
         let Some(path) = &self.store else { return Ok(()) };
+        if crate::devstate::fault("no-persist") {
+            return Ok(());
+        }
         let (i, o) = {
             let g = self.sel.lock().unwrap_or_else(|e| e.into_inner());
             (g.0.clone(), g.1.clone())

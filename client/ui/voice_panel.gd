@@ -125,7 +125,7 @@ func _sync() -> void:
 			continue
 		var nm: String = session.names.get(k, "")
 		people.append({"id": k, "name": nm if nm != "" else session.short(k), "speaking": false})
-	var unwired := ["devices", "voice_volume", "person_volume"]
+	var unwired := []
 	if video == null or not video.available:
 		unwired.append("media_volume")
 	var age: int = session.voice_age_ms() if session.has_method("voice_age_ms") else 0
@@ -239,13 +239,57 @@ func _exec(i: Dictionary) -> void:
 			_save_settings()
 		"set_voice_volume":
 			volume_changed.emit("voice", "", float(i["percent"]))
+			_gain_call("voice_gain", "", int(i["cdb"]))
 			_save_settings()
 		"set_person_volume":
 			volume_changed.emit("person", str(i["id"]), float(i["percent"]))
+			_gain_call("person_gain", str(i["id"]), int(i["cdb"]))
 			_save_settings()
+		"set_input":
+			_device_call("input", int(i["seq"]), "voice_input", str(i["id"]))
+		"set_output":
+			_device_call("output", int(i["seq"]), "voice_output", str(i["id"]))
 		_:
-			# Devices (nothing to ask yet): the notice says so; the request is not sent.
 			menu.note("That is not available in this version yet.")
+
+
+## A device switch: the answer comes when voice has reopened the stream (or put the old one
+## back), so the panel's pending mark ends with the real outcome.
+func _device_call(control: String, seq: int, op: String, id: String) -> void:
+	if session == null:
+		return
+	session.call_session(op, id, [], func(d):
+		var ok: bool = d.get("ok", false)
+		if ok:
+			session._apply_session(d)
+		_sync()
+		_do(menu.reply(control, seq, ok, "" if ok else str(d.get("error", "the session did not answer")))))
+
+
+## A volume change. A slider drag makes many; one is in flight per control and the latest
+## waits behind it, so voice and its file are not written to for every step.
+var _gain_inflight := {}
+var _gain_latest := {}
+
+
+func _gain_call(op: String, arg: String, cdb: int) -> void:
+	if session == null:
+		return
+	var k := op + ":" + arg
+	if _gain_inflight.get(k, false):
+		_gain_latest[k] = [op, arg, cdb]
+		return
+	_gain_inflight[k] = true
+	session.call_session(op, arg, [str(cdb)], func(d):
+		_gain_inflight.erase(k)
+		if d.get("ok", false):
+			session._apply_session(d)
+		else:
+			menu.note("Volume not changed: %s" % str(d.get("error", "the session did not answer")))
+		if _gain_latest.has(k):
+			var n: Array = _gain_latest[k]
+			_gain_latest.erase(k)
+			_gain_call(n[0], n[1], n[2]))
 
 
 func _toggle_call(control: String, seq: int, op: String) -> void:
@@ -622,6 +666,12 @@ func _update_select(c: Control, n: Dictionary, on: bool) -> void:
 		ids.append(o["id"])
 	c.set_meta("options", ids)
 	c.set_meta("selected", str(n["value"]["v"]) if n["value"]["t"] == "text" else "")
+	# The line shows a clipped name: the whole one is a hover away.
+	var sel: String = c.get_meta("selected", "")
+	c.tooltip_text = ""
+	for o in n["options"]:
+		if str(o["id"]) == sel:
+			c.tooltip_text = str(o["label"])
 
 
 # ---- what a person does -----------------------------------------------------------------
