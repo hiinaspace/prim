@@ -11,7 +11,7 @@ let
   # Godot looks for <MINGW_PREFIX>/bin/x86_64-w64-mingw32-{gcc,g++,ar,ranlib,...}.
   toolchain = pkgs.symlinkJoin {
     name = "prim-mingw-prefix";
-    paths = [ cc cc.bintools.bintools ];
+    paths = [ cc cc.bintools.bintools cc.cc ];
   };
 in pkgs.stdenv.mkDerivation {
   pname = "prim-godot-windows";
