@@ -39,7 +39,11 @@ pub fn value_of(n: &Node) -> String {
         (Role::Toggle, Value::Unknown) => "unknown".into(),
         (Role::Tab, Value::Bool(true)) => "selected".into(),
         (Role::Slider, Value::Number(v)) => format!("{}", v.round() as i64),
-        (Role::Meter, Value::Number(v)) => format!("{v:.1}"),
+        // what the bar holds: a reading below the scale sits at its floor
+        (Role::Meter, Value::Number(v)) => match &n.range {
+            Some(r) => format!("{:.1}", v.clamp(r.min, r.max)),
+            None => format!("{v:.1}"),
+        },
         (Role::Meter, _) => "none".into(),
         (Role::Select, Value::Text(s)) => s.clone(),
         _ => String::new(),

@@ -84,6 +84,8 @@ func _process(dt: float) -> void:
 
 
 func _sync() -> void:
+	if session == null:
+		return
 	var v: Dictionary = session.voice
 	var people := []
 	for k in session.members.keys():
@@ -377,7 +379,7 @@ func _update(n: Dictionary) -> void:
 				c.text = str(n["text"])
 				# However long the text, it keeps to its slot: whole lines that fit, then an
 				# ellipsis; the full text is on the tooltip.
-				c.max_lines_visible = maxi(1, int(float(r["h"]) / 20.0))
+				c.max_lines_visible = maxi(1, int(float(r["h"]) / maxf(float(c.get_line_height()), 1.0)))
 				if tip == "":
 					c.tooltip_text = c.text
 				c.add_theme_color_override("font_color", _tone(str(n["tone"])))
