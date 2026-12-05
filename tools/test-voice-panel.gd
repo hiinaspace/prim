@@ -184,6 +184,11 @@ func _init() -> void:
 	for id in ["notice.voice", "notice.action"]:
 		var nc: Control = panel._controls[id]
 		check(nc.size.y <= 44.0 and nc.get_minimum_size().y <= 44.0, "%s stays inside its 44 px slot: size %s, wants %s" % [id, nc.size.y, nc.get_minimum_size().y])
+		var shown: int = nc.get_visible_line_count()
+		check(shown >= 1 and shown * nc.get_line_height() <= nc.size.y, "%s draws whole lines only: %d lines of %d px in %d px" % [id, shown, nc.get_line_height(), nc.size.y])
+		if id == "notice.voice":
+			check(nc.get_line_count() > shown and nc.text_overrun_behavior == TextServer.OVERRUN_TRIM_ELLIPSIS and nc.max_lines_visible == shown,
+				"a long error ends in an ellipsis after the lines that fit: %d of %d lines" % [shown, nc.get_line_count()])
 	check(panel._controls["notice.voice"].tooltip_text.length() > 100, "the full error is on the tooltip")
 	# Only a test this panel started is renewed.
 	var rec := ready_voice()
@@ -237,7 +242,7 @@ class _Calls extends Node:
 func _draw_of(panel, id: String) -> String:
 	for l in panel.dump():
 		if l.begins_with(id + "|"):
-			var p := l.split("|")
+			var p: PackedStringArray = l.split("|")
 			return p[6] if p.size() > 6 else "(no draw field)"
 	return "?"
 

@@ -659,12 +659,12 @@ func _line(c: Control) -> String:
 			value = str(c.get_meta("selected", ""))
 	return "%s|%s|%s|%s|%s|%d,%d,%d,%d|%s" % [
 		c.get_meta("id"), role, _bool(enabled), _clean(value), _clean(text),
-		int(c.position.x), int(c.position.y), int(c.size.x), int(c.size.y), _draw(c, role)]
+		int(c.position.x), int(c.position.y), int(c.size.x), int(c.size.y), _painted(c, role)]
 
 
 ## What the Control paints beyond its text and value, read back from the Controls themselves
 ## (the meter's fill, the peak and the marks as fractions of the bar; a pending toggle).
-func _draw(c: Control, role: String) -> String:
+func _painted(c: Control, role: String) -> String:
 	if role == "toggle":
 		return "pending" if c.get_node("Pending").visible else ""
 	if role != "meter":
