@@ -25,7 +25,7 @@ use room_core::api::{ConnId, LocalCommand, LocalEvent, Update};
 use room_core::frame::{datagram_kind, dgram_kind, Datagram};
 use room_core::ids::Key;
 use room_core::rt::{
-    peer_flags, refuse, report_bits, revoke, Role, RtMsg, RT_MAX_MESSAGE, RT_PROTO,
+    peer_flags, refuse, report_bits, revoke, Role, RtMsg, RT_PROTO,
 };
 use room_core::staterec::{Class, Lifetime, Scope};
 use room_core::voice::{

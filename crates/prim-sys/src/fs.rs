@@ -40,6 +40,11 @@ pub fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<()>
     imp::read_exact_at(file, buf, offset)
 }
 
+/// Write all of `buf` to `file` at `offset`, without moving a shared cursor.
+pub fn write_all_at(file: &File, buf: &[u8], offset: u64) -> io::Result<()> {
+    imp::write_all_at(file, buf, offset)
+}
+
 #[cfg(unix)]
 mod imp {
     use super::*;
@@ -65,6 +70,10 @@ mod imp {
 
     pub fn read_exact_at(f: &File, buf: &mut [u8], off: u64) -> io::Result<()> {
         f.read_exact_at(buf, off)
+    }
+
+    pub fn write_all_at(f: &File, buf: &[u8], off: u64) -> io::Result<()> {
+        f.write_all_at(buf, off)
     }
 }
 
@@ -95,6 +104,19 @@ mod imp {
                 0 => return Err(io::ErrorKind::UnexpectedEof.into()),
                 n => {
                     buf = &mut buf[n..];
+                    off += n as u64;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn write_all_at(f: &File, mut buf: &[u8], mut off: u64) -> io::Result<()> {
+        while !buf.is_empty() {
+            match f.seek_write(buf, off)? {
+                0 => return Err(io::ErrorKind::WriteZero.into()),
+                n => {
+                    buf = &buf[n..];
                     off += n as u64;
                 }
             }

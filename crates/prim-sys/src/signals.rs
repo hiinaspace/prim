@@ -67,7 +67,7 @@ mod imp {
 #[cfg(windows)]
 mod imp {
     use super::*;
-    use windows_sys::Win32::Foundation::BOOL;
+    use windows_sys::core::BOOL;
     use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
 
     unsafe extern "system" fn on_ctrl(_kind: u32) -> BOOL {

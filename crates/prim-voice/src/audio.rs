@@ -556,7 +556,7 @@ pub fn spawn_levels_writer(
                     b[20..24].copy_from_slice(&out.to_bits().to_le_bytes());
                     let flags = if audio.levels.pub_present.load(Ordering::Relaxed) { LEVELS_MIC_PRESENT } else { 0 };
                     b[24..28].copy_from_slice(&flags.to_le_bytes());
-                    let _ = f.write_all_at(&b, 0);
+                    let _ = prim_sys::fs::write_all_at(&f, &b, 0);
                 }
                 tick += 1;
                 if tick % 10 == 0 {
