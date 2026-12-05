@@ -171,3 +171,28 @@ fn the_volume_sliders_are_enabled_from_real_state() {
     let t = tree(&r, &ui);
     assert!(!node(&t, "volume.voice").enabled);
 }
+
+#[test]
+fn the_mute_hint_row_turns_the_hint_and_its_lease_off_and_on() {
+    let r = ready(); // muted, ready: the hint (and so its lease) is wanted
+    let ui = UiState { tab: Tab::Volumes, ..Default::default() };
+    let t = tree(&r, &ui);
+    let n = node(&t, "volume.hint");
+    assert!(n.enabled, "{:?}", n.disabled_reason);
+    assert_eq!(n.value, Value::Bool(true));
+    assert_eq!(n.text, "Mute hint: on");
+    assert!(t.hud.monitor, "on by default: the hint holds the microphone open while muted");
+    let base = t.slot_signature();
+    // Off: the intent asks the host to keep it, the lease is released.
+    let (ui, out) = update(ui, &r, Event::Activate { id: "volume.hint".into() });
+    assert_eq!(out, vec![Intent::SetMuteHint { on: false }]);
+    let t = tree(&r, &ui);
+    assert_eq!(node(&t, "volume.hint").text, "Mute hint: off");
+    assert!(!t.hud.monitor, "off: no lease, so voice can close the capture stream while muted");
+    assert_eq!(t.slot_signature(), base, "the row does not move anything");
+    // On again.
+    let (ui, out) = update(ui, &r, Event::Activate { id: "volume.hint".into() });
+    assert_eq!(out, vec![Intent::SetMuteHint { on: true }]);
+    assert!(tree(&r, &ui).hud.monitor);
+    // It is on the first page only; the people fill the rest of the page.
+}

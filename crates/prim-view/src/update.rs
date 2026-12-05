@@ -127,6 +127,10 @@ fn activate(ui: &mut UiState, r: &Reports, id: &str, out: &mut Vec<Intent>) {
             };
             request(ui, r, c, Want::Bool(!base), out);
         }
+        "volume.hint" => {
+            ui.settings.mute_hint = !ui.settings.mute_hint;
+            out.push(Intent::SetMuteHint { on: ui.settings.mute_hint });
+        }
         "voice.test" => {
             let active = r.voice.as_ref().is_some_and(|v| matches!(v.loopback.state.as_str(), "recording" | "playing"));
             out.push(Intent::MicTest { action: if active { TestAction::Cancel } else { TestAction::Start } });

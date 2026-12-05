@@ -251,9 +251,9 @@ class Click:
         self.proc = rig.spawn("godot-" + ("menu" if name == "click" else name), [godot, "--headless", "--audio-driver", "Dummy", "--path", client,
                                              "--script", script, "--", self.dir], genv)
 
-    def do(self, op: str, on: bool = False, wait: float = 12.0, node: str = "") -> dict:
+    def do(self, op: str, on: bool = False, wait: float = 12.0, node: str = "", **extra) -> dict:
         self.n += 1
-        (self.dir / "cmd").write_text(json.dumps({"id": self.n, "op": op, "on": on, "node": node}))
+        (self.dir / "cmd").write_text(json.dumps({"id": self.n, "op": op, "on": on, "node": node, **extra}))
         res = self.dir / f"res.{self.n}.json"
         if not wait_for(res.exists, wait):
             return {}

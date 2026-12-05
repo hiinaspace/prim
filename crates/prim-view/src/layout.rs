@@ -18,7 +18,7 @@ pub const PAGER_H: i32 = 44;
 pub const ROWS: usize = 6;
 /// People on the first page of the volumes tab (it also holds the media and voice volumes) and on
 /// each later page.
-pub const PEOPLE_FIRST_PAGE: usize = 4;
+pub const PEOPLE_FIRST_PAGE: usize = 3;
 pub const PEOPLE_PER_PAGE: usize = 6;
 
 pub fn height() -> i32 {

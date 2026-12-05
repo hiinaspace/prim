@@ -56,9 +56,28 @@ func _snapshot(id: int, blocked: bool) -> Dictionary:
 		"mic_disabled": _off("voice.mic"), "deaf_disabled": _off("voice.deaf"),
 		"label_visible": text != "", "label": text,
 		"dump": menu.dump(),
+		"controls": _controls_info(),
 		"voice": sess.voice,
 		"session_ready": sess.session_ready, "session_error": sess._session_error, "phase": sess.phase, "error": sess.error,
 	}
+
+## What the audio controls draw, read from the Controls themselves: sliders (bar value, range,
+## marks), selects (the selected id, the line, the tooltip) and the hint toggle.
+func _controls_info() -> Dictionary:
+	var out := {}
+	if menu == null:
+		return out
+	for id in menu._controls:
+		var c: Control = menu._controls[id]
+		var role: String = menu._roles.get(id, "")
+		if role == "slider":
+			var bar: ProgressBar = c.get_node("Bar")
+			out[id] = {"value": bar.value, "min": bar.min_value, "max": bar.max_value, "marks": c.get_meta("marks", []).size(), "enabled": not c.get_node("Inc").disabled}
+		elif role == "select":
+			out[id] = {"selected": c.get_meta("selected", ""), "text": c.get_node("Text").text, "tooltip": c.tooltip_text, "options": c.get_meta("options", []), "enabled": not c.get_node("Next").disabled}
+		elif id == "volume.hint":
+			out[id] = {"on": c.button_pressed, "text": c.text, "enabled": not c.disabled}
+	return out
 
 ## A person's press on the toggle `id`, wanting it `on`: nothing to do when it already shows that
 ## (the old check button did not emit then either); a disabled toggle is not pressed (blocked).
@@ -115,6 +134,13 @@ func _process(dt: float) -> bool:
 		"show":
 			# Open or close the popup, as a person would: the meter is held only while it is open.
 			menu.visible = bool(c.get("on", false))
+		"choose":
+			# A select, as a click on its stepper ends up: the option by id (a disabled one is blocked).
+			blocked = _off(str(c.get("node", "")))
+			menu.choose(str(c.get("node", "")), str(c.get("option", "")))
+		"slider":
+			blocked = _off(str(c.get("node", "")))
+			menu.set_slider(str(c.get("node", "")), float(c.get("value", 0.0)))
 		"press":
 			# Any control by node id, as a click: a disabled one answers in the notice instead.
 			blocked = _off(str(c.get("node", "")))

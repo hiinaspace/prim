@@ -360,6 +360,8 @@ pub enum Intent {
     SetOutput { seq: u64, id: String },
     MicTest { action: TestAction },
     SetMediaVolume { percent: f64 },
+    /// The on-screen "you are muted" hint, on or off (kept with the other menu settings).
+    SetMuteHint { on: bool },
     /// `cdb`: the gain in hundredths of a dB (`curve`), what voice is asked for.
     SetVoiceVolume { percent: f64, cdb: i32 },
     SetPersonVolume { id: String, percent: f64, cdb: i32 },

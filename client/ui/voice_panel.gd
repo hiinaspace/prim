@@ -237,6 +237,8 @@ func _exec(i: Dictionary) -> void:
 			volume_changed.emit("media", "", float(i["percent"]))
 			_apply_volumes_to_host()
 			_save_settings()
+		"set_mute_hint":
+			_save_settings()  # the hint's own lease follows the setting (the tree's `hud.monitor`)
 		"set_voice_volume":
 			volume_changed.emit("voice", "", float(i["percent"]))
 			_gain_call("voice_gain", "", int(i["cdb"]))
@@ -597,6 +599,24 @@ func _update_slider(c: Control, n: Dictionary, on: bool) -> void:
 	bar.max_value = float(rg["max"])
 	bar.value = float(n["value"]["v"]) if n["value"]["t"] == "number" else float(rg["min"])
 	bar.set_meta("step", float(rg["step"]))
+	# The unity notch (and any other) the tree marks, drawn as a tick on the bar.
+	var notches: Array = rg["notches"]
+	var marks: Array = c.get_meta("marks", [])
+	while marks.size() < notches.size():
+		var m := ColorRect.new()
+		m.color = Color(1, 1, 1, 0.55)
+		m.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		m.name = "Mark%d" % marks.size()
+		c.add_child(m)
+		marks.append(m)
+	c.set_meta("marks", marks)
+	for i in marks.size():
+		var m: ColorRect = marks[i]
+		m.visible = i < notches.size()
+		if m.visible:
+			var mf := clampf((float(notches[i]) - bar.min_value) / (bar.max_value - bar.min_value), 0.0, 1.0)
+			m.position = Vector2(bar.position.x + mf * (bar.size.x - 2), bar.position.y)
+			m.size = Vector2(2, bar.size.y)
 	dec.disabled = not on
 	inc.disabled = not on
 	c.set_meta("enabled", on)

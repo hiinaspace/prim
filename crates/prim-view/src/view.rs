@@ -604,6 +604,13 @@ pub fn view(r: &Reports, ui: &UiState) -> UiTree {
                 disable(&mut voice_vol, unwired(r, "voice_volume").or(dev_block.clone()));
                 rows.push(row(0, vec![(media, 1)]));
                 rows.push(row(1, vec![(voice_vol, 1)]));
+                // The hint that says "you are muted" when speech is heard: on unless turned off here.
+                let mut hint = Node::new("volume.hint", Role::Toggle, "Mute hint");
+                hint.actions = vec![Action::Activate];
+                hint.value = Value::Bool(ui.settings.mute_hint);
+                hint.text = if ui.settings.mute_hint { "Mute hint: on".into() } else { "Mute hint: off".into() };
+                hint.label = "Mute hint".into();
+                rows.push(row(2, vec![(hint, 1)]));
             }
             if page == 0 && r.people.is_empty() {
                 let mut note = Node::new("people.note", Role::Label, "");
