@@ -264,6 +264,12 @@ pub enum Cmd {
         monitor: Option<bool>,
         test: TestOp,
     },
+    /// A menu choice about devices or receive gains; answered like `Audio` (a `refused`
+    /// reason on failure).
+    Setting {
+        req: u32,
+        setting: room_core::rt::Setting,
+    },
 }
 
 pub fn spawn(sh: Arc<Shared>, rx: Receiver<Cmd>) -> std::thread::JoinHandle<()> {
@@ -289,6 +295,10 @@ pub fn spawn(sh: Arc<Shared>, rx: Receiver<Cmd>) -> std::thread::JoinHandle<()> 
                     }
                     Ok(Cmd::Audio { req, monitor, test }) => {
                         let refused = apply_audio(&sh, monitor, test);
+                        send_audio(&sh, req, &refused);
+                    }
+                    Ok(Cmd::Setting { req, setting }) => {
+                        let refused = apply_setting(&sh, setting);
                         send_audio(&sh, req, &refused);
                     }
                     Ok(Cmd::Announce) => {
@@ -416,6 +426,90 @@ fn apply_audio(sh: &Shared, monitor: Option<bool>, test: TestOp) -> String {
                 }
             }
         }
+    }
+}
+
+/// How long a device switch may take before the answer goes out (the switch itself goes on).
+const SWITCH_WAIT: Duration = Duration::from_millis(900);
+
+/// Take a device or gain choice. Returns why it was refused (empty: taken).
+fn apply_setting(sh: &Shared, s: room_core::rt::Setting) -> String {
+    use room_core::rt::Setting;
+    let Some(a) = sh.cfg.audio.as_ref() else {
+        return "this client keeps no audio settings".into();
+    };
+    let saved = |a: &crate::audio::Audio| match a.persist() {
+        Ok(()) => String::new(),
+        Err(e) => format!("could not save the choice: {e:#}"),
+    };
+    match s {
+        Setting::VoiceGain(g) => {
+            a.gains.set_voice(g as i32);
+            sh.gen.switch.dirty.store(true, Ordering::SeqCst);
+            saved(a)
+        }
+        Setting::PersonGain(k, g) => {
+            a.gains.set_person(&k.hex(), g as i32);
+            sh.gen.switch.dirty.store(true, Ordering::SeqCst);
+            saved(a)
+        }
+        Setting::Rescan => {
+            sh.gen.switch.dirty.store(true, Ordering::SeqCst);
+            String::new()
+        }
+        Setting::Input(id) => switch_device(sh, crate::devstate::IN, id),
+        Setting::Output(id) => switch_device(sh, crate::devstate::OUT, id),
+    }
+}
+
+/// Switch the microphone or speakers: check the device exists, hand the reopen to the device
+/// manager and wait for it to settle (rolled back by the manager if the new one will not open).
+fn switch_device(sh: &Shared, dir: usize, id: Option<String>) -> String {
+    let Some(a) = sh.cfg.audio.as_ref() else { return String::new() };
+    let what = if dir == crate::devstate::IN { "microphone" } else { "speakers" };
+    let want = match resolve_device(dir == crate::devstate::IN, id.as_deref()) {
+        Ok(w) => w,
+        Err(why) => {
+            sh.gen.switch.set_notice(format!("could not use the {what}: {why}"));
+            return format!("could not use the {what}: {why}");
+        }
+    };
+    let prev = if dir == crate::devstate::IN { a.input() } else { a.output() };
+    if prev == want {
+        return String::new();
+    }
+    let seq = sh.gen.switch.seq.load(Ordering::SeqCst);
+    if dir == crate::devstate::IN {
+        a.set_input(want);
+    } else {
+        a.set_output(want);
+    }
+    sh.gen.switch.begin(dir, prev);
+    let deadline = mono_us() + SWITCH_WAIT.as_micros() as u64;
+    while sh.gen.switch.seq.load(Ordering::SeqCst) == seq && mono_us() < deadline && !sh.is_shutdown() {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    if sh.gen.switch.seq.load(Ordering::SeqCst) == seq {
+        // Still opening: it will settle; the state file says how it went.
+        return String::new();
+    }
+    sh.gen.switch.last_err()
+}
+
+/// The device a menu id names (`None`: the system default). An id that is not connected is an error.
+#[cfg(feature = "device")]
+fn resolve_device(input: bool, id: Option<&str>) -> Result<Option<crate::audio::DeviceRef>, String> {
+    let Some(id) = id else { return Ok(None) };
+    let l = crate::audio::dev::list().map_err(|e| format!("{e:#}"))?;
+    let v = if input { l.inputs } else { l.outputs };
+    v.into_iter().find(|d| d.id == id).map(Some).ok_or_else(|| "that device is not connected".to_string())
+}
+
+#[cfg(not(feature = "device"))]
+fn resolve_device(_input: bool, id: Option<&str>) -> Result<Option<crate::audio::DeviceRef>, String> {
+    match id {
+        None => Ok(None),
+        Some(id) => Ok(Some(crate::audio::DeviceRef { id: id.to_string(), name: id.to_string() })),
     }
 }
 

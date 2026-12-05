@@ -125,6 +125,26 @@ pub struct Mixer {
     /// The last head each talker's avatar was read at: reused when the pose map is busy (the
     /// subscription thread is writing), so the audio thread never waits on it.
     last_head: std::collections::HashMap<Key, Option<[f32; 3]>>,
+    /// The receive gains (`gains`) as last read: the version, the master target, each
+    /// member's target, and where the master and each member's gain is now (they move a
+    /// fraction of the way each block, so a slider drag does not click).
+    gains_ver: u64,
+    master_target: f32,
+    person_target: std::collections::HashMap<Key, f32>,
+    master: f32,
+    person: std::collections::HashMap<Key, f32>,
+    /// Some gain is above unity (now or on its way): the limiter runs.
+    boosted: bool,
+}
+
+/// One block's step of a gain towards its target (about 40 ms to settle).
+fn glide(cur: f32, target: f32) -> f32 {
+    let n = cur + (target - cur) * 0.2;
+    if (n - target).abs() < 1e-4 {
+        target
+    } else {
+        n
+    }
 }
 
 /// Scale a stereo block by a gain that moves linearly from `g0` to `g1` across it (one
@@ -169,7 +189,30 @@ impl Mixer {
             deaf_gain: 1.0,
             deaf_flushed: false,
             last_head: std::collections::HashMap::new(),
+            gains_ver: 0,
+            master_target: 1.0,
+            person_target: std::collections::HashMap::new(),
+            master: 1.0,
+            person: std::collections::HashMap::new(),
+            boosted: false,
         }
+    }
+
+    /// Re-read the gains when they changed.
+    fn refresh_gains(&mut self, sh: &Shared) {
+        let Some(a) = sh.cfg.audio.as_ref() else { return };
+        let v = a.gains.version();
+        if v == self.gains_ver {
+            return;
+        }
+        self.gains_ver = v;
+        self.master_target = crate::gains::linear(a.gains.voice_cdb());
+        self.person_target = a
+            .gains
+            .people_cdb()
+            .into_iter()
+            .filter_map(|(k, c)| Some((Key::from_hex(&k)?, crate::gains::linear(c))))
+            .collect();
     }
 
     /// Render one block into `self.inter` (interleaved stereo) and return it. Stage times
@@ -197,6 +240,7 @@ impl Mixer {
         } else if !skip_render {
             self.deaf_flushed = false;
         }
+        self.refresh_gains(sh);
         let (mut lock_ns, mut pull_ns, mut hrtf_ns) = (0u64, 0u64, 0u64);
         self.left.fill(0.0);
         self.right.fill(0.0);
@@ -348,12 +392,19 @@ impl Mixer {
                 dir[0] = -dir[0];
             }
             let t_hrtf = Instant::now();
+            let want = self.person_target.get(&key).copied().unwrap_or(1.0);
+            let cur = self.person.entry(key).or_insert(want);
+            *cur = glide(*cur, want);
+            let person = *cur;
+            if person > 1.0 {
+                self.boosted = true;
+            }
             self.renderer.render_source(
                 slot,
                 &self.pull,
                 SourceParams {
                     direction: dir,
-                    gain: source_gain(dist),
+                    gain: source_gain(dist) * person,
                 },
                 &mut self.left,
                 &mut self.right,
@@ -362,10 +413,26 @@ impl Mixer {
         }
 
         let t_sum = Instant::now();
-        if g0 != 1.0 || g1 != 1.0 {
-            apply_gain_ramp(&mut self.left, &mut self.right, g0, g1);
+        // The master voice gain moves with the deafen fade; the limiter keeps a boost from
+        // clipping. Neither touches the loopback test or anything that is not a voice.
+        let (m0, m1) = (self.master, glide(self.master, self.master_target));
+        self.master = m1;
+        if g0 * m0 != 1.0 || g1 * m1 != 1.0 {
+            apply_gain_ramp(&mut self.left, &mut self.right, g0 * m0, g1 * m1);
         }
         self.deaf_gain = g1;
+        if m1 > 1.0 {
+            self.boosted = true;
+        }
+        if self.boosted {
+            for s in self.left.iter_mut().chain(self.right.iter_mut()) {
+                *s = crate::gains::soft_limit(*s);
+            }
+            // Back to the exact path once nothing is boosted any more.
+            if m1 <= 1.0 && self.person.values().all(|g| *g <= 1.0) {
+                self.boosted = false;
+            }
+        }
         // The loopback test plays after the deafen fade: a person who asked for it hears it.
         sh.loopback.mix(&mut self.left, &mut self.right);
         for i in 0..BLOCK {

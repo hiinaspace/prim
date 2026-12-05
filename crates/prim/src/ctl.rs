@@ -418,6 +418,9 @@ pub fn parse_voice_op(p: &[String]) -> Result<VoiceOp, String> {
 }
 
 async fn voice(socket: &std::path::Path, args: &Args) -> Result<ExitCode> {
+    if args.positional.get(1).is_some_and(|w| AUDIO_WORDS.contains(&w.as_str())) {
+        return Ok(voice_audio(socket, args));
+    }
     let op = match parse_voice_op(&args.positional) {
         Ok(o) => o,
         Err(e) => {
@@ -494,6 +497,100 @@ async fn voice(socket: &std::path::Path, args: &Args) -> Result<ExitCode> {
         }
         other => reply_result(other),
     }
+}
+
+/// The words that choose devices and volumes (through the session).
+const AUDIO_WORDS: &[&str] = &["devices", "input", "output", "volume", "person-volume"];
+
+/// Percent word to a slider position (0..=150).
+fn parse_percent(s: &str) -> Result<u32, String> {
+    let v: u32 = s.trim_end_matches('%').parse().map_err(|_| format!("{s:?} is not a number from 0 to {}", prim_client::audiostate::MAX_PERCENT))?;
+    if v > prim_client::audiostate::MAX_PERCENT {
+        return Err(format!("{v} is above the top of the slider ({})", prim_client::audiostate::MAX_PERCENT));
+    }
+    Ok(v)
+}
+
+/// `prim ctl voice devices | input ID|default | output ID|default | volume N | person-volume KEY N`
+/// (N is the slider position, 0..=150: 100 is unity, 0 is off). Each goes through the session.
+fn voice_audio(socket: &std::path::Path, args: &Args) -> ExitCode {
+    use prim_client::session::{SessionClient, SessionRequest};
+    let p = &args.positional;
+    let word = p[1].as_str();
+    let req = match (word, p.len()) {
+        ("devices", 2) => None,
+        ("input" | "output", 3) => Some(SessionRequest::VoiceSetting {
+            op: word.to_string(),
+            id: if p[2] == "default" { None } else { Some(p[2].clone()) },
+            key: None,
+            cdb: None,
+        }),
+        ("volume", 3) => match parse_percent(&p[2]) {
+            Ok(v) => Some(SessionRequest::VoiceSetting {
+                op: "voice_gain".into(),
+                id: None,
+                key: None,
+                cdb: Some(prim_client::audiostate::percent_to_cdb(v)),
+            }),
+            Err(e) => {
+                eprintln!("prim ctl: voice volume: {e}");
+                return ExitCode::from(2);
+            }
+        },
+        ("person-volume", 4) => match parse_percent(&p[3]) {
+            Ok(v) => Some(SessionRequest::VoiceSetting {
+                op: "person_gain".into(),
+                id: None,
+                key: Some(p[2].clone()),
+                cdb: Some(prim_client::audiostate::percent_to_cdb(v)),
+            }),
+            Err(e) => {
+                eprintln!("prim ctl: voice person-volume: {e}");
+                return ExitCode::from(2);
+            }
+        },
+        _ => {
+            eprintln!("prim ctl: usage: voice devices | input ID|default | output ID|default | volume 0-150 | person-volume KEY 0-150");
+            return ExitCode::from(2);
+        }
+    };
+    let session = SessionClient::new(socket);
+    if !session.alive() {
+        eprintln!("prim ctl: no session on {} (start one: `prim session`)", socket.display());
+        return ExitCode::FAILURE;
+    }
+    let st = match session.call(&req.unwrap_or(SessionRequest::Status)) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("prim ctl: the session did not take it: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let Some(a) = st.voice.audio else {
+        eprintln!("prim ctl: voice has not published its devices (is it running?)");
+        return ExitCode::FAILURE;
+    };
+    if args.has("json") {
+        println!("{}", serde_json::to_string(&a).unwrap_or_default());
+        return ExitCode::SUCCESS;
+    }
+    let sel = |list: &[prim_client::audiostate::AudioDevice], c: &prim_client::audiostate::AudioChoice, what: &str| {
+        println!("{what}: {} (using: {})", c.selected.as_deref().unwrap_or("system default"), if c.active.is_empty() { "-" } else { &c.active });
+        for d in list {
+            let mark = if c.selected.as_deref() == Some(d.id.as_str()) { "*" } else { " " };
+            println!("  {mark} {}  {}{}", d.id, d.name, if d.default { "  (system default)" } else { "" });
+        }
+    };
+    sel(&a.inputs, &a.input, "microphone");
+    sel(&a.outputs, &a.output, "speakers");
+    println!("voice volume: {}%", prim_client::audiostate::cdb_to_percent(a.voice_cdb));
+    for (k, c) in &a.people {
+        println!("person {k}: {}%", prim_client::audiostate::cdb_to_percent(*c));
+    }
+    if !a.notice.is_empty() {
+        println!("notice: {}", a.notice);
+    }
+    ExitCode::SUCCESS
 }
 
 /// A meter line: a bar over -60..0 dBFS, then the numbers.

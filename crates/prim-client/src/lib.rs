@@ -8,6 +8,7 @@
 //! daemon (and later on Windows); `tests/daemon.rs` runs it against the real daemon, so
 //! drift fails a test.
 
+pub mod audiostate;
 pub mod chat;
 pub mod client;
 pub mod levels;

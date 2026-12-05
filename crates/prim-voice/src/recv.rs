@@ -229,6 +229,14 @@ fn handle(sh: &Shared, m: RtMsg, read_us: u64, matched: &mut bool) -> Flow {
             }
             sh.send_cmd(crate::control::Cmd::Audio { req, monitor, test });
         }
+        RtMsg::VoiceSetting { req, setting } => {
+            // Like a meter request: not the controller, so it does not renew the deadline.
+            if sh.ctl.diagnostic_arrived() {
+                sh.stats.bump("link_mutes");
+                sh.send_cmd(crate::control::Cmd::Announce);
+            }
+            sh.send_cmd(crate::control::Cmd::Setting { req, setting });
+        }
         RtMsg::TrackingLease { held } => tracking_lease(sh, held),
         RtMsg::Revoked { reason } => {
             if sh.cfg.rt_socket.is_some() && reconnectable_revoke(reason) {

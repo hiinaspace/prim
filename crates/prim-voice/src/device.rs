@@ -60,15 +60,47 @@ fn error_callback(sh: &Arc<Shared>) -> impl FnMut(cpal::Error) + Send + 'static 
     }
 }
 
+/// Test hook: `PRIM_VOICE_TEST_FAIL_OPEN=<device id>` makes opening that device fail, so the
+/// rollback of a failed switch can be tested without a device that really fails.
+#[cfg(feature = "device")]
+fn test_fail_open(want: &Option<crate::audio::DeviceRef>) -> Result<()> {
+    if let (Ok(bad), Some(w)) = (std::env::var("PRIM_VOICE_TEST_FAIL_OPEN"), want) {
+        if !bad.is_empty() && w.id == bad {
+            anyhow::bail!("the device did not open (test fault)");
+        }
+    }
+    Ok(())
+}
+
+/// Record which device was opened, and say so when a saved choice is not connected.
+#[cfg(feature = "device")]
+fn note_pick(sh: &Shared, dir: usize, what: &str, dev: &cpal::Device, missing: Option<String>) {
+    use cpal::traits::DeviceTrait;
+    let name = dev.description().map(|d| d.name().to_string()).unwrap_or_default();
+    sh.gen.switch.set_active(dir, &name);
+    match missing {
+        Some(n) => {
+            eprintln!("prim voice: saved {what} {n:?} is not connected; using the system default");
+            sh.gen.switch.set_notice(format!("{n} is not connected; using the system default {what}"));
+        }
+        None => {
+            // A notice about a missing device ends when it is back (or another is chosen).
+            if sh.gen.switch.notice().ends_with(&format!("system default {what}")) {
+                sh.gen.switch.clear_notice();
+            }
+        }
+    }
+}
+
 #[cfg(feature = "device")]
 fn build_output(sh: &Arc<Shared>) -> Result<cpal::Stream> {
     use anyhow::Context;
     use cpal::traits::{DeviceTrait, StreamTrait};
 
-    let (dev, missing) = crate::audio::dev::pick(false, &sh.cfg.audio.as_ref().and_then(|a| a.output.clone()))?;
-    if let Some(n) = missing {
-        eprintln!("prim voice: saved speakers {n:?} are not connected; using the system default");
-    }
+    let want = sh.cfg.audio.as_ref().and_then(|a| a.output());
+    test_fail_open(&want)?;
+    let (dev, missing) = crate::audio::dev::pick(false, &want)?;
+    note_pick(sh, crate::devstate::OUT, "speakers", &dev, missing);
     let cfg = cpal::StreamConfig {
         channels: 2,
         sample_rate: crate::shared::SAMPLE_RATE,
@@ -123,10 +155,10 @@ fn build_input(sh: &Arc<Shared>) -> Result<cpal::Stream> {
     use cpal::traits::{DeviceTrait, StreamTrait};
     use cpal::SampleFormat;
 
-    let (dev, missing) = crate::audio::dev::pick(true, &sh.cfg.audio.as_ref().and_then(|a| a.input.clone()))?;
-    if let Some(n) = missing {
-        eprintln!("prim voice: saved microphone {n:?} is not connected; using the system default");
-    }
+    let want = sh.cfg.audio.as_ref().and_then(|a| a.input());
+    test_fail_open(&want)?;
+    let (dev, missing) = crate::audio::dev::pick(true, &want)?;
+    note_pick(sh, crate::devstate::IN, "microphone", &dev, missing);
     let sc = dev.default_input_config().context("input config")?;
     let (fmt, channels, rate) = (sc.sample_format(), sc.channels() as usize, sc.sample_rate());
     let mut cfg: cpal::StreamConfig = sc.into();

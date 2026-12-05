@@ -16,7 +16,7 @@
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
@@ -40,6 +40,11 @@ pub struct Settings {
     pub gain_db: f32,
     /// Linear output volume, 0.0..=2.0.
     pub volume: f32,
+    /// Master gain on everyone's received voice, hundredths of a dB (`gains::SILENT`: off).
+    pub voice_cdb: i32,
+    /// Gain on one member's received voice, by the member's key in hex, hundredths of a dB.
+    /// Only members whose gain is not unity are kept; members who left are kept too.
+    pub people: std::collections::BTreeMap<String, i32>,
 }
 
 impl Default for Settings {
@@ -49,6 +54,8 @@ impl Default for Settings {
             output: None,
             gain_db: 0.0,
             volume: 1.0,
+            voice_cdb: 0,
+            people: Default::default(),
         }
     }
 }
@@ -107,6 +114,16 @@ impl Settings {
                 .and_then(Value::as_f64)
                 .map(|g| (g as f32).clamp(0.0, 2.0))
                 .unwrap_or(1.0),
+            voice_cdb: v.get("voice_cdb").and_then(Value::as_i64).map(|g| crate::gains::clamp_cdb(g as i32)).unwrap_or(0),
+            people: v
+                .get("people")
+                .and_then(Value::as_object)
+                .map(|m| {
+                    m.iter()
+                        .filter_map(|(k, g)| Some((k.clone(), crate::gains::clamp_cdb(g.as_i64()? as i32))))
+                        .collect()
+                })
+                .unwrap_or_default(),
         }
     }
 
@@ -119,12 +136,32 @@ impl Settings {
             std::fs::create_dir_all(d)?;
         }
         let v = json!({"v": 1, "input": dev_to_json(&self.input), "output": dev_to_json(&self.output),
-                       "gain_db": self.gain_db, "volume": self.volume});
+                       "gain_db": self.gain_db, "volume": self.volume,
+                       "voice_cdb": self.voice_cdb, "people": self.people});
         let tmp = path.with_extension("json.tmp");
         std::fs::write(&tmp, serde_json::to_vec_pretty(&v)?)?;
         std::fs::rename(&tmp, path)?;
         Ok(())
     }
+}
+
+/// Read-modify-write: set `keys` in the JSON object at `path` and keep the rest.
+fn update_file(path: &Path, keys: &[(&str, Value)]) -> Result<()> {
+    let mut v = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({"v": 1}));
+    for (k, x) in keys {
+        v[*k] = x.clone();
+    }
+    if let Some(d) = path.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_vec_pretty(&v)?)?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
 }
 
 pub fn db_to_linear(db: f32) -> f32 {
@@ -211,22 +248,70 @@ fn max_bits(a: &AtomicU32, v: f32) {
 
 /// The live audio state shared by the callbacks, the levels writer and the settings watcher.
 pub struct Audio {
-    pub input: Option<DeviceRef>,
-    pub output: Option<DeviceRef>,
+    /// The chosen microphone and speakers (`None`: the system default). They change while
+    /// voice runs (`set_input`, `set_output`).
+    sel: Mutex<(Option<DeviceRef>, Option<DeviceRef>)>,
     gain: AtomicU32,
     volume: AtomicU32,
     pub levels: Levels,
+    /// Receive-mix gains, see `gains`.
+    pub gains: crate::gains::Gains,
+    /// Where the choices are kept (this profile's `audio.json`); `None` keeps nothing (tests).
+    store: Option<PathBuf>,
 }
 
 impl Audio {
     pub fn new(s: &Settings) -> Audio {
         Audio {
-            input: s.input.clone(),
-            output: s.output.clone(),
+            sel: Mutex::new((s.input.clone(), s.output.clone())),
             gain: AtomicU32::new(db_to_linear(s.gain_db).to_bits()),
             volume: AtomicU32::new(s.volume.to_bits()),
             levels: Levels::default(),
+            gains: crate::gains::Gains::new(s.voice_cdb, &s.people),
+            store: None,
         }
+    }
+
+    /// As `new`, and every accepted change is written to `path`.
+    pub fn stored(s: &Settings, path: PathBuf) -> Audio {
+        let mut a = Audio::new(s);
+        a.store = Some(path);
+        a
+    }
+
+    pub fn input(&self) -> Option<DeviceRef> {
+        self.sel.lock().unwrap_or_else(|e| e.into_inner()).0.clone()
+    }
+
+    pub fn output(&self) -> Option<DeviceRef> {
+        self.sel.lock().unwrap_or_else(|e| e.into_inner()).1.clone()
+    }
+
+    pub fn set_input(&self, d: Option<DeviceRef>) {
+        self.sel.lock().unwrap_or_else(|e| e.into_inner()).0 = d;
+    }
+
+    pub fn set_output(&self, d: Option<DeviceRef>) {
+        self.sel.lock().unwrap_or_else(|e| e.into_inner()).1 = d;
+    }
+
+    /// Write what this client chose (devices and gains) into the profile's `audio.json`,
+    /// leaving every other key (`gain_db`, `volume`, anything newer) as the file has it.
+    pub fn persist(&self) -> Result<()> {
+        let Some(path) = &self.store else { return Ok(()) };
+        let (i, o) = {
+            let g = self.sel.lock().unwrap_or_else(|e| e.into_inner());
+            (g.0.clone(), g.1.clone())
+        };
+        update_file(
+            path,
+            &[
+                ("input", dev_to_json(&i)),
+                ("output", dev_to_json(&o)),
+                ("voice_cdb", json!(self.gains.voice_cdb())),
+                ("people", json!(self.gains.people_cdb())),
+            ],
+        )
     }
 
     pub fn set_gain_db(&self, db: f32) {
@@ -461,7 +546,7 @@ pub fn from_flags(f: &dyn Flags) -> Result<Arc<Audio>> {
     if let Some(v) = f.value("volume") {
         s.volume = v.parse().with_context(|| format!("--volume {v:?}"))?;
     }
-    Ok(Arc::new(Audio::new(&s)))
+    Ok(Arc::new(Audio::stored(&s, Settings::path())))
 }
 
 // ---- devices (cpal)
@@ -661,7 +746,7 @@ pub fn open_source(f: &dyn Flags, audio: &Arc<Audio>, ring: &Arc<Ring>) -> Resul
 fn open_cpal_input(audio: &Arc<Audio>, ring: &Arc<Ring>) -> Result<(cpal::Stream, u32)> {
     use cpal::traits::{DeviceTrait, StreamTrait};
     use cpal::SampleFormat;
-    let (device, missing) = dev::pick(true, &audio.input)?;
+    let (device, missing) = dev::pick(true, &audio.input())?;
     if let Some(n) = missing {
         eprintln!("prim voice: saved microphone {n:?} is not connected; using the system default");
     }
@@ -721,7 +806,7 @@ impl Playback {
                 #[cfg(feature = "device")]
                 {
                     use cpal::traits::{DeviceTrait, StreamTrait};
-                    let (device, missing) = dev::pick(false, &audio.output)?;
+                    let (device, missing) = dev::pick(false, &audio.output())?;
                     if let Some(n) = missing {
                         eprintln!("prim voice: saved speakers {n:?} are not connected; using the system default");
                     }
@@ -950,7 +1035,7 @@ mod tests {
     fn settings_round_trip_and_clamp() {
         let dir = tempdir();
         let p = dir.join("audio.json");
-        let s = Settings { input: Some(d("i", "In")), output: None, gain_db: 6.5, volume: 0.5 };
+        let s = Settings { input: Some(d("i", "In")), output: None, gain_db: 6.5, volume: 0.5, voice_cdb: -600, people: [("ab".to_string(), 300)].into() };
         s.save_to(&p).unwrap();
         assert_eq!(Settings::load_from(&p), s);
         std::fs::write(&p, r#"{"gain_db": 99, "volume": -3}"#).unwrap();

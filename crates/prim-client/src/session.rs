@@ -80,6 +80,19 @@ pub enum SessionRequest {
         #[serde(default)]
         renew: bool,
     },
+    /// A device or gain choice in the voice client. `op`: `input` or `output` (`id` the
+    /// device, absent: the system default), `voice_gain`, `person_gain` (`key`, a member's key
+    /// in hex) or `rescan`. `cdb`: hundredths of a dB, absent for silence. An error reply says why
+    /// the choice was not taken (a device that is not connected, one that would not open).
+    VoiceSetting {
+        op: String,
+        #[serde(default)]
+        id: Option<String>,
+        #[serde(default)]
+        key: Option<String>,
+        #[serde(default)]
+        cdb: Option<i32>,
+    },
     /// Stop voice, the room daemon and the session itself.
     Quit,
 }
@@ -124,6 +137,10 @@ pub struct VoiceState {
     /// The loopback test as voice reports it (idle while voice does not answer).
     #[serde(default)]
     pub loopback: crate::wire::Loopback,
+    /// The device lists, the selection and the gains, as voice publishes them; `None` while
+    /// voice is not running or has not published yet.
+    #[serde(default)]
+    pub audio: Option<crate::audiostate::AudioState>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]

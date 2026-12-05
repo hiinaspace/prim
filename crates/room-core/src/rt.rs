@@ -127,6 +127,27 @@ pub enum TestOp {
     Renew,
 }
 
+/// Gain in hundredths of a dB (`i16`); this value is silence (minus infinity).
+pub const GAIN_SILENT: i16 = i16::MIN;
+/// Longest device id carried (bytes). Longer ids are refused by the caller.
+pub const DEVICE_ID_MAX: usize = 200;
+
+/// What a `VoiceSetting` changes in the voice client. The client keeps the choice (its
+/// per-profile `audio.json`) and answers with a `VoiceAudio` whose `refused` says why not.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Setting {
+    /// The microphone to use (`None`: follow the system default), by backend id.
+    Input(Option<String>),
+    /// The speakers to use (`None`: follow the system default).
+    Output(Option<String>),
+    /// Master gain on everyone's received voice, in hundredths of a dB (`GAIN_SILENT`: off).
+    VoiceGain(i16),
+    /// Gain on one member's received voice, same unit.
+    PersonGain(Key, i16),
+    /// List the devices again now (the client also looks every second or so).
+    Rescan,
+}
+
 /// The microphone level as the client measured it: RMS and peak in hundredths of a dBFS
 /// over its last ~50 ms window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -251,6 +272,12 @@ pub enum RtMsg {
         req: u32,
         monitor: Option<bool>,
         test: TestOp,
+    },
+    /// Daemon -> voice client: change a device choice or a gain. `req` is nonzero and is
+    /// echoed in the `VoiceAudio` that answers (`refused` empty: taken).
+    VoiceSetting {
+        req: u32,
+        setting: Setting,
     },
     /// Daemon -> voice client: whether a `tracking_source` lease is held now. Sent when
     /// the voice lease starts and on every change.
@@ -437,6 +464,26 @@ impl RtMsg {
                 };
                 w.u8(0x89).u32(*req).u8(tri(*monitor)).u8(op).u8(secs);
             }
+            RtMsg::VoiceSetting { req, setting } => {
+                w.u8(0x8A).u32(*req);
+                match setting {
+                    Setting::Input(id) => {
+                        w.u8(1).bytes8(id.as_deref().unwrap_or("").as_bytes());
+                    }
+                    Setting::Output(id) => {
+                        w.u8(2).bytes8(id.as_deref().unwrap_or("").as_bytes());
+                    }
+                    Setting::VoiceGain(g) => {
+                        w.u8(3).u16(*g as u16);
+                    }
+                    Setting::PersonGain(k, g) => {
+                        w.u8(4).raw(&k.0).u16(*g as u16);
+                    }
+                    Setting::Rescan => {
+                        w.u8(5);
+                    }
+                }
+            }
         }
         w.finish()
     }
@@ -578,6 +625,26 @@ impl RtMsg {
                 };
                 RtMsg::VoiceAudioControl { req, monitor, test }
             }
+            0x8A => {
+                let req = r.u32()?;
+                if req == 0 {
+                    return Err(DecodeError::Field("voice setting req"));
+                }
+                let dev = |r: &mut Reader| -> Result<Option<String>, DecodeError> {
+                    let b = r.bytes8(DEVICE_ID_MAX, "device id")?;
+                    let t = std::str::from_utf8(b).map_err(|_| DecodeError::Field("device id"))?;
+                    Ok((!t.is_empty()).then(|| t.to_string()))
+                };
+                let setting = match r.u8()? {
+                    1 => Setting::Input(dev(&mut r)?),
+                    2 => Setting::Output(dev(&mut r)?),
+                    3 => Setting::VoiceGain(r.u16()? as i16),
+                    4 => Setting::PersonGain(Key(r.array()?), r.u16()? as i16),
+                    5 => Setting::Rescan,
+                    _ => return Err(DecodeError::Field("setting")),
+                };
+                RtMsg::VoiceSetting { req, setting }
+            }
             k => return Err(DecodeError::Kind(k)),
         };
         r.end()?;
@@ -677,6 +744,12 @@ mod tests {
                 monitor: Some(false),
                 test: TestOp::Renew,
             },
+            RtMsg::VoiceSetting { req: 1, setting: Setting::Input(Some("pulse:alsa_input.usb-X".into())) },
+            RtMsg::VoiceSetting { req: 2, setting: Setting::Output(None) },
+            RtMsg::VoiceSetting { req: 3, setting: Setting::VoiceGain(-600) },
+            RtMsg::VoiceSetting { req: 4, setting: Setting::VoiceGain(GAIN_SILENT) },
+            RtMsg::VoiceSetting { req: 5, setting: Setting::PersonGain(k, 300) },
+            RtMsg::VoiceSetting { req: 6, setting: Setting::Rescan },
             RtMsg::VoiceAudio {
                 ack: 4,
                 mic: Some(MicLevel {
@@ -733,6 +806,12 @@ mod tests {
             vec![0x89, 1, 0, 0, 0, 0, 3, 2],
             vec![0x89, 1, 0, 0, 0, 0, 1, 4],
             vec![0x89, 1, 0, 0, 0, 0, 2, 11],
+            // setting: req 0, unknown setting, a device id that is not text, a gain cut short, trailing byte on a rescan
+            vec![0x8A, 0, 0, 0, 0, 5],
+            vec![0x8A, 1, 0, 0, 0, 9],
+            vec![0x8A, 1, 0, 0, 0, 1, 1, 0xff],
+            vec![0x8A, 1, 0, 0, 0, 3, 7],
+            vec![0x8A, 1, 0, 0, 0, 5, 0],
             // audio report: absent level with numbers, unknown state, a reason that is not text
             vec![0x07, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
             vec![0x07, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9, 0, 0, 0, 0, 0],
