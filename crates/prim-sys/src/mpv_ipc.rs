@@ -1,0 +1,272 @@
+//! The client end of mpv's JSON IPC (`--input-ipc-server`): a Unix socket on Linux, a named
+//! pipe on Windows.
+//!
+//! A synchronous named-pipe handle serialises a blocked `ReadFile` against `WriteFile` on the
+//! same handle (and on its duplicates), so a reader thread parked in `read` would stall every
+//! command. The Windows [`Conn`] therefore never blocks inside `read`: it asks the pipe how
+//! many bytes are waiting (`PeekNamedPipe`) and sleeps a millisecond when there are none.
+
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+
+/// Where mpv should serve its IPC for a client with this `pid`, given the directory the
+/// session's other sockets use. (Windows ignores the directory: pipes live in `\\.\pipe\`.)
+pub fn endpoint(dir: &Path, pid: u32) -> PathBuf {
+    imp::endpoint(dir, pid)
+}
+
+/// Connect to a running mpv. Errors until mpv has created the endpoint: callers retry.
+pub fn connect(path: &Path) -> io::Result<Conn> {
+    imp::connect(path).map(Conn)
+}
+
+/// One connection to mpv: read events and replies from one clone, write commands to another.
+pub struct Conn(imp::Conn);
+
+impl Conn {
+    pub fn try_clone(&self) -> io::Result<Conn> {
+        self.0.try_clone().map(Conn)
+    }
+
+    /// Make a reader blocked on any clone return end-of-file.
+    pub fn shutdown(&self) {
+        self.0.shutdown()
+    }
+}
+
+impl Read for Conn {
+    fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
+        self.0.read(b)
+    }
+}
+
+impl Write for Conn {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        self.0.write(b)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
+}
+
+#[cfg(unix)]
+mod imp {
+    use super::*;
+    use std::os::unix::net::UnixStream;
+
+    pub struct Conn(UnixStream);
+
+    pub fn endpoint(dir: &Path, pid: u32) -> PathBuf {
+        dir.join(format!("mpv-{pid}.sock"))
+    }
+
+    pub fn connect(path: &Path) -> io::Result<Conn> {
+        UnixStream::connect(path).map(Conn)
+    }
+
+    impl Conn {
+        pub fn try_clone(&self) -> io::Result<Conn> {
+            self.0.try_clone().map(Conn)
+        }
+        pub fn shutdown(&self) {
+            let _ = self.0.shutdown(std::net::Shutdown::Both);
+        }
+    }
+    impl Read for Conn {
+        fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
+            self.0.read(b)
+        }
+    }
+    impl Write for Conn {
+        fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+            self.0.write(b)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            self.0.flush()
+        }
+    }
+}
+
+#[cfg(windows)]
+mod imp {
+    use super::*;
+    use std::fs::{File, OpenOptions};
+    use std::os::windows::io::AsRawHandle;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+    use windows_sys::Win32::System::Pipes::PeekNamedPipe;
+
+    pub struct Conn {
+        f: File,
+        closed: Arc<AtomicBool>,
+    }
+
+    pub fn endpoint(_: &Path, pid: u32) -> PathBuf {
+        PathBuf::from(format!(r"\\.\pipe\prim-mpv-{pid}"))
+    }
+
+    pub fn connect(path: &Path) -> io::Result<Conn> {
+        let f = OpenOptions::new().read(true).write(true).open(path)?;
+        Ok(Conn { f, closed: Arc::new(AtomicBool::new(false)) })
+    }
+
+    impl Conn {
+        pub fn try_clone(&self) -> io::Result<Conn> {
+            Ok(Conn { f: self.f.try_clone()?, closed: self.closed.clone() })
+        }
+        pub fn shutdown(&self) {
+            self.closed.store(true, Ordering::SeqCst);
+        }
+
+        /// Bytes waiting in the pipe; `Err` once the other end has gone.
+        fn available(&self) -> io::Result<u32> {
+            let mut n = 0u32;
+            // SAFETY: a valid pipe handle and one valid out pointer; the others are optional.
+            let ok = unsafe {
+                PeekNamedPipe(
+                    self.f.as_raw_handle() as _,
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null_mut(),
+                    &mut n,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(n)
+            }
+        }
+    }
+
+    impl Read for Conn {
+        fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
+            loop {
+                if self.closed.load(Ordering::SeqCst) {
+                    return Ok(0);
+                }
+                match self.available() {
+                    // Broken pipe: mpv closed its end. That is end-of-file.
+                    Err(_) => return Ok(0),
+                    Ok(0) => std::thread::sleep(Duration::from_millis(1)),
+                    Ok(_) => return (&self.f).read(b),
+                }
+            }
+        }
+    }
+
+    impl Write for Conn {
+        fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+            (&self.f).write(b)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CMD: &str = "{\"command\":[\"get_property\",\"pause\"]}";
+
+    #[test]
+    fn endpoint_names_the_pid() {
+        let e = endpoint(Path::new("dir"), 4242);
+        assert!(e.to_string_lossy().contains("4242"), "{e:?}");
+    }
+
+    #[test]
+    fn connecting_to_nothing_is_an_error() {
+        let e = endpoint(&std::env::temp_dir(), u32::MAX - 7);
+        assert!(connect(&e).is_err());
+    }
+
+    /// A fake mpv: a server that answers one JSON line with one JSON line, while the
+    /// client's reader thread is already parked in `read`. The write must get through
+    /// (on Windows this is the property the polling read exists for).
+    #[cfg(unix)]
+    #[test]
+    fn a_parked_reader_does_not_block_a_writer() {
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::net::UnixListener;
+        let dir = std::env::temp_dir().join(format!("prim-sys-mpv-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = endpoint(&dir, std::process::id());
+        let l = UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            let (s, _) = l.accept().unwrap();
+            let mut r = BufReader::new(s.try_clone().unwrap());
+            let mut line = String::new();
+            r.read_line(&mut line).unwrap();
+            let mut w = s;
+            writeln!(w, "{{\"reply\":{}}}", line.trim().len()).unwrap();
+        });
+        let mut w = connect(&path).unwrap();
+        let r = w.try_clone().unwrap();
+        let reader = std::thread::spawn(move || {
+            let mut line = String::new();
+            BufReader::new(r).read_line(&mut line).unwrap();
+            line
+        });
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        w.write_all(format!("{CMD}\n").as_bytes()).unwrap();
+        assert_eq!(reader.join().unwrap().trim(), format!("{{\"reply\":{}}}", CMD.len()));
+        server.join().unwrap();
+        w.shutdown();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[cfg(all(test, windows))]
+mod pipe_tests {
+    use super::*;
+    use std::io::{BufRead, BufReader};
+    use std::os::windows::io::FromRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::PIPE_ACCESS_DUPLEX;
+    use windows_sys::Win32::System::Pipes::{ConnectNamedPipe, CreateNamedPipeW, PIPE_TYPE_BYTE, PIPE_WAIT};
+
+    /// A fake mpv on a real named pipe: reads one line, answers with the line's length. The
+    /// client's reader is parked in `read` before the command is written.
+    #[test]
+    fn a_parked_reader_does_not_block_a_writer_on_a_named_pipe() {
+        let path = endpoint(Path::new(""), std::process::id());
+        let wide: Vec<u16> = path.to_string_lossy().encode_utf16().chain(Some(0)).collect();
+        // SAFETY: valid NUL-terminated name; a byte-mode, blocking, single-instance pipe.
+        let h = unsafe {
+            CreateNamedPipeW(wide.as_ptr(), PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE | PIPE_WAIT, 1, 4096, 4096, 0, std::ptr::null())
+        };
+        assert!(!h.is_null() && h as isize != -1, "{}", io::Error::last_os_error());
+        let server = std::thread::spawn({
+            let h = h as usize;
+            move || {
+                let h = h as *mut std::ffi::c_void;
+                // SAFETY: the handle was just created and is used by this thread only.
+                unsafe { ConnectNamedPipe(h, std::ptr::null_mut()) };
+                let f = unsafe { std::fs::File::from_raw_handle(h) };
+                let mut line = String::new();
+                BufReader::new(&f).read_line(&mut line).unwrap();
+                let mut w = &f;
+                writeln!(w, "{{\"reply\":{}}}", line.trim().len()).unwrap();
+                // Let the client read the reply before the pipe goes away.
+                std::thread::sleep(std::time::Duration::from_millis(300));
+            }
+        });
+        let mut w = connect(&path).unwrap();
+        let r = w.try_clone().unwrap();
+        let reader = std::thread::spawn(move || {
+            let mut line = String::new();
+            BufReader::new(r).read_line(&mut line).unwrap();
+            line
+        });
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        w.write_all(format!("{CMD}\n").as_bytes()).unwrap();
+        assert_eq!(reader.join().unwrap().trim(), format!("{{\"reply\":{}}}", CMD.len()));
+        server.join().unwrap();
+    }
+
+    const CMD: &str = "{\"command\":[\"get_property\",\"pause\"]}";
+}

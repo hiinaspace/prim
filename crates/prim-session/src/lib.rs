@@ -18,8 +18,7 @@ mod procs;
 pub mod tray;
 mod voice;
 
-use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::{UnixListener, UnixStream};
+use prim_sys::ipc::{Listener, Stream};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -274,40 +273,28 @@ pub fn run(opts: Options) -> Result<()> {
     Ok(())
 }
 
-/// An exclusive advisory lock on `<session.sock>.lock`, held for the life of the process.
+/// An exclusive lock on `<session.sock>.lock`, held for the life of the process.
 fn lock_single(ctl: &Path) -> Option<std::fs::File> {
-    use std::os::fd::AsRawFd;
-    if let Some(dir) = ctl.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    let f = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(ctl.with_extension("sock.lock"))
-        .ok()?;
-    // SAFETY: flock on a descriptor we own.
-    (unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0).then_some(f)
+    prim_sys::fs::lock_exclusive(&ctl.with_extension("sock.lock"))
 }
 
-fn bind(path: &Path) -> Result<UnixListener> {
+fn bind(path: &Path) -> Result<Listener> {
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        prim_sys::fs::private_dir(dir)?;
     }
     if path.exists() {
         // Only here when nobody answered a status request: the file is stale.
-        if UnixStream::connect(path).is_ok() {
+        if prim_sys::ipc::connect(path).is_ok() {
             anyhow::bail!("something already listens on {}", path.display());
         }
         std::fs::remove_file(path)?;
     }
-    let l = UnixListener::bind(path).with_context(|| path.display().to_string())?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    let l = prim_sys::ipc::bind(path).with_context(|| path.display().to_string())?;
+    prim_sys::fs::restrict_file(path)?;
     Ok(l)
 }
 
-fn serve_one(mut stream: UnixStream, c: &Control) -> std::io::Result<()> {
+fn serve_one(mut stream: Stream, c: &Control) -> std::io::Result<()> {
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     let Some(req) = read_request(&mut stream)? else {

@@ -1,5 +1,5 @@
 //! The transport seam. **Frozen at the end of round L0**: later rounds only add
-//! implementations (a Windows named pipe), never change these two traits.
+//! implementations (the Windows endpoint), never change these two traits.
 //!
 //! A transport yields a connection to the daemon's local API. A connection is a blocking
 //! byte stream that can be duplicated, so one thread can read while others write, and
@@ -23,55 +23,47 @@ pub trait Transport: Send + Sync + 'static {
     fn describe(&self) -> String;
 }
 
-#[cfg(unix)]
-pub use unix::UnixTransport;
+/// The daemon's local endpoint (a Unix socket, or on Windows the loopback endpoint file;
+/// see `prim_sys::ipc`).
+pub struct LocalTransport {
+    pub path: std::path::PathBuf,
+}
 
-#[cfg(unix)]
-mod unix {
-    use super::*;
-    use std::os::unix::net::UnixStream;
-    use std::path::PathBuf;
-
-    pub struct UnixTransport {
-        pub path: PathBuf,
+impl LocalTransport {
+    pub fn new(path: impl Into<std::path::PathBuf>) -> Self {
+        Self { path: path.into() }
     }
+}
 
-    impl UnixTransport {
-        pub fn new(path: impl Into<PathBuf>) -> Self {
-            Self { path: path.into() }
-        }
-    }
+struct LocalConn(prim_sys::ipc::Stream);
 
-    struct UnixConn(UnixStream);
+impl Read for LocalConn {
+    fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+        self.0.read(b)
+    }
+}
+impl Write for LocalConn {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.write(b)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
+    }
+}
+impl Conn for LocalConn {
+    fn try_clone_box(&self) -> std::io::Result<Box<dyn Conn>> {
+        Ok(Box::new(LocalConn(self.0.try_clone()?)))
+    }
+    fn shutdown(&self) {
+        let _ = self.0.shutdown(std::net::Shutdown::Both);
+    }
+}
 
-    impl Read for UnixConn {
-        fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
-            self.0.read(b)
-        }
+impl Transport for LocalTransport {
+    fn connect(&self) -> std::io::Result<Box<dyn Conn>> {
+        Ok(Box::new(LocalConn(prim_sys::ipc::connect(&self.path)?)))
     }
-    impl Write for UnixConn {
-        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-            self.0.write(b)
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            self.0.flush()
-        }
-    }
-    impl Conn for UnixConn {
-        fn try_clone_box(&self) -> std::io::Result<Box<dyn Conn>> {
-            Ok(Box::new(UnixConn(self.0.try_clone()?)))
-        }
-        fn shutdown(&self) {
-            let _ = self.0.shutdown(std::net::Shutdown::Both);
-        }
-    }
-
-    impl Transport for UnixTransport {
-        fn connect(&self) -> std::io::Result<Box<dyn Conn>> {
-            Ok(Box::new(UnixConn(UnixStream::connect(&self.path)?)))
-        }
-        fn describe(&self) -> String {
-            format!("unix:{}", self.path.display())
-        }
+    fn describe(&self) -> String {
+        format!("local:{}", self.path.display())
     }
 }

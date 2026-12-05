@@ -23,12 +23,7 @@ pub fn default_name() -> String {
             }
         }
     }
-    let host = std::fs::read_to_string("/proc/sys/kernel/hostname")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .or_else(|| std::env::var("HOSTNAME").ok())
-        .unwrap_or_else(|| "me".into());
+    let host = prim_sys::paths::hostname().unwrap_or_else(|| "me".into());
     clip(&host, MAX_NAME).to_string()
 }
 
@@ -111,20 +106,11 @@ pub fn decode_voice(b: &[u8]) -> Option<(bool, bool)> {
 
 /// Local wall-clock time as `HH:MM` (or `HH:MM:SS`).
 pub fn clock(t: std::time::SystemTime, secs: bool) -> String {
-    let s = t
-        .duration_since(std::time::SystemTime::UNIX_EPOCH)
-        .map(|d| d.as_secs() as libc::time_t)
-        .unwrap_or(0);
-    // SAFETY: localtime_r writes into our zeroed tm.
-    let tm = unsafe {
-        let mut tm: libc::tm = std::mem::zeroed();
-        libc::localtime_r(&s, &mut tm);
-        tm
-    };
+    let (h, m, sec) = prim_sys::clock::local_hms(t);
     if secs {
-        format!("{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec)
+        format!("{h:02}:{m:02}:{sec:02}")
     } else {
-        format!("{:02}:{:02}", tm.tm_hour, tm.tm_min)
+        format!("{h:02}:{m:02}")
     }
 }
 

@@ -53,14 +53,19 @@ pub async fn run(args: Vec<String>) -> Result<ExitCode> {
         .value("socket")
         .map(PathBuf::from)
         .unwrap_or_else(local::default_socket_path);
-    let rt_socket = args
-        .value("rt-socket")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| socket.with_file_name("rt.sock"));
+    // The realtime voice lane is Linux-only so far (round W2 adds the Windows transport).
+    let rt_socket = if cfg!(unix) {
+        Some(args.value("rt-socket").map(PathBuf::from).unwrap_or_else(|| socket.with_file_name("rt.sock")))
+    } else {
+        if args.value("rt-socket").is_some() {
+            eprintln!("prim room: --rt-socket is ignored: the voice lane is not available on Windows yet");
+        }
+        None
+    };
     let mut opts = DaemonOpts {
         state_dir: args.value("state-dir").map(PathBuf::from),
         socket: Some(socket),
-        rt_socket: Some(rt_socket),
+        rt_socket,
         rt_clock_offset_us: match args.value("rt-clock-offset-us") {
             Some(v) => v.parse().context("--rt-clock-offset-us")?,
             None => 0,
@@ -150,7 +155,7 @@ pub async fn run(args: Vec<String>) -> Result<ExitCode> {
     use std::io::Write;
     let _ = std::io::stdout().flush();
 
-    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let mut term = prim_sys::signals::Terminate::new()?;
     let quit = daemon.quit.clone();
     tokio::select! {
         _ = tokio::signal::ctrl_c() => {}

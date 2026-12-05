@@ -9,7 +9,6 @@
 //! microphone stream is delivering samples; when clear `peak` and `rms` are zeros that mean
 //! nothing), and 4 unused bytes.
 
-use std::os::unix::fs::FileExt;
 use std::path::Path;
 
 /// The floor of the dBFS scale: what digital silence reads.
@@ -58,7 +57,7 @@ pub fn is_fresh(age: std::time::Duration) -> bool {
 pub fn read(path: &Path) -> Option<Reading> {
     let f = std::fs::File::open(path).ok()?;
     let mut b = [0u8; 32];
-    f.read_exact_at(&mut b, 0).ok()?;
+    prim_sys::fs::read_exact_at(&f, &mut b, 0).ok()?;
     let mut r = parse(&b)?;
     let age = f
         .metadata()

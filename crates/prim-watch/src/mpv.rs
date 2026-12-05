@@ -4,8 +4,6 @@
 
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
@@ -27,7 +25,7 @@ pub enum MpvEvent {
 
 pub struct Mpv {
     child: Child,
-    w: UnixStream,
+    w: prim_sys::mpv_ipc::Conn,
     rx: Receiver<Value>,
     pending: VecDeque<Value>,
     next_id: u64,
@@ -58,20 +56,16 @@ impl Mpv {
         .arg(format!("--input-ipc-server={}", sock.display()))
         .args(extra)
         .stdin(Stdio::null());
-        // SAFETY: only async-signal-safe prctl between fork and exec.
-        unsafe {
-            c.pre_exec(|| {
-                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
-                Ok(())
-            });
-        }
+        // mpv must not outlive this process (Linux: parent-death SIGKILL; Windows: Job Object).
+        prim_sys::proc::tie_to_parent(&mut c, true);
         let child = c
             .spawn()
             .with_context(|| format!("could not start {exe}: is mpv installed? (or set PRIM_MPV)"))?;
+        prim_sys::proc::adopt(&child).context("could not tie mpv to this process")?;
         let mut me_child = child;
         let deadline = Instant::now() + Duration::from_secs(15);
         let stream = loop {
-            match UnixStream::connect(sock) {
+            match prim_sys::mpv_ipc::connect(sock) {
                 Ok(s) => break s,
                 Err(e) => {
                     if let Ok(Some(st)) = me_child.try_wait() {

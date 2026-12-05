@@ -8,7 +8,6 @@
 //! This file is the protocol; the server lives in `crates/prim-session`.
 
 use std::io::{Read, Write};
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -194,7 +193,7 @@ impl SessionClient {
     }
 
     pub fn call(&self, req: &SessionRequest) -> std::io::Result<SessionStatus> {
-        let mut s = UnixStream::connect(&self.socket)?;
+        let mut s = prim_sys::ipc::connect(&self.socket)?;
         s.set_read_timeout(Some(self.timeout))?;
         s.set_write_timeout(Some(Duration::from_secs(5)))?;
         write_msg(&mut s, req)?;
@@ -232,7 +231,6 @@ impl SessionClient {
 
 /// Start `prim session --socket ...` detached. Does not wait.
 pub fn spawn_session(room_socket: &Path) -> std::io::Result<()> {
-    use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
     let log = std::fs::OpenOptions::new()
         .create(true)
@@ -244,14 +242,9 @@ pub fn spawn_session(room_socket: &Path) -> std::io::Result<()> {
         .stdin(Stdio::null())
         .stdout(log.try_clone()?)
         .stderr(log);
-    // SAFETY: setsid is async-signal-safe; own session so nothing that happens to the
-    // launcher (its terminal, scope or process group) reaches the session.
-    unsafe {
-        c.pre_exec(|| {
-            libc::setsid();
-            Ok(())
-        });
-    }
+    // Own session, so nothing that happens to the launcher (its terminal, scope or process
+    // group) reaches the session.
+    prim_sys::proc::detach(&mut c);
     let mut child = c.spawn()?;
     // Reap it when it exits so a failed start does not leave a zombie in this process.
     std::thread::spawn(move || {

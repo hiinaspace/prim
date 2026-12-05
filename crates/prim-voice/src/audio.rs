@@ -13,7 +13,6 @@
 //! suppression, AGC or echo cancellation belong there, after gain and before the meter
 //! reads, so the meter and the loopback test show what others get.
 
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -86,11 +85,7 @@ impl Settings {
         if let Some(p) = std::env::var_os("PRIM_AUDIO_SETTINGS").filter(|v| !v.is_empty()) {
             return PathBuf::from(p);
         }
-        let base = std::env::var_os("XDG_CONFIG_HOME")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
-            .unwrap_or_else(|| PathBuf::from("."));
+        let base = prim_sys::paths::config_home();
         base.join("prim").join("audio.json")
     }
 
@@ -503,7 +498,7 @@ pub struct LevelsReading {
 pub fn read_levels(path: &Path) -> Option<LevelsReading> {
     let f = std::fs::File::open(path).ok()?;
     let mut b = [0u8; LEVELS_LEN];
-    f.read_exact_at(&mut b, 0).ok()?;
+    prim_sys::fs::read_exact_at(&f, &mut b, 0).ok()?;
     if &b[0..4] != LEVELS_MAGIC {
         return None;
     }
