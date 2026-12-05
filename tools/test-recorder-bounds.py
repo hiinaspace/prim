@@ -4,7 +4,7 @@
 Uses a fake `parec` (zeros at about real time), so it needs no sound server.
   python3 tools/test-recorder-bounds.py [--recorder PATH]   # exit 0 when both bounds hold
 """
-import os, subprocess, sys, tempfile, time
+import os, signal, subprocess, sys, tempfile, time
 from pathlib import Path
 
 TOOLS = Path(__file__).resolve().parent
@@ -20,7 +20,7 @@ def run(extra, parent=None):
     args = [sys.executable, rec, "record", "x0-null", d + "/out"] + extra
     if parent:
         args += ["--parent", str(parent.pid)]
-    return subprocess.Popen(args, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL), d
+    return subprocess.Popen(args, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True), d
 
 
 def gone(p, within):
@@ -28,7 +28,7 @@ def gone(p, within):
         p.wait(timeout=within)
         return True
     except subprocess.TimeoutExpired:
-        p.kill()
+        os.killpg(p.pid, signal.SIGKILL)  # the recorder and its parec, so a failing run leaves nothing behind
         return False
 
 
