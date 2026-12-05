@@ -339,6 +339,22 @@ kept per profile.
   `open-on-switch`, `no-rollback`) and `PRIM_VOICE_TEST_FAIL_OPEN=<id,...>` exist for
   `tools/test-voice-devices.py`, which runs the whole thing on a private PipeWire and is run once
   per fault to show it red.
+- **Mute hint row.** The Volumes tab's first page holds media, the voice slider, `Mute hint: on|off`
+  (`volume.hint`, intent `SetMuteHint`) and three people. On by default (the capture stream stays
+  open while muted, as VRChat's does). Off, the tree's `hud.monitor` is false, the panel releases the
+  hint's lease (`<who>-hud`) and the capture closes while muted and the menu is closed. Kept in
+  `prim-menu.json` as `mute_hint`.
+- **Panel tests.** `tools/test-voice-panel.gd` (headless Godot, Control dump: forty devices page in the
+  fixed panel with no scroll, long names clip with the full name on the tooltip, a lost device and a
+  failed switch say so, the voice slider draws 0-200 with its notch at 100, boosted values, people's
+  saved values) and `tools/test-voice-panel-e2e.py` (the real panel drives a real session in the private
+  PipeWire: second output, second input, voice and person sliders, audio.json, the hint, and a
+  measurement of what a stream on "System default" does).
+- **System default.** A stream open on "System default" is opened on the host's default device
+  (no sink or source is named). Measured in the end-to-end run on PipeWire's pulse server: when the
+  system default changes the server moves the stream (output: the tone is on the new default sink
+  within about a second; input: the capture stream is on the new default source), both directions,
+  with nothing done by prim.
 
 ## Microphone level and loopback test
 

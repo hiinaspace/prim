@@ -57,6 +57,7 @@ func _snapshot(id: int, blocked: bool) -> Dictionary:
 		"label_visible": text != "", "label": text,
 		"dump": menu.dump(),
 		"controls": _controls_info(),
+		"monitor": menu.menu.monitor(), "hud_monitor": menu.menu.hud_monitor(),
 		"voice": sess.voice,
 		"session_ready": sess.session_ready, "session_error": sess._session_error, "phase": sess.phase, "error": sess.error,
 	}

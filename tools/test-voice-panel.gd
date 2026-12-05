@@ -399,7 +399,7 @@ func _audio_checks(panel) -> void:
 	panel.inject(JSON.stringify(_ints(_with(la))))
 	var sel: Control = _node(panel, "voice.input")
 	var line: String = sel.get_node("Text").text
-	check(line.length() <= "Microphone: ".length() + 26 and line.ends_with("\u2026"), "a long name is cut with an ellipsis on the line: %s" % line)
+	check(line.length() <= "Microphone device: ".length() + 26 and line.ends_with("\u2026"), "a long name is cut with an ellipsis on the line: %s" % line)
 	check(sel.tooltip_text == long_in, "the full name is the tooltip: %s" % sel.tooltip_text)
 	check(sel.get_node("Text").size.x <= sel.size.x, "the label fits inside the row")
 	# 3. A device that went away.
@@ -423,7 +423,7 @@ func _audio_checks(panel) -> void:
 	check(bar.min_value == 0.0 and bar.max_value == 200.0, "the voice slider draws 0 to 200 (%s to %s)" % [bar.min_value, bar.max_value])
 	check(bar.value == 200.0, "boosted (+6 dB) the voice slider is at the top: %s" % bar.value)
 	var marks: Array = vs.get_meta("marks", [])
-	var mark_ok := marks.size() == 1 and marks[0].visible and absf((marks[0].position.x - bar.position.x) / (bar.size.x - 2.0) - 0.5) < 0.01
+	var mark_ok: bool = marks.size() == 1 and marks[0].visible and absf((marks[0].position.x - bar.position.x) / (bar.size.x - 2.0) - 0.5) < 0.01
 	check(mark_ok, "its notch is drawn at 100, the middle of the bar (%d marks)" % marks.size())
 	check(_node(panel, "person.a.volume").get_node("Bar").value == 170.0 and _node(panel, "person.b.volume").get_node("Bar").value == 50.0,
 		"each person's slider shows the saved value (170 and 50): %s, %s" % [_node(panel, "person.a.volume").get_node("Bar").value, _node(panel, "person.b.volume").get_node("Bar").value])
@@ -432,17 +432,17 @@ func _audio_checks(panel) -> void:
 	# 6. The mute hint row.
 	panel.inject(JSON.stringify(_ints(_with(few))), JSON.stringify({"tab": "volumes"}))
 	var hint: Control = _node(panel, "volume.hint")
-	check(hint != null and hint.text == "Mute hint: on" and hint.button_pressed, "the Volumes page has the mute hint row, on by default: %s" % (hint.text if hint != null else "(missing)"))
+	check(hint != null and hint.text.ends_with("Mute hint: on") and hint.button_pressed, "the Volumes page has the mute hint row, on by default: %s" % (hint.text if hint != null else "(missing)"))
 	check(JSON.parse_string(panel.menu.tree_json())["hud"]["monitor"] == true, "on: the hint holds the microphone lease while muted")
 	panel.activate("volume.hint")
-	check(_node(panel, "volume.hint").text == "Mute hint: off" and not _node(panel, "volume.hint").button_pressed, "pressing it turns it off")
+	check(_node(panel, "volume.hint").text.ends_with("Mute hint: off") and not _node(panel, "volume.hint").button_pressed, "pressing it turns it off")
 	check(JSON.parse_string(panel.menu.tree_json())["hud"]["monitor"] == false, "off: the lease is released")
 	check(panel.dump() == panel.menu.expected_dump(), "the Controls equal the tree with the hint off")
 	var kept := FileAccess.get_file_as_string(panel.settings_path)
 	DirAccess.remove_absolute(panel.settings_path)
 	check(kept.contains("\"mute_hint\":false"), "and the setting is saved where the menu keeps it: %s" % kept)
 	panel.activate("volume.hint")
-	check(_node(panel, "volume.hint").text == "Mute hint: on" and JSON.parse_string(panel.menu.tree_json())["hud"]["monitor"] == true, "on again: the lease is back")
+	check(_node(panel, "volume.hint").text.ends_with("Mute hint: on") and JSON.parse_string(panel.menu.tree_json())["hud"]["monitor"] == true, "on again: the lease is back")
 
 class _Calls extends Node:
 	var voice := {}

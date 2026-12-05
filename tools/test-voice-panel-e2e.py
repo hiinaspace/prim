@@ -275,20 +275,29 @@ exec {real} "$@"
           "saved: audio.json holds both devices, the voice volume and the person's volume", json.dumps(sv)[:300])
 
     # the mute hint --------------------------------------------------------------------------------
+    P.do("press", node="tab.own")  # the microphone button lives on this tab
     P.do("press", node="voice.mic")  # mute again
-    wait(lambda: not P.do("snapshot").get("mic_pressed"), 5, 0.3)
+    wait(lambda: not json.loads(ctl("a", "voice", "status", "--json").stdout).get("mic"), 8, 0.3)
+    P.do("press", node="tab.volumes")  # the hint's row lives on this one
+    P.do("show", on=False)  # the popup closed: the meter's lease ends, only the hint's can hold the capture
     held = wait(lambda: caps(penv) == [SRC2], 10)
+    P.do("show", on=True)
     hs = P.do("snapshot").get("controls", {}).get("volume.hint", {})
     check(bool(held) and hs.get("on") is True,
           "hint: muted with the hint on, the capture stream stays open (the hint's lease), nothing is sent",
           f"capture {caps(penv)}, hint {hs}, B hears {max(amp(wav_tail(bw, 0.5), F_A), amp(wav_tail(bw, 0.5), F_B)):.4f}")
     quiet = max(amp(wav_tail(bw, 0.5), F_A), amp(wav_tail(bw, 0.5), F_B))
     P.do("press", node="volume.hint")
+    sn = P.do("snapshot")
+    hs = sn.get("controls", {}).get("volume.hint", {})
+    P.do("show", on=False)
     closed = wait(lambda: caps(penv) == [], 12)
-    hs = P.do("snapshot").get("controls", {}).get("volume.hint", {})
+    sn2 = P.do("snapshot")
     check(bool(closed) and hs.get("on") is False and quiet < 0.01,
-          "hint: turned off in the panel the lease is released and the capture closes while muted", f"capture {caps(penv)}, hint {hs}")
+          "hint: turned off in the panel the lease is released and the capture closes while muted", f"capture {caps(penv)}, hint {hs}, tree monitor {sn.get('monitor')}/{sn.get('hud_monitor')} then {sn2.get('monitor')}/{sn2.get('hud_monitor')}")
+    P.do("show", on=True)
     P.do("press", node="volume.hint")
+    P.do("show", on=False)
     reopened = wait(lambda: caps(penv) == [SRC2], 12)
     check(bool(reopened), "hint: turned on again the capture reopens (and still sends nothing)", f"capture {caps(penv)}")
 
