@@ -797,6 +797,7 @@ mod hardening_tests {
         }
         assert!(worst < Duration::from_millis(300), "one accept call took {worst:?}");
         drop(stalled);
+        drop(l);
         std::fs::remove_dir_all(p.parent().unwrap()).unwrap();
     }
 
@@ -812,6 +813,7 @@ mod hardening_tests {
         // No leftovers from the temporary file used to publish it.
         let names: Vec<_> = std::fs::read_dir(p.parent().unwrap()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
         assert!(!names.iter().any(|n| n.ends_with(".tmp")), "{names:?}");
+        drop(_l);
         std::fs::remove_dir_all(p.parent().unwrap()).unwrap();
     }
 }
