@@ -77,14 +77,14 @@ try {
         # The desktop client attaches to daemon A; a bot on daemon B publishes a known moving
         # pose (tools/test-pose.py runs the same scenario on Linux). The client checks that the
         # avatar tracks it and writes <test dir>\main.report.json.
-        if (-not $Bot -or -not $ClientDir) { Stage 'pose' 'FAIL' '-Engine needs -Bot and -ClientDir'; throw 'stop' }
+        if (-not $Bot) { Stage 'pose' 'FAIL' '-Engine needs -Bot'; throw 'stop' }
         $td = Join-Path $root 'pose'; New-Item -ItemType Directory -Force (Join-Path $td 'data') | Out-Null
         $botp = Start-Process -FilePath $Bot -ArgumentList (@('--socket', $B.Sock, '--name', 'pose-bot', '--watch', (Join-Path $td 'watch.jsonl')) | ForEach-Object { Quote $_ }) -PassThru -WindowStyle Hidden -RedirectStandardOutput (Join-Path $td 'bot.out') -RedirectStandardError (Join-Path $td 'bot.err')
         $null = $botp.Handle
         $env:XDG_RUNTIME_DIR = Join-Path (Join-Path $root 'a') 'xdg_runtime_dir'
         $env:XDG_DATA_HOME = Join-Path $td 'data'
         $env:PRIM_BIN = $Prim
-        $eargs = @('--headless', '--path', $ClientDir, '--xr-mode', 'off', '--', '--desktop', '--pose-test', 'main', '--test-dir', $td, '--socket', $A.Sock, '--name', 'godot-me')
+        $eargs = @('--headless') + $(if ($ClientDir) { @('--path', $ClientDir) } else { @() }) + @('--xr-mode', 'off', '--', '--desktop', '--pose-test', 'main', '--test-dir', $td, '--socket', $A.Sock, '--name', 'godot-me')
         $e = Start-Process -FilePath $Engine -ArgumentList ($eargs | ForEach-Object { Quote $_ }) -PassThru -WindowStyle Hidden -RedirectStandardOutput (Join-Path $td 'godot.out') -RedirectStandardError (Join-Path $td 'godot.err')
         $null = $e.Handle
         if (-not $e.WaitForExit(90000)) { Write-Host ("engine still running; threads=" + (Get-Process -Id $e.Id).Threads.Count + "; children: " + ((Get-CimInstance Win32_Process -Filter "ParentProcessId=$($e.Id)" | ForEach-Object { $_.Name + ' ' + $_.ProcessId }) -join ', ')); Stop-Process -Id $e.Id -Force -ErrorAction SilentlyContinue; Stage 'pose' 'FAIL' 'engine timed out (killed)' }
