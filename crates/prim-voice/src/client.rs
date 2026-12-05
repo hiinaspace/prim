@@ -411,6 +411,19 @@ fn device_manager(sh: Arc<Shared>, ready: std::sync::mpsc::Sender<Result<(), Str
                             out.retry_us = 0;
                             continue;
                         }
+                        // A device chosen while its stream was closed is only tried now. One that will
+                        // not open must not wedge voice: use the system default and say so.
+                        if let Some(a) = &sh.cfg.audio {
+                            if let Some(bad) = a.output() {
+                                a.set_output(None);
+                                sh.gen.switch.set_notice(format!("could not use the speakers {}: {e:#}; using the system default speakers", bad.name));
+                                if let Err(pe) = a.persist() {
+                                    eprintln!("prim voice: could not save the audio choices: {pe:#}");
+                                }
+                                out.retry_us = 0;
+                                continue;
+                            }
+                        }
                         sh.stats.bump("device_open_failures");
                         *sh.gen.last_error.lock().unwrap() = format!("{e:#}");
                         sh.ctl.audio_out.store(dev::FAILED, Ordering::SeqCst);
@@ -454,6 +467,17 @@ fn device_manager(sh: Arc<Shared>, ready: std::sync::mpsc::Sender<Result<(), Str
                             inp.retry_us = 0;
                             continue;
                         }
+                        if let Some(a) = &sh.cfg.audio {
+                            if let Some(bad) = a.input() {
+                                a.set_input(None);
+                                sh.gen.switch.set_notice(format!("could not use the microphone {}: {e:#}; using the system default microphone", bad.name));
+                                if let Err(pe) = a.persist() {
+                                    eprintln!("prim voice: could not save the audio choices: {pe:#}");
+                                }
+                                inp.retry_us = 0;
+                                continue;
+                            }
+                        }
                         sh.stats.bump("device_open_failures");
                         *sh.gen.last_error.lock().unwrap() = format!("{e:#}");
                         sh.ctl.audio_in.store(dev::FAILED, Ordering::SeqCst);
@@ -491,6 +515,10 @@ fn settle_switch(sh: &Shared, err: Option<String>) {
         if let Some(a) = &sh.cfg.audio {
             if let Err(e) = a.persist() {
                 eprintln!("prim voice: could not save the audio choices: {e:#}");
+                // The switch worked; what could not be kept is the choice for next time.
+                sh.gen.switch.settle(None);
+                sh.gen.switch.set_notice(format!("could not save the audio choices: {e:#}"));
+                return;
             }
         }
     }

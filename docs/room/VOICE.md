@@ -324,17 +324,27 @@ kept per profile.
 - **Switching.** The device is validated, then the stream is closed and reopened by the device
   manager (about 100 ms). If it will not open, the previous device is put back and the reason is the
   notice and the error. A direction with nothing open (microphone while muted, no meter) opens nothing:
-  the choice is used when it next opens. A saved device that is not connected is replaced by the
-  system default for this run, with a notice; the saved choice is kept.
+  the choice is used when it next opens. If it then will not open, voice falls back to the system
+  default (the selection is reset and saved) and the notice says so: a choice made while closed cannot
+  wedge voice. A saved device that is not connected is replaced by the system default for this run,
+  with a notice (kept after the open that used the default); the saved choice is kept, and the panel
+  resolves the saved device as audio does (id, then a unique name). Device ids the room would refuse
+  (over 200 bytes) are not listed.
 - **Persistence.** `audio.json` (`PRIM_AUDIO_SETTINGS`, default `$XDG_CONFIG_HOME/prim/audio.json`):
   `input`, `output` (`{id, name}`), `voice_cdb` and `people` (member key in hex -> cdb). Other keys
-  are preserved by every writer. Settings of members who are not in the room are kept.
+  are preserved by every writer (read-modify-write, a temp file of its own per write; the separate
+  prim-ui audio window writes devices only after it picked one). A file that is not valid JSON is kept
+  as `audio.json.bad` before a fresh one is written, with one notice. A save that fails after a switch
+  shows as a notice. Settings of members who are not in the room are kept.
 - **Gain curve.** Slider position p in 0..=200. 0 is silent; 1..=100 is amplitude-linear
   (`cdb = round(2000*log10(p/100))`: 50 is -6.02 dB, 10 is -20 dB, 1 is -40 dB), 100 is unity;
   101..=200 adds 0.06 dB a step to +6 dB. Voice clamps to -45 dB (silent below) and +6 dB. The master and each person
   glide to a new gain (20 % of the way per 10 ms block); while anything is boosted the mix passes a
   soft limiter (identity up to 0.8, `0.8 + 0.2*tanh((|x|-0.8)/0.2)` above). Only the voice mix is
-  scaled; media is a separate stream.
+  scaled; media is a separate stream. The limiter runs on the mix only while the master or a talker
+  heard in that block is boosted (a gain cached for someone who left does not count). Output
+  volume, voice and the loopback test all end under one more limiter in `condition_output`, the last
+  stage before the device, so no sample reaches the device callback's clamp.
 - **Faults for tests.** `PRIM_VOICE_TEST_FAULT` (`ignore-switch`, `no-persist`, `no-gain`,
   `open-on-switch`, `no-rollback`) and `PRIM_VOICE_TEST_FAIL_OPEN=<id,...>` exist for
   `tools/test-voice-devices.py`, which runs the whole thing on a private PipeWire and is run once
@@ -343,7 +353,11 @@ kept per profile.
   (`volume.hint`, intent `SetMuteHint`) and three people. On by default (the capture stream stays
   open while muted, as VRChat's does). Off, the tree's `hud.monitor` is false, the panel releases the
   hint's lease (`<who>-hud`) and the capture closes while muted and the menu is closed. Kept in
-  `prim-menu.json` as `mute_hint`.
+  `prim-menu.json` as `mute_hint`, beside this profile's `audio.json` (the directory of `PRIM_AUDIO_SETTINGS`, else `$XDG_CONFIG_HOME/prim`), so a named profile has its own; nothing is migrated from the old `user://prim-menu.json`.
+- **Known gaps.** A person's volume is stored under their key in the room; the same person in a
+  different room (or after losing the room's state directory) is a different key and starts at unity.
+  The harnesses clean up after themselves on any normal exit or SIGTERM; a SIGKILL of the Python
+  harness alone leaves its helpers until the next run reaps them by token.
 - **Panel tests.** `tools/test-voice-panel.gd` (headless Godot, Control dump: forty devices page in the
   fixed panel with no scroll, long names clip with the full name on the tooltip, a lost device and a
   failed switch say so, the voice slider draws 0-200 with its notch at 100, boosted values, people's

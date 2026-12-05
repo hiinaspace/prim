@@ -177,8 +177,10 @@ def main() -> int:
             run(rig, prim, env, out, a.fault)
     finally:
         try:
-            rig.teardown(prim=prim)
-            check(True, "teardown left no process or directory behind")
+            rep = rig.teardown(prim=prim)
+            left = ht.verify_clean(rig.token, [rig.rt])
+            check(not left and not rep.get("survivors") and not rep.get("leftover_dirs"),
+                  "teardown left no process or directory behind", f"{left} {rep}")
         except SystemExit as e:
             check(False, "teardown left no process or directory behind", str(e))
     bad = [r for r in vda.results if not r[0]]
@@ -444,6 +446,39 @@ exec {real} "$@"
           "muted: switching the microphone is accepted but opens no capture stream",
           f"rc={r.returncode} streams seen {sorted({tuple(s) for s in seen})}")
     check(quiet0 < 0.01 and quiet1 < 0.01, "muted: nothing is sent to the room during the switch", f"B hears {quiet0:.4f} before, {quiet1:.4f} after")
+
+    # 6b. a microphone chosen while nothing is open, that will not open later, must not wedge voice ----
+    r = ctl("a", "voice", "input", BADSRC)
+    accepted = r.returncode == 0 and devs().get("input", {}).get("selected") == BADSRC and caps(penv) == []
+    ctl("a", "voice", "unmute")
+    came = wait(lambda: caps(penv) == [SRC], 12)
+    heard_a = wait(lambda: amp(wav_tail(bw, 0.4), F_A) > 0.03, 8)
+    d = devs()
+    st = json.loads(ctl("a", "voice", "status", "--json").stdout or "{}")
+    check(accepted and bool(came) and bool(heard_a) and d.get("input", {}).get("selected") is None and st.get("audio_open") is True,
+          "wedge: a microphone that fails at its first open falls back to the system default, capture and voice work",
+          f"accepted={accepted} capture {caps(penv)} selected {d.get('input', {}).get('selected')} audio_open {st.get('audio_open')} "
+          f"B hears {amp(wav_tail(bw, 0.4), F_A):.3f} @523")
+    check("could not use the microphone" in d.get("notice", "") and "system default" in d.get("notice", ""),
+          "wedge: the failure is shown as a notice", d.get("notice", ""))
+    ctl("a", "voice", "input", SRC)
+    ctl("a", "voice", "mute")
+    wait(lambda: caps(penv) == [], 8)
+
+    # 6c. a choice that cannot be written down is said so, and the switch still worked --------------
+    keep = audio_json.with_name("audio.json.keep")
+    audio_json.rename(keep)
+    audio_json.mkdir()
+    r = ctl("a", "voice", "output", SINK)
+    time.sleep(1.0)
+    d = devs()
+    check(r.returncode == 0 and d.get("output", {}).get("selected") == SINK and "could not save" in d.get("notice", ""),
+          "save: when the choice cannot be written the switch still works and the notice says it could not be saved",
+          f"rc={r.returncode} selected {d.get('output', {}).get('selected')} notice {d.get('notice')!r}")
+    audio_json.rmdir()
+    keep.rename(audio_json)
+    ctl("a", "voice", "output", SINK2)
+    time.sleep(1.0)
 
     # 7. persistence across a session restart -------------------------------------------------
     saved = json.loads(audio_json.read_text()) if audio_json.exists() else {}

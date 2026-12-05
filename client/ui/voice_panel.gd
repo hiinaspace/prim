@@ -21,8 +21,22 @@ extends Control
 
 signal volume_changed(kind: String, id: String, percent: float)
 
-const SETTINGS_PATH := "user://prim-menu.json"
-var settings_path := SETTINGS_PATH  # (tests point it elsewhere)
+const SETTINGS_PATH := "user://prim-menu.json"  # where there is no profile directory to use
+
+
+## The menu's own settings (volumes, the mute hint) live beside this profile's audio.json, so a
+## named profile has its own; the Godot user dir is shared by every profile of one account.
+static func default_settings_path() -> String:
+	var p := OS.get_environment("PRIM_AUDIO_SETTINGS")
+	if p != "":
+		return p.get_base_dir().path_join("prim-menu.json")
+	var base := OS.get_environment("XDG_CONFIG_HOME")
+	if base == "" and OS.get_environment("HOME") != "":
+		base = OS.get_environment("HOME").path_join(".config")
+	return base.path_join("prim").path_join("prim-menu.json") if base != "" else SETTINGS_PATH
+
+
+var settings_path := default_settings_path()  # (tests point it elsewhere)
 const LEASE_S := 1.0
 
 var session # RoomSession, or null (headless: reports come from inject())
@@ -319,6 +333,8 @@ func _read_settings() -> String:
 
 
 func _save_settings() -> void:
+	if not settings_path.begins_with("user://"):
+		DirAccess.make_dir_recursive_absolute(settings_path.get_base_dir())
 	var f := FileAccess.open(settings_path, FileAccess.WRITE)
 	if f != null:
 		f.store_string(menu.settings_json())

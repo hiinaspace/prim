@@ -78,7 +78,11 @@ impl Switch {
             match &err {
                 None => {
                     g.err.clear();
-                    g.notice.clear();
+                    // "Not connected, using the default" is still true after the open that used
+                    // the default; it ends when the device is back or another is chosen.
+                    if !g.notice.contains("system default") {
+                        g.notice.clear();
+                    }
                 }
                 Some(why) => {
                     g.err = why.clone();
@@ -147,18 +151,29 @@ pub fn state_json(sh: &Shared, relist: bool) -> Value {
     let _ = relist;
     let (ins, outs) = lists.unwrap_or_default();
     let a = sh.cfg.audio.as_ref();
-    let sel = |d: Option<DeviceRef>| d.map(|d| Value::String(d.id)).unwrap_or(Value::Null);
+    // The id shown as chosen is the listed device the saved choice resolves to (as the open does).
+    let refs = |v: &[Value]| -> Vec<DeviceRef> {
+        v.iter()
+            .filter_map(|x| Some(DeviceRef { id: x.get("id")?.as_str()?.into(), name: x.get("name")?.as_str()?.into() }))
+            .collect()
+    };
+    let (ins_ref, outs_ref) = (refs(&ins), refs(&outs));
+    let sel = |d: Option<DeviceRef>, avail: &[DeviceRef]| selected_id(&d, avail).map(Value::String).unwrap_or(Value::Null);
+    let mut notice = sh.gen.switch.notice();
+    if notice.is_empty() {
+        notice = a.map(|a| a.file_notice()).unwrap_or_default();
+    }
     json!({
         "v": 1,
         "seq": sh.gen.switch.seq.load(Ordering::SeqCst),
         "at_us": mono_us(),
         "inputs": ins,
         "outputs": outs,
-        "input": {"selected": sel(a.and_then(|a| a.input())), "active": sh.gen.switch.active(IN)},
-        "output": {"selected": sel(a.and_then(|a| a.output())), "active": sh.gen.switch.active(OUT)},
+        "input": {"selected": sel(a.and_then(|a| a.input()), &ins_ref), "active": sh.gen.switch.active(IN)},
+        "output": {"selected": sel(a.and_then(|a| a.output()), &outs_ref), "active": sh.gen.switch.active(OUT)},
         "voice_cdb": a.map(|a| a.gains.voice_cdb()).unwrap_or(0),
         "people": a.map(|a| a.gains.people_cdb()).unwrap_or_default(),
-        "notice": sh.gen.switch.notice(),
+        "notice": notice,
     })
 }
 
@@ -191,8 +206,11 @@ pub fn spawn(sh: Arc<Shared>, path: std::path::PathBuf) -> std::io::Result<std::
 
 /// The id the panel should show as chosen: the listed device the saved choice resolves to
 /// (by id, then by a unique name, as the open does), else the saved id (not connected).
-pub fn selected_id(want: &Option<DeviceRef>, _avail: &[DeviceRef]) -> Option<String> {
-    want.as_ref().map(|d| d.id.clone())
+pub fn selected_id(want: &Option<DeviceRef>, avail: &[DeviceRef]) -> Option<String> {
+    match crate::audio::resolve(want, avail) {
+        crate::audio::Resolved::Named(i) => Some(avail[i].id.clone()),
+        _ => want.as_ref().map(|d| d.id.clone()),
+    }
 }
 
 #[cfg(test)]

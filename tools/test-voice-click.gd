@@ -14,6 +14,7 @@ var menu
 var dir := ""
 var pending := {}
 var settle := 0.0
+var volume_signals: Array = []  # what the panel handed the host: [kind, id, percent], in order
 
 func _init() -> void:
 	var args := OS.get_cmdline_user_args()
@@ -29,6 +30,7 @@ func _init() -> void:
 	menu = M.new()
 	root.add_child(menu)
 	menu.setup(sess, null, OS.get_environment("PRIM_SOCKET"))
+	menu.volume_changed.connect(func(kind, id, pct): volume_signals.append([kind, id, pct]))
 	# The popup is closed, as when a person only clicks the toggles in passing: no meter is held
 	# open by it (the meter's own lease has its own checks in test-voice-meter.py). The Controls
 	# of a closed panel are only refreshed on demand, below.
@@ -58,6 +60,7 @@ func _snapshot(id: int, blocked: bool) -> Dictionary:
 		"dump": menu.dump(),
 		"controls": _controls_info(),
 		"monitor": menu.menu.monitor(), "hud_monitor": menu.menu.hud_monitor(),
+		"volume_signals": volume_signals, "settings": JSON.parse_string(menu.menu.settings_json()),
 		"voice": sess.voice,
 		"session_ready": sess.session_ready, "session_error": sess._session_error, "phase": sess.phase, "error": sess.error,
 	}

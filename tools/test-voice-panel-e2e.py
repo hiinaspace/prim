@@ -17,8 +17,8 @@ back from its Controls:
           panel's sliders then show those values; a separate stream on the sink does not move
   saved   audio.json holds the choices
   hint    the mute hint row: off releases the hint's lease so capture closes while muted, on reopens it
-  default (measurement, always "ok") what a stream open on "System default" does when the system
-          default sink / source changes
+  default (info lines only, not a check) what a stream open on "System default" does when the system
+          default sink / source changes: the measured values are printed
 
 Exit 0 only when every check passed. Against a build whose controls are disabled (the menu round,
 d2f8453) the panel check fails: that is the red run.
@@ -82,8 +82,10 @@ def main() -> int:
             run(rig, prim, env, out, a.godot, Path(a.client).resolve())
     finally:
         try:
-            rig.teardown(prim=prim)
-            check(True, "teardown left no process or directory behind")
+            rep = rig.teardown(prim=prim)
+            left = ht.verify_clean(rig.token, [rig.rt])
+            check(not left and not rep.get("survivors") and not rep.get("leftover_dirs"),
+                  "teardown left no process or directory behind", f"{left} {rep}")
         except SystemExit as e:
             check(False, "teardown left no process or directory behind", str(e))
     bad = [r for r in vda.results if not r[0]]
@@ -260,6 +262,13 @@ exec {real} "$@"
     ok = step("person slider 25", people[0], 25, -12.04)
     ok &= step("person slider 100", people[0], 100, 0.0, 0.7)
     check(ok, "volume: the person's slider in the panel changes how loud they are by the expected dB", "; ".join(rows))
+    # Prim's own media gain: the panel handed the host only voice and person changes, and its saved media
+    # setting is still 100 (the external player above could not show an accidental change to it).
+    sn = P.do("snapshot")
+    kinds = sorted({x[0] for x in sn.get("volume_signals", [])})
+    check("media" not in kinds and "voice" in kinds and "person" in kinds and sn.get("settings", {}).get("media") == 100.0,
+          "volume: Prim's own media gain is unchanged (no media change reached the host, the saved media setting is 100)",
+          f"signals {kinds}, settings {sn.get('settings')}")
     P.do("slider", node="volume.voice", value=70)
     P.do("slider", node=people[0], value=25)
     time.sleep(1.5)
@@ -299,7 +308,10 @@ exec {real} "$@"
     P.do("press", node="volume.hint")
     P.do("show", on=False)
     reopened = wait(lambda: caps(penv) == [SRC2], 12)
-    check(bool(reopened), "hint: turned on again the capture reopens (and still sends nothing)", f"capture {caps(penv)}")
+    time.sleep(1.0)
+    sent = max(amp(wav_tail(bw, 0.6), F_A), amp(wav_tail(bw, 0.6), F_B))
+    check(bool(reopened) and sent < 0.01, "hint: turned on again the capture reopens and still sends nothing (B hears it)",
+          f"capture {caps(penv)}, B hears {sent:.4f}")
 
     # default-follow (measurement) -----------------------------------------------------------------
     default_follow(P, penv, recs, ctl, bw, base)
@@ -331,7 +343,6 @@ def default_follow(P, penv, recs, ctl, bw, base) -> None:
     cap_after = caps(penv)
     print(f"  info MEASURE input: default source moved {cur_src} -> {vda.sh(['pactl', 'get-default-source'], penv).stdout.strip()}; capture now on {cap_after} (was open on the old default)")
     print(f"  info B hears @523 {amp(wav_tail(bw, 0.5), vdev.F_A):.3f} @880 {amp(wav_tail(bw, 0.5), vdev.F_B):.3f}")
-    check(True, "default: measured (see the info lines)")
 
 
 if __name__ == "__main__":

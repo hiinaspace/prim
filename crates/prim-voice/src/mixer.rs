@@ -139,8 +139,8 @@ pub struct Mixer {
 
 /// Whether the voice mix needs the limiter this block: the master gain is above unity, or a
 /// talker being rendered is (a gain still cached for someone who left does not count).
-fn limiter_needed(master: f32, person: &std::collections::HashMap<Key, f32>, _heard: &[Key]) -> bool {
-    master > 1.0 || person.values().any(|g| *g > 1.0)
+fn limiter_needed(master: f32, person: &std::collections::HashMap<Key, f32>, heard: &[Key]) -> bool {
+    master > 1.0 || heard.iter().any(|k| person.get(k).is_some_and(|g| *g > 1.0))
 }
 
 /// One block's step of a gain towards its target (about 40 ms to settle).

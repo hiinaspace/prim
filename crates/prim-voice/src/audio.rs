@@ -60,6 +60,11 @@ impl Default for Settings {
     }
 }
 
+/// A gain from a file, into the range, without wrapping a value that does not fit 32 bits.
+fn clamp_i64_cdb(g: i64) -> i32 {
+    crate::gains::clamp_cdb(g.clamp(i32::MIN as i64, i32::MAX as i64) as i32)
+}
+
 pub const GAIN_DB_RANGE: (f32, f32) = (-20.0, 30.0);
 
 fn dev_to_json(d: &Option<DeviceRef>) -> Value {
@@ -114,13 +119,13 @@ impl Settings {
                 .and_then(Value::as_f64)
                 .map(|g| (g as f32).clamp(0.0, 2.0))
                 .unwrap_or(1.0),
-            voice_cdb: v.get("voice_cdb").and_then(Value::as_i64).map(|g| crate::gains::clamp_cdb(g as i32)).unwrap_or(0),
+            voice_cdb: v.get("voice_cdb").and_then(Value::as_i64).map(clamp_i64_cdb).unwrap_or(0),
             people: v
                 .get("people")
                 .and_then(Value::as_object)
                 .map(|m| {
                     m.iter()
-                        .filter_map(|(k, g)| Some((k.clone(), crate::gains::clamp_cdb(g.as_i64()? as i32))))
+                        .filter_map(|(k, g)| Some((k.clone(), clamp_i64_cdb(g.as_i64()?))))
                         .collect()
                 })
                 .unwrap_or_default(),
@@ -138,36 +143,53 @@ impl Settings {
         let v = json!({"v": 1, "input": dev_to_json(&self.input), "output": dev_to_json(&self.output),
                        "gain_db": self.gain_db, "volume": self.volume,
                        "voice_cdb": self.voice_cdb, "people": self.people});
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(&v)?)?;
-        std::fs::rename(&tmp, path)?;
-        Ok(())
+        write_atomic(path, &v)
     }
 }
 
-/// Read-modify-write: set `keys` in the JSON object at `path` and keep the rest.
-fn update_file(path: &Path, keys: &[(&str, Value)]) -> Result<()> {
-    let mut v = std::fs::read_to_string(path)
-        .ok()
-        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-        .filter(Value::is_object)
-        .unwrap_or_else(|| json!({"v": 1}));
+/// Write `v` to `path` through a temp file of its own (process and counter in the name), so two
+/// writers never rename each other's bytes, and a leftover name does not stop a save.
+fn write_atomic(path: &Path, v: &Value) -> Result<()> {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let tmp = path.with_extension(format!("json.tmp.{}.{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+    let r = std::fs::write(&tmp, serde_json::to_vec_pretty(v)?).and_then(|_| std::fs::rename(&tmp, path));
+    if r.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    Ok(r?)
+}
+
+/// Read-modify-write: set `keys` in the JSON object at `path` and keep the rest. A file that
+/// is there but is not a JSON object is set aside as `<name>.bad` first (`Ok(true)`), so a
+/// fresh one never destroys what could still be read by hand.
+fn update_file(path: &Path, keys: &[(&str, Value)]) -> Result<bool> {
+    let mut set_aside = false;
+    let mut v = match std::fs::read_to_string(path) {
+        Ok(t) => match serde_json::from_str::<Value>(&t) {
+            Ok(v) if v.is_object() => v,
+            _ => {
+                let bad = path.with_extension("json.bad");
+                std::fs::rename(path, &bad).with_context(|| format!("keeping the unreadable {} as {}", path.display(), bad.display()))?;
+                set_aside = true;
+                json!({"v": 1})
+            }
+        },
+        Err(_) => json!({"v": 1}),
+    };
     for (k, x) in keys {
         v[*k] = x.clone();
     }
     if let Some(d) = path.parent() {
         std::fs::create_dir_all(d)?;
     }
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_vec_pretty(&v)?)?;
-    std::fs::rename(&tmp, path)?;
-    Ok(())
+    write_atomic(path, &v)?;
+    Ok(set_aside)
 }
 
 /// The devices the room would accept a choice of: an id longer than `DEVICE_ID_MAX` bytes cannot
 /// be carried, so it is not offered.
 pub fn selectable(v: Vec<DeviceRef>) -> Vec<DeviceRef> {
-    v
+    v.into_iter().filter(|d| d.id.len() <= room_core::rt::DEVICE_ID_MAX).collect()
 }
 
 pub fn db_to_linear(db: f32) -> f32 {
@@ -264,6 +286,8 @@ pub struct Audio {
     pub gains: crate::gains::Gains,
     /// Where the choices are kept (this profile's `audio.json`); `None` keeps nothing (tests).
     store: Option<PathBuf>,
+    /// About the settings file itself (set aside as unreadable); empty when all is well.
+    file_notice: Mutex<String>,
 }
 
 impl Audio {
@@ -275,6 +299,7 @@ impl Audio {
             levels: Levels::default(),
             gains: crate::gains::Gains::new(s.voice_cdb, &s.people),
             store: None,
+            file_notice: Mutex::new(String::new()),
         }
     }
 
@@ -312,7 +337,7 @@ impl Audio {
             let g = self.sel.lock().unwrap_or_else(|e| e.into_inner());
             (g.0.clone(), g.1.clone())
         };
-        update_file(
+        let set_aside = update_file(
             path,
             &[
                 ("input", dev_to_json(&i)),
@@ -320,12 +345,17 @@ impl Audio {
                 ("voice_cdb", json!(self.gains.voice_cdb())),
                 ("people", json!(self.gains.people_cdb())),
             ],
-        )
+        )?;
+        if set_aside {
+            *self.file_notice.lock().unwrap_or_else(|e| e.into_inner()) =
+                "The saved audio settings could not be read: kept as audio.json.bad and started a fresh file".into();
+        }
+        Ok(())
     }
 
     /// What to tell the person about the settings file itself (one line; empty when all is well).
     pub fn file_notice(&self) -> String {
-        String::new()
+        self.file_notice.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     pub fn set_gain_db(&self, db: f32) {
@@ -374,13 +404,19 @@ impl Audio {
         }
     }
 
-    /// Output volume and the output meter.
+    /// Output volume, then the limiter (identity up to 0.8, bends towards 1.0 above, never past
+    /// it), then the output meter. The last stage before the device: the voice mix, the
+    /// loopback test and an output volume above unity all end up under the same ceiling, so
+    /// nothing is hard-clipped by the device callback.
     pub fn condition_output(&self, buf: &mut [f32]) {
         let v = f32::from_bits(self.volume.load(Ordering::Relaxed));
         let mut peak = 0f32;
         for s in buf.iter_mut() {
             if v != 1.0 {
                 *s *= v;
+            }
+            if s.abs() > 0.8 {
+                *s = crate::gains::soft_limit(*s);
             }
             peak = peak.max(s.abs());
         }
@@ -646,8 +682,8 @@ pub mod dev {
         let inputs = host.input_devices().map(|i| i.filter_map(|d| info(&d)).collect()).unwrap_or_default();
         let outputs = host.output_devices().map(|i| i.filter_map(|d| info(&d)).collect()).unwrap_or_default();
         Ok(Listing {
-            inputs: tidy(inputs),
-            outputs: tidy(outputs),
+            inputs: super::selectable(tidy(inputs)),
+            outputs: super::selectable(tidy(outputs)),
             default_input: host.default_input_device().and_then(|d| info(&d)),
             default_output: host.default_output_device().and_then(|d| info(&d)),
         })

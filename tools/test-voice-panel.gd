@@ -392,7 +392,15 @@ func _audio_checks(panel) -> void:
 	check(scrolls.is_empty(), "no scroll container, scroll bar or drop-down list anywhere in the panel (%d)" % scrolls.size())
 	# Choosing the last one is one request.
 	panel.choose("voice.input", "i39")
-	check(true, "choose issues the request without a script error")
+	var nd := {}
+	var st := [JSON.parse_string(panel.menu.tree_json())["root"]]
+	while not st.is_empty():
+		var c: Dictionary = st.pop_back()
+		if c["id"] == "voice.input":
+			nd = c
+		for k in c["children"]:
+			st.append(k)
+	check(nd.get("pending", false) == true and str(nd.get("target", "")).contains("i39"), "choosing device forty is one request, shown pending on the select: pending=%s target=%s" % [nd.get("pending"), nd.get("target")])
 	# 2. Long names: clipped to the line, the whole name on the tooltip.
 	var long_in := "Razer Seiren Elite Professional Studio Condenser USB Microphone (Analog Stereo, Front Panel)"
 	var la := _audio([_dev("i0", "Microphone 0", true), _dev("long", long_in)], [_dev("o0", "Speakers 0", true)], {"input": {"selected": "long", "active": long_in}})
@@ -443,6 +451,31 @@ func _audio_checks(panel) -> void:
 	check(kept.contains("\"mute_hint\":false"), "and the setting is saved where the menu keeps it: %s" % kept)
 	panel.activate("volume.hint")
 	check(_node(panel, "volume.hint").text.ends_with("Mute hint: on") and JSON.parse_string(panel.menu.tree_json())["hud"]["monitor"] == true, "on again: the lease is back")
+	# 7. The menu's own settings live beside this profile's audio.json, not in the Godot user dir
+	# that every profile of one account shares: a hint turned off in profile A is on in profile B.
+	var prof := OS.get_temp_dir().path_join("prim-vp-prof-%d" % OS.get_process_id())
+	var PP = load("res://ui/voice_panel.gd")
+	OS.set_environment("PRIM_AUDIO_SETTINGS", prof.path_join("a").path_join("audio.json"))
+	var pa = PP.new()
+	panel.get_parent().add_child(pa)
+	pa.setup(null)
+	pa.inject(JSON.stringify(_ints(_with(few))), JSON.stringify({"tab": "volumes"}))
+	pa.activate("volume.hint")
+	var fa := prof.path_join("a").path_join("prim-menu.json")
+	check(FileAccess.file_exists(fa) and FileAccess.get_file_as_string(fa).contains("\"mute_hint\":false"), "profile A's hint setting is written beside its audio.json (%s)" % fa)
+	OS.set_environment("PRIM_AUDIO_SETTINGS", prof.path_join("b").path_join("audio.json"))
+	var pb = PP.new()
+	panel.get_parent().add_child(pb)
+	pb.setup(null)
+	pb.inject(JSON.stringify(_ints(_with(few))), JSON.stringify({"tab": "volumes"}))
+	check(_node(pb, "volume.hint").text.ends_with("Mute hint: on"), "profile B does not inherit it: %s" % _node(pb, "volume.hint").text)
+	OS.unset_environment("PRIM_AUDIO_SETTINGS")
+	DirAccess.remove_absolute(fa)
+	DirAccess.remove_absolute(prof.path_join("a"))
+	DirAccess.remove_absolute(prof.path_join("b"))
+	DirAccess.remove_absolute(prof)
+	pa.queue_free()
+	pb.queue_free()
 
 class _Calls extends Node:
 	var voice := {}
