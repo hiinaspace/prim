@@ -783,7 +783,7 @@ def main():
         if audio:
             for w in "ab":
                 name = rig.sinks[w][0]
-                rec.append(subprocess.Popen(["uv", "run", str(TOOLS / "blockclock_audio.py"), "record", name, str(rig.out / w / "audio")],
+                rec.append(subprocess.Popen(["uv", "run", str(TOOLS / "blockclock_audio.py"), "record", name, str(rig.out / w / "audio"), "--parent", str(os.getpid())],
                                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
             time.sleep(2)
         res = {"drift": sc_drift, "av": lambda r, s, x: sc_drift(r, s, x, audio=True), "propagate": sc_propagate,

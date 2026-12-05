@@ -14,7 +14,7 @@ sink=x0sink-$label
 mod=$(pactl load-module module-null-sink sink_name=$sink sink_properties=device.description=x0-null)
 before=$(journalctl -k -b | grep -c Xid)
 tools=$prim/tools
-(cd $tools && uv run blockclock_audio.py record $sink $out/audio) &
+(cd $tools && uv run blockclock_audio.py record $sink $out/audio --parent $$) &
 rec=$!
 sleep 1
 envs=(LIBMPV_ZERO_MPV_LIBRARY=$prim/.local/mpv/lib/libmpv.so.2 PRIM_NETWORK_LOCAL_ONLY=1 PRIM_XR_SCENE=1 PRIM_MEDIA=$video
