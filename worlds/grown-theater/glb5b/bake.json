@@ -1,0 +1,43 @@
+{
+ "tiles": {
+  "steep08": {
+   "mean_albedo": 0.7710296175725286,
+   "max_tilt_deg": 44.710622455169606,
+   "cells": {
+    "groundmass": 12994,
+    "coarse": 2916,
+    "phenocrysts": 146,
+    "phenocryst_area": 0.11597251892089844
+   }
+  },
+  "bed08": {
+   "mean_albedo": 0.7716596594734372,
+   "max_tilt_deg": 44.710622455169606,
+   "cells": {
+    "groundmass": 13300,
+    "coarse": 3050,
+    "phenocrysts": 154,
+    "phenocryst_area": 0.10535621643066406
+   }
+  }
+ },
+ "floor_strike": [
+  0.22693405026722327,
+  -0.9739101276962435
+ ],
+ "floor_rough_mean": 0.09123338758945465,
+ "floor_vein_frac": 0.01857471466064453,
+ "floor_vein_segments": 14735,
+ "strips": {
+  "runs": 971,
+  "band_m": 518.3265181017462,
+  "tris": 47190,
+  "verts": 49132
+ },
+ "strips_viewer": {
+  "runs": 423,
+  "band_m": 393.0456931364906,
+  "tris": 5138,
+  "verts": 5984
+ }
+}

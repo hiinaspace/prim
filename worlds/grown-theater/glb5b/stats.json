@@ -1,0 +1,24 @@
+{
+ "full": {
+  "path": "/w/out/glb5b-full/A-theater5b.glb",
+  "bytes": 17010076,
+  "texture_bytes": 9689438,
+  "strip_tris": 47190,
+  "rock_tris": {
+   "RockSteep": 30818,
+   "RockBed": 11535
+  },
+  "rib_tris": 56440
+ },
+ "viewer": {
+  "path": "/w/out/glb5b/A-theater5b-viewer.glb",
+  "bytes": 5754256,
+  "texture_bytes": 1712876,
+  "strip_tris": 5138,
+  "rock_tris": {
+   "RockSteep": 30818,
+   "RockBed": 11535
+  },
+  "rib_tris": 56440
+ }
+}

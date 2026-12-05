@@ -19,7 +19,8 @@ def _cell_values(cell, vals):
 
 
 def granite_tile(n=1024, size_m=0.8, seed=11, grain_cm=(0.70, 0.28), pheno_cm=(3.2, 1.6), pheno_frac=0.15, cleave_deg=(6.0, 12.0),
-                 angles_deg=(0.0, 60.0, 120.0), film_frac=0.06, striae=True):
+                 angles_deg=(0.0, 60.0, 120.0), film_frac=0.06, striae=True, ground_deg=None, groove_scale=1.0):
+    ground_deg = cleave_deg if ground_deg is None else ground_deg
     rng = np.random.default_rng(seed)
     X, Y = d4.pix_grid(n)
     m = lambda cm: cm / 100.0 / size_m
@@ -44,7 +45,7 @@ def granite_tile(n=1024, size_m=0.8, seed=11, grain_cm=(0.70, 0.28), pheno_cm=(3
     # ---- groundmass: anisotropic fine grains with a size spread (two superposed populations, the finer one wins where it is nearer a border)
     cell, d1, d2, tc, pts = d4.voronoi(n, int(round(1 / m(grain_cm[0]))), int(round(1 / m(grain_cm[1]))), seed + 1, jitter=0.95)
     lab = orient_for(cell, len(pts))
-    mag = np.radians(rng.uniform(*cleave_deg, len(pts)))
+    mag = np.radians(rng.uniform(*ground_deg, len(pts)))
     jit = rng.normal(0, np.radians(1.2), (len(pts), 2))
     tv = np.tan(mag)[:, None] * dirs[lab] + jit
     sx += tv[cell, 0]; sy += tv[cell, 1]
@@ -52,7 +53,7 @@ def granite_tile(n=1024, size_m=0.8, seed=11, grain_cm=(0.70, 0.28), pheno_cm=(3
     gw = m(0.18)
     ctr = tc / np.maximum(np.linalg.norm(tc, axis=2, keepdims=True), 1e-9)
     gdepth = rng.uniform(0.25, 0.8, len(pts))[cell]
-    gs = d4.groove(e, gw, 0.5 * gw * 2.2) * gdepth
+    gs = d4.groove(e, gw, 0.5 * gw * 2.2) * gdepth * groove_scale
     sx += gs * ctr[..., 0]; sy += gs * ctr[..., 1]
     # a coarser grain population in patches (grain size varies across the rock)
     patch = ndimage.gaussian_filter(np.clip((d4.smooth_periodic(n, 0.2, 0.5, seed + 3) - 0.2) * 2.0, 0, 1), 2)

@@ -38,6 +38,7 @@ def hash01(i, salt=0):
     return (x & 0xFFFFFF) / float(0x1000000)
 
 
+OFFSHOOT_RATE = 3.0
 BAND_P = 1.15  # metres between luminescent strata along the bedding normal
 
 
@@ -148,7 +149,7 @@ def vein_geometry(rng):
                 taper = 0.45 + 0.55 * np.sin(np.pi * (0.1 + 0.8 * (t0 + t1) / 2))
                 seg(a, bb, w0 * taper * (0.8 + 0.4 * rng.random()), k)
             # fine offshoots along the run
-            for _ in range(rng.poisson(L * 3.0)):
+            for _ in range(rng.poisson(L * OFFSHOOT_RATE)):
                 t = rng.random()
                 pt = (s + (s2 - s) * t, c + (c2 - c) * t)
                 offshoot(pt, ang + rng.choice([-1, 1]) * np.radians(rng.uniform(22, 62)), rng.uniform(0.06, 0.45), w0 * rng.uniform(0.25, 0.5), k, 0)
