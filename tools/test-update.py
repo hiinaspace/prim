@@ -144,7 +144,7 @@ def main():
     work.mkdir(parents=True, exist_ok=True)
     (work / MARKER).write_text("made by tools/test-update.py\n")
     (work / "CACHEDIR.TAG").write_text("Signature: 8a477f597d28d172789f06886806bc55\n# regenerable test output\n")
-    for d in ("opt/app", "home/prim", "run/user/1000"):
+    for d in ("opt/app", "opt/other", "home/prim", "run/user/1000"):
         (a.rootfs / d).mkdir(parents=True, exist_ok=True)
 
     # feeds: pack the three versions in order with Velopack, snapshot after beta.2 and after beta.10
