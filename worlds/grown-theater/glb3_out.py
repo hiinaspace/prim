@@ -140,7 +140,7 @@ class Glb3:
 
     def write(self, path, scene_name):
         gltf = {"asset": {"version": "2.0", "generator": self.generator},
-                "extensionsUsed": ["PRIM_world", "KHR_lights_punctual", "KHR_materials_unlit"],
+                "extensionsUsed": ["PRIM_world", "KHR_lights_punctual", "KHR_materials_unlit"] + sorted({k for m in self.mats for k in m.get("extensions", {})} - {"KHR_materials_unlit"}),
                 "extensions": {"KHR_lights_punctual": {"lights": [{"type": "directional", "color": [1, 1, 1], "intensity": 0.3, "name": "Sun"}]},
                                "PRIM_world": dict({"version": 1, "environment": self.env}, **({"materials": self.markup} if self.markup else {}))},
                 "scene": 0, "scenes": [{"name": scene_name, "nodes": self.root}],

@@ -296,7 +296,7 @@ def glow_strips(ch, rock, fb, log=log, subdiv=2, zmin=-2.4, step=1, minrun=0.08,
 
 
 # ---- floor -------------------------------------------------------------------------------------------------------------------------------
-def bake_floor5b(ch, log=log, lum=(70, 175), rough_v=0.42, offshoot=1.0, warm_rgb=(1.0, 0.97, 0.91)):
+def bake_floor5b(ch, log=log, lum=(70, 175), rough_v=0.42, offshoot=1.0, warm_rgb=(1.0, 0.97, 0.91), veins=True):
     S = g5.FLOOR_ATLAS
     x0, x1, z0, z1 = g5.FLOOR_BOX
     xs = x0 + (np.arange(S) + 0.5) / S * (x1 - x0); zs = z0 + (np.arange(S) + 0.5) / S * (z1 - z0)
@@ -320,11 +320,15 @@ def bake_floor5b(ch, log=log, lum=(70, 175), rough_v=0.42, offshoot=1.0, warm_rg
     lowf = fb.value(np.stack([gx.ravel(), np.zeros(m * m), gz.ravel()], 1), 3.0, 29.0).reshape(m, m)
     lowf = ndimage.zoom(lowf, S / m, order=1)[:S, :S].astype(np.float32)
     g5.OFFSHOOT_RATE = offshoot  # fewer, shorter twigs: cracks, not branches
-    segs = g5.vein_geometry(np.random.default_rng(77))
-    # iteration 5b: veins a little wider (min 5 mm, so a vein is at least ~2 texels and survives mip-mapping) and stronger
-    segs = [(a, b, max(w * 1.35, 0.0045), 0.75 + 0.25 * k) for a, b, w, k in segs]
-    vein = g5.rasterize_veins(segs, hb, S)
-    vk = np.clip(vein * 1.25, 0, 1)
+    if veins:
+        segs = g5.vein_geometry(np.random.default_rng(77))
+        # iteration 5b: veins a little wider (min 5 mm, so a vein is at least ~2 texels and survives mip-mapping) and stronger
+        segs = [(a, b, max(w * 1.35, 0.0045), 0.75 + 0.25 * k) for a, b, w, k in segs]
+        vein = g5.rasterize_veins(segs, hb, S)
+        vk = np.clip(vein * 1.25, 0, 1)
+    else:  # iteration 8: no veins at all, the slab is one dark granite
+        segs = []
+        vk = np.zeros((S, S), np.float32)
     base = 27 + 3.0 * tone_s + 2.0 * lowf - 11 * joint
     lumv = lum[0] + lum[1] * vk  # lighter calcite fill
     cool = np.stack([base * 0.97, base * 1.0, base * 1.08], 2)
@@ -477,7 +481,7 @@ def bake(out):
 
 
 # ---- glb ---------------------------------------------------------------------------------------------------------------------------------
-def make_glb5b(path, geo, tex, strips, viewer=False, tile_m=0.8, emissive=0.90):
+def make_glb5b(path, geo, tex, strips, viewer=False, tile_m=0.8, emissive=0.90, tag="5b-A", floor_clearcoat=False):
     from glb4_out import Glb4
     rock, floor, tube, blob = geo["rock"], geo["floor"], geo["tube"], geo["blob"]
     g = Glb4("worlds/grown-theater/grow5b.py")
@@ -556,7 +560,9 @@ def make_glb5b(path, geo, tex, strips, viewer=False, tile_m=0.8, emissive=0.90):
         rib_tris += int(len(b["idx"]))
         nm = "Ribs" if rel == 0 else f"RibsGlow{i}"
         nodes.append((nm, g.mesh(nm, b["pos"], b["nrm"], b["idx"], m_ribs[i], uv=b["uv"], tan=b["tan"] if tn else None, col=b["col"] if tn else None)))
-    g.build(nodes, screen_light=dict(energy=1.0, range=14.0), extras={"variant": "5b-A", "grown_theater_5b": True, "detail_tile_m": TL, "emissive": e})
+    if floor_clearcoat:  # KHR_materials_clearcoat for viewers that read it (three.js); the Godot client reads the PRIM_world markup above
+        g.mats[m_floor]["extensions"] = {"KHR_materials_clearcoat": {"clearcoatFactor": 1.0, "clearcoatRoughnessFactor": 0.03}}
+    g.build(nodes, screen_light=dict(energy=1.0, range=14.0), extras={"variant": tag, "grown_theater_5b": True, "detail_tile_m": TL, "emissive": e})
     g.env.update(ambient=[0.10, 0.10, 0.11], ambient_energy=1.0)
     size = g.write(path, "grown-theater-5b A")
     return dict(path=str(path), bytes=size, texture_bytes=g.image_bytes, strip_tris=int(len(strips["idx"])), rock_tris=counts, rib_tris=rib_tris)

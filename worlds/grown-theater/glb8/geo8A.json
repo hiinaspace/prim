@@ -1,0 +1,298 @@
+{
+ "variant": "A",
+ "params": {
+  "R0": 0.025,
+  "bevel_s": 0.014,
+  "bevel_l": 0.014,
+  "bevel_bias": 0.0,
+  "wear1": 0.25,
+  "wear2": 0.0,
+  "wear_cap": 0.012,
+  "spall_r": [
+   0.025,
+   0.055
+  ],
+  "spall_p": 0.35,
+  "warp": 0.0,
+  "lam": [
+   1.2,
+   0.6,
+   0.3
+  ],
+  "step": 0.0,
+  "step_frac": 0.0,
+  "fsmooth": 0.0,
+  "tris": 130000,
+  "sheet_frac": 0.25,
+  "split_deg": 3.0
+ },
+ "shell": {
+  "rock_tris": 130291,
+  "rock_verts": 105435,
+  "floor_tris": 108,
+  "charts": 3044,
+  "atlas": [
+   2048,
+   2048
+  ],
+  "utilization": 0.5536317825317383,
+  "texels_per_m": 46.0,
+  "area_m2": 559.6045143379988,
+  "planar_face_frac": 0.9511785157838991,
+  "corner_split_frac": 0.04681315926144809
+ },
+ "ribs": {
+  "tube": {
+   "inside_before": 70,
+   "inside_before_gt3cm": 38,
+   "inside_after": 0,
+   "moved": 79,
+   "max_move": 0.300096243619919,
+   "within_3cm_of_surface": 0.002003274168533517
+  },
+  "blob": {
+   "inside_before": 0,
+   "inside_before_gt3cm": 0,
+   "inside_after": 0,
+   "moved": 0,
+   "max_move": 0.0,
+   "within_3cm_of_surface": 0.0
+  }
+ },
+ "spalls": 758,
+ "creases": {
+  "hard_split": {
+   "edges": 2135,
+   "longest": 7.32,
+   "total": 845.7,
+   "over1": 522.56,
+   "n_over1": 274,
+   "hist": {
+    "0-0.25": {
+     "n": 184,
+     "length_m": 23.35
+    },
+    "0.25-0.5": {
+     "n": 292,
+     "length_m": 110.82
+    },
+    "0.5-1": {
+     "n": 269,
+     "length_m": 188.99
+    },
+    "1-2": {
+     "n": 187,
+     "length_m": 266.15
+    },
+    "2-4": {
+     "n": 76,
+     "length_m": 200.38
+    },
+    ">=4": {
+     "n": 11,
+     "length_m": 56.03
+    }
+   },
+   "top": [
+    {
+     "length": 7.32,
+     "centre": [
+      -0.08,
+      3.58,
+      -6.0
+     ]
+    },
+    {
+     "length": 6.07,
+     "centre": [
+      -4.75,
+      1.98,
+      -2.02
+     ]
+    },
+    {
+     "length": 5.38,
+     "centre": [
+      -3.77,
+      2.16,
+      -1.82
+     ]
+    },
+    {
+     "length": 5.33,
+     "centre": [
+      -1.19,
+      2.45,
+      5.39
+     ]
+    },
+    {
+     "length": 4.98,
+     "centre": [
+      1.88,
+      3.89,
+      5.27
+     ]
+    },
+    {
+     "length": 4.89,
+     "centre": [
+      0.77,
+      0.94,
+      5.75
+     ]
+    }
+   ],
+   "dihedral_edges": 195225
+  },
+  "geometry_only": {
+   "edges": 3872,
+   "longest": 7.32,
+   "total": 1127.0,
+   "over1": 600.43,
+   "n_over1": 307,
+   "hist": {
+    "0-0.25": {
+     "n": 1169,
+     "length_m": 102.15
+    },
+    "0.25-0.5": {
+     "n": 460,
+     "length_m": 173.02
+    },
+    "0.5-1": {
+     "n": 358,
+     "length_m": 251.36
+    },
+    "1-2": {
+     "n": 207,
+     "length_m": 296.73
+    },
+    "2-4": {
+     "n": 85,
+     "length_m": 225.81
+    },
+    ">=4": {
+     "n": 15,
+     "length_m": 77.89
+    }
+   },
+   "top": [
+    {
+     "length": 7.32,
+     "centre": [
+      -0.08,
+      3.58,
+      -6.0
+     ]
+    },
+    {
+     "length": 6.99,
+     "centre": [
+      -0.26,
+      0.87,
+      5.81
+     ]
+    },
+    {
+     "length": 6.51,
+     "centre": [
+      -0.6,
+      2.52,
+      5.37
+     ]
+    },
+    {
+     "length": 6.19,
+     "centre": [
+      -3.81,
+      2.01,
+      -1.47
+     ]
+    },
+    {
+     "length": 6.07,
+     "centre": [
+      -4.75,
+      1.98,
+      -2.02
+     ]
+    },
+    {
+     "length": 5.82,
+     "centre": [
+      1.09,
+      0.02,
+      -6.0
+     ]
+    }
+   ],
+   "dihedral_edges": 195225
+  }
+ },
+ "flatness": {
+  "geom_lt1deg": 0.49862393410462935,
+  "geom_lt2deg": 0.5713665289566442,
+  "geom_lt5deg": 0.6455554137510828,
+  "shaded_lt2deg": 0.29101377526192956,
+  "geom_lt2deg_away_from_screen": 0.6639832872416243,
+  "area_m2": 559.6045143379988,
+  "tris": 130291,
+  "tris_per_m2": 232.8269280567397
+ },
+ "triangles": {
+  "floor": 108,
+  "rock": 130291,
+  "ribs": 56440,
+  "total": 186839
+ },
+ "seam_candidates": {
+  "arete": 286,
+  "sheet": 180,
+  "area_m2": 57.96071742106153,
+  "length_m": 716.8738316793779
+ },
+ "joint_normals": [
+  [
+   -0.1523531098234248,
+   0.9876883405951378,
+   -0.035500306752965935
+  ],
+  [
+   0.5893331515822339,
+   0.6917942321176177,
+   0.4172615209373465
+  ],
+  [
+   -0.08608476869421527,
+   0.8458403160192688,
+   0.5264442728297907
+  ]
+ ],
+ "chamber": {
+  "seed": 202,
+  "w0": 4.0,
+  "wfan": 1.0,
+  "fan_pow": 1.4,
+  "curve": 0.9,
+  "H0": 3.6,
+  "Hback": 5.4,
+  "vault": 0.9,
+  "floor": "ramp",
+  "zr0": 2.0,
+  "ramp_rise": 0.0,
+  "amp": 0.85,
+  "warp": 0.5,
+  "ledge": 0.25,
+  "bias": 0.06,
+  "spacing": [
+   0.34,
+   0.6,
+   0.85
+  ],
+  "jitter": 0.4,
+  "chips": 26,
+  "tilt0": 9.0
+ },
+ "seconds": 240.2
+}

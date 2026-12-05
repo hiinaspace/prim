@@ -203,7 +203,7 @@ def _wear_slab(args):
         K1 = np.maximum(fv - G3[ix], 0)
         K2 = np.maximum(fv - G6[:, :, o:o + n][ix], 0)
         S1 = sstep(-0.3, 1.0, ch.wn1(P)); S2 = sstep(-0.2, 1.0, ch.wn2(P))
-        fb = fb - mw * np.minimum(prm["wear1"] * K1 * S1 + prm["wear2"] * K2 * S2, 0.08)
+        fb = fb - mw * np.minimum(prm["wear1"] * K1 * S1 + prm["wear2"] * K2 * S2, prm.get("wear_cap", 0.08))
         out[ix] = fb.astype(np.float32)
         # spall candidates: surface voxels on strongly convex edges
         sm = (np.abs(fv) < 0.011) & (K1 > 0.008) & (mw > 0.2)
