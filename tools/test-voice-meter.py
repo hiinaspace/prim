@@ -410,12 +410,27 @@ def run(rig, prim: Path, env: dict, out: Path, leak: bool, godot: str | None = N
         check(not v.get("mic"), "after the test the microphone is muted, as the person left it", f"mic={v.get('mic')}")
         sn = click.do("snapshot")
         check(line(sn, "voice.test")[3:5] == ["", "Test mic"], "the test button is back to Test mic", repr(line(sn, "voice.test")))
-        # leaving: the panel process ends, its meter lease is released, the microphone closes
-        click.do("quit", wait=1)
+        # Two clients of the same kind: a second panel (another process) holds the meter too; the
+        # first one closing must not take the second's lease with it (they ask under different names).
+        click2 = vda.Click(rig, godot, client, r.senv, out, name="click2")
+        click2.do("show", True, wait=60)
+        click2.do("snapshot", wait=60)
+        time.sleep(1.5)  # its first lease is in
+        click.do("free")
+        gaps = 0
+        for _ in range(25):
+            if r.captures() == []:
+                gaps += 1
+            time.sleep(0.1)
+        check(gaps == 0, "one client closing its menu does not take the other's meter lease with it", f"{gaps} samples with no capture stream")
+        # leaving: the panel process ends, its meter lease is RELEASED (not left to lapse: the lease
+        # lasts 3 s, so a stream that is closed in well under that was let go on the way out)
+        click2.do("quit", wait=1)
         t0 = time.time()
-        closed = wait_for(lambda: r.captures() == [], 8)
-        check(bool(closed) and time.time() - t0 < 6.5, "the panel exits: its microphone lease is released and the stream closes",
-              f"after {time.time() - t0:.1f} s: {', '.join(r.captures())}")
+        closed = wait_for(lambda: r.captures() == [], 8, 0.05)
+        took = time.time() - t0
+        check(bool(closed) and took < 1.5, "the panel exits: its meter lease is released at once, not left to expire in 3 s",
+              f"after {took:.1f} s: {', '.join(r.captures())}")
 
     # --- no device ---------------------------------------------------------------------------
     server = next(p for p in rig.procs if getattr(p, "pname", "") == "pipewire-pulse")

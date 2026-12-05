@@ -241,10 +241,25 @@ fn the_dump_is_one_stable_line_per_node() {
     assert!(d.iter().any(|l| l.starts_with("voice.mic|toggle|1|off|Microphone: Muted|")), "{d:#?}");
     assert!(d.iter().any(|l| l.starts_with("voice.meter|meter|0|none|Microphone level|")), "{d:#?}");
     assert!(d.iter().any(|l| l.starts_with("tab.own|tab|1|selected|Your voice|")));
-    // Every line has the same six fields.
+    // Every line has the same seven fields.
     for l in &d[1..] {
-        assert_eq!(l.split('|').count(), 6, "{l}");
+        assert_eq!(l.split('|').count(), 7, "{l}");
     }
+}
+
+#[test]
+fn the_dump_says_what_the_meter_and_a_pending_toggle_draw() {
+    let mut r = ready();
+    r.level = Some(MicLevel { rms_db: -30.0, peak_db: -6.0 });
+    r.level_at_ms = Some(r.now_ms);
+    let t = tree(&r, &UiState::default());
+    let d = dump::dump(&t);
+    let m = d.iter().find(|l| l.starts_with("voice.meter|")).unwrap();
+    // -60..0 dB: -30 fills half, the peak at -6 is at 0.90, marks at -18 and -6
+    assert!(m.ends_with("|fill=0.50;peak=0.90;marks=0.70,0.90"), "{m}");
+    let (ui, _) = update(UiState::default(), &r, Event::Activate { id: "voice.mic".into() });
+    let d = dump::dump(&tree(&r, &ui));
+    assert!(d.iter().any(|l| l.starts_with("voice.mic|toggle|") && l.ends_with("|pending")), "{d:#?}");
 }
 
 #[test]

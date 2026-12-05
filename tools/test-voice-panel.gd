@@ -56,6 +56,15 @@ func states(dir: String) -> Array:
 	v["mic"] = true
 	out.append(["live", reports(v), {}])
 	out.append(["none yet", reports(null), {}])
+	# a long wrapped device error, and the meter at its scale's ends and middle
+	var e := ready_voice()
+	e["audio_open"] = false
+	e["audio_error"] = "the microphone would not open: input config: ALSA function 'snd_pcm_open' failed with error 'No such device or address (os error 6)' while trying device hw:CARD=Microphone,DEV=0 after trying plughw, default, sysdefault and every other name the host lists"
+	out.append(["long error", reports(e), {}])
+	for db in [-100.0, -60.0, -30.0, 0.0]:
+		var m := ready_voice()
+		m["mic_level"] = {"rms_db": db, "peak_db": minf(db + 10.0, 0.0)}
+		out.append(["meter %d dB" % int(db), reports(m), {}])
 	out.append(["stale", reports(ready_voice(), {"now_ms": T0 + 5000}), {}])
 	out.append(["unwired", reports(ready_voice(), {"unwired": ["devices", "voice_volume", "person_volume"]}), {}])
 	for n in [0, 4, 5, 10, 11, 15]:
@@ -156,6 +165,45 @@ func _init() -> void:
 		if n["id"] == "voice.mic":
 			mic = n
 	check(mic != null and mic["pending"], "the press is pending in the tree")
+	# While the request is out the toggle DRAWS it (a bar on the Control), and the dump says so.
+	check(_draw_of(panel, "voice.mic") == "pending", "a pending mute is drawn as pending: '%s'" % _draw_of(panel, "voice.mic"))
+	panel.inject(JSON.stringify(reports(ready_voice())))
+	check(_draw_of(panel, "voice.mic") == "", "an idle toggle draws no pending bar: '%s'" % _draw_of(panel, "voice.mic"))
+	# The meter's scale is the tree's: -30 dB on -60..0 fills half, with marks at -18 and -6.
+	var lv := ready_voice()
+	lv["mic_level"] = {"rms_db": -30.0, "peak_db": -6.0}
+	panel.inject(JSON.stringify(reports(lv)))
+	check(_draw_of(panel, "voice.meter") == "fill=0.50;peak=0.90;marks=0.70,0.90", "the meter draws the tree's scale: " + _draw_of(panel, "voice.meter"))
+	var bar: ProgressBar = panel._controls["voice.meter"].get_node("Bar")
+	check(bar.min_value == -60.0 and bar.max_value == 0.0, "the meter bar's own range is -60..0: %s..%s" % [bar.min_value, bar.max_value])
+	# A long error stays in its slot: whole lines, then an ellipsis; the rest is on the tooltip.
+	var le := ready_voice()
+	le["audio_open"] = false
+	le["audio_error"] = "x".repeat(10) + " " + "very long device error ".repeat(30)
+	panel.inject(JSON.stringify(reports(le)))
+	for id in ["notice.voice", "notice.action"]:
+		var nc: Control = panel._controls[id]
+		check(nc.size.y <= 44.0 and nc.get_minimum_size().y <= 44.0, "%s stays inside its 44 px slot: size %s, wants %s" % [id, nc.size.y, nc.get_minimum_size().y])
+	check(panel._controls["notice.voice"].tooltip_text.length() > 100, "the full error is on the tooltip")
+	# Only a test this panel started is renewed.
+	var rec := ready_voice()
+	rec["loopback"] = {"state": "recording", "t": 1.0, "of": 4.0, "reason": "", "refused": ""}
+	panel.inject(JSON.stringify(reports(rec)))
+	check(not panel.menu.test_running(), "another client's recording is not this panel's to renew")
+	panel.inject(JSON.stringify(reports(ready_voice())))
+	panel.activate("voice.test")
+	panel.inject(JSON.stringify(reports(rec)))
+	check(panel.menu.test_running(), "a test this panel started is renewed")
+	panel.inject(JSON.stringify(reports(ready_voice())))
+	check(not panel.menu.test_running(), "and it is not, once it ended")
+	# Two clients of the same kind hold separate meter leases.
+	var a = P.new()
+	var b = P.new()
+	root.add_child(a)
+	root.add_child(b)
+	a.setup(_Calls.new())
+	b.setup(_Calls.new())
+	check(a._who != "" and a._who != b._who, "two panels ask as different requesters: %s / %s" % [a._who, b._who])
 	# A press on a disabled control says why, and sends nothing.
 	panel.inject(JSON.stringify(reports(ready_voice(), {"unwired": ["devices"]})))
 	panel.activate("voice.input")
@@ -173,6 +221,22 @@ func _init() -> void:
 			v = l.split("|")[3]
 	check(v == "40", "set_slider moves the slider: " + v)
 	quit(1 if bad > 0 else 0)
+
+class _Calls extends Node:
+	var voice := {}
+	var members := {}
+	var names := {}
+	var me := ""
+	func voice_age_ms() -> int: return 0
+	func short(k) -> String: return str(k)
+	func call_session(_op: String, _arg: String, _extra, _cb: Callable) -> void: pass
+	func _apply_session(_d) -> void: pass
+
+func _draw_of(panel, id: String) -> String:
+	for l in panel.dump():
+		if l.begins_with(id + "|"):
+			return l.split("|")[6]
+	return "?"
 
 func _flat(n: Dictionary) -> Array:
 	var out := [n]

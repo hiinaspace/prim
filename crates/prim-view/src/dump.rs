@@ -5,9 +5,12 @@
 //! contract between the two: each side computes them on its own from its own data (the tree's
 //! fields here, the Controls' own text, state and rectangle there).
 //!
-//!   id | role | enabled(1/0) | value | text | x,y,w,h
+//!   id | role | enabled(1/0) | value | text | x,y,w,h | draw
 //!
-//! `value` is the state word or number a Control holds; `text` is the text it shows.
+//! `value` is the state word or number a Control holds; `text` is the text it shows; `draw` is
+//! what the Control paints beyond that, so a renderer that gets it wrong cannot pass on the
+//! numbers alone: a meter's fill, peak and mark positions as fractions of its bar (two decimals),
+//! and `pending` on a toggle whose request is outstanding.
 
 use crate::tree::*;
 
@@ -54,9 +57,33 @@ pub fn text_of(n: &Node) -> String {
     }
 }
 
+fn frac(r: &Range, v: f64) -> String {
+    format!("{:.2}", ((v - r.min) / (r.max - r.min)).clamp(0.0, 1.0))
+}
+
+pub fn draw_of(n: &Node) -> String {
+    match n.role {
+        Role::Toggle if n.pending => "pending".into(),
+        Role::Meter => {
+            let Some(r) = &n.range else { return String::new() };
+            let fill = match &n.value {
+                Value::Number(v) => frac(r, *v),
+                _ => "none".into(),
+            };
+            let peak = match (&n.value, n.secondary) {
+                (Value::Number(_), Some(p)) => frac(r, p),
+                _ => "none".into(),
+            };
+            let marks: Vec<String> = r.notches.iter().map(|m| frac(r, *m)).collect();
+            format!("fill={fill};peak={peak};marks={}", marks.join(","))
+        }
+        _ => String::new(),
+    }
+}
+
 pub fn line(n: &Node) -> String {
     format!(
-        "{}|{}|{}|{}|{}|{},{},{},{}",
+        "{}|{}|{}|{}|{}|{},{},{},{}|{}",
         n.id,
         role_name(n.role),
         n.enabled as u8,
@@ -65,7 +92,8 @@ pub fn line(n: &Node) -> String {
         n.rect.x,
         n.rect.y,
         n.rect.w,
-        n.rect.h
+        n.rect.h,
+        draw_of(n)
     )
 }
 

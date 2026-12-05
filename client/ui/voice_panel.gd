@@ -35,9 +35,12 @@ var _tick := 0.0
 var _lease := 0.0
 var _monitor_sent := false
 var _sock := ""
+# This panel's own requester id: two clients (or two panels) never share a meter lease.
+var _who := ""
 
 
 func setup(s, v = null, sock := "") -> void:
+	_who = "menu-%d-%d" % [OS.get_process_id(), get_instance_id()]
 	session = s
 	video = v
 	_sock = sock
@@ -95,16 +98,24 @@ func _sync() -> void:
 	menu.sync("" if v.is_empty() else JSON.stringify(v), age, JSON.stringify(people), JSON.stringify(unwired))
 
 
-## One lease per requester ("menu"): the meter's, renewed about once a second while the meter
+## One lease per requester (this panel's `_who`): the meter's, renewed about once a second while the meter
 ## is showing, released the moment it is not; and the test's, renewed while a test runs.
 func _leases(want: bool) -> void:
 	if want:
-		session.call_session("monitor_on", "menu", [], _take_status)
+		session.call_session("monitor_on", _who, [], _take_status)
 	elif _monitor_sent:
-		session.call_session("monitor_off", "menu", [], _take_status)
+		session.call_session("monitor_off", _who, [], _take_status)
 	_monitor_sent = want
 	if menu.test_running():
 		session.call_session("test_renew", "", [], _take_status)
+
+
+## Freed or quitting: give the lease up now, not three seconds from now. A request sent from
+## here would die with the process, so this one waits until the session has heard it.
+func _exit_tree() -> void:
+	if _monitor_sent and menu != null and session != null:
+		menu.release_monitor(_who)
+		_monitor_sent = false
 
 
 func _take_status(d: Dictionary) -> void:
@@ -251,6 +262,8 @@ func _make(n: Dictionary) -> Control:
 			var l := Label.new()
 			l.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 			l.clip_text = true
+			l.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+			l.add_theme_font_size_override("font_size", 14)
 			l.mouse_filter = Control.MOUSE_FILTER_IGNORE
 			l.vertical_alignment = VERTICAL_ALIGNMENT_CENTER if n["role"] == "label" else VERTICAL_ALIGNMENT_TOP
 			return l
@@ -260,6 +273,14 @@ func _make(n: Dictionary) -> Control:
 			b.clip_text = true
 			b.pressed.connect(func(): _do(menu.activate(id)))
 			b.gui_input.connect(func(e): _disabled_press(e, b, id))
+			if n["role"] == "toggle":
+				# a request is outstanding: a bar along the bottom edge, shown until it is answered
+				var pend := ColorRect.new()
+				pend.name = "Pending"
+				pend.color = Color(1.0, 0.85, 0.3)
+				pend.mouse_filter = Control.MOUSE_FILTER_IGNORE
+				pend.visible = false
+				b.add_child(pend)
 			if n["role"] == "button":
 				var pr := ProgressBar.new()
 				pr.name = "Progress"
@@ -309,8 +330,6 @@ func _make(n: Dictionary) -> Control:
 			bar.name = "Bar"
 			bar.show_percentage = false
 			bar.step = 0.0
-			bar.min_value = -100.0
-			bar.max_value = 0.0
 			bar.mouse_filter = Control.MOUSE_FILTER_IGNORE
 			c.add_child(bar)
 			var peak := ColorRect.new()
@@ -356,6 +375,11 @@ func _update(n: Dictionary) -> void:
 		match str(n["role"]):
 			"label", "notice":
 				c.text = str(n["text"])
+				# However long the text, it keeps to its slot: whole lines that fit, then an
+				# ellipsis; the full text is on the tooltip.
+				c.max_lines_visible = maxi(1, int(float(r["h"]) / 20.0))
+				if tip == "":
+					c.tooltip_text = c.text
 				c.add_theme_color_override("font_color", _tone(str(n["tone"])))
 			"button":
 				c.text = str(n["label"])
@@ -368,6 +392,10 @@ func _update(n: Dictionary) -> void:
 			"toggle":
 				c.text = "%s: %s" % [n["label"], n["text"]]
 				c.disabled = not on
+				var pend: ColorRect = c.get_node("Pending")
+				pend.visible = bool(n["pending"])
+				pend.position = Vector2(4, c.size.y - 5)
+				pend.size = Vector2(c.size.x - 8, 3)
 				c.set_meta("unknown", n["value"]["t"] == "unknown")
 				c.set_pressed_no_signal(n["value"]["t"] == "bool" and n["value"]["v"] == true)
 				c.add_theme_color_override("font_color", _tone(str(n["tone"])))
@@ -434,6 +462,27 @@ func _update_meter(c: Control, n: Dictionary) -> void:
 	var bar: ProgressBar = c.get_node("Bar")
 	bar.position = Vector2(0, 24)
 	bar.size = Vector2(w, h - 24)
+	# the scale and its marks are the tree's, not ours
+	var rg: Dictionary = n["range"]
+	bar.min_value = float(rg["min"])
+	bar.max_value = float(rg["max"])
+	var notches: Array = rg["notches"]
+	var marks: Array = c.get_meta("marks", [])
+	while marks.size() < notches.size():
+		var m := ColorRect.new()
+		m.color = Color(1, 1, 1, 0.55)
+		m.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		m.name = "Mark%d" % marks.size()
+		c.add_child(m)
+		marks.append(m)
+	c.set_meta("marks", marks)
+	for i in marks.size():
+		var m: ColorRect = marks[i]
+		m.visible = i < notches.size()
+		if m.visible:
+			var mf := clampf((float(notches[i]) - bar.min_value) / (bar.max_value - bar.min_value), 0.0, 1.0)
+			m.position = Vector2(mf * (w - 2), 24)
+			m.size = Vector2(2, h - 24)
 	var has: bool = n["value"]["t"] == "number"
 	bar.set_meta("none", not has)
 	bar.value = float(n["value"]["v"]) if has else bar.min_value
@@ -608,6 +657,29 @@ func _line(c: Control) -> String:
 			enabled = not c.get_node("Next").disabled
 			text = c.get_node("Text").text
 			value = str(c.get_meta("selected", ""))
-	return "%s|%s|%s|%s|%s|%d,%d,%d,%d" % [
+	return "%s|%s|%s|%s|%s|%d,%d,%d,%d|%s" % [
 		c.get_meta("id"), role, _bool(enabled), _clean(value), _clean(text),
-		int(c.position.x), int(c.position.y), int(c.size.x), int(c.size.y)]
+		int(c.position.x), int(c.position.y), int(c.size.x), int(c.size.y), _draw(c, role)]
+
+
+## What the Control paints beyond its text and value, read back from the Controls themselves
+## (the meter's fill, the peak and the marks as fractions of the bar; a pending toggle).
+func _draw(c: Control, role: String) -> String:
+	if role == "toggle":
+		return "pending" if c.get_node("Pending").visible else ""
+	if role != "meter":
+		return ""
+	var bar: ProgressBar = c.get_node("Bar")
+	var span := bar.max_value - bar.min_value
+	var fill := "none"
+	var peak := "none"
+	if not bar.get_meta("none", true):
+		fill = "%.2f" % clampf((bar.value - bar.min_value) / span, 0.0, 1.0)
+		var pk: ColorRect = c.get_node("Peak")
+		if pk.visible:
+			peak = "%.2f" % (pk.position.x / maxf(c.size.x - 2.0, 1.0))
+	var marks := []
+	for m in c.get_meta("marks", []):
+		if m.visible:
+			marks.append("%.2f" % (m.position.x / maxf(c.size.x - 2.0, 1.0)))
+	return "fill=%s;peak=%s;marks=%s" % [fill, peak, ",".join(marks)]

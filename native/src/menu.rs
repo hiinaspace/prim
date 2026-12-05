@@ -21,7 +21,11 @@ pub struct PrimMenu {
     /// A fixed clock (ms) for tests; negative: the real one.
     fixed_ms: i64,
     levels: Option<PathBuf>,
+    sock: Option<PathBuf>,
     open: bool,
+    /// A test this panel started: (ms it was asked for, has it been seen running). Only such a
+    /// test is renewed; another panel's recording is not this panel's to keep alive.
+    mine: Option<(u64, bool)>,
 }
 
 #[godot_api]
@@ -34,7 +38,9 @@ impl IRefCounted for PrimMenu {
             t0: Instant::now(),
             fixed_ms: -1,
             levels: None,
+            sock: None,
             open: true,
+            mine: None,
         }
     }
 }
@@ -71,6 +77,9 @@ impl PrimMenu {
         self.reports.now_ms = self.now();
         let (ui, intents) = update(std::mem::take(&mut self.ui), &self.reports, ev);
         self.ui = ui;
+        if intents.iter().any(|i| matches!(i, Intent::MicTest { action: TestAction::Start })) {
+            self.mine = Some((self.reports.now_ms, false));
+        }
         serde_json::to_string(&intents).unwrap_or_else(|_| "[]".into()).as_str().into()
     }
 
@@ -91,6 +100,16 @@ impl PrimMenu {
             PathBuf::from(path.to_string())
         };
         self.levels = Some(prim_client::paths::voice_levels(&p));
+        self.sock = Some(p);
+    }
+
+    /// Give up a meter lease NOW and wait for the session to hear it (a panel that is being
+    /// freed or the client quitting gets no later frame to do it in). Returns whether it was heard.
+    #[func]
+    fn release_monitor(&self, who: GString) -> bool {
+        let sock = self.sock.clone().unwrap_or_else(prim_client::paths::room_socket);
+        let req = prim_client::session::SessionRequest::VoiceMonitor { on: false, who: who.to_string() };
+        prim_client::session::SessionClient::new(&sock).call(&req).is_ok()
     }
 
     /// The panel is on screen (or not). A closed panel holds no microphone lease.
@@ -154,8 +173,17 @@ impl PrimMenu {
 
     /// Is a test running (recording or playing) that the panel must keep renewing?
     #[func]
-    fn test_running(&self) -> bool {
-        self.open && self.reports.voice.as_ref().is_some_and(|v| matches!(v.loopback.state.as_str(), "recording" | "playing"))
+    fn test_running(&mut self) -> bool {
+        let running = self.reports.voice.as_ref().is_some_and(|v| matches!(v.loopback.state.as_str(), "recording" | "playing"));
+        let now = self.now();
+        if let Some((since, seen)) = self.mine {
+            if running {
+                self.mine = Some((since, true));
+            } else if seen || now.saturating_sub(since) > 5000 {
+                self.mine = None; // it ended (or never began): nothing left to keep alive
+            }
+        }
+        self.open && running && self.mine.is_some()
     }
 
     /// Apply an event given as JSON; returns the intents as JSON.

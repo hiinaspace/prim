@@ -46,6 +46,8 @@ func _off(id: String) -> bool: return _line(id).size() > 2 and _line(id)[2] != "
 
 ## What the panel's own Controls show, in the shape the driver (test-voice-desktop-audio.py) reads.
 func _snapshot(id: int, blocked: bool) -> Dictionary:
+	if menu == null:
+		return {"id": id, "blocked": false, "dump": []}
 	var notice := _line("notice.voice")
 	var text := notice[4] if notice.size() > 4 else ""
 	return {
@@ -105,6 +107,11 @@ func _process(dt: float) -> bool:
 				menu.activate("voice.deaf")
 		"deaf":
 			blocked = _press("voice.deaf", bool(c.get("on", false)))
+		"free":
+			# The panel is freed while the process lives (a client closing its menu).
+			menu.get_parent().remove_child(menu)
+			menu.free()
+			menu = null
 		"show":
 			# Open or close the popup, as a person would: the meter is held only while it is open.
 			menu.visible = bool(c.get("on", false))
