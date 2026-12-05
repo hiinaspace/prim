@@ -19,4 +19,15 @@ if (own.tab !== 'own' || vol.tab !== 'volumes' || vol.pages !== 2) throw new Err
 if (own.width !== vol.width || own.height !== vol.height) throw new Error('panel size moved between tabs');
 if (vol.root.children.find((c) => c.id === 'voice.page').children.length !== 6) throw new Error('page has no six slots');
 if (e.phase({ ...reports, voice: { ...reports.voice, audio_open: false, audio_error: 'something', phase: 'ready' } }) !== 'ready') throw new Error('phase must be the session word');
+// the room page, the field role, an opaque background and the mute hint come out of the same wasm
+const room = e.view({ ...reports, room: { phase: 'choose' } }, { tab: 'room' });
+const rids = []; (function w(n) { rids.push(n.id + ':' + n.role); n.children.forEach(w); })(room.root);
+if (!rids.includes('room.name:field') || !rids.includes('room.host:button') || room.background !== 1) throw new Error('room page ' + room.background);
+if (room.width !== own.width || room.height !== own.height) throw new Error('the room page moved the panel');
+r = e.update(reports, {}, { t: 'tick', now_ms: 10100 });
+if (!own.hud || own.hud.visible || !('opacity' in own.hud)) throw new Error('hud missing');
+let ui = {}, rr = { ...reports };
+for (let t = 10100; t <= 11000; t += 100) { rr = { ...rr, now_ms: t, voice_at_ms: t, level: { rms_db: -25, peak_db: -19 }, level_at_ms: t }; ui = e.update(rr, ui, { t: 'tick', now_ms: t }).ui; }
+const hv = e.view(rr, ui).hud;
+if (!hv.visible || hv.reason !== 'speaking_muted' || hv.text !== 'You are muted') throw new Error('hud ' + JSON.stringify(hv));
 console.log('wasm smoke ok:', ids.length, 'nodes');

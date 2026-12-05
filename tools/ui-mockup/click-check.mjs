@@ -54,7 +54,32 @@ async function press(sel, what, effect) {
   if (effect) check(await ev(effect[0]), `${what}: ${effect[1]}`);
 }
 
+const key = (k) => send('Input.dispatchKeyEvent', { type: 'keyDown', key: k, code: k }).then(() => send('Input.dispatchKeyEvent', { type: 'keyUp', key: k, code: k }));
+const winRect = () => ev(`(() => { const w = document.querySelector('.window.gm'); if (!w) return null; const r = w.getBoundingClientRect(), s = document.querySelector('.scene').getBoundingClientRect(); return { cx: r.left + r.width / 2 - (s.left + s.width / 2), cy: r.top + r.height / 2 - (s.top + s.height / 2), alpha: getComputedStyle(document.querySelector('.panel')).backgroundColor }; })()`);
+// the game menu: opens on the Room page, centered, opaque; Esc hides it and nothing of it stays; Esc shows it again
 const tab = () => ev('document.querySelector(".panel").dataset.tab');
+check(await tab() === 'room', 'the menu opens on the Room page');
+const wr = await winRect();
+check(wr && Math.abs(wr.cx) <= 1 && Math.abs(wr.cy) <= 1, 'the window is centered in the scene', JSON.stringify(wr));
+check(wr && !/rgba\(.*,\s*0?\.\d+\)$/.test(wr.alpha) && (await ev('window.__mock.tree.background')) === 1, 'the panel background is opaque (tree background 1.0)', wr && wr.alpha);
+// a field: type a name with real key events, then press Set name
+const nm = await where('.nd.field[data-id="room.name"]');
+await mouse('mousePressed', nm[0], nm[1]); await mouse('mouseReleased', nm[0], nm[1]);
+for (const c of 'Zed') { await send('Input.dispatchKeyEvent', { type: 'keyDown', text: c, key: c }); await send('Input.dispatchKeyEvent', { type: 'keyUp', key: c }); }
+await sleep(150);
+check(await ev(`document.querySelector('.nd.field[data-id="room.name"]').value`) === 'Zed', 'typing into the name field shows in it');
+await press('[data-hit="a|room.setname"]', 'Set name', [`window.__mock.sim.log.some((l) => l.includes('room_set_name') && l.includes('Zed'))`, 'the name went out as an intent']);
+// (Host replaces itself with Cancel the moment it is pressed, so the held-press identity check does not apply to it.)
+{ const hp = await where('[data-hit="a|room.host"]'); await mouse('mousePressed', hp[0], hp[1]); await sleep(120); await mouse('mouseReleased', hp[0], hp[1]); await sleep(300);
+  check(await ev(`window.__mock.sim.log.some((l) => l.includes('room_host'))`), 'Host a room: the host request went out'); }
+await sleep(1200);
+check(await ev(`window.__mock.sim.room.phase === 'in_room'`), 'the room opens');
+await key('Escape'); await sleep(200);
+check(await ev(`!document.querySelector('.window.gm') && !document.querySelector('.shade') && !!document.querySelector('.hintline')`), 'Esc hides the menu: no window, no shade, only the hint line');
+await key('Escape'); await sleep(200);
+check(await ev(`!!document.querySelector('.window.gm') && !document.querySelector('.hintline')`), 'Esc shows it again');
+await press('[data-hit="a|tab.own"]', 'Your voice tab', [`document.querySelector(".panel").dataset.tab === 'own'`, 'the voice page is a tab of the same window']);
+check(await ev(`document.querySelectorAll('.window').length === 1`), 'exactly one window');
 await press('[data-hit="a|voice.mic"]', 'mute button', [`window.__mock.sim.log.some((l) => l.includes('set_mic'))`, 'the panel asked for the microphone to change']);
 await sleep(600);
 await press('[data-hit="a|tab.volumes"]', 'Volumes tab', [`document.querySelector(".panel").dataset.tab === 'volumes'`, 'the Volumes tab is showing']);
@@ -64,8 +89,15 @@ await sleep(200);
 const pages = await ev('+document.querySelector(".panel").dataset.pages');
 if (pages > 1) await press('[data-hit="a|pager.next"]', 'Next page', [`document.querySelector(".panel").dataset.page === '1'`, 'page 2 is showing']);
 else check(false, 'with 9 people the Volumes tab has more than one page', String(pages));
-await press('[data-hit="a|tab.own"]', 'Your voice tab', [`document.querySelector(".panel").dataset.tab === 'own'`, 'the first tab is showing']);
+await press('[data-hit="a|tab.own"]', 'Your voice tab (again)', [`document.querySelector(".panel").dataset.tab === 'own'`, 'back on the voice page']);
 await press('[data-hit="n|voice.input|1"]', 'device arrow');
+// the mute hint with the menu closed: muted and talking shows it, silence fades it
+await ev('window.__mock.setOpen(false); window.__mock.sim.v.mic = false; window.__mock.sim.postVoice(); window.__mock.setTalking(true); true');
+await sleep(1800);
+check(await ev(`!!document.querySelector('.hudpill') && document.querySelector('.hudpill').textContent === 'You are muted'`), 'closed, muted and talking: the pill says You are muted');
+await ev('window.__mock.setTalking(false); true');
+await sleep(3200);
+check(await ev(`!document.querySelector('.hudpill')`), 'and it has faded away after the talking stops');
 
 ws.close(); p.kill();
 console.log(bad ? `RESULT FAIL (${bad})` : 'RESULT PASS');

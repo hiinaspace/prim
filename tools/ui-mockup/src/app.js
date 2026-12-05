@@ -8,7 +8,7 @@
   const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
   const rad = (d) => (d * Math.PI) / 180;
   const FRAMES = {
-    desktop: { name: 'Desktop popup' },
+    desktop: { name: 'Game menu (Esc)' },
     wrist: { name: 'Wrist panel', widthCm: 30, distCm: 40, note: '30 cm wide, seen at 40 cm' },
     world: { name: 'Worldspace panel', widthCm: 120, distCm: 200, note: '1.2 m wide, seen at 2 m' },
   };
@@ -27,8 +27,14 @@
     }
     reset() {
       this.t = 0;
-      this.ui = {};
+      this.ui = { tab: 'room' };
       this.log = [];
+      this.talking = false; // the person is speaking into the microphone (the meter and the mute hint hear it)
+      this.menuOpen = true; // the game menu is showing (Esc); the meter's lease follows it
+      this.hudMonitor = false;
+      this.room = { phase: 'choose', joining: false, lifecycle: '', attached: false, error: '', name: '', my_id: '', invite: '', members: [] };
+      this.watch = { status: 'Nothing loaded.', spatial: false };
+      this.hasVideo = true;
       this.replies = [];
       this.frozen = false;
       this.playing = null; // {fixture, start}
@@ -41,7 +47,7 @@
       this.test = { phase: 'idle', start: 0, failed: '' };
       this.nextReport = 0; this.nextLevel = 0;
       this.coarse = null; // the session's 2 Hz copy of the level
-      this.reports = { now_ms: 0, voice: null, voice_at_ms: null, level: null, level_at_ms: null, devices: this.devices(), people: this.peopleList(), unwired: this.unwired };
+      this.reports = { now_ms: 0, voice: null, voice_at_ms: null, level: null, level_at_ms: null, devices: this.devices(), people: this.peopleList(), unwired: this.unwired, room: this.room, watch: this.hasVideo ? this.watch : null };
       this.postVoice();
     }
     devices() { return { inputs: DEVICES.inputs, outputs: DEVICES.outputs, input: this.dev.input, output: this.dev.output }; }
@@ -58,14 +64,17 @@
       return v;
     }
     postVoice() { this.reports.voice = this.ownerVoice(); this.reports.voice_at_ms = Math.floor(this.t); }
-    capturing() { return !this.frozen && this.v.running && this.v.audio_open && this.t >= this.reopenUntil && (this.v.mic || this.monitor || this.test.phase === 'recording'); }
+    capturing() { return !this.frozen && this.v.running && this.v.audio_open && this.t >= this.reopenUntil && (this.v.mic || this.monitor || this.hudMonitor || this.test.phase === 'recording'); }
 
     step(dt) {
       this.t += dt;
       const now = Math.floor(this.t);
       const r = this.reports;
       r.now_ms = now;
-      this.monitor = !!this.engine.view(r, this.ui).monitor;
+      const vt = this.engine.view(r, this.ui);
+      this.monitor = !!vt.monitor && this.menuOpen;
+      this.hudMonitor = !!vt.hud.monitor;
+      r.room = this.room; r.watch = this.hasVideo ? this.watch : null;
       r.unwired = this.unwired;
       if (this.playing) this.stepPlayback(now);
       else this.stepOwner(now);
@@ -87,7 +96,7 @@
         if (this.capturing()) {
           const s = this.t / 1000;
           const env = Math.abs(Math.sin(s * 9.7)) * Math.abs(Math.sin(s * 1.9 + 0.4)) ** 0.6;
-          const rms = -54 + env * 34 + Math.sin(s * 31) * 1.5;
+          const rms = this.talking ? -48 + env * 30 + Math.sin(s * 31) * 1.5 : -66 + Math.sin(s * 7) * 3; // speech, or room noise
           r.level = { rms_db: Math.round(rms * 10) / 10, peak_db: Math.min(-0.5, Math.round((rms + 7 + Math.abs(Math.sin(s * 17)) * 6) * 10) / 10) };
           r.level_at_ms = now;
           if (now >= this.nextReport - 450) this.coarse = r.level;
@@ -147,11 +156,41 @@
         const delay = this.fault === 'slow' ? 1800 + Math.random() * 900 : 250 + Math.random() * 250;
         if (this.fault === 'vanish') { this.frozen = true; return; }
         this.replies.push({ at: Math.floor(this.t + delay), run: () => this.finish(ctl, i) });
+      } else if (i.t.startsWith('room_')) {
+        this.roomIntent(i);
+      } else if (i.t.startsWith('watch_')) {
+        this.say('theater: ' + i.t);
+        if (i.t === 'watch_spatial') this.watch.spatial = i.on;
+        if (i.t === 'watch_load') this.watch.status = i.source ? 'Loading ' + i.source : 'Nothing loaded.';
+        if (i.t === 'watch_toggle') this.watch.status = this.watch.status.startsWith('Playing') ? 'Paused 00:12 / 10:00' : 'Playing 00:12 / 10:00';
       } else if (i.t === 'mic_test') {
         this.say('test lease: the requester ' + (i.action === 'cancel' ? 'cancels' : 'starts and keeps renewing'));
         if (this.frozen || this.playing) return;
         if (i.action === 'cancel') { this.test.phase = 'idle'; return; }
         this.test = this.fault === 'refuse' ? { phase: 'failed', start: 0, failed: 'the input device is busy' } : { phase: 'recording', start: Math.floor(this.t), failed: '' };
+      }
+    }
+    // the fake room session: host or join takes a moment, then the room is open with the people
+    roomIntent(i) {
+      const R = this.room, at = (ms, f) => this.replies.push({ at: Math.floor(this.t + ms), run: f });
+      const enter = () => {
+        R.phase = 'in_room'; R.lifecycle = 'open'; R.my_id = 'ab12'; R.error = '';
+        R.members = [{ id: 'ab12', name: R.name || 'You', me: true, online: true }, ...this.peopleList().map((p, k) => ({ id: p.id + k, name: p.name, me: false, online: k % 4 !== 3 }))];
+      };
+      if (i.name !== undefined && i.name) R.name = i.name;
+      switch (i.t) {
+        case 'room_set_name': R.name = i.name; if (R.phase === 'in_room') R.members[0].name = i.name || 'You'; break;
+        case 'room_host': R.phase = 'pending'; R.joining = false; at(700, enter); break;
+        case 'room_join':
+          R.phase = 'pending'; R.joining = true;
+          at(900, () => { if (R.phase !== 'pending') return; if (!/^prim1/.test(i.token)) { R.phase = 'choose'; R.error = 'That is not an invite: it should start with prim1.'; } else enter(); });
+          break;
+        case 'room_cancel': R.phase = 'choose'; break;
+        case 'room_invite': at(300, () => { R.invite = 'prim1' + Math.random().toString(36).slice(2, 10).repeat(4); }); break;
+        case 'room_copy_invite': this.say('copied to the clipboard'); this.dispatch({ t: 'note', text: 'Invite copied.' }); break;
+        case 'room_paste': this.dispatch({ t: 'set_text', id: 'room.token', text: 'prim1' + 'q7x2m9k4'.repeat(4) }); break;
+        case 'room_leave': R.phase = 'choose'; R.members = []; R.invite = ''; R.lifecycle = ''; break;
+        case 'room_quit': this.say('quit: the client would exit here'); break;
       }
     }
     finish(ctl, i) {
@@ -223,7 +262,12 @@
           h('div', { className: 'thumb', style: { left: f * 100 + '%' } })),
         h('div', { className: 'step hit', 'data-hit': `d|${n.id}|${g.step}` }, '+')));
   };
-  const NodeView = ({ n }) => {
+  const Field = ({ n, sim }) => {
+    const ro = !n.actions.includes('set_text');
+    return h('input', { className: cx('nd field', ro && 'ro'), style: place(n), 'data-id': n.id, type: 'text', value: n.value.t === 'text' ? n.value.v : '', placeholder: n.label, readOnly: ro, spellCheck: false,
+      onChange: (e) => { if (sim) { sim.dispatch({ t: 'set_text', id: n.id, text: e.target.value }); sim.bump(); } } });
+  };
+  const NodeView = ({ n, sim }) => {
     switch (n.role) {
       case 'notice': return h(Notice, { n });
       case 'label': return h(Label, { n });
@@ -233,11 +277,14 @@
       case 'meter': return h(Meter, { n });
       case 'select': return h(Select, { n });
       case 'slider': return h(Slider, { n });
-      default: return h(React.Fragment, null, n.children.map((c) => h(NodeView, { key: c.id, n: c })));
+      case 'field': return h(Field, { n, sim });
+      default: return h(React.Fragment, null, n.children.map((c) => h(NodeView, { key: c.id, n: c, sim })));
     }
   };
-  const Panel = ({ tree, vr }) => h('div', { className: cx('panel', vr ? 'vr' : 'desk'), style: { width: tree.width, height: tree.height }, 'data-tab': tree.tab, 'data-page': tree.page, 'data-pages': tree.pages },
-    h(NodeView, { n: tree.root }));
+  const Panel = ({ tree, vr, sim }) => h('div', { className: cx('panel', vr ? 'vr' : 'desk'), style: { width: tree.width, height: tree.height, opacity: 1, '--bg-alpha': tree.background }, 'data-tab': tree.tab, 'data-page': tree.page, 'data-pages': tree.pages, 'data-bg': tree.background },
+    h(NodeView, { n: tree.root, sim }));
+  // The mute hint: a pill drawn with the menu closed. It copies the tree's opacity; nothing animates here.
+  const Hud = ({ hud }) => hud.opacity > 0 ? h('div', { className: cx('hudpill', hud.reason === 'unmuted' && 'on'), style: { opacity: hud.opacity }, 'data-hud': hud.reason }, h('i'), hud.text) : null;
   const Seg = ({ value, set, items }) => h('div', { className: 'seg' }, Object.entries(items).map(([k, t]) => h('button', { key: k, 'aria-pressed': value === k, onClick: () => set(k) }, t)));
 
   // ---------------------------------------------------------------- the page
@@ -245,6 +292,7 @@
     const q = new URLSearchParams(location.search);
     const [sim] = useState(() => new Sim(engine, fixtures));
     const [, setTick] = useState(0);
+    sim.bump = () => setTick((x) => x + 1); // a typed key must re-render before the browser puts the old value back
     const [frame, setFrame] = useState(q.get('frame') || 'desktop');
     const [host, setHost] = useState(q.get('host') || 'full');
     const [jitter, setJitter] = useState(q.get('jitter') === '1');
@@ -279,7 +327,13 @@
     }, []);
     useEffect(() => { sim.people = people; sim.reports.people = sim.peopleList(); }, [people]);
     useEffect(() => { sim.unwired = host === 'godot' ? ['devices', 'voice_volume', 'person_volume'] : []; sim.reports.unwired = sim.unwired; }, [host]);
-    useEffect(() => { if (q.get('tab') === 'volumes') sim.dispatch({ t: 'activate', id: 'tab.volumes' }); }, []);
+    useEffect(() => { const t = q.get('tab'); if (t) sim.dispatch({ t: 'activate', id: 'tab.' + t }); }, []);
+    const [open, setOpen] = useState(q.get('open') !== '0');
+    useEffect(() => { sim.menuOpen = open; }, [open]);
+    useEffect(() => { const k = (e) => { if (e.key === 'Escape') setOpen((o) => !o); }; window.addEventListener('keydown', k); return () => window.removeEventListener('keydown', k); }, []);
+    const [talking, setTalking] = useState(q.get('talk') === '1');
+    useEffect(() => { sim.talking = talking; }, [talking]);
+    useEffect(() => { if (q.get('mute') === '1') sim.v.mic = false; if (q.get('live') === '1') { sim.v.mic = true; sim.postVoice(); } }, []);
 
     const tree = engine.view(sim.reports, sim.ui);
     treeRef.current = tree;
@@ -302,7 +356,7 @@
       const el = panelRef.current; if (!el) return;
       const hgt = el.offsetHeight;
       if (hgt !== ph) setPh(hgt);
-      const key = [frame, tree.tab, tree.page, people, host, W].join('|');
+      const key = [frame, tree.tab, tree.page, people, host, W, open].join('|');
       if (baseline.current.key !== key) { baseline.current = { key, h: hgt }; setShifts(0); }
       else if (baseline.current.h !== hgt) { baseline.current.h = hgt; setShifts((s) => s + 1); }
       const base = el.getBoundingClientRect();
@@ -365,20 +419,19 @@
     // ---- chrome around the stage
     const small = targets.filter((t) => !t.ok).length;
     const fx = sim.fixture, fr = fx && fx.frames[sim.frameIdx];
-    const stageH = vr ? Math.max(Math.round(W * 0.62), ph * scale + 40) : Math.round(ph * dscale) + 48;
+    const stageH = vr ? Math.max(Math.round(W * 0.62), ph * scale + 40) : Math.max(Math.round(tree.height * dscale) + 64, Math.round(W * 0.62));
     const rect = stageRef.current ? stageRef.current.getBoundingClientRect() : { left: 0, top: 0 };
     const w = wobble();
 
-    const panel = h(Panel, { tree, vr });
-    window.__mock = { sim, engine, tree, targets, shifts };
+    const panel = h(Panel, { tree, vr, sim });
+    window.__mock = { sim, engine, tree, targets, shifts, open, setOpen, setTalking };
 
     return h('main', null,
-      h('h1', null, 'Prim voice panel mockup'),
-      h('p', { className: 'sub' }, 'Every state, label, rectangle and enabled flag below is computed by the same Rust view function the Godot client runs. The owner is faked here. Layouts A (one long settings page) and B (quick menu) were rejected and are gone: two tabs, no scrolling, long lists turn pages.'),
+      h('h1', null, 'Prim game menu mockup'),
+      h('p', { className: 'sub' }, 'Every state, label, rectangle and enabled flag below is computed by the same Rust view function the Godot client runs. The owner is faked here. One window, centered and opaque, shown and hidden with Esc (press Esc here, or use the button). Pages are tabs: Room, Your voice, Volumes, and Theater when the client can play video. No scrolling; long lists turn pages. With the menu closed only a one-line hint and the mute hint remain.'),
       h('div', { className: 'bar' },
         h('label', null, 'Frame', h(Seg, { value: frame, set: setFrame, items: { desktop: 'Desktop popup', wrist: 'Wrist panel', world: 'World panel' } })),
-        h('label', null, 'Layout', h(Seg, { value: 'C', set: () => {}, items: { C: 'Two tabs' } })),
-        h('label', null, 'Host', h(Seg, { value: host, set: setHost, items: { full: 'Everything wired', godot: 'As Godot has it today' } }))),
+                h('label', null, 'Video', h(Seg, { value: sim.hasVideo ? 'y' : 'n', set: (k) => { sim.hasVideo = k === 'y'; }, items: { y: 'Can play video', n: 'No video' } }))),
       h('div', { className: 'bar' },
         h('label', null, 'Recorded state (real session captures)', h('select', { value: fixName, onChange: (e) => { setFixName(e.target.value); sim.pickFixture(e.target.value); } },
           h('option', { value: '' }, 'Live fake owner (healthy)'), fixtures.map((f) => h('option', { key: f.name, value: f.name }, f.title)))),
@@ -389,6 +442,10 @@
         h('label', { style: { flex: '1 1 260px' } }, `Frame ${sim.frameIdx + 1} of ${fx.frames.length}: ${fr.t_ms / 1000}s${fr.ok ? '' : ' (status call failed)'}`,
           h('input', { type: 'range', min: 0, max: fx.frames.length - 1, value: sim.frameIdx, disabled: !!sim.playing, onChange: (e) => sim.setFrame(+e.target.value) })),
         h('button', { className: 'plain', onClick: () => (sim.playing ? sim.endPlayback() : sim.play()) }, sim.playing ? 'Stop' : 'Play recording')),
+      h('div', { className: 'bar' },
+        h('button', { className: 'plain', 'data-esc': '1', onClick: () => setOpen(!open) }, open ? 'Esc: hide the menu' : 'Esc: show the menu'),
+        h('label', { className: 'chk' }, h('input', { type: 'checkbox', checked: talking, onChange: (e) => setTalking(e.target.checked) }), 'I am talking into the microphone'),
+        h('label', { className: 'chk' }, h('input', { type: 'checkbox', checked: host === 'godot', onChange: (e) => setHost(e.target.checked ? 'godot' : 'full') }), 'devices and volumes not wired yet (as Godot has them today)')),
       vr && h('div', { className: 'bar' },
         h('label', { className: 'chk' }, h('input', { type: 'checkbox', checked: jitter, onChange: (e) => setJitter(e.target.checked) }), 'Laser wobble 1°'),
         h('label', { className: 'chk' }, h('input', { type: 'checkbox', checked: showT, onChange: (e) => setShowT(e.target.checked) }), 'Show target sizes'),
@@ -396,7 +453,9 @@
         h('label', null, 'Page zoom', h('input', { type: 'range', min: 1, max: 2.2, step: 0.1, value: zoom, onChange: (e) => setZoom(+e.target.value) }))),
       h('div', { className: 'chips' },
         h('span', { className: 'chip' }, 'phase: ' + tree.phase),
-        h('span', { className: cx('chip', tree.monitor && 'good') }, tree.monitor ? 'meter lease held' : 'no meter lease'),
+        h('span', { className: cx('chip', tree.monitor && open && 'good') }, tree.monitor && open ? 'meter lease held (menu open, voice page)' : 'no meter lease'),
+        h('span', { className: cx('chip', tree.hud.monitor && 'good') }, tree.hud.monitor ? 'mute hint: microphone held open for its level (nothing sent)' : 'mute hint: no capture lease'),
+        h('span', { className: cx('chip', tree.hud.visible && 'good') }, 'hint: ' + (tree.hud.visible ? tree.hud.reason + ' @ ' + tree.hud.opacity.toFixed(2) : 'hidden')),
         h('span', { className: 'chip' }, `${tree.tab} · page ${tree.page + 1} of ${tree.pages}`),
         h('span', { className: cx('chip', shifts ? 'bad' : 'good') }, `layout shifts: ${shifts} (panel ${ph} px tall)`),
         showT && h('span', { className: cx('chip', small ? 'bad' : 'good') }, `${small} of ${targets.length} targets under ${vr ? minDeg + '°' : '24 px'}`)),
@@ -406,10 +465,14 @@
           ? h('div', { className: 'panelwrap', style: { width: IW, left: Math.round((W - IW * scale) / 2), top: frame === 'world' ? Math.round(W * 0.1) + 28 : 20, transform: `scale(${scale})` } },
             h('div', { ref: panelRef }, panel),
             showT && targets.map((t, i) => h('div', { key: i, className: 'tgtbox ' + (t.ok ? 'ok' : 'small'), style: { left: t.x, top: t.y, width: t.w, height: t.h } })))
-          : h('div', { className: 'window', style: { width: panelW, transform: `scale(${dscale})`, transformOrigin: 'top left', margin: 0, position: 'absolute', left: Math.round((W - panelW * dscale) / 2) } },
-            h('div', { className: 'tb' }, h('span', null, 'Prim — Voice and audio'), h('span', null, '✕')),
-            h('div', { style: { position: 'relative' } }, h('div', { ref: panelRef }, panel),
-              showT && targets.map((t, i) => h('div', { key: i, className: 'tgtbox ' + (t.ok ? 'ok' : 'small'), style: { left: t.x, top: t.y, width: t.w, height: t.h } })))),
+          : h('div', { className: 'scene', 'data-open': open ? '1' : '0' },
+            h('div', { className: 'floor' }), h('div', { className: 'ava a1' }), h('div', { className: 'ava a2' }), h('div', { className: 'ava a3' }), h('div', { className: 'wall' }, 'the room'),
+            !open && h('div', { className: 'hintline' }, 'Esc  menu'),
+            !open && h(Hud, { hud: tree.hud }),
+            open && h('div', { className: 'shade' }),
+            open && h('div', { className: 'window gm', style: { width: panelW, transform: `translate(-50%, -50%) scale(${dscale})`, background: 'var(--gm-bg)' } },
+              h('div', { style: { position: 'relative' } }, h('div', { ref: panelRef }, panel),
+                showT && targets.map((t, i) => h('div', { key: i, className: 'tgtbox ' + (t.ok ? 'ok' : 'small'), style: { left: t.x, top: t.y, width: t.w, height: t.h } }))))),
         vr && jitter && mouse.current.in && h('div', { className: 'reticle', style: { left: mouse.current.x - rect.left + w.x, top: mouse.current.y - rect.top + w.y } }),
         vr && jitter && mouse.current.in && h('div', { className: 'wobblering', style: { left: mouse.current.x - rect.left - wobPx * scale, top: mouse.current.y - rect.top - wobPx * scale, width: wobPx * scale * 2, height: wobPx * scale * 2 } }),
         misses.map((m) => h('div', { key: m.id, className: 'miss', style: { left: m.x, top: m.y } }))),

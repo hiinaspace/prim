@@ -105,3 +105,23 @@ button.plain { font: inherit; padding: 6px 11px; border-radius: 8px; border: 1px
 .slider .notch { position: absolute; top: 15%; bottom: 15%; width: 2px; background: var(--p-muted); margin-left: -1px; }
 .slider .step { width: 32px; height: 100%; background: var(--p-ctl); border-radius: 9px; display: flex; align-items: center; justify-content: center; font-weight: 700; flex: none; }
 .stage:not(.vr) { overflow: visible; }
+
+/* ---------- the game menu stage (desktop frame) ---------- */
+.stage:not(.vr) .scene { position: absolute; inset: 0; border-radius: 12px; overflow: hidden; border: 1px solid var(--line); background: linear-gradient(#3a4a63, #1c2230 55%, #151922); }
+.scene .floor { position: absolute; left: 0; right: 0; bottom: 0; height: 42%; background: repeating-linear-gradient(90deg, #2a3140 0 38px, #242a37 38px 76px); }
+.scene .wall { position: absolute; left: 8%; top: 12%; color: #7b86a0; font-size: 12px; letter-spacing: .2em; text-transform: uppercase; }
+.scene .ava { position: absolute; bottom: 24%; width: 46px; height: 120px; border-radius: 23px 23px 6px 6px; background: #8a9ad0; opacity: .85; }
+.scene .ava::before { content: ""; position: absolute; left: 50%; top: -34px; width: 34px; height: 34px; margin-left: -17px; border-radius: 50%; background: inherit; }
+.scene .ava.a1 { left: 18%; background: #d0907a; } .scene .ava.a2 { left: 44%; bottom: 30%; transform: scale(.8); } .scene .ava.a3 { left: 72%; background: #7ad0a0; }
+.scene .shade { position: absolute; inset: 0; background: rgba(0,0,0,.45); }
+.scene .window.gm { position: absolute; left: 50%; top: 50%; transform-origin: center center; border-radius: 8px; --gm-bg: #fff; }
+.scene .hintline { position: absolute; right: 14px; bottom: 10px; font-size: 12px; color: rgba(255,255,255,.45); }
+.hudpill { position: absolute; left: 50%; bottom: 56px; transform: translateX(-50%); display: flex; align-items: center; gap: 10px; background: rgba(24,26,32,.92); color: #fff; border: 2px solid #f0594d; border-radius: 22px; padding: 8px 18px; font-weight: 600; font-size: 15px; pointer-events: none; }
+.hudpill i { width: 12px; height: 12px; border-radius: 50%; background: #f0594d; }
+.hudpill.on { border-color: #4cc27f; } .hudpill.on i { background: #4cc27f; }
+.nd.field { box-sizing: border-box; font: inherit; padding: 0 12px; border-radius: 10px; border: 2px solid var(--p-line); background: var(--p-bg); color: var(--p-fg); min-width: 0; }
+.nd.field.ro { background: var(--p-ctl); color: var(--p-muted); }
+.nd.field:focus { outline: none; border-color: var(--p-accent); }
+@media (prefers-color-scheme: dark) { .scene .window.gm { --gm-bg: #171a21; } }
+.panel.desk { background: color-mix(in srgb, var(--card) calc(var(--bg-alpha, 1) * 100%), transparent); }
+.nd.field { user-select: text; -webkit-user-select: text; }

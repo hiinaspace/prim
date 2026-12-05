@@ -27,9 +27,9 @@ rd = lambda *p: open(os.path.join(here, "src", *p), encoding="utf-8").read()
 def app_js():
     src = rd("app.js")
     if a.inline_component_bug:
-        old = "const panel = h(Panel, { tree, vr });"
+        old = "const panel = h(Panel, { tree, vr, sim });"
         assert old in src
-        src = src.replace(old, "const Inline = (pr) => h(Panel, pr); const panel = h(Inline, { tree, vr });")
+        src = src.replace(old, "const Inline = (pr) => h(Panel, pr); const panel = h(Inline, { tree, vr, sim });")
     return src
 engine = re.sub(r"^export\s+", "", rd("engine.js"), flags=re.M)
 fixtures = [json.load(open(f)) for f in sorted(glob.glob(os.path.join(root, "crates/prim-view/fixtures/*.json")))]
@@ -48,12 +48,12 @@ style = rd("style.css")
 # The standalone file: a whole document.
 html = f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Prim voice panel</title>
+<title>Prim game menu</title>
 <style>{style}</style></head>
 <body>{body}</body></html>"""
 # The publishable variant: only title, style, content and scripts (a host page wraps it in its own
 # document, so no doctype, html, head or body tags). Its `html, body` rules still style the host's.
-fragment = f"<title>Prim voice panel</title>\n<style>{style}</style>\n{body}\n"
+fragment = f"<title>Prim game menu</title>\n<style>{style}</style>\n{body}\n"
 assert not re.search(r"<\s*(!doctype|html|head|body)\b", fragment, re.I), "the publishable fragment has a document tag"
 os.makedirs(os.path.dirname(a.out), exist_ok=True)
 open(a.out, "w", encoding="utf-8").write(html)
