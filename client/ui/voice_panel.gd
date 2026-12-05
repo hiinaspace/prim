@@ -21,8 +21,22 @@ extends Control
 
 signal volume_changed(kind: String, id: String, percent: float)
 
-const SETTINGS_PATH := "user://prim-menu.json"
-var settings_path := SETTINGS_PATH  # (tests point it elsewhere)
+const SETTINGS_PATH := "user://prim-menu.json"  # where there is no profile directory to use
+
+
+## The menu's own settings (volumes, the mute hint) live beside this profile's audio.json, so a
+## named profile has its own; the Godot user dir is shared by every profile of one account.
+static func default_settings_path() -> String:
+	var p := OS.get_environment("PRIM_AUDIO_SETTINGS")
+	if p != "":
+		return p.get_base_dir().path_join("prim-menu.json")
+	var base := OS.get_environment("XDG_CONFIG_HOME")
+	if base == "" and OS.get_environment("HOME") != "":
+		base = OS.get_environment("HOME").path_join(".config")
+	return base.path_join("prim").path_join("prim-menu.json") if base != "" else SETTINGS_PATH
+
+
+var settings_path := default_settings_path()  # (tests point it elsewhere)
 const LEASE_S := 1.0
 
 var session # RoomSession, or null (headless: reports come from inject())
@@ -125,7 +139,7 @@ func _sync() -> void:
 			continue
 		var nm: String = session.names.get(k, "")
 		people.append({"id": k, "name": nm if nm != "" else session.short(k), "speaking": false})
-	var unwired := ["devices", "voice_volume", "person_volume"]
+	var unwired := []
 	if video == null or not video.available:
 		unwired.append("media_volume")
 	var age: int = session.voice_age_ms() if session.has_method("voice_age_ms") else 0
@@ -237,15 +251,61 @@ func _exec(i: Dictionary) -> void:
 			volume_changed.emit("media", "", float(i["percent"]))
 			_apply_volumes_to_host()
 			_save_settings()
+		"set_mute_hint":
+			_save_settings()  # the hint's own lease follows the setting (the tree's `hud.monitor`)
 		"set_voice_volume":
 			volume_changed.emit("voice", "", float(i["percent"]))
+			_gain_call("voice_gain", "", int(i["cdb"]))
 			_save_settings()
 		"set_person_volume":
 			volume_changed.emit("person", str(i["id"]), float(i["percent"]))
+			_gain_call("person_gain", str(i["id"]), int(i["cdb"]))
 			_save_settings()
+		"set_input":
+			_device_call("input", int(i["seq"]), "voice_input", str(i["id"]))
+		"set_output":
+			_device_call("output", int(i["seq"]), "voice_output", str(i["id"]))
 		_:
-			# Devices (nothing to ask yet): the notice says so; the request is not sent.
 			menu.note("That is not available in this version yet.")
+
+
+## A device switch: the answer comes when voice has reopened the stream (or put the old one
+## back), so the panel's pending mark ends with the real outcome.
+func _device_call(control: String, seq: int, op: String, id: String) -> void:
+	if session == null:
+		return
+	session.call_session(op, id, [], func(d):
+		var ok: bool = d.get("ok", false)
+		if ok:
+			session._apply_session(d)
+		_sync()
+		_do(menu.reply(control, seq, ok, "" if ok else str(d.get("error", "the session did not answer")))))
+
+
+## A volume change. A slider drag makes many; one is in flight per control and the latest
+## waits behind it, so voice and its file are not written to for every step.
+var _gain_inflight := {}
+var _gain_latest := {}
+
+
+func _gain_call(op: String, arg: String, cdb: int) -> void:
+	if session == null:
+		return
+	var k := op + ":" + arg
+	if _gain_inflight.get(k, false):
+		_gain_latest[k] = [op, arg, cdb]
+		return
+	_gain_inflight[k] = true
+	session.call_session(op, arg, [str(cdb)], func(d):
+		_gain_inflight.erase(k)
+		if d.get("ok", false):
+			session._apply_session(d)
+		else:
+			menu.note("Volume not changed: %s" % str(d.get("error", "the session did not answer")))
+		if _gain_latest.has(k):
+			var n: Array = _gain_latest[k]
+			_gain_latest.erase(k)
+			_gain_call(n[0], n[1], n[2]))
 
 
 func _toggle_call(control: String, seq: int, op: String) -> void:
@@ -273,6 +333,8 @@ func _read_settings() -> String:
 
 
 func _save_settings() -> void:
+	if not settings_path.begins_with("user://"):
+		DirAccess.make_dir_recursive_absolute(settings_path.get_base_dir())
 	var f := FileAccess.open(settings_path, FileAccess.WRITE)
 	if f != null:
 		f.store_string(menu.settings_json())
@@ -553,6 +615,24 @@ func _update_slider(c: Control, n: Dictionary, on: bool) -> void:
 	bar.max_value = float(rg["max"])
 	bar.value = float(n["value"]["v"]) if n["value"]["t"] == "number" else float(rg["min"])
 	bar.set_meta("step", float(rg["step"]))
+	# The unity notch (and any other) the tree marks, drawn as a tick on the bar.
+	var notches: Array = rg["notches"]
+	var marks: Array = c.get_meta("marks", [])
+	while marks.size() < notches.size():
+		var m := ColorRect.new()
+		m.color = Color(1, 1, 1, 0.55)
+		m.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		m.name = "Mark%d" % marks.size()
+		c.add_child(m)
+		marks.append(m)
+	c.set_meta("marks", marks)
+	for i in marks.size():
+		var m: ColorRect = marks[i]
+		m.visible = i < notches.size()
+		if m.visible:
+			var mf := clampf((float(notches[i]) - bar.min_value) / (bar.max_value - bar.min_value), 0.0, 1.0)
+			m.position = Vector2(bar.position.x + mf * (bar.size.x - 2), bar.position.y)
+			m.size = Vector2(2, bar.size.y)
 	dec.disabled = not on
 	inc.disabled = not on
 	c.set_meta("enabled", on)
@@ -622,6 +702,12 @@ func _update_select(c: Control, n: Dictionary, on: bool) -> void:
 		ids.append(o["id"])
 	c.set_meta("options", ids)
 	c.set_meta("selected", str(n["value"]["v"]) if n["value"]["t"] == "text" else "")
+	# The line shows a clipped name: the whole one is a hover away.
+	var sel: String = c.get_meta("selected", "")
+	c.tooltip_text = ""
+	for o in n["options"]:
+		if str(o["id"]) == sel:
+			c.tooltip_text = str(o["label"])
 
 
 # ---- what a person does -----------------------------------------------------------------

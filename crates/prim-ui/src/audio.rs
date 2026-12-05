@@ -34,11 +34,14 @@ pub struct Settings {
     pub output: Option<DeviceRef>,
     pub gain_db: f32,
     pub volume: f32,
+    /// This window picked a device since it loaded: only then does a save write the devices.
+    /// Otherwise the file's own (which `prim voice` and the Esc menu keep up to date) stay.
+    pub devices_dirty: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { input: None, output: None, gain_db: 0.0, volume: 1.0 }
+        Settings { input: None, output: None, gain_db: 0.0, volume: 1.0, devices_dirty: false }
     }
 }
 
@@ -78,6 +81,7 @@ impl Settings {
             output: v.get("output").and_then(dev_from),
             gain_db: v.get("gain_db").and_then(Value::as_f64).map_or(0.0, |g| (g as f32).clamp(GAIN_DB_RANGE.0, GAIN_DB_RANGE.1)),
             volume: v.get("volume").and_then(Value::as_f64).map_or(1.0, |g| (g as f32).clamp(0.0, 2.0)),
+            devices_dirty: false,
         }
     }
 
@@ -89,11 +93,26 @@ impl Settings {
         if let Some(d) = path.parent() {
             std::fs::create_dir_all(d)?;
         }
-        let v = json!({"v": 1, "input": dev_json(&self.input), "output": dev_json(&self.output),
-                       "gain_db": self.gain_db, "volume": self.volume});
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(&v).unwrap())?;
-        std::fs::rename(&tmp, path)
+        // Read-modify-write: what this window owns is written, every other key stays as the
+        // file has it (voice and per-person volume, the devices another writer chose).
+        let mut v = std::fs::read(path)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+            .filter(serde_json::Value::is_object)
+            .unwrap_or_else(|| json!({"v": 1}));
+        v["gain_db"] = json!(self.gain_db);
+        v["volume"] = json!(self.volume);
+        if self.devices_dirty || v.get("input").is_none() && v.get("output").is_none() {
+            v["input"] = dev_json(&self.input);
+            v["output"] = dev_json(&self.output);
+        }
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let tmp = path.with_extension(format!("json.tmp.{}.{}", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+        let r = std::fs::write(&tmp, serde_json::to_vec_pretty(&v).unwrap()).and_then(|_| std::fs::rename(&tmp, path));
+        if r.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        r
     }
 }
 
@@ -505,6 +524,7 @@ mod gui {
             } else {
                 p.settings.output = c;
             }
+            p.settings.devices_dirty = true;
             p.save(true);
             return true;
         }
@@ -672,13 +692,41 @@ mod tests {
             output: None,
             gain_db: 4.5,
             volume: 0.8,
+            ..Default::default()
         };
         v.save_to(&p).unwrap();
         let w = Settings::load_from(&p);
         assert_eq!((w.input.as_ref().map(|d| d.name.as_str()), w.output.is_none(), w.gain_db, w.volume), (Some("In"), true, 4.5, 0.8));
-        Settings { input: None, output: Some(DeviceRef { id: "o".into(), name: "Out".into() }), gain_db: -3.0, volume: 1.5 }.save_to(&p).unwrap();
+        Settings { input: None, output: Some(DeviceRef { id: "o".into(), name: "Out".into() }), gain_db: -3.0, volume: 1.5, devices_dirty: true }.save_to(&p).unwrap();
         let v2 = prim_voice::audio::Settings::load_from(&p);
         assert_eq!((v2.input.is_none(), v2.output.map(|d| d.name), v2.gain_db, v2.volume), (true, Some("Out".to_string()), -3.0, 1.5));
+    }
+
+    /// The window keeps a copy of the file from when it opened. Saving a gain from it must not
+    /// put back a device another writer (Esc, `prim ctl`) chose since.
+    #[test]
+    fn a_stale_window_does_not_restore_a_device_another_writer_chose() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("audio.json");
+        let dev = |id: &str| Some(prim_voice::audio::DeviceRef { id: id.into(), name: id.into() });
+        let old = prim_voice::audio::Settings { output: dev("speakers-a"), ..Default::default() };
+        old.save_to(&p).unwrap();
+        let mut window = Settings::load_from(&p);
+        prim_voice::audio::Settings { output: dev("speakers-b"), ..Default::default() }.save_to(&p).unwrap();
+        window.gain_db = 3.0;
+        window.save_to(&p).unwrap();
+        let now = prim_voice::audio::Settings::load_from(&p);
+        assert_eq!(now.output.map(|d| d.id), Some("speakers-b".to_string()), "the newer choice stays");
+        assert_eq!(now.gain_db, 3.0, "and the gain is saved");
+    }
+
+    #[test]
+    fn a_leftover_temp_name_does_not_stop_the_window_saving() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("audio.json");
+        std::fs::create_dir(d.path().join("audio.json.tmp")).unwrap();
+        Settings { gain_db: 2.0, ..Default::default() }.save_to(&p).expect("a temp name of its own");
+        assert_eq!(Settings::load_from(&p).gain_db, 2.0);
     }
 
     #[test]

@@ -170,6 +170,23 @@ pub enum Request {
         #[serde(default)]
         seconds: Option<u8>,
     },
+    /// Change a device choice or a gain in the voice client; the client keeps it (its
+    /// per-profile `audio.json`). `op` is `input` or `output` (`id`: the device, empty or
+    /// absent for the system default), `voice_gain` (`cdb`: hundredths of a dB, absent or
+    /// `-32768` for silence), `person_gain` (`key` hex and `cdb`) or `rescan`. The reply is
+    /// the client's report; its `loopback.refused` says why a change was not taken (a device
+    /// that is not connected, one that would not open). Errors as for `voice_control`, and
+    /// `bad_request` for an unknown `op`, a bad key or a device id over 200 bytes.
+    VoiceSetting {
+        req: u64,
+        what: String,
+        #[serde(default)]
+        id: Option<String>,
+        #[serde(default)]
+        key: Option<String>,
+        #[serde(default)]
+        cdb: Option<i32>,
+    },
     /// Stop this daemon: it replies `Ok`, saves state and exits (additive, ROOM.md).
     Shutdown {
         req: u64,
@@ -466,6 +483,7 @@ impl Request {
             | Request::VoiceControl { .. }
             | Request::VoiceStatus { .. }
             | Request::VoiceAudio { .. }
+            | Request::VoiceSetting { .. }
             | Request::Shutdown { .. } => return Ok(None),
         }))
     }
@@ -900,7 +918,8 @@ async fn handle_request(
     };
     if let Request::VoiceControl { req: id, .. }
     | Request::VoiceStatus { req: id }
-    | Request::VoiceAudio { req: id, .. } = &req
+    | Request::VoiceAudio { req: id, .. }
+    | Request::VoiceSetting { req: id, .. } = &req
     {
         let reply = voice_reply(&req, rt).await;
         return write_msg(wr, &Event::Reply { req: *id, reply }).await;
@@ -974,6 +993,29 @@ async fn voice_reply(req: &Request, rt: &Option<RtShared>) -> ReplyJson {
                 _ => return err("bad_request"),
             };
             match rt.voice_audio(*monitor, op).await {
+                Ok(voice) => ReplyJson::Voice { voice },
+                Err(code) => err(code),
+            }
+        }
+        Request::VoiceSetting { what, id, key, cdb, .. } => {
+            use room_core::rt::{Setting, DEVICE_ID_MAX, GAIN_SILENT};
+            let id = id.clone().filter(|i| !i.is_empty());
+            if id.as_ref().is_some_and(|i| i.len() > DEVICE_ID_MAX) {
+                return err("bad_request");
+            }
+            let gain = || cdb.map(|c| c.clamp(GAIN_SILENT as i32, i16::MAX as i32) as i16).unwrap_or(GAIN_SILENT);
+            let setting = match what.as_str() {
+                "input" => Setting::Input(id),
+                "output" => Setting::Output(id),
+                "voice_gain" => Setting::VoiceGain(gain()),
+                "person_gain" => match key.as_deref().and_then(room_core::ids::Key::from_hex) {
+                    Some(k) => Setting::PersonGain(k, gain()),
+                    None => return err("bad_request"),
+                },
+                "rescan" => Setting::Rescan,
+                _ => return err("bad_request"),
+            };
+            match rt.voice_setting(setting).await {
                 Ok(voice) => ReplyJson::Voice { voice },
                 Err(code) => err(code),
             }

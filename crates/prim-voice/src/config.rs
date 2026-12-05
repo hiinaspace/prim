@@ -42,6 +42,7 @@ pub const VALUED_FLAGS: &[&str] = &[
     "levels",
     "seconds",
     "yaw",
+    "audio-state",
 ];
 
 pub const HELP: &str = "\
@@ -57,6 +58,7 @@ options:
   --capture SRC         device (default input) | wav:PATH (looped) | tone:HZ | tone:auto | none
   --skew-ppm N          pace a wav/tone capture N ppm fast (negative: slow)
   --output SINK         device (default output) | wav:PATH | null
+  --audio-state PATH    publish the device lists and gains there (the session reads it)
   --room-socket PATH    room daemon's local socket, for members' avatar poses (default: room.sock beside rt.sock)
   --seat-frame          legacy geometry: talkers on the fixed table around the listener's own seat frame, whatever
                         poses the room has (implied by --seat / --seat-index; the R0 harness)
@@ -177,6 +179,8 @@ pub struct Config {
     pub rt_socket: Option<PathBuf>,
     /// Per-computer audio settings, gain and meter (None in library tests).
     pub audio: Option<Arc<crate::audio::Audio>>,
+    /// Where to publish the device lists and gains for the session (`audio-state.json`).
+    pub audio_state: Option<PathBuf>,
 }
 
 impl Default for Config {
@@ -209,6 +213,7 @@ impl Default for Config {
             tray_live: false,
             rt_socket: None,
             audio: None,
+            audio_state: None,
         }
     }
 }
@@ -305,6 +310,7 @@ impl Config {
         c.test_keep_last_pose = f.has("test-keep-last-pose");
         c.test_seat_shift = f.has("test-seat-shift");
         c.stats_path = f.value("stats").map(PathBuf::from);
+        c.audio_state = f.value("audio-state").map(PathBuf::from);
         c.stats_tone = f.has("stats-tone");
         c.dtx = !f.has("no-dtx");
         if let Some(v) = f.value("incarnation") {

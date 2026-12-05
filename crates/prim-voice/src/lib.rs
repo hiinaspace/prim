@@ -12,6 +12,8 @@ pub mod clock;
 pub mod config;
 pub mod control;
 pub mod device;
+pub mod devstate;
+pub mod gains;
 pub mod hist;
 pub mod loopback;
 pub mod mixer;

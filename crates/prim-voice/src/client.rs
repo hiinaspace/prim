@@ -86,6 +86,7 @@ impl Client {
                 out_cb_us: AtomicU64::new(0),
                 in_cb_us: AtomicU64::new(0),
                 last_error: Mutex::new(String::new()),
+                switch: Default::default(),
             },
             primed: AtomicBool::new(false),
             out_burst: AtomicUsize::new(0),
@@ -131,6 +132,9 @@ impl Client {
             threads.push(crate::poses::spawn(sh.clone(), path)?);
         }
         threads.push(crate::mixer::spawn(sh.clone()));
+        if let Some(path) = sh.cfg.audio_state.clone() {
+            threads.push(crate::devstate::spawn(sh.clone(), path)?);
+        }
         if crate::output::needs_pacer(&sh.cfg.output) {
             threads.push(crate::output::spawn_pacer(sh.clone())?);
         }
@@ -281,6 +285,11 @@ fn device_manager(sh: Arc<Shared>, ready: std::sync::mpsc::Sender<Result<(), Str
     }
     let _ = ready.send(Ok(()));
     let mut last_tick = mono_us();
+    // A live device switch in flight: what the selection was before it (put back if the new
+    // device will not open).
+    let mut trial: [Option<Option<crate::audio::DeviceRef>>; 2] = [None, None];
+    // The `open-on-switch` fault's stream (see `devstate::fault`).
+    let mut leaked: Option<crate::device::Streams> = None;
     while !sh.is_shutdown() {
         std::thread::sleep(Duration::from_millis(20));
         let now = mono_us();
@@ -330,6 +339,45 @@ fn device_manager(sh: Arc<Shared>, ready: std::sync::mpsc::Sender<Result<(), Str
             inp.retry_us = 0;
             flush = true;
         }
+        // A device switch asked for by the menu: close that direction's stream, so the open
+        // below picks the new selection.
+        if let Some(prev) = sh.gen.switch.take_pending(crate::devstate::OUT) {
+            if crate::devstate::fault("ignore-switch") {
+                settle_switch(&sh, None);
+                continue;
+            }
+            out.streams = None;
+            out.retry_us = 0;
+            if sh.ctl.wants_output() {
+                sh.ctl.audio_out.store(dev::OPENING, Ordering::SeqCst);
+                trial[1] = Some(prev);
+            } else {
+                settle_switch(&sh, None);
+            }
+        }
+        if let Some(prev) = sh.gen.switch.take_pending(crate::devstate::IN) {
+            if crate::devstate::fault("ignore-switch") {
+                settle_switch(&sh, None);
+                continue;
+            }
+            let was = inp.streams.take().is_some();
+            inp.retry_us = 0;
+            if want_capture(&sh) {
+                if was {
+                    sh.ctl.audio_in.store(dev::OPENING, Ordering::SeqCst);
+                    flush = true;
+                }
+                trial[0] = Some(prev);
+            } else {
+                // Nothing is open (muted, no meter): the new choice is used when it next opens,
+                // and no capture stream is made for the sake of a menu.
+                if crate::devstate::fault("open-on-switch") {
+                    leaked = crate::device::open_input(&sh).ok();
+                    std::hint::black_box(&leaked);
+                }
+                settle_switch(&sh, None);
+            }
+        }
         // Output.
         if sh.ctl.wants_output() {
             if out.streams.is_none() && now >= out.retry_us {
@@ -347,8 +395,35 @@ fn device_manager(sh: Arc<Shared>, ready: std::sync::mpsc::Sender<Result<(), Str
                         if sh.ctl.audio_out.load(Ordering::SeqCst) != dev::LOST {
                             sh.ctl.audio_out.store(dev::OPENING, Ordering::SeqCst);
                         }
+                        if trial[1].take().is_some() {
+                            settle_switch(&sh, None);
+                        }
                     }
                     Err(e) => {
+                        if let Some(prev) = trial[1].take() {
+                            if let Some(a) = &sh.cfg.audio {
+                                let bad = a.output();
+                                if !crate::devstate::fault("no-rollback") {
+                                    a.set_output(prev);
+                                }
+                                settle_switch(&sh, Some(format!("could not use the speakers {}: {e:#}; kept the previous ones", bad.map(|d| d.name).unwrap_or_default())));
+                            }
+                            out.retry_us = 0;
+                            continue;
+                        }
+                        // A device chosen while its stream was closed is only tried now. One that will
+                        // not open must not wedge voice: use the system default and say so.
+                        if let Some(a) = &sh.cfg.audio {
+                            if let Some(bad) = a.output() {
+                                a.set_output(None);
+                                sh.gen.switch.set_notice(format!("could not use the speakers {}: {e:#}; using the system default speakers", bad.name));
+                                if let Err(pe) = a.persist() {
+                                    eprintln!("prim voice: could not save the audio choices: {pe:#}");
+                                }
+                                out.retry_us = 0;
+                                continue;
+                            }
+                        }
                         sh.stats.bump("device_open_failures");
                         *sh.gen.last_error.lock().unwrap() = format!("{e:#}");
                         sh.ctl.audio_out.store(dev::FAILED, Ordering::SeqCst);
@@ -376,8 +451,33 @@ fn device_manager(sh: Arc<Shared>, ready: std::sync::mpsc::Sender<Result<(), Str
                         if sh.ctl.audio_in.load(Ordering::SeqCst) != dev::LOST {
                             sh.ctl.audio_in.store(dev::OPENING, Ordering::SeqCst);
                         }
+                        if trial[0].take().is_some() {
+                            settle_switch(&sh, None);
+                        }
                     }
                     Err(e) => {
+                        if let Some(prev) = trial[0].take() {
+                            if let Some(a) = &sh.cfg.audio {
+                                let bad = a.input();
+                                if !crate::devstate::fault("no-rollback") {
+                                    a.set_input(prev);
+                                }
+                                settle_switch(&sh, Some(format!("could not use the microphone {}: {e:#}; kept the previous one", bad.map(|d| d.name).unwrap_or_default())));
+                            }
+                            inp.retry_us = 0;
+                            continue;
+                        }
+                        if let Some(a) = &sh.cfg.audio {
+                            if let Some(bad) = a.input() {
+                                a.set_input(None);
+                                sh.gen.switch.set_notice(format!("could not use the microphone {}: {e:#}; using the system default microphone", bad.name));
+                                if let Err(pe) = a.persist() {
+                                    eprintln!("prim voice: could not save the audio choices: {pe:#}");
+                                }
+                                inp.retry_us = 0;
+                                continue;
+                            }
+                        }
                         sh.stats.bump("device_open_failures");
                         *sh.gen.last_error.lock().unwrap() = format!("{e:#}");
                         sh.ctl.audio_in.store(dev::FAILED, Ordering::SeqCst);
@@ -406,6 +506,23 @@ fn device_manager(sh: Arc<Shared>, ready: std::sync::mpsc::Sender<Result<(), Str
             sh.send_cmd(crate::control::Cmd::Announce);
         }
     }
+}
+
+/// A live device switch is over: keep the new choice (write it down) or, on `Some(why)`, the
+/// manager has already put the old one back; either way the menu is told.
+fn settle_switch(sh: &Shared, err: Option<String>) {
+    if err.is_none() {
+        if let Some(a) = &sh.cfg.audio {
+            if let Err(e) = a.persist() {
+                eprintln!("prim voice: could not save the audio choices: {e:#}");
+                // The switch worked; what could not be kept is the choice for next time.
+                sh.gen.switch.settle(None);
+                sh.gen.switch.set_notice(format!("could not save the audio choices: {e:#}"));
+                return;
+            }
+        }
+    }
+    sh.gen.switch.settle(err);
 }
 
 fn bump_gen(sh: &Shared) -> u32 {

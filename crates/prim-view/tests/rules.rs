@@ -172,21 +172,21 @@ fn no_device_keeps_mute_offered_but_not_unmute() {
 fn person_volume_boosts_and_remembers_the_pre_mute_value() {
     let r = ready();
     let (ui, out) = update(vol_tab(), &r, Event::SetValue { id: "person.a.volume".into(), value: 170.0 });
-    assert_eq!(out, vec![Intent::SetPersonVolume { id: "a".into(), percent: 170.0 }]);
+    assert_eq!(out, vec![Intent::SetPersonVolume { id: "a".into(), percent: 170.0, cdb: 420 }]);
     let t = tree(&r, &ui);
     assert!(node(&t, "person.a.volume").text.contains("boosted"));
     let (ui, out) = click(ui, &r, "person.a.mute");
-    assert_eq!(out, vec![Intent::SetPersonVolume { id: "a".into(), percent: 0.0 }]);
+    assert_eq!(out, vec![Intent::SetPersonVolume { id: "a".into(), percent: 0.0, cdb: -32768 }]);
     assert_eq!(node(&tree(&r, &ui), "person.a.mute").value, Value::Bool(true));
     let (ui, out) = click(ui, &r, "person.a.mute");
-    assert_eq!(out, vec![Intent::SetPersonVolume { id: "a".into(), percent: 170.0 }], "back to 170, not 100");
+    assert_eq!(out, vec![Intent::SetPersonVolume { id: "a".into(), percent: 170.0, cdb: 420 }], "back to 170, not 100");
     // Dragging while muted is a new choice.
     let (ui, _) = click(ui, &r, "person.a.mute");
     let (ui, _) = update(ui, &r, Event::SetValue { id: "person.a.volume".into(), value: 60.0 });
     let (_ui, out) = click(ui, &r, "person.a.mute");
-    assert_eq!(out, vec![Intent::SetPersonVolume { id: "a".into(), percent: 0.0 }]);
+    assert_eq!(out, vec![Intent::SetPersonVolume { id: "a".into(), percent: 0.0, cdb: -32768 }]);
     let (_, out) = update(vol_tab(), &r, Event::SetValue { id: "person.a.volume".into(), value: 999.0 });
-    assert_eq!(out, vec![Intent::SetPersonVolume { id: "a".into(), percent: 200.0 }], "capped at 200");
+    assert_eq!(out, vec![Intent::SetPersonVolume { id: "a".into(), percent: 200.0, cdb: 600 }], "capped at 200");
 }
 
 #[test]

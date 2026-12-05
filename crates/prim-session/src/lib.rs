@@ -161,6 +161,13 @@ impl Control {
         }
     }
 
+    /// A device or gain choice for the voice client (see `SessionRequest::VoiceSetting`).
+    pub fn voice_setting(&self, op: &str, id: Option<String>, key: Option<String>, cdb: Option<i32>) -> Result<SessionStatus, String> {
+        let owner = self.lock().voice.owner.clone();
+        owner.setting(op, id, key, cdb)?;
+        Ok(self.status())
+    }
+
     pub fn quit(&self) -> SessionStatus {
         let mut s = self.lock();
         let sock = s.room_socket.clone();
@@ -336,6 +343,7 @@ fn handle(c: &Control, req: SessionRequest) -> Result<SessionStatus, String> {
         VoiceTest { seconds, cancel, .. } => {
             c.voice_audio(None, Some(if cancel { "cancel" } else { "start" }), Some(seconds))
         }
+        VoiceSetting { what, id, key, cdb } => c.voice_setting(&what, id, key, cdb),
         Quit => Ok(c.quit()),
     }
 }

@@ -129,6 +129,8 @@ impl PrimMenu {
         self.reports.voice_at_ms = self.reports.voice.as_ref().map(|_| now.saturating_sub(age_ms.max(0) as u64));
         self.reports.people = parse("people", &people_json);
         self.reports.unwired = parse("unwired", &unwired_json);
+        // The sliders show the gains voice keeps (its file survives a restart).
+        prim_view::adopt(&mut self.ui, &self.reports);
         self.read_level();
     }
 
@@ -146,6 +148,8 @@ impl PrimMenu {
     fn inject_reports(&mut self, reports_json: GString) {
         self.reports = parse("reports", &reports_json);
         self.fixed_ms = self.reports.now_ms as i64;
+        // As `sync` does: the sliders show the gains voice reports.
+        prim_view::adopt(&mut self.ui, &self.reports);
     }
 
     #[func]

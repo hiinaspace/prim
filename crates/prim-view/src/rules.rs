@@ -11,6 +11,11 @@ pub const STALE_AFTER_MS: u64 = 2000;
 pub const LEVEL_FRESH_MS: u64 = 500;
 /// How long a one-off notice (withdrawn, refused, explained) stays.
 pub const NOTICE_MS: u64 = 4000;
+/// After a volume is moved here, voice's report of it is not taken over the slider for this long
+/// (the report trails the drag by about a second).
+pub const GAIN_HOLD_MS: u64 = 2500;
+/// The most characters of a device name the select shows; the full name stays in the options.
+pub const NAME_MAX: usize = 26;
 
 /// The mute hint: a muted microphone shows the hint once the level has stayed above `HUD_ON_DB` for
 /// `HUD_ATTACK_MS` (a breath or a click does not), keeps showing while it stays above `HUD_OFF_DB`
@@ -43,5 +48,7 @@ macro_rules! rule {
     (hud_attack) => { !cfg!(feature = "mutant-hud-attack") };
     (hud_muted_only) => { !cfg!(feature = "mutant-hud-muted-only") };
     (hud_fade) => { !cfg!(feature = "mutant-hud-fade") };
+    (adopt_hold) => { !cfg!(feature = "mutant-adopt-hold") };
+    (clip) => { !cfg!(feature = "mutant-clip") };
     (phase_field) => { !cfg!(feature = "mutant-phase-field") };
 }

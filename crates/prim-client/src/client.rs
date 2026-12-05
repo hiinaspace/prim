@@ -439,6 +439,26 @@ impl Client {
         })
     }
 
+    /// Change a device choice or a gain in the voice client: `op` is `input`, `output`
+    /// (`id`: the device, `None` the system default), `voice_gain`, `person_gain` (`key`) or
+    /// `rescan`; `cdb` is hundredths of a dB (`None`: silence). The reply is the client's
+    /// report: `loopback.refused` says why a change was not taken.
+    pub fn voice_setting(
+        &self,
+        op: &str,
+        id: Option<&str>,
+        key: Option<&str>,
+        cdb: Option<i32>,
+    ) -> std::result::Result<VoiceStatus, VoiceError> {
+        self.voice_call(|req| Request::VoiceSetting {
+            req,
+            what: op.to_string(),
+            id: id.map(str::to_string),
+            key: key.map(str::to_string),
+            cdb,
+        })
+    }
+
     /// The voice client's last reported state (`voice_running` false: no client holds the
     /// lease). Read it after reconnecting to learn what voice is doing.
     pub fn voice_status(&self) -> std::result::Result<VoiceStatus, VoiceError> {

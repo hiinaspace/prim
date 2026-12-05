@@ -64,6 +64,16 @@ struct AudioReq {
     monitor: Option<bool>,
     test: Option<&'static str>,
     seconds: Option<u8>,
+    /// A device or gain choice (rides the same hand-off).
+    setting: Option<SettingReq>,
+}
+
+#[derive(Clone)]
+struct SettingReq {
+    op: String,
+    id: Option<String>,
+    key: Option<String>,
+    cdb: Option<i32>,
 }
 
 /// The wanted state and the latest answer from voice, shared with the link thread.
@@ -178,6 +188,16 @@ impl Owner {
     /// link thread and waits for voice's answer. Errors: voice is not there, does not answer,
     /// or refused (`loopback.refused`: a test already runs).
     pub fn audio(&self, monitor: Option<bool>, test: Option<&'static str>, seconds: Option<u8>) -> Result<(), String> {
+        self.hand_off(AudioReq { monitor, test, seconds, setting: None })
+    }
+
+    /// A device or gain choice for voice, through the same hand-off. Errors say why it was refused.
+    pub fn setting(&self, op: &str, id: Option<String>, key: Option<String>, cdb: Option<i32>) -> Result<(), String> {
+        let setting = Some(SettingReq { op: op.to_string(), id, key, cdb });
+        self.hand_off(AudioReq { monitor: None, test: None, seconds: None, setting })
+    }
+
+    fn hand_off(&self, req: AudioReq) -> Result<(), String> {
         let mut g = self.lock();
         if g.pid.is_none() {
             return Err("voice is not running".into());
@@ -193,7 +213,7 @@ impl Owner {
         }
         g.audio_busy = true;
         g.audio_res = None;
-        g.audio_req = Some(AudioReq { monitor, test, seconds });
+        g.audio_req = Some(req);
         self.kick.notify_all();
         let deadline = Instant::now() + CONFIRM + Duration::from_millis(1500);
         let res = loop {
@@ -266,8 +286,10 @@ impl Owner {
             // wanted state, so it neither pushes nor compares anything.
             let audio = self.lock().audio_req.take();
             if let Some(a) = audio {
-                let r = client
-                    .voice_audio(a.monitor, a.test, a.seconds)
+                let r = match &a.setting {
+                    Some(s) => client.voice_setting(&s.op, s.id.as_deref(), s.key.as_deref(), s.cdb),
+                    None => client.voice_audio(a.monitor, a.test, a.seconds),
+                }
                     .map_err(|e| match e {
                         VoiceError::NotRunning => "voice is not running".to_string(),
                         VoiceError::Reconnecting => "voice is reconnecting; try again in a moment".to_string(),
@@ -352,6 +374,8 @@ pub struct Voice {
     retry_at: Option<Instant>,
     /// The retry should take the lease over (it was lost to another program).
     retry_takeover: bool,
+    /// Where voice publishes its device lists and gains (set when it is started).
+    audio_state: Option<PathBuf>,
 }
 
 impl Voice {
@@ -369,6 +393,7 @@ impl Voice {
             backoff: Duration::ZERO,
             retry_at: None,
             retry_takeover: false,
+            audio_state: None,
         }
     }
 
@@ -430,6 +455,11 @@ impl Voice {
             starts: self.starts,
             mic_level,
             loopback,
+            audio: self
+                .audio_state
+                .as_ref()
+                .filter(|_| running)
+                .and_then(|p| prim_client::audiostate::AudioState::read(p, Duration::from_secs(8))),
         }
     }
 
@@ -445,6 +475,7 @@ impl Voice {
             // Poses are read from the room daemon: say where it is instead of letting voice guess.
             format!("--room-socket={}", sock.display()),
             format!("--levels={}", paths::voice_levels(sock).display()),
+            format!("--audio-state={}", paths::voice_audio_state(sock).display()),
             format!("--capture={capture}"),
             format!("--output={output}"),
         ];
@@ -457,6 +488,7 @@ impl Voice {
     /// Keep this a single place: how a start is made.
     fn start(&mut self, sock: &Path, takeover: bool) {
         self.retry_at = None;
+        self.audio_state = Some(paths::voice_audio_state(sock));
         let incarnation = random_incarnation();
         let args = self.args(sock, takeover, incarnation);
         match procs::spawn_tied(&args, "voice.log") {

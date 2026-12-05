@@ -19,6 +19,7 @@
 //! - The wasm build (`ffi.rs`) is what tools/ui-mockup runs; the extension links the rlib.
 
 pub mod hud;
+pub mod curve;
 pub mod dump;
 pub mod layout;
 pub mod model;
@@ -33,4 +34,5 @@ mod ffi;
 pub use model::*;
 pub use tree::*;
 pub use update::update;
-pub use view::{phase, view, Phase};
+pub use update::adopt;
+pub use view::{clip, devices_of, phase, view, Phase};

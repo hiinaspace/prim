@@ -1,0 +1,65 @@
+{
+ "name": "long_names",
+ "title": "Names too long for the line",
+ "source": "synthesized from the shape of the audio-state.json voice writes (crates/prim-voice/src/devstate.rs); tools/test-voice-devices.py exercises the real writer",
+ "frames": [
+  {
+   "t_ms": 0,
+   "ok": true,
+   "voice": {
+    "running": true,
+    "wanted": true,
+    "mic": false,
+    "deaf": false,
+    "state": "running",
+    "detail": "",
+    "pid": 4242,
+    "starts": 1,
+    "audio_open": true,
+    "audio_error": "",
+    "phase": "ready",
+    "audio": {
+     "inputs": [
+      {
+       "id": "usb-1",
+       "name": "Razer Seiren Elite Professional Studio Condenser USB Microphone (Analog Stereo, Front Panel)",
+       "default": true
+      },
+      {
+       "id": "usb-2",
+       "name": "Built-in Audio Analog Stereo",
+       "default": false
+      }
+     ],
+     "outputs": [
+      {
+       "id": "hdmi-1",
+       "name": "HDA NVidia HDMI/DisplayPort 3 Digital Surround 5.1 (HDMI) Output on the Left Monitor",
+       "default": true
+      },
+      {
+       "id": "spk",
+       "name": "Speakers",
+       "default": false
+      }
+     ],
+     "input": {
+      "selected": "usb-1",
+      "active": "Razer Seiren Elite Professional Studio Condenser USB Microphone (Analog Stereo, Front Panel)"
+     },
+     "output": {
+      "selected": "hdmi-1",
+      "active": "HDA NVidia HDMI/DisplayPort 3 Digital Surround 5.1 (HDMI) Output on the Left Monitor"
+     },
+     "voice_cdb": 0,
+     "people": {},
+     "notice": "",
+     "seq": 0
+    }
+   }
+  }
+ ],
+ "phases": [
+  "ready"
+ ]
+}

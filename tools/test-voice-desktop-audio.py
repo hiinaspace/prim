@@ -65,8 +65,12 @@ NODES = {
     SOURCE: ("Audio/Source/Virtual", 3000, None),
     SOURCE24: ("Audio/Source/Virtual", 1000, "S24LE"),
 }
-PIPEWIRE_CONF = "context.objects = [\n" + "".join(
-    f"  {{ factory = adapter args = {{ {node_args(n, *v)} }} }}\n" for n, v in NODES.items()) + "]\n"
+
+
+def pipewire_conf() -> str:
+    """Built when the servers start, so a test that adds to NODES (tools/test-voice-devices.py) gets its nodes."""
+    return "context.objects = [\n" + "".join(
+        f"  {{ factory = adapter args = {{ {node_args(n, *v)} }} }}\n" for n, v in NODES.items()) + "]\n"
 
 WIREPLUMBER_CONF = """\
 # Private graph: no real hardware, Bluetooth or cameras.
@@ -101,7 +105,7 @@ def sh(argv, env, timeout=20) -> subprocess.CompletedProcess:
 def start_servers(rig: ht.Rig, env: dict) -> bool:
     cfg = Path(env["XDG_CONFIG_HOME"])
     (cfg / "pipewire/pipewire.conf.d").mkdir(parents=True)
-    (cfg / "pipewire/pipewire.conf.d/10-prim-test.conf").write_text(PIPEWIRE_CONF)
+    (cfg / "pipewire/pipewire.conf.d/10-prim-test.conf").write_text(pipewire_conf())
     (cfg / "wireplumber/wireplumber.conf.d").mkdir(parents=True)
     (cfg / "wireplumber/wireplumber.conf.d/10-prim-test.conf").write_text(WIREPLUMBER_CONF)
     for d in (env["XDG_STATE_HOME"], env["XDG_CACHE_HOME"]):
@@ -130,7 +134,7 @@ def start_servers(rig: ht.Rig, env: dict) -> bool:
             q = sh(argv, penv)
             print(f"       $ {' '.join(argv)}\n" + "\n".join("       " + l for l in (q.stdout + q.stderr).splitlines()[-12:]))
         return False
-    ours = {SINK, SOURCE, SOURCE24, f"{SINK}.monitor", f"{SOURCE}.monitor", f"{SOURCE24}.monitor"}
+    ours = set(NODES) | {f"{n}.monitor" for n in NODES}
     seen = set()
     for kind in ("sinks", "sources"):
         for line in sh(["pactl", "list", "short", kind], penv).stdout.splitlines():
@@ -247,9 +251,9 @@ class Click:
         self.proc = rig.spawn("godot-" + ("menu" if name == "click" else name), [godot, "--headless", "--audio-driver", "Dummy", "--path", client,
                                              "--script", script, "--", self.dir], genv)
 
-    def do(self, op: str, on: bool = False, wait: float = 12.0, node: str = "") -> dict:
+    def do(self, op: str, on: bool = False, wait: float = 12.0, node: str = "", **extra) -> dict:
         self.n += 1
-        (self.dir / "cmd").write_text(json.dumps({"id": self.n, "op": op, "on": on, "node": node}))
+        (self.dir / "cmd").write_text(json.dumps({"id": self.n, "op": op, "on": on, "node": node, **extra}))
         res = self.dir / f"res.{self.n}.json"
         if not wait_for(res.exists, wait):
             return {}

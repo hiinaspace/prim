@@ -287,6 +287,8 @@ pub struct GenSync {
     pub in_cb_us: AtomicU64,
     /// The latest stream error (a device that went away), until the next successful open.
     pub last_error: Mutex<String>,
+    /// Live device switches and the notice about them, see `devstate`.
+    pub switch: crate::devstate::Switch,
 }
 
 pub struct Shared {

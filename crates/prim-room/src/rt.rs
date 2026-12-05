@@ -77,6 +77,11 @@ enum LaneCmd {
         test: room_core::rt::TestOp,
         reply: oneshot::Sender<Result<VoiceStatusJson, &'static str>>,
     },
+    /// Change a device choice or a gain in the voice client (its answer is a `VoiceAudio`).
+    Setting {
+        setting: room_core::rt::Setting,
+        reply: oneshot::Sender<Result<VoiceStatusJson, &'static str>>,
+    },
 }
 
 // ---- clock ------------------------------------------------------------------------
@@ -777,6 +782,26 @@ impl RtShared {
         }
     }
 
+    /// Change a device choice or a gain in the voice client and wait for its `VoiceAudio`
+    /// answer; the reply's `loopback.refused` says why a change was not taken (this is the
+    /// same field every `VoiceAudio` answer uses). Same errors as `voice_control`. A device
+    /// change may take a moment: the client answers within 900 ms either way.
+    pub async fn voice_setting(
+        &self,
+        setting: room_core::rt::Setting,
+    ) -> Result<VoiceStatusJson, &'static str> {
+        let (reply, rx) = oneshot::channel();
+        self.0
+            .lane_tx
+            .send(LaneCmd::Setting { setting, reply })
+            .map_err(|_| "voice_not_running")?;
+        match tokio::time::timeout(VOICE_ACK_TIMEOUT * 2, rx).await {
+            Ok(Ok(r)) => r,
+            Ok(Err(_)) => Err("voice_reconnecting"),
+            Err(_) => Err("voice_no_ack"),
+        }
+    }
+
     pub fn snapshot(&self) -> RtJson {
         let s = &self.0;
         let c = &s.counters;
@@ -1245,6 +1270,24 @@ impl Core {
                 self.next_voice_req = self.next_voice_req.wrapping_add(1).max(1);
                 v.waiters.borrow_mut().insert(req, reply);
                 v.out.borrow_mut().ctl.push_back(RtMsg::VoiceAudioControl { req, monitor, test });
+                v.wake.notify_one();
+            }
+            LaneCmd::Setting { setting, reply } => {
+                let Some(v) = self.voice.clone().filter(|v| v.close_by.get().is_none()) else {
+                    let recent = self
+                        .voice_lost_at
+                        .is_some_and(|t| t.elapsed() < VOICE_RECONNECT_GRACE);
+                    let _ = reply.send(Err(if recent {
+                        "voice_reconnecting"
+                    } else {
+                        "voice_not_running"
+                    }));
+                    return;
+                };
+                let req = self.next_voice_req;
+                self.next_voice_req = self.next_voice_req.wrapping_add(1).max(1);
+                v.waiters.borrow_mut().insert(req, reply);
+                v.out.borrow_mut().ctl.push_back(RtMsg::VoiceSetting { req, setting });
                 v.wake.notify_one();
             }
             LaneCmd::Control {

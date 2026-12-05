@@ -97,6 +97,17 @@ pub enum Request {
         #[serde(default)]
         seconds: Option<u8>,
     },
+    /// Change a device choice or a gain in the voice client (see `prim_room::local::Request`).
+    VoiceSetting {
+        req: u64,
+        what: String,
+        #[serde(default)]
+        id: Option<String>,
+        #[serde(default)]
+        key: Option<String>,
+        #[serde(default)]
+        cdb: Option<i32>,
+    },
     /// Stop the daemon (it replies Ok, saves state and exits).
     Shutdown { req: u64 },
     Drain {

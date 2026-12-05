@@ -14,8 +14,10 @@
   };
   const PEOPLE = [['ana', 'Ana'], ['bo', 'Bo'], ['chen', 'Chen'], ['dee', 'Dee'], ['eli', 'Eli']];
   const DEVICES = {
-    inputs: [{ id: 'usb', name: 'USB headset microphone' }, { id: 'built-in', name: 'Built-in microphone' }, { id: 'cam', name: 'Webcam microphone' }],
-    outputs: [{ id: 'hp', name: 'Headphones (USB)' }, { id: 'spk', name: 'Speakers' }, { id: 'hdmi', name: 'HDMI monitor' }],
+    inputs: [{ id: 'usb', name: 'USB headset microphone', default: true }, { id: 'built-in', name: 'Built-in microphone' }, { id: 'cam', name: 'Webcam microphone' },
+      { id: 'long', name: 'Razer Seiren Elite Professional Studio Condenser USB Microphone (Analog Stereo, Front Panel)' }],
+    outputs: [{ id: 'hp', name: 'Headphones (USB)', default: true }, { id: 'spk', name: 'Speakers' }, { id: 'hdmi', name: 'HDMI monitor' },
+      { id: 'bt', name: 'Bluetooth speaker (will not open)' }, { id: 'long', name: 'HDA NVidia HDMI/DisplayPort 3 Digital Surround 5.1 (HDMI) Output on the Left Monitor' }],
   };
 
   // ---------------------------------------------------------------- the fake owner and its clock
@@ -43,12 +45,24 @@
       this.monitor = false; // what the panel's tree says it wants held open (the meter lease)
       this.unwired = this.unwired || [];
       this.dev = { input: 'usb', output: 'hp' };
+      // what voice publishes about devices and gains (selected null: follow the system default)
+      this.audio = { input: null, output: null, voice_cdb: 0, people: {}, notice: '', seq: 0, lost: false };
       this.reopenUntil = 0;
       this.test = { phase: 'idle', start: 0, failed: '' };
       this.nextReport = 0; this.nextLevel = 0;
       this.coarse = null; // the session's 2 Hz copy of the level
       this.reports = { now_ms: 0, voice: null, voice_at_ms: null, level: null, level_at_ms: null, devices: this.devices(), people: this.peopleList(), unwired: this.unwired, room: this.room, watch: this.hasVideo ? this.watch : null };
       this.postVoice();
+    }
+    audioState() {
+      const a = this.audio, name = (list, id) => (list.find((d) => d.id === id) || {}).name || '';
+      const def = (list) => (list.find((d) => d.default) || list[0]).id;
+      return {
+        inputs: DEVICES.inputs, outputs: DEVICES.outputs,
+        input: { selected: a.lost ? 'gone-headset' : a.input, active: name(DEVICES.inputs, a.input && !a.lost ? a.input : def(DEVICES.inputs)) },
+        output: { selected: a.output, active: name(DEVICES.outputs, a.output || def(DEVICES.outputs)) },
+        voice_cdb: a.voice_cdb, people: { ...a.people }, notice: a.lost ? 'Gone Headset Mic is not connected; using the system default microphone' : a.notice, seq: a.seq,
+      };
     }
     devices() { return { inputs: DEVICES.inputs, outputs: DEVICES.outputs, input: this.dev.input, output: this.dev.output }; }
     peopleList() { return PEOPLE.slice(0, this.people).map(([id, name]) => ({ id, name, speaking: false })); }
@@ -57,6 +71,7 @@
       const v = { ...this.v };
       if (this.t < this.reopenUntil && v.running) { v.audio_open = false; v.audio_error = 'opening the audio devices'; v.phase = 'starting'; }
       v.mic_level = this.coarse;
+      v.audio = this.audioState();
       const tt = this.test;
       v.loopback = tt.phase === 'idle' ? { state: 'idle', t: 0, of: 0, reason: '', refused: '' }
         : tt.phase === 'failed' ? { state: 'failed', t: 0, of: 4, reason: tt.failed, refused: '' }
@@ -156,6 +171,15 @@
         const delay = this.fault === 'slow' ? 1800 + Math.random() * 900 : 250 + Math.random() * 250;
         if (this.fault === 'vanish') { this.frozen = true; return; }
         this.replies.push({ at: Math.floor(this.t + delay), run: () => this.finish(ctl, i) });
+      } else if (i.t === 'set_voice_volume' || i.t === 'set_person_volume') {
+        if (this.frozen || this.playing) return;
+        this.replies.push({ at: Math.floor(this.t + 120), run: () => {
+          if (i.t === 'set_voice_volume') this.audio.voice_cdb = i.cdb;
+          else if (i.cdb === 0) delete this.audio.people[i.id]; else this.audio.people[i.id] = i.cdb;
+          this.postVoice();
+        } });
+      } else if (i.t === 'set_mute_hint') {
+        this.say('the mute hint is ' + (i.on ? 'on' : 'off') + ': ' + (i.on ? 'the menu round\'s lease keeps the microphone open while muted' : 'the lease is released, capture closes while muted'));
       } else if (i.t.startsWith('room_')) {
         this.roomIntent(i);
       } else if (i.t.startsWith('watch_')) {
@@ -201,8 +225,17 @@
       const v = this.v;
       if (ctl === 'mic') { if (i.on && !v.audio_open) return refuse('no input device'); v.mic = i.on; }
       if (ctl === 'deaf') { if (!i.on && !v.audio_open) return refuse('no output device'); v.deaf = i.on; }
-      if (ctl === 'input') { this.dev.input = i.id; this.reopenUntil = Math.floor(this.t) + 900; }
-      if (ctl === 'output') { this.dev.output = i.id; this.reopenUntil = Math.floor(this.t) + 900; }
+      if (ctl === 'input' || ctl === 'output') {
+        // A device that will not open is put back: the old one keeps working, the reason is the notice.
+        if (i.id === 'bt') {
+          this.audio.notice = 'could not use the speakers Bluetooth speaker: the device did not open; kept the previous ones';
+          this.audio.seq++; this.postVoice(); this.nextReport = this.t + 500;
+          return refuse('the device did not open');
+        }
+        this.audio[ctl] = i.id === '' ? null : i.id; this.audio.notice = ''; this.audio.seq++;
+        if (ctl === 'input') this.audio.lost = false;
+        this.reopenUntil = Math.floor(this.t) + 900;
+      }
       this.postVoice(); this.nextReport = this.t + 500;
       this.dispatch({ t: 'reply', control: ctl, seq: i.seq, outcome: 'confirmed', reason: null });
     }
@@ -326,7 +359,7 @@
       if (q.get('people')) { setPeople(+q.get('people')); }
     }, []);
     useEffect(() => { sim.people = people; sim.reports.people = sim.peopleList(); }, [people]);
-    useEffect(() => { sim.unwired = host === 'godot' ? ['devices', 'voice_volume', 'person_volume'] : []; sim.reports.unwired = sim.unwired; }, [host]);
+    useEffect(() => { sim.unwired = []; sim.reports.unwired = sim.unwired; }, [host]);
     useEffect(() => { const t = q.get('tab'); if (t) sim.dispatch({ t: 'activate', id: 'tab.' + t }); }, []);
     const [open, setOpen] = useState(q.get('open') !== '0');
     useEffect(() => { sim.menuOpen = open; }, [open]);
@@ -445,7 +478,7 @@
       h('div', { className: 'bar' },
         h('button', { className: 'plain', 'data-esc': '1', onClick: () => setOpen(!open) }, open ? 'Esc: hide the menu' : 'Esc: show the menu'),
         h('label', { className: 'chk' }, h('input', { type: 'checkbox', checked: talking, onChange: (e) => setTalking(e.target.checked) }), 'I am talking into the microphone'),
-        h('label', { className: 'chk' }, h('input', { type: 'checkbox', checked: host === 'godot', onChange: (e) => setHost(e.target.checked ? 'godot' : 'full') }), 'devices and volumes not wired yet (as Godot has them today)')),
+        h('label', { className: 'chk' }, h('input', { type: 'checkbox', checked: sim.audio.lost, onChange: (e) => { sim.audio.lost = e.target.checked; sim.postVoice(); sim.bump(); } }), 'my saved headset microphone is unplugged')),
       vr && h('div', { className: 'bar' },
         h('label', { className: 'chk' }, h('input', { type: 'checkbox', checked: jitter, onChange: (e) => setJitter(e.target.checked) }), 'Laser wobble 1°'),
         h('label', { className: 'chk' }, h('input', { type: 'checkbox', checked: showT, onChange: (e) => setShowT(e.target.checked) }), 'Show target sizes'),

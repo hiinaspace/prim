@@ -119,6 +119,7 @@ func _init() -> void:
 		quit(1)
 		return
 	var panel = P.new()
+	panel.settings_path = OS.get_temp_dir().path_join("prim-vp-%d-menu.json" % OS.get_process_id())  # (never the real saved settings)
 	root.add_child(panel)
 	panel.setup(null)
 	var all := states(dir)
@@ -340,7 +341,141 @@ func _init() -> void:
 		if l.begins_with("volume.media|"):
 			v = l.split("|")[3]
 	check(v == "40", "set_slider moves the slider: " + v)
+	_audio_checks(panel)
 	quit(1 if bad > 0 else 0)
+
+# ---- the device selects and the volume sliders, read back from the Controls ----------------------
+
+func _dev(i: String, n: String, d := false) -> Dictionary:
+	return {"id": i, "name": n, "default": d}
+
+func _audio(ins: Array, outs: Array, extra := {}) -> Dictionary:
+	var a := {"inputs": ins, "outputs": outs, "input": {"selected": null, "active": ins[0]["name"] if ins.size() > 0 else ""},
+		"output": {"selected": null, "active": outs[0]["name"] if outs.size() > 0 else ""}, "voice_cdb": 0, "people": {}, "notice": "", "seq": 0}
+	a.merge(extra, true)
+	return a
+
+func _with(a: Dictionary, extra := {}) -> Dictionary:
+	var v := ready_voice()
+	v["audio"] = a
+	return reports(v, extra)
+
+func _node(panel, id: String) -> Control:
+	return panel._controls.get(id)
+
+func _walk(n: Node, out: Array) -> void:
+	out.append(n)
+	for c in n.get_children():
+		_walk(c, out)
+
+func _audio_checks(panel) -> void:
+	var few := _audio([_dev("i0", "Microphone 0", true), _dev("i1", "Microphone 1")], [_dev("o0", "Speakers 0", true), _dev("o1", "Speakers 1")])
+	var many_in := []
+	var many_out := []
+	for i in 40:
+		many_in.append(_dev("i%d" % i, "Capture device number %d" % i, i == 0))
+		many_out.append(_dev("o%d" % i, "Playback device number %d" % i, i == 0))
+	# 1. Many devices: every one is a step away in the select, and nothing moves.
+	panel.inject(JSON.stringify(_ints(_with(few))))
+	var r_in: Rect2 = Rect2(_node(panel, "voice.input").position, _node(panel, "voice.input").size)
+	var r_out: Rect2 = Rect2(_node(panel, "voice.output").position, _node(panel, "voice.output").size)
+	var size_few: Vector2 = panel.size
+	check(_node(panel, "voice.input").get_meta("options").size() == 3, "two microphones: System default and both (%s)" % [_node(panel, "voice.input").get_meta("options")])
+	panel.inject(JSON.stringify(_ints(_with(_audio(many_in, many_out)))))
+	var opts: Array = _node(panel, "voice.input").get_meta("options")
+	check(opts.size() == 41 and opts[0] == "" and opts[40] == "i39", "forty microphones: every one is an option of the select (%d)" % opts.size())
+	check(Rect2(_node(panel, "voice.input").position, _node(panel, "voice.input").size) == r_in and Rect2(_node(panel, "voice.output").position, _node(panel, "voice.output").size) == r_out and panel.size == size_few,
+		"forty devices: the select rows and the panel keep their rectangles (no reflow)")
+	var all_nodes := []
+	_walk(panel, all_nodes)
+	var scrolls := all_nodes.filter(func(n): return n is ScrollContainer or n is ScrollBar or n is ItemList or n is OptionButton)
+	check(scrolls.is_empty(), "no scroll container, scroll bar or drop-down list anywhere in the panel (%d)" % scrolls.size())
+	# Choosing the last one is one request.
+	panel.choose("voice.input", "i39")
+	var nd := {}
+	var st := [JSON.parse_string(panel.menu.tree_json())["root"]]
+	while not st.is_empty():
+		var c: Dictionary = st.pop_back()
+		if c["id"] == "voice.input":
+			nd = c
+		for k in c["children"]:
+			st.append(k)
+	check(nd.get("pending", false) == true and str(nd.get("target", "")).contains("i39"), "choosing device forty is one request, shown pending on the select: pending=%s target=%s" % [nd.get("pending"), nd.get("target")])
+	# 2. Long names: clipped to the line, the whole name on the tooltip.
+	var long_in := "Razer Seiren Elite Professional Studio Condenser USB Microphone (Analog Stereo, Front Panel)"
+	var la := _audio([_dev("i0", "Microphone 0", true), _dev("long", long_in)], [_dev("o0", "Speakers 0", true)], {"input": {"selected": "long", "active": long_in}})
+	panel.inject(JSON.stringify(_ints(_with(la))))
+	var sel: Control = _node(panel, "voice.input")
+	var line: String = sel.get_node("Text").text
+	check(line.length() <= "Microphone device: ".length() + 26 and line.ends_with("\u2026"), "a long name is cut with an ellipsis on the line: %s" % line)
+	check(sel.tooltip_text == long_in, "the full name is the tooltip: %s" % sel.tooltip_text)
+	check(sel.get_node("Text").size.x <= sel.size.x, "the label fits inside the row")
+	# 3. A device that went away.
+	var lost := _audio([_dev("i0", "Microphone 0", true)], [_dev("o0", "Speakers 0", true)],
+		{"input": {"selected": "gone", "active": "Microphone 0"}, "notice": "Gone Mic is not connected; using the system default microphone"})
+	panel.inject(JSON.stringify(_ints(_with(lost))))
+	check(_node(panel, "voice.input").get_node("Text").text.contains("Not connected"), "a lost device says so on its line: %s" % _node(panel, "voice.input").get_node("Text").text)
+	check(_node(panel, "notice.action").text.contains("not connected; using the system default"), "and the notice says what voice did: %s" % _node(panel, "notice.action").text)
+	check(not _node(panel, "voice.input").get_node("Next").disabled, "stepping to another device stays possible")
+	# 4. A switch that failed: the select still shows what voice reports, the reason is in the notice.
+	var failed := _audio([_dev("i0", "Microphone 0", true)], [_dev("o0", "Speakers 0", true), _dev("o1", "Speakers 1")],
+		{"output": {"selected": "o0", "active": "Speakers 0"}, "notice": "could not use the speakers Speakers 1: the device did not open; kept the previous ones"})
+	panel.inject(JSON.stringify(_ints(_with(failed))))
+	check(_node(panel, "voice.output").get_meta("selected") == "o0" and _node(panel, "notice.action").text.contains("did not open"),
+		"a failed switch: the old device stays shown and the reason is on the panel: %s" % _node(panel, "notice.action").text)
+	# 5. Volumes: the voice slider draws 0 to 200 with its notch at 100, saved values are shown, a boost is drawn.
+	var boosted := _audio([_dev("i0", "Microphone 0", true)], [_dev("o0", "Speakers 0", true)], {"voice_cdb": 600, "people": {"a": 420, "b": -602}})
+	panel.inject(JSON.stringify(_ints(_with(boosted))), JSON.stringify({"tab": "volumes"}))
+	var vs: Control = _node(panel, "volume.voice")
+	var bar: ProgressBar = vs.get_node("Bar")
+	check(bar.min_value == 0.0 and bar.max_value == 200.0, "the voice slider draws 0 to 200 (%s to %s)" % [bar.min_value, bar.max_value])
+	check(bar.value == 200.0, "boosted (+6 dB) the voice slider is at the top: %s" % bar.value)
+	var marks: Array = vs.get_meta("marks", [])
+	var mark_ok: bool = marks.size() == 1 and marks[0].visible and absf((marks[0].position.x - bar.position.x) / (bar.size.x - 2.0) - 0.5) < 0.01
+	check(mark_ok, "its notch is drawn at 100, the middle of the bar (%d marks)" % marks.size())
+	check(_node(panel, "person.a.volume").get_node("Bar").value == 170.0 and _node(panel, "person.b.volume").get_node("Bar").value == 50.0,
+		"each person's slider shows the saved value (170 and 50): %s, %s" % [_node(panel, "person.a.volume").get_node("Bar").value, _node(panel, "person.b.volume").get_node("Bar").value])
+	check(_node(panel, "volume.voice").get_node("Inc").disabled == false and _node(panel, "person.a.volume").get_node("Dec").disabled == false, "the sliders are enabled")
+	check(_line_of(panel, "volume.voice").contains("|1|"), "and the dump says enabled")
+	# 6. The mute hint row.
+	panel.inject(JSON.stringify(_ints(_with(few))), JSON.stringify({"tab": "volumes"}))
+	var hint: Control = _node(panel, "volume.hint")
+	check(hint != null and hint.text.ends_with("Mute hint: on") and hint.button_pressed, "the Volumes page has the mute hint row, on by default: %s" % (hint.text if hint != null else "(missing)"))
+	check(JSON.parse_string(panel.menu.tree_json())["hud"]["monitor"] == true, "on: the hint holds the microphone lease while muted")
+	panel.activate("volume.hint")
+	check(_node(panel, "volume.hint").text.ends_with("Mute hint: off") and not _node(panel, "volume.hint").button_pressed, "pressing it turns it off")
+	check(JSON.parse_string(panel.menu.tree_json())["hud"]["monitor"] == false, "off: the lease is released")
+	check(panel.dump() == panel.menu.expected_dump(), "the Controls equal the tree with the hint off")
+	var kept := FileAccess.get_file_as_string(panel.settings_path)
+	DirAccess.remove_absolute(panel.settings_path)
+	check(kept.contains("\"mute_hint\":false"), "and the setting is saved where the menu keeps it: %s" % kept)
+	panel.activate("volume.hint")
+	check(_node(panel, "volume.hint").text.ends_with("Mute hint: on") and JSON.parse_string(panel.menu.tree_json())["hud"]["monitor"] == true, "on again: the lease is back")
+	# 7. The menu's own settings live beside this profile's audio.json, not in the Godot user dir
+	# that every profile of one account shares: a hint turned off in profile A is on in profile B.
+	var prof := OS.get_temp_dir().path_join("prim-vp-prof-%d" % OS.get_process_id())
+	var PP = load("res://ui/voice_panel.gd")
+	OS.set_environment("PRIM_AUDIO_SETTINGS", prof.path_join("a").path_join("audio.json"))
+	var pa = PP.new()
+	panel.get_parent().add_child(pa)
+	pa.setup(null)
+	pa.inject(JSON.stringify(_ints(_with(few))), JSON.stringify({"tab": "volumes"}))
+	pa.activate("volume.hint")
+	var fa := prof.path_join("a").path_join("prim-menu.json")
+	check(FileAccess.file_exists(fa) and FileAccess.get_file_as_string(fa).contains("\"mute_hint\":false"), "profile A's hint setting is written beside its audio.json (%s)" % fa)
+	OS.set_environment("PRIM_AUDIO_SETTINGS", prof.path_join("b").path_join("audio.json"))
+	var pb = PP.new()
+	panel.get_parent().add_child(pb)
+	pb.setup(null)
+	pb.inject(JSON.stringify(_ints(_with(few))), JSON.stringify({"tab": "volumes"}))
+	check(_node(pb, "volume.hint").text.ends_with("Mute hint: on"), "profile B does not inherit it: %s" % _node(pb, "volume.hint").text)
+	OS.unset_environment("PRIM_AUDIO_SETTINGS")
+	DirAccess.remove_absolute(fa)
+	DirAccess.remove_absolute(prof.path_join("a"))
+	DirAccess.remove_absolute(prof.path_join("b"))
+	DirAccess.remove_absolute(prof)
+	pa.queue_free()
+	pb.queue_free()
 
 class _Calls extends Node:
 	var voice := {}
