@@ -28,6 +28,7 @@ function Start-Daemon($tag, $mode) {
     $out = Join-Path $d 'out.txt'
     $argv = @('room') + $mode + @('--state-dir', (Join-Path $d 'state'), '--socket', $sock)
     $p = Start-Process -FilePath $Prim -ArgumentList ($argv | ForEach-Object { Quote $_ }) -PassThru -WindowStyle Hidden -RedirectStandardOutput $out -RedirectStandardError (Join-Path $d 'err.txt')
+    $null = $p.Handle   # keeps the handle open, so ExitCode is readable after exit
     [pscustomobject]@{ Tag = $tag; Proc = $p; Sock = $sock; Out = $out; Err = (Join-Path $d 'err.txt') }
 }
 function Wait-Ready($d, $secs) {
