@@ -63,18 +63,19 @@ fn rule_paging_no_state_needs_scrolling() {
 }
 
 #[test]
-fn pages_hold_four_then_six_people() {
+fn pages_hold_three_then_six_people() {
+    // (the first page also holds media, voice and the mute hint: three rows of people)
     assert_eq!(view::volume_pages(0), 1);
-    assert_eq!(view::volume_pages(4), 1);
-    assert_eq!(view::volume_pages(5), 2);
-    assert_eq!(view::volume_pages(10), 2);
-    assert_eq!(view::volume_pages(11), 3);
+    assert_eq!(view::volume_pages(3), 1);
+    assert_eq!(view::volume_pages(4), 2);
+    assert_eq!(view::volume_pages(9), 2);
+    assert_eq!(view::volume_pages(10), 3);
 }
 
 #[test]
 fn the_pager_walks_pages_and_a_shrinking_room_clamps_it() {
     let mut r = ready();
-    r.people = people(9); // 4 + 5: two pages
+    r.people = people(9); // 3 + 6: two pages
     let (ui, _) = click(UiState::default(), &r, "tab.volumes");
     assert_eq!((ui.tab, ui.page), (Tab::Volumes, 0));
     let t = tree(&r, &ui);
