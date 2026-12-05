@@ -1,0 +1,54 @@
+# The same patched engine as ./default.nix, cross-built for Windows x86-64 with nixpkgs'
+# mingw-w64 toolchain. Output: bin/prim-client.exe (and prim-client.console.exe), a
+# `template_debug` runtime: it runs an exported PCK or a project (`--path`) but has no editor;
+# export the PCK with the Linux engine from ./default.nix. ./media holds copies of the three
+# godot-libmpv-zero engine patches (a flake does not see submodules); keep them identical to
+# dependencies/godot-libmpv-zero/patches/godot.
+{ pkgs, patchDir ? ./media }:
+let
+  mingw = pkgs.pkgsCross.mingwW64;
+  cc = mingw.stdenv.cc;
+  # Godot looks for <MINGW_PREFIX>/bin/x86_64-w64-mingw32-{gcc,g++,ar,ranlib,...}.
+  toolchain = pkgs.symlinkJoin {
+    name = "prim-mingw-prefix";
+    paths = [ cc cc.bintools.bintools ];
+  };
+in pkgs.stdenv.mkDerivation {
+  pname = "prim-godot-windows";
+  inherit (pkgs.godot_4) version src;
+  patches = [
+    (patchDir + "/0001-enable-libplacebo-device-features.patch")
+    (patchDir + "/0002-retire-audio-before-extension-unload.patch")
+    (patchDir + "/0003-track-external-texture-writes.patch")
+    ./0004-restartable-openxr.patch
+    ./0005-restore-stereo-on-xr-reentry.patch
+    ./0006-companion-overlay.patch
+    ./0007-steamvr-vulkan-interop.patch
+  ];
+  nativeBuildInputs = [ pkgs.scons pkgs.pkg-config pkgs.python3 cc ];
+  strictDeps = true;
+  dontConfigure = true;
+  enableParallelBuilding = true;
+  # Flags follow docs/BUILDING.md (opengl3 stays on: it shapes the generated class API).
+  buildPhase = ''
+    runHook preBuild
+    export MINGW_PREFIX=${toolchain}
+    scons -j$NIX_BUILD_CORES platform=windows arch=x86_64 target=template_debug \
+      use_mingw=yes use_static_cpp=yes d3d12=no opengl3=yes debug_symbols=no lto=none \
+      production=no module_mono_enabled=false precision=single
+    runHook postBuild
+  '';
+  installPhase = ''
+    runHook preInstall
+    mkdir -p $out/bin
+    for f in bin/godot.windows.template_debug.x86_64*.exe; do
+      case "$f" in
+        *console*) cp "$f" $out/bin/prim-client.console.exe ;;
+        *) cp "$f" $out/bin/prim-client.exe ;;
+      esac
+    done
+    ${cc.targetPrefix}strip --strip-all $out/bin/*.exe || true
+    runHook postInstall
+  '';
+  dontFixup = true;
+}
