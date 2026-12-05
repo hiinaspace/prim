@@ -377,7 +377,7 @@ def bake_floor4(ch, log=log):
     vein = np.exp(-(n1 / 0.045) ** 2) * gate
     fine = np.exp(-(np.sin(2 * np.pi * (tf * 3.3 + wob * 3 + rgh_s)) / 0.1) ** 2) * 0.35 * gate  # capillaries
     lowf = fb.value(pts, 3.0, 29.0).reshape(S, S)
-    lum = 21 + 2.4 * tone_s + 1.6 * lowf + 20 * vein + 7 * fine - 8 * joint
+    lum = 27 + 3.0 * tone_s + 2.0 * lowf + 70 * vein + 22 * fine - 11 * joint
     rgb = np.stack([lum * 0.97, lum * 1.0, lum * 1.08], 2).clip(0, 255).astype(np.uint8)
     rough = 0.05 + 0.06 * rgh_s - 0.015 * vein + 0.25 * joint
     orm = np.stack([np.full_like(rough, 255), np.clip(rough, 0.02, 1) * 255, np.zeros_like(rough)], 2).astype(np.uint8)
@@ -388,7 +388,7 @@ def bake_ribs4(log=log):
     rib = g3.bake_ribs(log)
     hh = tx.upsample_periodic(rib["gs"], RIB_TEX)
     hh = (hh - hh.min()) / (hh.max() - hh.min())
-    inten = sstep(0.58, 0.86, hh)  # the Gray-Scott spots, more of them than iteration 3's 0.80..0.97
+    inten = sstep(0.74, 0.92, hh)  # the Gray-Scott spots, more of them than iteration 3's 0.80..0.97
     rib["emissive"] = (inten[..., None] * TEAL[None, None] * 255).clip(0, 255).astype(np.uint8)
     rib["emissive_frac"] = float((inten > 0.3).mean())
     return rib

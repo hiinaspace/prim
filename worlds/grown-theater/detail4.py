@@ -93,10 +93,10 @@ def rock_tile(n=1024, size_m=0.8, seed=4, film_frac=0.08):
     col = np.ones((n, n, 3))
     m = lambda cm: cm / 100.0 / size_m  # centimetres -> tile units
     # 1. crystal facets: elongated along u (the bedding), about 2.2 x 1.6 cm
-    cx, cy = int(round(1 / m(2.2))), int(round(1 / m(1.6)))
+    cx, cy = int(round(1 / m(3.2))), int(round(1 / m(2.0)))
     cell, d1, d2, tc, pts = voronoi(n, cx, cy, seed + 1)
     nc = len(pts)
-    tv = tilt_vectors(nc, rng, 5.0, 17.0)
+    tv = tilt_vectors(nc, rng, 3.0, 11.0)
     sx += tv[cell, 0]
     sy += tv[cell, 1]
     e = (d2 - d1) / 2
@@ -105,7 +105,7 @@ def rock_tile(n=1024, size_m=0.8, seed=4, film_frac=0.08):
     gs = groove(e, gw, 0.5 * gw * 1.4)
     sx += gs * ctr[..., 0]
     sy += gs * ctr[..., 1]
-    ctone = rng.uniform(0.78, 1.0, nc)
+    ctone = rng.uniform(0.84, 1.0, nc)
     tone *= ctone[cell]
     tone *= 1 - 0.55 * np.clip(1 - e / (m(0.16)), 0, 1)  # dark fine cell borders
     # thin-film: a sparse subset of cells with a hue that drifts across the cell
@@ -118,9 +118,9 @@ def rock_tile(n=1024, size_m=0.8, seed=4, film_frac=0.08):
     col *= hue_tint(phase, sat)
     # 2. druse: bigger plate crystals in patches (about 5.5 cm), stronger tilts, clear borders
     mask = smooth_periodic(n, 0.18, 0.4, seed + 2)
-    patch = ndimage.gaussian_filter(np.clip((mask - 0.35) * 3.0, 0, 1), 1.5)
+    patch = ndimage.gaussian_filter(np.clip((mask - 0.25) * 3.0, 0, 1), 1.5)
     cell2, e1, e2, tc2, pts2 = voronoi(n, int(round(1 / m(6.0))), int(round(1 / m(4.5))), seed + 3, jitter=0.95)
-    tv2 = tilt_vectors(len(pts2), rng, 14.0, 30.0)
+    tv2 = tilt_vectors(len(pts2), rng, 9.0, 22.0)
     ee = (e2 - e1) / 2
     ctr2 = tc2 / np.maximum(np.linalg.norm(tc2, axis=2, keepdims=True), 1e-9)
     gw2 = m(0.45)
