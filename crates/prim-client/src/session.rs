@@ -160,6 +160,9 @@ pub struct SessionStatus {
     /// microphone with nothing visible.
     #[serde(default)]
     pub tray_live: bool,
+    /// The package version of the binary running this supervisor ("" from one that predates it).
+    #[serde(default)]
+    pub version: String,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]

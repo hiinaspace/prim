@@ -4,6 +4,7 @@
 
 mod ctl;
 mod play;
+mod update;
 mod room;
 mod session;
 mod voice;
@@ -18,7 +19,9 @@ fn usage() -> ExitCode {
          prim voice [track] [options]\n       \
          prim watch [URL-or-file]   cowatch a video in mpv\n\
          prim session [--socket PATH] [--no-voice]   the supervisor: keeps the room daemon and voice running\n\
-         prim play [--xr] [--profile NAME] [-- client args]   start the room client from an installed copy\n\
+         prim play [--xr] [--profile NAME] [--no-update] [-- client args]   start the room client from an installed copy\n\
+         prim update [--check]      look for a newer version of this install and apply it\n\
+         prim --version\n\
          prim ui                    the room window (dev tool)\n\
          \n\
          run `prim room --help`, `prim ctl --help` or `prim voice --help` for the options"
@@ -45,6 +48,10 @@ fn main() -> ExitCode {
             if args.len() < 2 {
                 return usage();
             }
+            if matches!(args[1].as_str(), "--version" | "-V" | "version") {
+                println!("prim {}", prim_client::PACKAGE_VERSION);
+                return ExitCode::SUCCESS;
+            }
             (args[1].clone(), args[2..].to_vec())
         }
     };
@@ -65,6 +72,7 @@ fn main() -> ExitCode {
         "watch" => watch::run(rest),
         "session" => session::run(rest),
         "play" => play::run(rest),
+        "update" => update::run(rest),
         "ui" => run_ui(rest),
         _ => return usage(),
     };

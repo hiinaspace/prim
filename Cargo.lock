@@ -4303,6 +4303,7 @@ name = "prim"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "hound",
  "libc",
  "prim-client",
@@ -4311,7 +4312,9 @@ dependencies = [
  "prim-ui",
  "prim-voice",
  "prim-watch",
+ "ring",
  "room-core",
+ "semver",
  "serde_json",
  "tempfile",
  "tokio",

@@ -186,6 +186,35 @@ def glibc_floor(files: list[Path]) -> str:
     return f"{best[0]}.{best[1]}"
 
 
+MARKER_SUFFIX = ".package-prim-out"  # a sibling file, so the marker is not part of the package
+# Where the friends launcher packer writes (tools/pack-launcher.py): never ours to clear.
+FRIENDS_DIRS = (".local/launcher-releases", ".local/launcher-tools", "launcher/releases")
+
+
+def marker_of(dest: Path) -> Path:
+    return dest.parent / (dest.name + MARKER_SUFFIX)
+
+
+def safe_out(out: Path) -> Path:
+    """The output directory is cleared only when it is empty or a previous run of this tool made it."""
+    dest = out.resolve()
+    for bad in FRIENDS_DIRS:
+        b = (ROOT / bad).resolve()
+        if dest == b or b in dest.parents or dest in b.parents:
+            sys.exit(f"refusing --out {dest}: it is, or holds, the friends packer's directory {b}")
+    if dest == Path(dest.anchor) or dest == Path.home().resolve() or dest == ROOT or dest in ROOT.parents or (dest / ".git").exists():
+        sys.exit(f"refusing --out {dest}: not a package output directory")
+    if dest.exists():
+        if not dest.is_dir():
+            sys.exit(f"--out {dest} is a file")
+        if any(dest.iterdir()) and not marker_of(dest).is_file():
+            sys.exit(f"refusing to clear {dest}: it is not empty and was not made by this tool (no {marker_of(dest).name} beside it); use a new or empty directory")
+        shutil.rmtree(dest)
+    dest.mkdir(parents=True)
+    marker_of(dest).write_text("made by tools/package-prim.py; the directory beside it may be cleared by it\n")
+    return dest
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--release", required=True, help="cargo target/release")
@@ -197,9 +226,9 @@ def main() -> None:
     ap.add_argument("--sample-avatar", action="store_true", help="keep client/avatar/models in the pack (off by default)")
     ap.add_argument("--source-sha", default=os.environ.get("PRIM_SOURCE_SHA"), help="commit the tree was built from (default: git HEAD)")
     ap.add_argument("--keep-scratch", action="store_true")
+    ap.add_argument("--source-client-out", help="also leave the imported client source tree (extensions staged, sample avatar out) here, for tools/test-package.py --src-client; not part of the package")
     a = ap.parse_args()
-    dest = Path(a.out).resolve()
-    shutil.rmtree(dest, ignore_errors=True)
+    dest = safe_out(Path(a.out))
     for d in ("engine/lib", "engine/bin/linux", "client", "licenses"):
         (dest / d).mkdir(parents=True)
     rel = Path(a.release)
@@ -242,7 +271,8 @@ def main() -> None:
     run("cc", "-shared", "-fPIC", "-O2", "-o", shim, ROOT / "tools/compat/prim-compat.c")
     shutil.copy2(shim, dest / "engine/lib/libprim-compat.so")
     lowered = []
-    for f in list((dest / "engine/lib").iterdir()) + list((dest / "engine/bin/linux").iterdir()):
+    top = [dest / "prim", dest / "engine/prim-engine", dest / "engine/libprim_native.so"] + list(dest.glob("engine/libmpv_zero.*.so"))
+    for f in list((dest / "engine/lib").iterdir()) + list((dest / "engine/bin/linux").iterdir()) + top:
         if f.name != "libprim-compat.so":
             lowered += compat(f, "libprim-compat.so")
     # Host libraries (libpulse -> libsndfile) load the host's own copy of these first, and a loaded
@@ -315,6 +345,9 @@ def main() -> None:
     p = subprocess.run([str(x) for x in base] + ["--export-pack", "Linux", str(pck)], env=env, text=True, capture_output=True)
     if p.returncode != 0 or not pck.exists():
         sys.exit(f"pack export failed ({p.returncode}):\n{p.stdout[-2000:]}\n{p.stderr[-2000:]}")
+    if a.source_client_out:
+        sc = safe_out(Path(a.source_client_out))
+        shutil.copytree(src, sc, dirs_exist_ok=True, symlinks=True)
     # --- licences and notices that exist in the tree
     for rel_, to in [("UNLICENSE", "UNLICENSE"), ("LICENSES.md", "LICENSES.md"), ("docs/LICENSING_PLAN.md", "LICENSING_PLAN.md"),
                      ("native/viseme-model/LICENSE", "viseme-model-LICENSE-Apache-2.0"),
@@ -340,12 +373,20 @@ def main() -> None:
     # --- facts
     elfs = [f for f in dest.rglob("*") if f.is_file() and f.read_bytes()[:4] == b"\x7fELF"]
     info = {"version": a.version, "source_sha": sha, "min_host_glibc": glibc_floor(elfs),
-            "host_libraries": sorted(host), "interpreter": INTERP,
+            "host_libraries": sorted(h for h in host if not h.startswith("libpulsecommon")),  # libpulse finds its own private library "interpreter": INTERP,
             "glibc_symbol_versions_lowered": lowered, "glibc_version_tags_made_weak": WEAKENED, "store_paths_scrubbed_in": scrubbed, "sample_avatar_in_pack": bool(a.sample_avatar), "libs_shared_by_engine_and_video": clashes,
             "bytes": sum(f.stat().st_size for f in dest.rglob("*") if f.is_file())}
     (dest / "package-info.json").write_text(json.dumps(info, indent=1) + "\n")
     if not a.keep_scratch:
         shutil.rmtree(scratch, ignore_errors=True)
+    # The version is part of the binary (PRIM_PACKAGE_VERSION at cargo build time); a package labelled
+    # one version around a binary built as another would defeat every update check.
+    if a.version.encode() not in (dest / "prim").read_bytes():
+        sys.exit(f"prim was not built as {a.version}: rebuild with PRIM_PACKAGE_VERSION={a.version} cargo build --release -p prim")
+    chk = subprocess.run([sys.executable, str(ROOT / "tools/check-no-nix.py"), str(dest)], text=True, capture_output=True)
+    sys.stdout.write("\n".join(l for l in chk.stdout.splitlines() if not l.startswith("warn ")) + "\n")
+    if chk.returncode != 0:
+        sys.exit("check-no-nix failed: the package is not self-contained (left in place for inspection, not to be packed)")
     print(f"packaged {dest}: {info['bytes'] / 1e6:.0f} MB, min host glibc {info['min_host_glibc']}, "
           f"{len(info['host_libraries'])} host libraries")
 

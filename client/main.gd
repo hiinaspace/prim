@@ -151,7 +151,8 @@ func _ready() -> void:
 		avatars.body_log_path = str(args["body-log"])
 	publisher = preload("res://avatar/pose_publisher.gd").new()
 	add_child(publisher)
-	publisher.setup(client, self, func(): return session.lifecycle == "open" and session.me != "")
+	# --no-publish: a parked extra window of a person that must not fight the real one over the pose
+	publisher.setup(client, self, func(): return session.lifecycle == "open" and session.me != "" and not args.has("no-publish"))
 	listener_sender = preload("res://avatar/listener_sender.gd").new()
 	add_child(listener_sender)
 	listener_sender.setup(self, _rt_socket_path(sock))
@@ -177,6 +178,11 @@ func _ready() -> void:
 		at.name = "AvatarTest"
 		add_child(at)
 		at.run(self, args["avatar-test"], args.get("test-dir", ""))
+	if args.has("menu-test"):
+		var mt = preload("res://net/menu_test.gd").new()
+		mt.name = "MenuTest"
+		add_child(mt)
+		mt.run(self, str(args["menu-test"]), args.has("menu-host"))
 	if args.has("role"):
 		var t = preload("res://net/room_test.gd").new()
 		t.name = "RoomTest"
@@ -218,7 +224,7 @@ func _parse_args() -> void:
 	var i := 0
 	while i < a.size():
 		var k: String = a[i]
-		if k in ["--socket", "--hold", "--report", "--screenshot", "--name", "--walk", "--role", "--test-dir", "--pose-test", "--rt-socket", "--voice-test", "--drive", "--sent-log", "--body-log", "--avatar-test", "--video-test"]:
+		if k in ["--socket", "--hold", "--report", "--screenshot", "--name", "--walk", "--role", "--test-dir", "--pose-test", "--rt-socket", "--voice-test", "--drive", "--sent-log", "--body-log", "--avatar-test", "--video-test", "--menu-test"]:
 			args[k.substr(2)] = a[i + 1]
 			i += 2
 		else:

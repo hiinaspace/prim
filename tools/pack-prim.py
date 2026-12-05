@@ -43,6 +43,19 @@ def main() -> None:
         if f.is_symlink():
             p.error(f"stage regular files, not symlinks: {f}")
     out = a.output.resolve()
+    for friends in (".local/launcher-releases", ".local/launcher-tools", "launcher/releases"):
+        f = (ROOT / friends).resolve()
+        if out == f or f in out.parents or out in f.parents:
+            p.error(f"--output {out} is, or holds, the friends feed directory {f}")
+    if out.exists():
+        ours = lambda n: n.startswith(("PrimBeta-", "releases.beta-linux", "RELEASES-beta-linux", "assets.beta-linux")) or n == "throwaway-public.pem"
+        strangers = [x.name for x in out.iterdir() if not ours(x.name)]
+        if strangers:
+            p.error(f"--output {out} holds files that are not this tool's ({strangers[:3]}); use a directory of its own")
+    # The tree must be self-contained and carry no key: the same checker as the packager, not optional.
+    chk = subprocess.run([sys.executable, str(ROOT / "tools/check-no-nix.py"), str(a.dir)], text=True, capture_output=True)
+    if chk.returncode != 0:
+        sys.exit("refusing to pack:\n" + chk.stdout[-1500:])
     out.mkdir(parents=True, exist_ok=True)
     dll = a.vpk_dll or ROOT / f".local/vpk/.store/vpk/{VPK_VERSION}/vpk/{VPK_VERSION}/tools/net8.0/any/vpk.dll"
     if not dll.exists():
