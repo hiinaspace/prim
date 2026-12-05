@@ -1,0 +1,46 @@
+{
+ "A-full": {
+  "path": "/w/out/glb6-full/A-theater6.glb",
+  "bytes": 14022076,
+  "texture_bytes": 7168681,
+  "strip_tris": 35314,
+  "rock_tris": {
+   "RockSteep": 30818,
+   "RockBed": 11535
+  },
+  "rib_tris": 56440
+ },
+ "A-viewer": {
+  "path": "/w/out/glb6/A-theater6-viewer.glb",
+  "bytes": 5374816,
+  "texture_bytes": 1405558,
+  "strip_tris": 3518,
+  "rock_tris": {
+   "RockSteep": 30818,
+   "RockBed": 11535
+  },
+  "rib_tris": 56440
+ },
+ "B-full": {
+  "path": "/w/out/glb6-full/B-theater6.glb",
+  "bytes": 16213772,
+  "texture_bytes": 9360361,
+  "strip_tris": 35314,
+  "rock_tris": {
+   "RockSteep": 30818,
+   "RockBed": 11535
+  },
+  "rib_tris": 56440
+ },
+ "B-viewer": {
+  "path": "/w/out/glb6/B-theater6-viewer.glb",
+  "bytes": 5561068,
+  "texture_bytes": 1591811,
+  "strip_tris": 3518,
+  "rock_tris": {
+   "RockSteep": 30818,
+   "RockBed": 11535
+  },
+  "rib_tris": 56440
+ }
+}

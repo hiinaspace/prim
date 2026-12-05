@@ -150,7 +150,7 @@ def make_fb():
     return tx.Solid(tx.band_noise_3d(128, 8.0, 40.0, seed=18), vox=0.0125)  # the same fb RockField builds (seed 17 + 1)
 
 
-def glow_strips(ch, rock, fb, log=log, subdiv=2, zmin=-2.4, step=1, minrun=0.08):
+def glow_strips(ch, rock, fb, log=log, subdiv=2, zmin=-2.4, step=1, minrun=0.08, clip=False):
     """Contours of the luminous strata on the rock mesh -> extruded strips. Returns pos, nrm, uv, idx, stats."""
     nb = ch.N[0] / np.linalg.norm(ch.N[0])
     P, N, T = _weld(rock["pos"].astype(np.float64), rock["nrm"].astype(np.float64), rock["idx"])
@@ -158,6 +158,10 @@ def glow_strips(ch, rock, fb, log=log, subdiv=2, zmin=-2.4, step=1, minrun=0.08)
         P, N, T = _subdivide(P, N, T)
     log(f"  strips: mesh {len(P)} verts {len(T)} tris after subdivision")
     tv = P @ nb + 0.12 * fb.value(P, 0.25, 3.0)
+    if clip:
+        gnorm = np.cross(P[T[:, 1]] - P[T[:, 0]], P[T[:, 2]] - P[T[:, 0]]); gnorm /= np.maximum(np.linalg.norm(gnorm, axis=1), 1e-12)[:, None]
+        ptree = cKDTree(P)
+        clipped = 0; dropped = 0
     C = P[T].mean(1); NC = N[T].mean(1)
     q = C - 0.02 * NC
     tq = q @ ch.N.T
@@ -206,9 +210,12 @@ def glow_strips(ch, rock, fb, log=log, subdiv=2, zmin=-2.4, step=1, minrun=0.08)
                 nn.append(nr / np.maximum(np.linalg.norm(nr, axis=1), 1e-9)[:, None])
             ka, kb_ = keys
             pos_of = {}
+            gl = {}
             for arr_k, arr_p, arr_n in ((ka, pp[0], nn[0]), (kb_, pp[1], nn[1])):
-                for k, p_, n_ in zip(arr_k.tolist(), arr_p, arr_n):
+                for j, (k, p_, n_) in enumerate(zip(arr_k.tolist(), arr_p, arr_n)):
                     pos_of[k] = (p_, n_)
+                    if clip:
+                        gl.setdefault(k, []).append(gnorm[sel[j]])
             for seq in _chains(ka.tolist(), kb_.tolist()):
                 cp = np.array([pos_of[k][0] for k in seq]); cn = np.array([pos_of[k][1] for k in seq])
                 if len(cp) < 3:
@@ -222,6 +229,26 @@ def glow_strips(ch, rock, fb, log=log, subdiv=2, zmin=-2.4, step=1, minrun=0.08)
                 br = sstep(-0.6, 0.8, fb.value(cp, 1.4, 71.0))
                 chw = 1.8 * (0.0045 + 0.0075 * wn) * wscale * (0.75 + 0.25 * br)
                 w = chw * sstep(0.05, 0.55, keep) ** 0.7 * (zg > 0.02)
+                if clip:
+                    # keep a strip on the facet it lies on: split at creases, and shrink the width until both side edges sit on the same plane
+                    gn = np.array([gl[k][0] for k in seq]); gn = gn * np.sign((gn * cn).sum(1))[:, None]
+                    cre = np.zeros(len(cp), bool)
+                    for i_, k in enumerate(seq):
+                        if len(gl[k]) > 1 and abs(float(gl[k][0] @ gl[k][1])) < np.cos(np.radians(22.0)):
+                            cre[i_] = True
+                    tgc = np.gradient(cp, axis=0); tgc /= np.maximum(np.linalg.norm(tgc, axis=1), 1e-9)[:, None]
+                    sdc = np.cross(cn, tgc); sdc /= np.maximum(np.linalg.norm(sdc, axis=1), 1e-9)[:, None]
+                    hwt = (w / CORE_FRAC)[:, None]
+                    scale = np.zeros(len(cp))
+                    for f in (0.33, 0.66, 1.0):
+                        okf = np.ones(len(cp), bool)
+                        for sgn in (-1, 1):
+                            q = cp + sgn * sdc * hwt * f
+                            _, iq = ptree.query(q)
+                            okf &= (np.abs(((P[iq] - cp) * gn).sum(1)) < 0.015) & (np.abs((N[iq] * gn).sum(1)) > np.cos(np.radians(24.0)))
+                        scale = np.where(okf, f, scale)
+                    clipped += int(((scale > 0) & (scale < 1) & (w > 0)).sum()); dropped += int(((scale == 0) & (w > 0)).sum() + (cre & (w > 0)).sum())
+                    w = w * scale * (~cre)
                 good = w > 0.0018
                 # split into runs of good vertices
                 arc = np.concatenate([[0], np.cumsum(np.linalg.norm(np.diff(cp, axis=0), axis=1))])
@@ -262,11 +289,14 @@ def glow_strips(ch, rock, fb, log=log, subdiv=2, zmin=-2.4, step=1, minrun=0.08)
     pos = np.vstack(strips_p).astype(np.float32); nrm = np.vstack(strips_n).astype(np.float32)
     uv = np.vstack(strips_uv).astype(np.float32); idx = np.vstack(strips_i).astype(np.uint32)
     log(f"  strips: {nchain} runs, {total_len:.1f} m of band, {len(idx)} tris")
-    return dict(pos=pos, nrm=nrm, uv=uv, idx=idx), dict(runs=nchain, band_m=total_len, tris=int(len(idx)), verts=int(len(pos)))
+    stt = dict(runs=nchain, band_m=total_len, tris=int(len(idx)), verts=int(len(pos)))
+    if clip:
+        stt.update(clipped_vertices=clipped, dropped_vertices=dropped)
+    return dict(pos=pos, nrm=nrm, uv=uv, idx=idx), stt
 
 
 # ---- floor -------------------------------------------------------------------------------------------------------------------------------
-def bake_floor5b(ch, log=log):
+def bake_floor5b(ch, log=log, lum=(70, 175), rough_v=0.42, offshoot=1.0, warm_rgb=(1.0, 0.97, 0.91)):
     S = g5.FLOOR_ATLAS
     x0, x1, z0, z1 = g5.FLOOR_BOX
     xs = x0 + (np.arange(S) + 0.5) / S * (x1 - x0); zs = z0 + (np.arange(S) + 0.5) / S * (z1 - z0)
@@ -289,19 +319,19 @@ def bake_floor5b(ch, log=log):
     gx, gz = np.meshgrid(np.linspace(x0, x1, m), np.linspace(z0, z1, m))
     lowf = fb.value(np.stack([gx.ravel(), np.zeros(m * m), gz.ravel()], 1), 3.0, 29.0).reshape(m, m)
     lowf = ndimage.zoom(lowf, S / m, order=1)[:S, :S].astype(np.float32)
-    g5.OFFSHOOT_RATE = 1.0  # fewer, shorter twigs: cracks, not branches
+    g5.OFFSHOOT_RATE = offshoot  # fewer, shorter twigs: cracks, not branches
     segs = g5.vein_geometry(np.random.default_rng(77))
     # iteration 5b: veins a little wider (min 5 mm, so a vein is at least ~2 texels and survives mip-mapping) and stronger
     segs = [(a, b, max(w * 1.35, 0.0045), 0.75 + 0.25 * k) for a, b, w, k in segs]
     vein = g5.rasterize_veins(segs, hb, S)
     vk = np.clip(vein * 1.25, 0, 1)
     base = 27 + 3.0 * tone_s + 2.0 * lowf - 11 * joint
-    lumv = 70 + 175 * vk  # lighter calcite fill
+    lumv = lum[0] + lum[1] * vk  # lighter calcite fill
     cool = np.stack([base * 0.97, base * 1.0, base * 1.08], 2)
-    warm = np.stack([lumv * 1.0, lumv * 0.97, lumv * 0.91], 2)
+    warm = np.stack([lumv * warm_rgb[0], lumv * warm_rgb[1], lumv * warm_rgb[2]], 2)
     rgb = (cool * (1 - vk[..., None]) + warm * vk[..., None]).clip(0, 255).astype(np.uint8)
     rough_f = 0.05 + 0.06 * rgh_s + 0.25 * joint
-    rough = rough_f * (1 - vk) + 0.42 * vk  # polished slab, matte vein fill: they catch the reflection differently
+    rough = rough_f * (1 - vk) + rough_v * vk  # polished slab, matte vein fill: they catch the reflection differently
     orm = np.stack([np.full_like(rough, 255), np.clip(rough, 0.02, 1) * 255, np.zeros_like(rough)], 2).astype(np.uint8)
     return dict(albedo=rgb, orm=orm, strike=[float(-hb[1]), float(hb[0])], rough_mean=float(rough.mean()), vein_frac=float((vk > 0.3).mean()),
                 vein_segments=len(segs), vein_over_base=float((lumv.max() / base.mean())))

@@ -1,0 +1,32 @@
+{
+ "steep08": {
+  "max_tilt_deg": 34.960240244681884,
+  "slope_rms": 0.1890712255584024
+ },
+ "bed08": {
+  "max_tilt_deg": 34.771945684504225,
+  "slope_rms": 0.19034533735365033
+ },
+ "floor_strike": [
+  0.22693405026722327,
+  -0.9739101276962435
+ ],
+ "floor_vein_frac": 0.02208399772644043,
+ "floor_vein_segments": 11811,
+ "strips": {
+  "runs": 722,
+  "band_m": 276.0577734090907,
+  "tris": 35314,
+  "verts": 36758,
+  "clipped_vertices": 738,
+  "dropped_vertices": 6246
+ },
+ "strips_viewer": {
+  "runs": 258,
+  "band_m": 180.83295072893077,
+  "tris": 3518,
+  "verts": 4034,
+  "clipped_vertices": 738,
+  "dropped_vertices": 6246
+ }
+}
