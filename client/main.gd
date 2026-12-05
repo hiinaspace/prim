@@ -56,6 +56,7 @@ var xrprobe: XRProbe
 var probe_vp: SubViewport
 var session # RoomSession (net/room_session.gd): host/join/invite/identity/profile
 var menu # RoomMenu (ui/room_menu.gd)
+var xr_move # XrMove (xr_move.gd): sticks walk and snap-turn, headset only
 var video # RoomVideo (media/room_video.gd): the screen's video, kept in step by prim-cowatch
 var avatars # AvatarManager (avatar/avatar_manager.gd): remote members' heads and hands
 var local_body # LocalBody (avatar/local_body.gd): my own Alicia, its IK, the solved-body sender, tracking
@@ -132,8 +133,13 @@ func _ready() -> void:
 	video.setup(session)
 	menu = preload("res://ui/room_menu.gd").new()
 	menu.name = "RoomMenu"
+	menu.rig = self # in the headset the menu is a quad in the room (ui/vr_menu.gd)
 	add_child(menu)
 	menu.setup(session, video if video.available else null)
+	if xr_active:
+		xr_move = preload("res://xr_move.gd").new()
+		add_child(xr_move)
+		xr_move.setup(self)
 	avatars = preload("res://avatar/avatar_manager.gd").new()
 	add_child(avatars)
 	avatars.setup(client, func(): return session.me, func(k): return session.names.get(k, ""))

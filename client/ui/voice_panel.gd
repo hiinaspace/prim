@@ -43,6 +43,18 @@ var session # RoomSession, or null (headless: reports come from inject())
 var video # RoomVideo or null; media volume is only wired when it can play
 var menu # PrimMenu (native)
 
+## Everything the tree lays out is in logical units (804 x 546); the Controls are drawn `ui_scale`
+## times bigger, so text stays sharp at any size (a Control's own `scale` would blur it). The dump
+## reports logical units whatever the scale. Desktop: the window's height decides it
+## (room_menu.gd); headset: the texture's size does (vr_menu.gd).
+var ui_scale := 1.0
+## The panel's size in logical units, from the tree.
+var logical_size := Vector2.ZERO
+## In the headset there is no keyboard to type with: text fields only say so when pressed.
+var vr_mode := false
+const BODY_FONT := 12 # logical font sizes: labels, notices; and everything else
+const CONTROL_FONT := 14
+
 var _controls := {} # node id -> Control
 var _roles := {} # node id -> role
 var _shape := ""
@@ -79,8 +91,34 @@ func _init() -> void:
 	name = "VoicePanel"
 	clip_contents = true
 	mouse_filter = Control.MOUSE_FILTER_STOP
+	_set_theme()
 	if menu == null and ClassDB.class_exists("PrimMenu"):
 		menu = ClassDB.instantiate("PrimMenu")
+
+
+## Draw everything `k` times its logical size.
+func set_ui_scale(k: float) -> void:
+	k = maxf(k, 0.25)
+	if is_equal_approx(k, ui_scale):
+		return
+	ui_scale = k
+	_set_theme()
+	for id in _controls:
+		if _roles.get(id, "") in ["label", "notice"]:
+			_controls[id].add_theme_font_size_override("font_size", roundi(BODY_FONT * k))
+	if menu != null and not _controls.is_empty():
+		_apply()
+
+
+func _set_theme() -> void:
+	var th := Theme.new()
+	th.default_font_size = roundi(CONTROL_FONT * ui_scale)
+	theme = th
+
+
+## A logical length in the panel's pixels.
+func _k(v: float) -> float:
+	return v * ui_scale
 
 
 # ---- the frame loop ---------------------------------------------------------------------
@@ -351,7 +389,8 @@ func _apply() -> void:
 	if shape != _shape:
 		_rebuild(t)
 		_shape = shape
-	var sz := Vector2(int(t["width"]), int(t["height"]))
+	logical_size = Vector2(int(t["width"]), int(t["height"]))
+	var sz := logical_size * ui_scale
 	if size != sz:
 		custom_minimum_size = sz
 		size = sz
@@ -417,7 +456,7 @@ func _make(n: Dictionary) -> Control:
 			l.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 			l.clip_text = true
 			l.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
-			l.add_theme_font_size_override("font_size", 14)
+			l.add_theme_font_size_override("font_size", roundi(BODY_FONT * ui_scale))
 			l.mouse_filter = Control.MOUSE_FILTER_IGNORE
 			l.vertical_alignment = VERTICAL_ALIGNMENT_CENTER if n["role"] == "label" else VERTICAL_ALIGNMENT_TOP
 			return l
@@ -498,6 +537,9 @@ func _make(n: Dictionary) -> Control:
 			var le := LineEdit.new()
 			le.clip_contents = true
 			le.text_changed.connect(func(t): _do(menu.event(JSON.stringify({"t": "set_text", "id": id, "text": t}))))
+			le.gui_input.connect(func(e):
+				if vr_mode and e is InputEventMouseButton and e.pressed and e.button_index == MOUSE_BUTTON_LEFT:
+					menu.note("Typing is not available in VR yet (no keyboard). Paste works for an invite."))
 			return le
 		"select":
 			var c := Control.new()
@@ -528,8 +570,8 @@ func _update(n: Dictionary) -> void:
 	var c: Control = _controls.get(n["id"])
 	if c != null:
 		var r: Dictionary = n["rect"]
-		c.position = Vector2(int(r["x"]), int(r["y"]))
-		c.size = Vector2(int(r["w"]), int(r["h"]))
+		c.position = Vector2(int(r["x"]), int(r["y"])) * ui_scale
+		c.size = Vector2(int(r["w"]), int(r["h"])) * ui_scale
 		var on: bool = n["enabled"]
 		var tip: String = "" if on else str(n.get("disabled_reason", ""))
 		c.tooltip_text = tip
@@ -538,7 +580,7 @@ func _update(n: Dictionary) -> void:
 				c.text = str(n["text"])
 				# However long the text, it keeps to its slot: whole lines that fit, then an
 				# ellipsis; the full text is on the tooltip.
-				c.max_lines_visible = maxi(1, int(float(r["h"]) / maxf(float(c.get_line_height()), 1.0)))
+				c.max_lines_visible = maxi(1, int(c.size.y / maxf(float(c.get_line_height()), 1.0)))
 				if tip == "":
 					c.tooltip_text = c.text
 				c.add_theme_color_override("font_color", _tone(str(n["tone"])))
@@ -547,16 +589,16 @@ func _update(n: Dictionary) -> void:
 				c.disabled = not on
 				var pr: ProgressBar = c.get_node("Progress")
 				pr.visible = n["secondary"] != null
-				pr.position = Vector2(4, c.size.y - 8)
-				pr.size = Vector2(c.size.x - 8, 5)
+				pr.position = Vector2(_k(4), c.size.y - _k(8))
+				pr.size = Vector2(c.size.x - _k(8), _k(5))
 				pr.value = float(n["secondary"]) if n["secondary"] != null else 0.0
 			"toggle":
 				c.text = "%s: %s" % [n["label"], n["text"]]
 				c.disabled = not on
 				var pend: ColorRect = c.get_node("Pending")
 				pend.visible = bool(n["pending"])
-				pend.position = Vector2(4, c.size.y - 5)
-				pend.size = Vector2(c.size.x - 8, 3)
+				pend.position = Vector2(_k(4), c.size.y - _k(5))
+				pend.size = Vector2(c.size.x - _k(8), _k(3))
 				c.set_meta("unknown", n["value"]["t"] == "unknown")
 				c.set_pressed_no_signal(n["value"]["t"] == "bool" and n["value"]["v"] == true)
 				c.add_theme_color_override("font_color", _tone(str(n["tone"])))
@@ -566,11 +608,13 @@ func _update(n: Dictionary) -> void:
 				c.set_pressed_no_signal(n["value"]["t"] == "bool" and n["value"]["v"] == true)
 			"field":
 				c.placeholder_text = str(n["label"])
-				c.editable = "set_text" in n["actions"]
+				c.set_meta("tree_editable", "set_text" in n["actions"])
+				c.editable = "set_text" in n["actions"] and not vr_mode
+				c.focus_mode = Control.FOCUS_NONE if vr_mode else Control.FOCUS_ALL
 				var want: String = str(n["value"]["v"]) if n["value"]["t"] == "text" else ""
 				if c.text != want and not c.has_focus():
 					c.text = want
-				c.set_meta("editable", c.editable)
+				c.set_meta("editable", c.get_meta("tree_editable"))
 			"slider":
 				_update_slider(c, n, on)
 			"meter":
@@ -600,16 +644,16 @@ func _update_slider(c: Control, n: Dictionary, on: bool) -> void:
 	var txt: Label = c.get_node("Text")
 	txt.text = "%s %s" % [n["label"], n["text"]]
 	txt.position = Vector2(0, 0)
-	txt.size = Vector2(w, 22)
+	txt.size = Vector2(w, _k(22))
 	var dec: Button = c.get_node("Dec")
 	var inc: Button = c.get_node("Inc")
 	var bar: ProgressBar = c.get_node("Bar")
-	dec.position = Vector2(0, 24)
-	dec.size = Vector2(32, h - 24)
-	inc.position = Vector2(w - 32, 24)
-	inc.size = Vector2(32, h - 24)
-	bar.position = Vector2(36, 24)
-	bar.size = Vector2(w - 72, h - 24)
+	dec.position = Vector2(0, _k(24))
+	dec.size = Vector2(_k(32), h - _k(24))
+	inc.position = Vector2(w - _k(32), _k(24))
+	inc.size = Vector2(_k(32), h - _k(24))
+	bar.position = Vector2(_k(36), _k(24))
+	bar.size = Vector2(w - _k(72), h - _k(24))
 	var rg: Dictionary = n["range"]
 	bar.min_value = float(rg["min"])
 	bar.max_value = float(rg["max"])
@@ -644,10 +688,10 @@ func _update_meter(c: Control, n: Dictionary) -> void:
 	var txt: Label = c.get_node("Text")
 	txt.text = ("%s %s" % [n["label"], n["text"]]).strip_edges()
 	txt.position = Vector2(0, 0)
-	txt.size = Vector2(w, 22)
+	txt.size = Vector2(w, _k(22))
 	var bar: ProgressBar = c.get_node("Bar")
-	bar.position = Vector2(0, 24)
-	bar.size = Vector2(w, h - 24)
+	bar.position = Vector2(0, _k(24))
+	bar.size = Vector2(w, h - _k(24))
 	# the scale and its marks are the tree's, not ours
 	var rg: Dictionary = n["range"]
 	bar.min_value = float(rg["min"])
@@ -667,8 +711,8 @@ func _update_meter(c: Control, n: Dictionary) -> void:
 		m.visible = i < notches.size()
 		if m.visible:
 			var mf := clampf((float(notches[i]) - bar.min_value) / (bar.max_value - bar.min_value), 0.0, 1.0)
-			m.position = Vector2(mf * (w - 2), 24)
-			m.size = Vector2(2, h - 24)
+			m.position = Vector2(mf * (w - _k(2)), _k(24))
+			m.size = Vector2(_k(2), h - _k(24))
 	var has: bool = n["value"]["t"] == "number"
 	bar.set_meta("none", not has)
 	bar.value = float(n["value"]["v"]) if has else bar.min_value
@@ -676,8 +720,8 @@ func _update_meter(c: Control, n: Dictionary) -> void:
 	peak.visible = n["secondary"] != null and has
 	if peak.visible:
 		var f := clampf((float(n["secondary"]) - bar.min_value) / (bar.max_value - bar.min_value), 0.0, 1.0)
-		peak.position = Vector2(f * (w - 2), 24)
-		peak.size = Vector2(2, h - 24)
+		peak.position = Vector2(f * (w - _k(2)), _k(24))
+		peak.size = Vector2(_k(2), h - _k(24))
 	c.set_meta("enabled", n["enabled"])
 
 
@@ -687,14 +731,14 @@ func _update_select(c: Control, n: Dictionary, on: bool) -> void:
 	var txt: Label = c.get_node("Text")
 	txt.text = "%s: %s" % [n["label"], n["text"]]
 	txt.position = Vector2(0, 0)
-	txt.size = Vector2(w - 72, h)
+	txt.size = Vector2(w - _k(72), h)
 	txt.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
 	var prev: Button = c.get_node("Prev")
 	var nxt: Button = c.get_node("Next")
-	prev.position = Vector2(w - 68, 0)
-	prev.size = Vector2(32, h)
-	nxt.position = Vector2(w - 34, 0)
-	nxt.size = Vector2(32, h)
+	prev.position = Vector2(w - _k(68), 0)
+	prev.size = Vector2(_k(32), h)
+	nxt.position = Vector2(w - _k(34), 0)
+	nxt.size = Vector2(_k(32), h)
 	prev.disabled = not on
 	nxt.disabled = not on
 	var ids := []
@@ -738,16 +782,32 @@ func _nudge(id: String, dir: int) -> void:
 	set_slider(id, clampf(bar.value + dir * step, bar.min_value, bar.max_value))
 
 
+var _dragging := "" # the slider whose bar the left button is held on
+
 func _bar_input(e: InputEvent, id: String) -> void:
-	if e is InputEventMouseButton and e.pressed and e.button_index == MOUSE_BUTTON_LEFT:
-		var bar: ProgressBar = _controls[id].get_node("Bar")
+	if e is InputEventMouseButton and e.button_index == MOUSE_BUTTON_LEFT:
+		if not e.pressed:
+			_dragging = ""
+			return
 		if _controls[id].get_meta("enabled", true) == false:
 			_do(menu.activate(id))
 			return
-		var f := clampf(e.position.x / maxf(bar.size.x, 1.0), 0.0, 1.0)
-		var v: float = bar.min_value + f * (bar.max_value - bar.min_value)
-		var step := float(bar.get_meta("step", 1.0))
-		set_slider(id, clampf(roundf(v / step) * step, bar.min_value, bar.max_value))
+		_dragging = id
+		_set_from_bar(id, e.position.x)
+	elif e is InputEventMouseMotion and _dragging == id and (e.button_mask & MOUSE_BUTTON_MASK_LEFT) != 0:
+		# held and moving: the slider follows (a mouse or a laser pointer; the bar keeps the
+		# motion while the button is held, even past its ends)
+		_set_from_bar(id, e.position.x)
+	elif e is InputEventMouseMotion and _dragging == id:
+		_dragging = ""
+
+
+func _set_from_bar(id: String, x: float) -> void:
+	var bar: ProgressBar = _controls[id].get_node("Bar")
+	var f := clampf(x / maxf(bar.size.x, 1.0), 0.0, 1.0)
+	var v: float = bar.min_value + f * (bar.max_value - bar.min_value)
+	var step := float(bar.get_meta("step", 1.0))
+	set_slider(id, clampf(roundf(v / step) * step, bar.min_value, bar.max_value))
 
 
 func _step_option(id: String, dir: int) -> void:
@@ -777,6 +837,13 @@ func activate(id: String) -> bool:
 	else:
 		return false
 	return true
+
+
+## The microphone toggle, from anywhere (a controller button; the menu may be closed or on another
+## page). It asks voice for the opposite of what the panel shows, as the Microphone row does.
+func toggle_mic() -> void:
+	if menu != null:
+		_do(menu.activate("voice.mic"))
 
 
 func set_slider(id: String, value: float) -> void:
@@ -827,7 +894,7 @@ func dump() -> PackedStringArray:
 			var m := rx.search(c.text)
 			if m != null:
 				pages = "%s/%s" % [m.get_string(1), m.get_string(2)]
-	out.append("panel|%dx%d|%s|%s|bg=%.2f" % [int(size.x), int(size.y), tab, pages, _bg_alpha()])
+	out.append("panel|%dx%d|%s|%s|bg=%.2f" % [roundi(size.x / ui_scale), roundi(size.y / ui_scale), tab, pages, _bg_alpha()])
 	for c in get_children():
 		if not c.has_meta("id"):
 			continue
@@ -882,14 +949,14 @@ func _line(c: Control) -> String:
 			value = str(c.get_meta("selected", ""))
 	return "%s|%s|%s|%s|%s|%d,%d,%d,%d|%s" % [
 		c.get_meta("id"), role, _bool(enabled), _clean(value), _clean(text),
-		int(c.position.x), int(c.position.y), int(c.size.x), int(c.size.y), _painted(c, role)]
+		roundi(c.position.x / ui_scale), roundi(c.position.y / ui_scale), roundi(c.size.x / ui_scale), roundi(c.size.y / ui_scale), _painted(c, role)]
 
 
 ## What the Control paints beyond its text and value, read back from the Controls themselves
 ## (the meter's fill, the peak and the marks as fractions of the bar; a pending toggle).
 func _painted(c: Control, role: String) -> String:
 	if role == "field":
-		return "" if c.editable else "readonly"
+		return "" if c.get_meta("editable", true) else "readonly"
 	if role == "toggle":
 		return "pending" if c.get_node("Pending").visible else ""
 	if role != "meter":
@@ -902,9 +969,9 @@ func _painted(c: Control, role: String) -> String:
 		fill = "%.2f" % clampf((bar.value - bar.min_value) / span, 0.0, 1.0)
 		var pk: ColorRect = c.get_node("Peak")
 		if pk.visible:
-			peak = "%.2f" % (pk.position.x / maxf(c.size.x - 2.0, 1.0))
+			peak = "%.2f" % (pk.position.x / maxf(c.size.x - _k(2.0), 1.0))
 	var marks := []
 	for m in c.get_meta("marks", []):
 		if m.visible:
-			marks.append("%.2f" % (m.position.x / maxf(c.size.x - 2.0, 1.0)))
+			marks.append("%.2f" % (m.position.x / maxf(c.size.x - _k(2.0), 1.0)))
 	return "fill=%s;peak=%s;marks=%s" % [fill, peak, ",".join(marks)]
