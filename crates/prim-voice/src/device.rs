@@ -85,9 +85,7 @@ fn note_pick(sh: &Shared, dir: usize, what: &str, dev: &cpal::Device, missing: O
         }
         None => {
             // A notice about a missing device ends when it is back (or another is chosen).
-            if sh.gen.switch.notice().ends_with(&format!("system default {what}")) {
-                sh.gen.switch.clear_notice();
-            }
+            sh.gen.switch.clear_missing_notice(what);
         }
     }
 }

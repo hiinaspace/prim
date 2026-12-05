@@ -107,6 +107,16 @@ impl Switch {
         }
     }
 
+    /// The device a "not connected" notice was about opened. Only that notice ends: a fallback
+    /// notice ("could not use X; using the system default") says what happened to the choice and
+    /// stays until another is made.
+    pub fn clear_missing_notice(&self, what: &str) {
+        let n = self.notice();
+        if n.contains("is not connected;") && n.ends_with(&format!("system default {what}")) {
+            self.clear_notice();
+        }
+    }
+
     pub fn clear_notice(&self) {
         self.set_notice(String::new());
     }
@@ -219,6 +229,17 @@ mod tests {
 
     fn d(id: &str, name: &str) -> DeviceRef {
         DeviceRef { id: id.into(), name: name.into() }
+    }
+
+    #[test]
+    fn a_fallback_notice_is_not_ended_by_the_default_opening() {
+        let s = Switch::default();
+        s.set_notice("could not use the microphone X: boom; using the system default microphone".into());
+        s.clear_missing_notice("microphone");
+        assert!(s.notice().contains("could not use the microphone"), "{:?}", s.notice());
+        s.set_notice("Mic is not connected; using the system default microphone".into());
+        s.clear_missing_notice("microphone");
+        assert_eq!(s.notice(), "", "a missing device that is back ends its notice");
     }
 
     #[test]

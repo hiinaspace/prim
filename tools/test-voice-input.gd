@@ -1,12 +1,14 @@
 # The Esc menu through REAL input events, not direct calls: the Esc key reaches the menu through the
 # input system, a mouse click lands on the tab, on a select's Next arrow and on a slider's bar (the
 # bar's own hit-test), and each ends in the request the session would get.
+# Events go through SubViewport.push_input, the path the engine uses for real ones.
 #   godot --headless --audio-driver Dummy --path client --script tools/test-voice-input.gd
 # Red check: break the Esc binding in room_menu.gd, the arrow's signal or the bar's hit-test in
 # voice_panel.gd; this fails (tools/test-voice-input-red.sh does so on a copy).
 extends SceneTree
 
 var bad := 0
+var view: SubViewport  # the headless root window is 64x64, so the menu lives in a real-sized viewport
 func check(ok: bool, what: String) -> void:
 	print(("ok   " if ok else "FAIL ") + what)
 	if not ok: bad += 1
@@ -49,7 +51,7 @@ func _click(p: Vector2) -> void:
 	var mm := InputEventMouseMotion.new()
 	mm.position = p
 	mm.global_position = p
-	Input.parse_input_event(mm)
+	view.push_input(mm)
 	await process_frame
 	for down in [true, false]:
 		var e := InputEventMouseButton.new()
@@ -58,7 +60,7 @@ func _click(p: Vector2) -> void:
 		e.position = p
 		e.global_position = p
 		e.button_mask = MOUSE_BUTTON_MASK_LEFT if down else 0
-		Input.parse_input_event(e)
+		view.push_input(e)
 		await process_frame
 	await process_frame
 
@@ -68,7 +70,10 @@ func _initialize() -> void:
 		check(false, "the native extension provides PrimMenu")
 		quit(1)
 		return
-	root.size = Vector2i(1280, 720)
+	view = SubViewport.new()
+	view.size = Vector2i(1280, 720)
+	view.gui_embed_subwindows = true
+	root.add_child(view)
 	var s := _Session.new()
 	s.voice = {"running": true, "wanted": true, "mic": false, "deaf": false, "state": "running", "detail": "", "pid": 7, "starts": 1,
 		"audio_open": true, "audio_error": "", "phase": "ready",
@@ -77,14 +82,14 @@ func _initialize() -> void:
 	root.add_child(s)
 	var menu = load("res://ui/room_menu.gd").new()
 	menu.settings_path = OS.get_temp_dir().path_join("prim-vi-%d-menu.json" % OS.get_process_id())
-	root.add_child(menu)
+	view.add_child(menu)
 	menu.setup(s, null)
 	await process_frame
 	await process_frame
 	check(not menu.open, "the menu starts closed")
 
-	# Esc, as the input system delivers it.
-	Input.parse_input_event(_key(KEY_ESCAPE, true))
+	# Esc, as the viewport's input path delivers it.
+	view.push_input(_key(KEY_ESCAPE, true))
 	await process_frame
 	await process_frame
 	check(menu.open and menu.voice_panel.visible, "the Esc key opens the menu")
@@ -119,11 +124,11 @@ func _initialize() -> void:
 		await process_frame
 		var gains := s.asked("voice_gain")
 		var cdb: int = int(gains[-1][2][0]) if gains.size() > 0 else -9999
-		check(gains.size() > 0 and cdb > 300 and cdb < 400, "a click in the bar sets about 150 (352 cdb): asked %s" % [gains])
+		check(gains.size() > 0 and cdb > 280 and cdb < 320, "a click in the bar sets about 150 (300 cdb): asked %s" % [gains])
 		check(bar.value > 130.0 and bar.value < 170.0, "and the bar shows it: %s" % bar.value)
 
 	# Esc again.
-	Input.parse_input_event(_key(KEY_ESCAPE, true))
+	view.push_input(_key(KEY_ESCAPE, true))
 	await process_frame
 	check(not menu.open and not menu.voice_panel.visible, "the Esc key closes it again")
 	DirAccess.remove_absolute(menu.settings_path)
