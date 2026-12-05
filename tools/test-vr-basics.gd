@@ -729,7 +729,8 @@ func _vr() -> void:
 	var hud = menu.hud()
 	var icon: MeshInstance3D = hud.head_icon()
 	check(icon != null and icon.get_parent() == cam, "the icon is a quad on the camera")
-	check(icon.position.is_equal_approx(Vector3(-0.175, -0.17, -0.5)), "17.5 cm left, 17 cm down, 50 cm ahead: %s" % icon.position)
+	var base_pos := Vector3(-0.175, -0.17, -0.5)
+	check(rad_to_deg(icon.position.angle_to(base_pos)) <= 1.5 and absf(icon.position.length() - base_pos.length()) < 0.001, "17.5 cm left, 17 cm down, 50 cm ahead, give or take the anti burn-in drift (under 1.5 degrees): %s" % icon.position)
 	check(absf((icon.mesh as QuadMesh).size.x - 0.051) < 0.0005, "5.1 cm wide")
 	talk_muted(menu)
 	await frames()
@@ -1011,8 +1012,10 @@ func _vr_keyboard() -> void:
 	check(kb.buffer == "Aa b", "space")
 
 	# -- copy and paste go through the system clipboard
-	DisplayServer.clipboard_set("probe-1")
-	var real_clip := DisplayServer.clipboard_get() == "probe-1"
+	var real_clip := DisplayServer.has_feature(DisplayServer.FEATURE_CLIPBOARD)
+	if real_clip:
+		DisplayServer.clipboard_set("probe-1")
+		real_clip = DisplayServer.clipboard_get() == "probe-1"
 	if not real_clip:
 		var store := {"t": ""}
 		kb.clip_get = func(): return store["t"]
@@ -1096,6 +1099,7 @@ func _vr_keyboard() -> void:
 	check(not kb.open, "the Room page left behind: the keyboard closes, nothing committed")
 	menu.voice_panel.activate("tab.room")
 	await frames(3)
+	ne = menu.voice_panel._controls["room.name"] # (the page was rebuilt)
 
 	# -- closing the menu closes it and drops the edit
 	await kb_click_menu(menu, "right", "room.name")
@@ -1225,7 +1229,7 @@ func _drift() -> void:
 	var tt := 0.0
 	while tt <= period:
 		hud.drift_t = tt
-		await process_frame
+		await frames(2)
 		var p: Vector3 = icon.position
 		seen[Vector2(snappedf(p.x, 0.0005), snappedf(p.y, 0.0005))] = true
 		maxdev = maxf(maxdev, rad_to_deg(p.angle_to(base)))
@@ -1235,13 +1239,13 @@ func _drift() -> void:
 	check(maxdev <= bound + 0.01, "and stays within the bound of its place in view: %.3f degrees" % maxdev)
 	check(maxr < 0.001, "and at the same distance from the eyes (%.4f m)" % maxr)
 	hud.drift_t = 0.0
-	await process_frame
+	await frames(2)
 	var p0: Vector3 = icon.position
 	hud.drift_t = period / 4.0
-	await process_frame
+	await frames(2)
 	check(icon.position.distance_to(p0) > 0.002, "a quarter period later it has moved by %.1f mm" % (icon.position.distance_to(p0) * 1000.0))
 	hud.drift_t = period
-	await process_frame
+	await frames(2)
 	check(icon.position.distance_to(p0) < 0.0001, "a full period later it is back")
 	# desktop icon: the same clock, no motion
 	var s2 := _Session.new()

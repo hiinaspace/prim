@@ -12,7 +12,9 @@ extends Control
 ## hint's reasons "speaking_muted" and "muted") and white for the "Mic on" moment. A slash
 ## through the microphone says "muted"; no slash says "on". The sizes and the place are the
 ## ones Basis's own HUD is known to use;
-## the picture is drawn in code below, nothing borrowed.
+## the picture is drawn in code below, nothing borrowed. In the headset the icon's place also
+## drifts slowly (ui/hud_drift.gd, under 0.05 degrees a second) so that no OLED pixel is lit for
+## hours; the desktop icon stays put.
 ##
 ## `dump_line()` reports what the Controls really are (visible, modulate alpha, the reason), in
 ## the format of prim-view's `hud_line`; the text is the tree's, kept for that line and as the
@@ -27,6 +29,7 @@ const HEAD_OFFSET := Vector3(-0.175, -0.17, -0.5) # camera-local, -Z is ahead
 const RED := Color(0.95, 0.25, 0.22)
 const WHITE := Color(1, 1, 1)
 const TEX_PX := 128
+const Drift := preload("res://ui/hud_drift.gd")
 
 static var _tex := {}
 
@@ -39,6 +42,9 @@ var suppressed := false: # the menu is open: the icon steps aside (headset; the 
 		suppressed = v
 		_refresh()
 var view_override := Vector2.ZERO # (tests: a headless window is 64 x 64)
+## The clock (seconds) that the headset icon's slow drift reads (ui/hud_drift.gd); negative means
+## the wall clock. Tests set it.
+var drift_t := -1.0
 var _icon: TextureRect
 var _head: MeshInstance3D
 var _head_mat: StandardMaterial3D
@@ -134,6 +140,12 @@ func setup_head(camera: Node3D) -> void:
 	_head.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	camera.add_child(_head)
 	_icon.visible = false
+	# In the headset this node is not in the tree (only the icon is), so the drift rides the frame signal.
+	_head.tree_entered.connect(func():
+		if not _head.get_tree().process_frame.is_connected(_drift_frame):
+			_head.get_tree().process_frame.connect(_drift_frame))
+	if _head.is_inside_tree() and not _head.get_tree().process_frame.is_connected(_drift_frame):
+		_head.get_tree().process_frame.connect(_drift_frame)
 
 
 ## Copy the tree's hud onto the Controls.
@@ -177,6 +189,14 @@ func _layout() -> void:
 	var side := roundf(vp.y * SCREEN_HEIGHT)
 	_icon.size = Vector2(side, side)
 	_icon.position = Vector2(vp.x * SCREEN_X, vp.y * (1.0 - SCREEN_Y_UP)) - _icon.size / 2.0
+
+
+## Anti burn-in: the headset icon's place in view wanders by a degree or so, over minutes.
+func _drift_frame() -> void:
+	if _head == null or not is_instance_valid(_head):
+		return
+	var t := drift_t if drift_t >= 0.0 else Time.get_unix_time_from_system()
+	_head.position = Drift.shift(HEAD_OFFSET, t)
 
 
 func _process(_dt: float) -> void:

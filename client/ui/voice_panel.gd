@@ -39,6 +39,9 @@ static func default_settings_path() -> String:
 var settings_path := default_settings_path()  # (tests point it elsewhere)
 const LEASE_S := 1.0
 
+## A text field was pressed in the headset: its node id, its name (placeholder) and its text.
+signal field_edit_requested(id: String, label: String, text: String)
+
 var session # RoomSession, or null (headless: reports come from inject())
 var video # RoomVideo or null; media volume is only wired when it can play
 var menu # PrimMenu (native)
@@ -50,7 +53,8 @@ var menu # PrimMenu (native)
 var ui_scale := 1.0
 ## The panel's size in logical units, from the tree.
 var logical_size := Vector2.ZERO
-## In the headset there is no keyboard to type with: text fields only say so when pressed.
+## In the headset the fields are read-only Controls: pressing one asks the headset menu for its
+## keyboard (`field_edit_requested`), and the text it commits comes back through `commit_field`.
 var vr_mode := false
 const BODY_FONT := 12 # logical font sizes: labels, notices; and everything else
 const CONTROL_FONT := 14
@@ -536,10 +540,13 @@ func _make(n: Dictionary) -> Control:
 		"field":
 			var le := LineEdit.new()
 			le.clip_contents = true
-			le.text_changed.connect(func(t): _do(menu.event(JSON.stringify({"t": "set_text", "id": id, "text": t}))))
+			le.text_changed.connect(func(t): _field_changed(id, t))
 			le.gui_input.connect(func(e):
 				if vr_mode and e is InputEventMouseButton and e.pressed and e.button_index == MOUSE_BUTTON_LEFT:
-					menu.note("Typing is not available in VR yet (no keyboard). Paste works for an invite."))
+					if le.get_meta("tree_editable", false):
+						field_edit_requested.emit(id, le.placeholder_text, le.text)
+					else:
+						menu.note("That field is read-only."))
 			return le
 		"select":
 			var c := Control.new()
@@ -755,6 +762,23 @@ func _update_select(c: Control, n: Dictionary, on: bool) -> void:
 
 
 # ---- what a person does -----------------------------------------------------------------
+
+## A field's text changed (typed on the desktop, or committed from the headset keyboard): the one
+## path to the view-model, which validates and owns the value.
+func _field_changed(id: String, text: String) -> void:
+	_do(menu.event(JSON.stringify({"t": "set_text", "id": id, "text": text})))
+
+
+## The headset keyboard's Enter: put `text` in the field and send it down the same path the
+## desktop field's own signal takes. False when the field is not on this page any more.
+func commit_field(id: String, text: String) -> bool:
+	var c = _controls.get(id)
+	if not (c is LineEdit) or not c.get_meta("tree_editable", false):
+		return false
+	c.text = text
+	_field_changed(id, text)
+	return true
+
 
 ## Text typed or set straight into a field (a script's `text = ...` sends no signal) reaches the
 ## state before a press that reads it.
