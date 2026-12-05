@@ -1,6 +1,7 @@
 # Headless checks for the VR basics round: the menu in the headset (laser, trigger, B/Y, sliders,
 # fields, mute on A/X), the mute icon (desktop and head), the sticks (walk, snap turn about the
-# head), and the desktop menu's size.
+# head), the desktop menu's size, the laser-driven keyboard for the menu's text fields, and the slow
+# drift of the head-attached mute icon (anti burn-in).
 #   godot --headless --audio-driver Dummy --path client --script /path/to/tools/test-vr-basics.gd
 #
 # The controllers are driven through the real path: each hand is a real XRController3D bound to an
@@ -151,6 +152,9 @@ func _initialize() -> void:
 	await _desktop_keys()
 	await _desktop_icon()
 	await _vr()
+	await _vr_keyboard()
+	await _desktop_no_keyboard()
+	await _drift()
 	print("test-vr-basics: %s" % ("FAILED (%d)" % bad if bad > 0 else "all passed"))
 	quit(1 if bad > 0 else 0)
 
@@ -622,7 +626,7 @@ func _vr() -> void:
 	check((vr.hands["right"].laser.material_override as StandardMaterial3D).no_depth_test and (vr.hands["right"].dot.material_override as StandardMaterial3D).no_depth_test, "so are the beam and the dot")
 	check(qm.texture_filter == BaseMaterial3D.TEXTURE_FILTER_LINEAR, "the viewport texture has no mip chain, so the material uses plain bilinear")
 
-	# -- text fields are not usable, and say so
+	# -- text fields are not typed into directly; pressing one opens the keyboard on that field
 	point_at(menu, "right", "tab.room")
 	await frames()
 	pull("right", 1.0)
@@ -630,7 +634,7 @@ func _vr() -> void:
 	pull("right", 0.0)
 	await frames()
 	var ne: LineEdit = menu.voice_panel._controls["room.name"]
-	check(not ne.editable and ne.focus_mode == Control.FOCUS_NONE, "the name field is not editable in the headset")
+	check(not ne.editable and ne.focus_mode == Control.FOCUS_NONE, "the name field is not editable in the headset itself (the keyboard types for it)")
 	point_at(menu, "right", "room.name")
 	await frames()
 	pull("right", 1.0)
@@ -638,11 +642,11 @@ func _vr() -> void:
 	pull("right", 0.0)
 	await frames()
 	await frames()
-	var note := ""
-	for l in menu.voice_panel.dump():
-		if l.begins_with("notice.action|") or l.begins_with("notice.voice|"):
-			note += l
-	check("not available in VR" in note, "pressing it says so in the notice slot: %s" % note.substr(0, 120))
+	var kb0 = vr.get("kb")
+	check(kb0 != null and kb0.open and kb0.field_id == "room.name", "pressing the name field opens the keyboard on it")
+	if kb0 != null:
+		kb0.cancel()
+	await frames()
 	check(menu.voice_panel.dump() == menu.voice_panel.menu.expected_dump(), "the VR panel's Controls still equal the tree")
 
 	# -- A/X mutes, B/Y is the menu; pointing at the menu keeps A/X away from the microphone
@@ -819,3 +823,442 @@ func _vr() -> void:
 	menu.queue_free()
 	xm.queue_free()
 	lb.queue_free()
+	for victim in [menu, rig, s]:
+		if is_instance_valid(victim):
+			victim.queue_free()
+	await frames()
+
+
+# ---- the keyboard ------------------------------------------------------------------------------
+
+func kb_world(vr, px: Vector2) -> Vector3:
+	var size: Vector2 = (vr.kb.quad.mesh as QuadMesh).size
+	var u: float = px.x / vr.kb.viewport.size.x
+	var v: float = px.y / vr.kb.viewport.size.y
+	return vr.kb.quad.global_transform * Vector3((u - 0.5) * size.x, (0.5 - v) * size.y, 0.0)
+
+
+func kb_point(vr, side: String, id: String) -> void:
+	var c: Control = vr.kb.key_control(id)
+	var target: Vector3 = kb_world(vr, c.position + c.size * 0.5)
+	var n: Vector3 = vr.kb.quad.global_basis.z
+	aim(side, target + n * 0.35 + Vector3(0.02, 0.01, 0.0), target)
+
+
+func kb_click(vr, side: String, id: String) -> void:
+	kb_point(vr, side, id)
+	await frames()
+	pull(side, 1.0)
+	await frames()
+	pull(side, 0.0)
+	await frames()
+
+
+func kb_type(vr, side: String, s: String) -> void:
+	for ch in s:
+		await kb_click(vr, side, ch)
+
+
+## A fresh headset rig with the menu open on the Room page (name field) and a session.
+func vr_rig() -> Dictionary:
+	var s := _Session.new()
+	s.voice = ready_voice()
+	root.add_child(s)
+	var rig := _Rig.new()
+	var origin := XROrigin3D.new()
+	rig.xr_origin = origin
+	rig.add_child(origin)
+	var cam := XRCamera3D.new()
+	cam.position = Vector3(0, 1.6, 0)
+	origin.add_child(cam)
+	rig.xr_camera = cam
+	rig.camera = cam
+	for side in ["left", "right"]:
+		if not trackers.has(side):
+			make_tracker(side)
+		var c := XRController3D.new()
+		c.tracker = &"%s_hand" % side
+		origin.add_child(c)
+		rig.hand_nodes[side] = c
+	root.add_child(rig)
+	var menu = load("res://ui/room_menu.gd").new()
+	menu.settings_path = "/tmp/prim-vrkb-test-settings.json"
+	root.add_child(menu)
+	menu.rig = rig
+	menu.setup(s, null)
+	return {"s": s, "rig": rig, "menu": menu, "cam": cam}
+
+
+func field_dump(menu, id: String) -> String:
+	for l in menu.voice_panel.dump():
+		if l.begins_with(id + "|"):
+			return l
+	return ""
+
+
+func _vr_keyboard() -> void:
+	var w := vr_rig()
+	var menu = w["menu"]
+	var rig = w["rig"]
+	var vr = menu.vr
+	for side in ["left", "right"]:
+		pose(side, Transform3D(Basis.IDENTITY, Vector3(side == "left" and -0.2 or 0.2, 1.2, -0.3)))
+		put(side, "trigger", 0.0)
+	await frames(3)
+	check(vr != null and vr.get("kb") != null, "the headset menu owns a keyboard")
+	if vr == null or vr.get("kb") == null:
+		return
+	var kb = vr.kb
+	check(not kb.open and not kb.quad.visible, "the keyboard starts closed and out of the room")
+	menu.set_open(true)
+	await frames(3)
+	check(not kb.open, "opening the menu does not open the keyboard")
+
+	# -- the Room page's name field opens it, with the field's own text
+	var ne: LineEdit = menu.voice_panel._controls["room.name"]
+	var before_text := ne.text
+	var before_dump := field_dump(menu, "room.name")
+	await kb_click_menu(menu, "right", "room.name")
+	check(kb.open and kb.quad.visible and kb.field_id == "room.name", "pressing the name field opens the keyboard on it")
+	check(kb.buffer == before_text, "its line starts with the field's text ('%s')" % kb.buffer)
+	check(kb.line_text() == kb.buffer + "|", "the line shows the text and a caret: '%s'" % kb.line_text())
+	check(kb.hint_text() != "", "and the field's name: '%s'" % kb.hint_text())
+	check(not ne.editable, "the field stays read-only in the headset")
+	# size of the glyphs: the line is big enough to read at 0.6 m (>= 2 cm tall glyphs)
+	var px_per_m: float = kb.viewport.size.x / (kb.quad.mesh as QuadMesh).size.x
+	var line_m: float = kb.line_font_px() / px_per_m
+	check(line_m >= 0.02, "the text line's characters are %.1f cm tall (at least 2 cm)" % (line_m * 100.0))
+
+	# -- where it sits: just below the menu, facing the head
+	var head: Vector3 = w["cam"].global_position
+	var mq: Transform3D = vr.quad.global_transform
+	var kq: Transform3D = kb.quad.global_transform
+	var mh: float = (vr.quad.mesh as QuadMesh).size.y
+	var kh: float = (kb.quad.mesh as QuadMesh).size.y
+	var rel: Vector3 = mq.affine_inverse() * kq.origin
+	check(rel.y < -(mh / 2.0 + kh / 4.0), "the keyboard's centre is below the menu's lower edge (%.2f m below the menu centre)" % -rel.y)
+	var top_edge_y: float = (mq.affine_inverse() * (kq * Vector3(0, kh / 2.0, 0))).y
+	check(top_edge_y < -mh / 2.0 + 0.001, "its top edge does not overlap the menu (%.3f vs %.3f)" % [top_edge_y, -mh / 2.0])
+	check(top_edge_y > -mh / 2.0 - 0.08, "and is close under it (gap %.1f cm)" % ((-mh / 2.0 - top_edge_y) * 100.0))
+	check(absf(rel.x) < 0.02, "centred under it")
+	check(kq.basis.z.dot((head - kq.origin).normalized()) > 0.99, "tilted to face the head")
+	check(kq.basis.z.dot(mq.basis.z) < 0.995, "so not the menu's own plane (tilted toward the user)")
+	var dk := kq.origin.distance_to(head)
+	check(dk > 0.5 and dk < 1.0, "within reach of the lasers: %.2f m from the head" % dk)
+	var qm: StandardMaterial3D = kb.quad.material_override
+	check(qm.no_depth_test, "drawn without a depth test, like the menu")
+
+	# -- every key is a big target
+	var smallest := 99.0
+	var smallest_id := ""
+	for id in kb.key_ids():
+		var sz: Vector2 = kb.key_world_size(id)
+		var m := minf(sz.x, sz.y)
+		if m < smallest:
+			smallest = m
+			smallest_id = id
+	check(smallest >= 0.04, "the smallest key ('%s') is %.1f cm across (at least 4 cm)" % [smallest_id, smallest * 100.0])
+	for need in ["back", "clear", "paste", "copy", "enter", "cancel", "shift", "space", ":", "/", ".", "-", "_", "?", "=", "&", "%", "@", "#", "a", "z", "0", "9"]:
+		check(kb.key_control(need) != null, "there is a '%s' key" % need)
+
+	# -- type a URL with the laser, then commit it
+	await kb_click(vr, "right", "clear")
+	check(kb.buffer == "", "Clear empties the line")
+	var url := "https://x.org/a-b_c?d=1&e=2%3f@g#h"
+	await kb_type(vr, "right", url)
+	check(kb.buffer == url, "ray-clicking the keys typed the URL: '%s'" % kb.buffer)
+	check(kb.line_text() == url + "|", "and the line shows it")
+	check(field_dump(menu, "room.name") == before_dump, "nothing reached the field before Enter")
+	await kb_click(vr, "right", "enter")
+	check(not kb.open and not kb.quad.visible, "Enter closes the keyboard")
+	check(ne.text == url, "the field holds the typed text")
+	var vr_dump: String = field_dump(menu, "room.name")
+	check(url in vr_dump, "and the tree has it: %s" % vr_dump.substr(0, 100))
+	# the desktop path: the same text set into the field and its text_changed signal
+	ne.text = before_text
+	ne.text_changed.emit(before_text)
+	check(field_dump(menu, "room.name") == before_dump, "(reset through the desktop path: back to the start)")
+	ne.text = url
+	ne.text_changed.emit(url)
+	var desk_dump: String = field_dump(menu, "room.name")
+	check(desk_dump == vr_dump, "the keyboard's commit left the tree exactly as the desktop field's own signal does")
+	check(menu.voice_panel.dump() == menu.voice_panel.menu.expected_dump(), "the Controls still equal the tree")
+	ne.text = before_text
+	ne.text_changed.emit(before_text)
+
+	# -- shift, backspace
+	await kb_click_menu(menu, "right", "room.name")
+	await kb_click(vr, "right", "clear")
+	await kb_click(vr, "right", "back")
+	check(kb.buffer == "", "backspace at an empty line does nothing")
+	await kb_click(vr, "right", "shift")
+	check(kb.shift, "Shift lights up")
+	check(kb.key_label("a") == "A", "and the letters show as capitals")
+	await kb_click(vr, "right", "a")
+	check(kb.buffer == "A" and not kb.shift, "the next letter is a capital and Shift lets go: '%s'" % kb.buffer)
+	await kb_click(vr, "right", "a")
+	check(kb.buffer == "Aa" and kb.key_label("a") == "a", "then lower case again")
+	await kb_click(vr, "right", "shift")
+	await kb_click(vr, "right", "shift")
+	check(not kb.shift, "Shift twice is off again")
+	await kb_click(vr, "right", "shift")
+	await kb_click(vr, "right", ":")
+	check(kb.buffer == "Aa:" and not kb.shift, "Shift before a symbol just lets go; the symbol is typed as is")
+	await kb_click(vr, "right", "back")
+	check(kb.buffer == "Aa", "backspace removes the last character")
+	await kb_click(vr, "right", "space")
+	await kb_click(vr, "right", "b")
+	check(kb.buffer == "Aa b", "space")
+
+	# -- copy and paste go through the system clipboard
+	DisplayServer.clipboard_set("probe-1")
+	var real_clip := DisplayServer.clipboard_get() == "probe-1"
+	if not real_clip:
+		var store := {"t": ""}
+		kb.clip_get = func(): return store["t"]
+		kb.clip_set = func(t): store["t"] = t
+	print("note: the clipboard in this run is %s" % ("the real DisplayServer one" if real_clip else "a stand-in (the headless display server has none)"))
+	await kb_click(vr, "right", "copy")
+	check(kb.clip_get.call() == "Aa b", "Copy puts the line on the clipboard: '%s'" % kb.clip_get.call())
+	kb.clip_set.call("  https://example.org/v?x=1\n")
+	await kb_click(vr, "right", "clear")
+	await kb_click(vr, "right", "paste")
+	check(kb.buffer == "https://example.org/v?x=1", "Paste inserts the clipboard, trimmed, on one line: '%s'" % kb.buffer)
+	await kb_click(vr, "right", "paste")
+	check(kb.buffer == "https://example.org/v?x=1https://example.org/v?x=1", "a second Paste appends")
+
+	# -- Cancel restores
+	await kb_click(vr, "right", "cancel")
+	check(not kb.open, "Cancel closes the keyboard")
+	check(ne.text == before_text and field_dump(menu, "room.name") == before_dump, "and the field has its previous text, the tree too")
+
+	# -- a second trigger cannot take the keyboard's pointer
+	await kb_click_menu(menu, "right", "room.name")
+	await kb_click(vr, "right", "clear")
+	kb_point(vr, "right", "a")
+	await frames()
+	pull("right", 1.0)
+	await frames()
+	kb_point(vr, "left", "b")
+	await frames()
+	pull("left", 1.0)
+	await frames()
+	pull("left", 0.0)
+	await frames()
+	check(kb.buffer == "", "while the right hand holds a key, the left hand's click does nothing")
+	check(vr.owner_side == "right", "the right hand still owns the pointer")
+	pull("right", 0.0)
+	await frames()
+	check(kb.buffer == "a", "the first hand's release types its own key: '%s'" % kb.buffer)
+	check(vr.owner_side == "", "and frees the pointer")
+	# release with no hit: nothing is typed
+	kb_point(vr, "right", "z")
+	await frames()
+	pull("right", 1.0)
+	await frames()
+	aim("right", Vector3(0.2, 1.2, -0.3), Vector3(0.2, 3.0, -0.3))
+	await frames()
+	pull("right", 0.0)
+	await frames()
+	check(kb.buffer == "a", "released with the ray pointing away: the press is cancelled, nothing typed")
+	pull("right", 1.0)
+	kb_point(vr, "right", "z")
+	await frames()
+	aim("right", Vector3(0.2, 1.2, -0.3), Vector3(5.0, 1.2, -0.3))
+	await frames()
+	pull("right", 0.0)
+	await frames()
+	check(kb.buffer == "a", "and off the keyboard's edge too")
+
+	# -- held backspace repeats after a delay, and the release after a repeat is not one more
+	await kb_click(vr, "right", "clear")
+	await kb_type(vr, "right", "abcdefgh")
+	kb_point(vr, "right", "back")
+	await frames()
+	pull("right", 1.0)
+	await frames()
+	check(kb.buffer == "abcdefgh", "backspace held: nothing yet (a key acts on release)")
+	kb.tick(0.55)
+	check(kb.buffer.length() <= 7, "held past 0.5 s: it starts deleting (%s)" % kb.buffer)
+	kb.tick(0.25)
+	var held_len: int = kb.buffer.length()
+	check(held_len <= 5 and held_len >= 3, "then about ten a second (%d left)" % held_len)
+	pull("right", 0.0)
+	await frames()
+	check(kb.buffer.length() == held_len, "the release after a repeat deletes nothing more")
+	await kb_click(vr, "right", "back")
+	check(kb.buffer.length() == held_len - 1, "a plain tap deletes one")
+
+	# -- the page changing under it closes it (the field is gone)
+	await kb_click(vr, "right", "a")
+	menu.voice_panel.activate("tab.volumes")
+	await frames(3)
+	check(not kb.open, "the Room page left behind: the keyboard closes, nothing committed")
+	menu.voice_panel.activate("tab.room")
+	await frames(3)
+
+	# -- closing the menu closes it and drops the edit
+	await kb_click_menu(menu, "right", "room.name")
+	await kb_type(vr, "right", "qq")
+	check(kb.open and kb.buffer.ends_with("qq"), "open with an edit in it")
+	menu.set_open(false)
+	await frames(3)
+	check(not kb.open and not kb.quad.visible, "closing the menu closes the keyboard")
+	check(ne.text == before_text and field_dump(menu, "room.name") == before_dump, "and the edit is gone")
+	menu.set_open(true)
+	await frames(3)
+	check(not kb.open, "reopening the menu: the keyboard stays closed")
+	# -- re-summon takes the keyboard along
+	await kb_click_menu(menu, "right", "room.name")
+	w["cam"].position = Vector3(2.5, 1.6, 0.0)
+	await frames(3)
+	check(kb.quad.global_position.distance_to(w["cam"].global_position) < 1.0 and kb.open, "the menu coming back to the head brings the open keyboard with it")
+	w["cam"].position = Vector3(0, 1.6, 0)
+	menu.set_open(false)
+	await frames(2)
+	for n in [menu, rig, w["s"]]:
+		n.queue_free()
+	await frames(2)
+
+
+## Point at a menu Control and click it.
+func kb_click_menu(menu, side: String, id: String) -> void:
+	point_at(menu, side, id)
+	await frames()
+	pull(side, 1.0)
+	await frames()
+	pull(side, 0.0)
+	await frames(3)
+
+
+func _desktop_no_keyboard() -> void:
+	var s := _Session.new()
+	root.add_child(s)
+	var menu = load("res://ui/room_menu.gd").new()
+	menu.settings_path = "/tmp/prim-vrkb-test-settings.json"
+	root.add_child(menu)
+	menu.setup(s, null)
+	menu.set_open(true)
+	await frames(2)
+	check(menu.vr == null and not menu.voice_panel.vr_mode, "on the desktop there is no VR menu and the panel is not in VR mode")
+	var ne: LineEdit = menu.voice_panel._controls["room.name"]
+	check(ne.editable and ne.focus_mode == Control.FOCUS_ALL, "the desktop name field is editable with the physical keyboard, as before")
+	check(menu.find_children("*Keyboard*", "", true, false).is_empty() and root.find_children("*Keyboard*", "", true, false).is_empty(), "no keyboard node exists anywhere")
+	var ev := InputEventMouseButton.new()
+	ev.button_index = MOUSE_BUTTON_LEFT
+	ev.pressed = true
+	ne.gui_input.emit(ev)
+	await frames()
+	check(root.find_children("*Keyboard*", "", true, false).is_empty(), "pressing the desktop field opens nothing")
+	ne.text = "typed"
+	ne.text_changed.emit("typed")
+	check("typed" in field_dump(menu, "room.name"), "typing on the desktop reaches the tree as before")
+	menu.queue_free()
+	s.queue_free()
+	await frames(2)
+
+
+# ---- the head icon's slow drift --------------------------------------------------------------
+
+func _drift() -> void:
+	var hd = load("res://ui/hud_drift.gd") if ResourceLoader.exists("res://ui/hud_drift.gd") else null
+	check(hd != null, "there is a head-locked drift helper")
+	if hd == null:
+		return
+	var period: float = hd.PERIOD_S
+	var bound: float = hd.BOUND_DEG
+	var limit: float = hd.MAX_SPEED_DEG_S
+	check(period >= 120.0 and period <= 900.0, "its period is a few minutes (%.0f s)" % period)
+	# the icon's stroke: the microphone's cradle ring is 0.064 of the icon's side
+	var stroke_deg := rad_to_deg(atan2(0.064 * 0.051, 0.5))
+	var mn := Vector2(1e9, 1e9)
+	var mx := Vector2(-1e9, -1e9)
+	var cells := {}
+	var peak := 0.0
+	var worst := 0.0
+	var prev: Vector2 = hd.angles(0.0)
+	var t := 0.0
+	var dt := 0.5
+	while t <= period + 0.001:
+		var a: Vector2 = hd.angles(t)
+		mn = Vector2(minf(mn.x, a.x), minf(mn.y, a.y))
+		mx = Vector2(maxf(mx.x, a.x), maxf(mx.y, a.y))
+		worst = maxf(worst, a.length())
+		cells[Vector2i(floori(a.x / stroke_deg), floori(a.y / stroke_deg))] = true
+		if t > 0.0:
+			peak = maxf(peak, (a - prev).length() / dt)
+		prev = a
+		t += dt
+	var span := mx - mn
+	check(span.x >= 4.0 * stroke_deg and span.y >= 4.0 * stroke_deg, "over one period it covers %.2f x %.2f degrees: at least 4 stroke widths (%.2f degrees each)" % [span.x, span.y, stroke_deg])
+	check(worst <= bound and bound <= 1.5, "and never leaves the bound: %.3f of %.2f degrees" % [worst, bound])
+	check(cells.size() >= 12, "the path visits %d different stroke-sized cells" % cells.size())
+	check(peak < limit and limit <= 0.1, "peak angular speed %.3f degrees/s, under the stated limit %.2f" % [peak, limit])
+	var closed := true
+	for tt in [0.0, 13.7, 101.0, 333.3]:
+		var d: float = (hd.angles(tt) - hd.angles(tt + period)).length()
+		if d > 1e-6:
+			closed = false
+	check(closed, "the path is closed: one period later it is the same point")
+	check(hd.angles(1000.0) == hd.angles(1000.0), "and deterministic for a given clock value")
+	var zero := true
+	for tt in [0.0, 1.0, 77.7, 200.0, 1e6]:
+		if hd.angles(tt, false) != Vector2.ZERO:
+			zero = false
+		if hd.shift(Vector3(-0.175, -0.17, -0.5), tt, false) != Vector3(-0.175, -0.17, -0.5):
+			zero = false
+	check(zero, "on the desktop the offset is exactly zero")
+
+	# the VR mute icon uses it, from a clock; the desktop icon does not move
+	var w := vr_rig()
+	var menu = w["menu"]
+	await frames(2)
+	var hud = menu.hud()
+	var icon: MeshInstance3D = hud.head_icon()
+	var base := Vector3(-0.175, -0.17, -0.5)
+	check(hud.get("drift_t") != null, "the mute hud has a drift clock (tests set it)")
+	if hud.get("drift_t") == null:
+		return
+	var seen := {}
+	var maxdev := 0.0
+	var maxr := 0.0
+	var tt := 0.0
+	while tt <= period:
+		hud.drift_t = tt
+		await process_frame
+		var p: Vector3 = icon.position
+		seen[Vector2(snappedf(p.x, 0.0005), snappedf(p.y, 0.0005))] = true
+		maxdev = maxf(maxdev, rad_to_deg(p.angle_to(base)))
+		maxr = maxf(maxr, absf(p.length() - base.length()))
+		tt += 24.0
+	check(seen.size() >= 8, "the head icon really moves over a period (%d places)" % seen.size())
+	check(maxdev <= bound + 0.01, "and stays within the bound of its place in view: %.3f degrees" % maxdev)
+	check(maxr < 0.001, "and at the same distance from the eyes (%.4f m)" % maxr)
+	hud.drift_t = 0.0
+	await process_frame
+	var p0: Vector3 = icon.position
+	hud.drift_t = period / 4.0
+	await process_frame
+	check(icon.position.distance_to(p0) > 0.002, "a quarter period later it has moved by %.1f mm" % (icon.position.distance_to(p0) * 1000.0))
+	hud.drift_t = period
+	await process_frame
+	check(icon.position.distance_to(p0) < 0.0001, "a full period later it is back")
+	# desktop icon: the same clock, no motion
+	var s2 := _Session.new()
+	root.add_child(s2)
+	var dm = load("res://ui/room_menu.gd").new()
+	dm.settings_path = "/tmp/prim-vrkb-test-settings.json"
+	root.add_child(dm)
+	dm.view_override = Vector2(1920, 1080)
+	dm.setup(s2, null)
+	var dh = dm.voice_panel.hud
+	dh.apply({"visible": true, "opacity": 1.0, "reason": "muted", "text": "x", "kind": "mute"})
+	await frames(2)
+	var c0: Vector2 = dh.icon_center()
+	if dh.get("drift_t") != null:
+		dh.drift_t = 123.0
+	await frames(2)
+	check(dh.icon_center() == c0, "the desktop icon does not move with the clock")
+	for n in [dm, s2, menu, w["rig"], w["s"]]:
+		n.queue_free()
+	await frames(2)
