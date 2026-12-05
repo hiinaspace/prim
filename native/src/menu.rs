@@ -132,6 +132,14 @@ impl PrimMenu {
         self.read_level();
     }
 
+    /// The room session's report and the theater's (`watch_json` empty: this client cannot play
+    /// video, so the theater page is absent).
+    #[func]
+    fn sync_room(&mut self, room_json: GString, watch_json: GString) {
+        self.reports.room = parse("room", &room_json);
+        self.reports.watch = if watch_json.is_empty() { None } else { Some(parse("watch", &watch_json)) };
+    }
+
     /// Replace every report at once and freeze the clock at the reports' own time: the headless
     /// tests' way to show one fixture state.
     #[func]
@@ -169,6 +177,20 @@ impl PrimMenu {
     #[func]
     fn monitor(&mut self) -> bool {
         self.open && self.tree().monitor
+    }
+
+    /// The mute hint (prim-view `Hud`) as JSON: drawn with the menu closed.
+    #[func]
+    fn hud_json(&mut self) -> GString {
+        let h = self.tree().hud;
+        serde_json::to_string(&h).unwrap_or_default().as_str().into()
+    }
+
+    /// Does the hint need the microphone level right now (muted, devices open, hint enabled)?
+    /// Independent of whether the menu is open: it is what makes the hint work with it closed.
+    #[func]
+    fn hud_monitor(&mut self) -> bool {
+        self.tree().hud.monitor
     }
 
     /// Is a test running (recording or playing) that the panel must keep renewing?

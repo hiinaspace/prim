@@ -16,6 +16,9 @@ pub enum Role {
     Meter,
     /// A tab header: `value` is Bool(selected).
     Tab,
+    /// A text box: `value` is Text(what it holds), `label` its placeholder; it is read-only
+    /// unless the node has `Action::SetText`.
+    Field,
     /// One of several options. Renderers choose the idiom (radios, stepper); VR has no dropdowns.
     Select,
 }
@@ -49,6 +52,7 @@ pub enum Action {
     Activate,
     SetValue,
     Select,
+    SetText,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -170,7 +174,27 @@ pub struct UiTree {
     pub monitor: bool,
     pub width: i32,
     pub height: i32,
+    /// How opaque the panel's background is (1.0: nothing of the room shows through).
+    pub background: f64,
+    /// The mute hint, drawn with the menu closed (see `hud.rs`).
+    pub hud: Hud,
     pub root: Node,
+}
+
+/// A small non-interactive indicator that outlives the menu. `opacity` is what it draws at the
+/// time of the reports; the renderer copies it (no animation of its own to get wrong).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct Hud {
+    /// "mute" (later: "knock", "invite").
+    pub kind: String,
+    pub visible: bool,
+    pub opacity: f64,
+    /// "speaking_muted", "muted" or "unmuted" while visible.
+    pub reason: String,
+    pub text: String,
+    /// The hint needs the microphone level while the menu is closed: the host holds a capture
+    /// lease of its own for it (one requester id, apart from the menu's meter).
+    pub monitor: bool,
 }
 
 impl UiTree {

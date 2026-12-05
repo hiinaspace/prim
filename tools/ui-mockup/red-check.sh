@@ -15,14 +15,20 @@ declare -A WANT=(
   [reason]="rule_disabled_reason_every_disabled_node_has_one invariants_hold_over_any_event_sequence"
   [slots]="rule_slots_layout_is_identical_in_every_state invariants_hold_over_any_event_sequence"
   [paging]="rule_paging_no_state_needs_scrolling"
+  [opaque]="rule_the_menu_background_is_opaque"
+  [room-pages]="rule_the_room_lists_its_members_on_pages"
   [mute-unavailable]="rule_mute_stays_usable_while_voice_is_unavailable"
   [monitor]="rule_monitor_only_where_the_meter_shows"
   [unwired]="rule_unwired_controls_say_so"
+  [hud-hysteresis]="rule_hud_hysteresis_a_dip_between_the_thresholds_does_not_flicker"
+  [hud-attack]="rule_hud_a_breath_or_a_click_does_not_show_it rule_hud_attack_needs_the_level_to_stay_up"
+  [hud-muted-only]="rule_hud_never_for_speech_while_unmuted"
+  [hud-fade]="rule_hud_fades_out_after_the_speech_stops"
   [phase-field]="rule_phase_is_the_sessions_word_not_the_text_of_an_error"
 )
 bad=0
-for rule in inflight latest stale-reply optimistic withdraw stale-snapshot reason slots paging mute-unavailable monitor unwired phase-field; do
-  out=$(cargo test $PKG --features "mutant-$rule" --test rules --test props --test panel --no-fail-fast 2>&1)
+for rule in inflight latest stale-reply optimistic withdraw stale-snapshot reason slots paging mute-unavailable monitor unwired phase-field opaque room-pages hud-hysteresis hud-attack hud-muted-only hud-fade; do
+  out=$(cargo test $PKG --features "mutant-$rule" --test rules --test props --test panel --test hud --no-fail-fast 2>&1)
   for t in ${WANT[$rule]}; do
     if echo "$out" | grep -q "^test $t \.\.\. FAILED"; then
       echo "RED   without rule $rule: $t fails"
@@ -31,5 +37,5 @@ for rule in inflight latest stale-reply optimistic withdraw stale-snapshot reaso
     fi
   done
 done
-if cargo test $PKG --test rules --test props --test panel --test fixtures >/dev/null 2>&1; then echo "GREEN with every rule on"; else echo "NOT GREEN with the rules on"; bad=1; fi
+if cargo test $PKG --test rules --test props --test panel --test hud --test fixtures >/dev/null 2>&1; then echo "GREEN with every rule on"; else echo "NOT GREEN with the rules on"; bad=1; fi
 exit $bad

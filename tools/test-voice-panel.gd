@@ -74,6 +74,28 @@ func states(dir: String) -> Array:
 	out.append(["volumes unwired", reports(ready_voice(), {"unwired": ["media_volume", "voice_volume", "person_volume"]}), {"tab": "volumes"}])
 	return out
 
+func room(phase: String, extra := {}) -> Dictionary:
+	var r := {"phase": phase, "lifecycle": "open" if phase == "in_room" else "", "name": "Ana", "my_id": "ab12",
+		"invite": "", "members": [], "error": "", "attached": false, "joining": false}
+	r.merge(extra, true)
+	return r
+
+func members(n: int) -> Array:
+	var out := [{"id": "ab12", "name": "Ana", "me": true, "online": true}]
+	for i in n:
+		out.append({"id": "m%d" % i, "name": "Guest %d" % i, "me": false, "online": i % 2 == 0})
+	return out
+
+## Muted, ready voice at time t with a fresh level of db (or none).
+func hud_reports(t: int, db, mic := false) -> Dictionary:
+	var v := ready_voice()
+	v["mic"] = mic
+	var r := reports(v, {"now_ms": t, "voice_at_ms": t})
+	if db != null:
+		r["level"] = {"rms_db": db, "peak_db": db + 6.0}
+		r["level_at_ms"] = t
+	return r
+
 func slot_signature(lines: PackedStringArray) -> Array:
 	# The panel's size and the rectangle of every slot that has to stay put.
 	var sig := []
@@ -83,7 +105,7 @@ func slot_signature(lines: PackedStringArray) -> Array:
 			sig.append("panel " + p[1])
 			continue
 		var id: String = p[0]
-		if id in ["voice", "voice.status", "notice.voice", "notice.action", "voice.tabs", "tab.own", "tab.volumes", "voice.page", "voice.pager", "pager.prev", "pager.label", "pager.next"] or id.begins_with("row."):
+		if id in ["voice", "voice.status", "notice.voice", "notice.action", "voice.tabs", "tab.room", "tab.own", "tab.volumes", "voice.page", "voice.pager", "pager.prev", "pager.label", "pager.next"] or id.begins_with("row."):
 			sig.append(id + " " + p[5])
 	return sig
 
@@ -98,6 +120,18 @@ func _init() -> void:
 	root.add_child(panel)
 	panel.setup(null)
 	var all := states(dir)
+	# the Room page, in each phase the room session can be in, and a long roster on pages
+	for ph in ["connecting", "choose", "removed"]:
+		all.append(["room " + ph, reports(null, {"room": room(ph)}), {"tab": "room"}])
+	all.append(["room pending join", reports(null, {"room": room("pending", {"joining": true})}), {"tab": "room"}])
+	all.append(["room pending host", reports(null, {"room": room("pending")}), {"tab": "room"}])
+	all.append(["room error", reports(null, {"room": room("choose", {"error": "That invite is used up. " + "Ask for a new one. ".repeat(12)})}), {"tab": "room"}])
+	all.append(["room in", reports(ready_voice(), {"room": room("in_room", {"members": members(1)})}), {"tab": "room"}])
+	all.append(["room in invite", reports(ready_voice(), {"room": room("in_room", {"members": members(2), "invite": "prim1" + "x".repeat(80)})}), {"tab": "room"}])
+	for page in [0, 1, 2, 3]:
+		all.append(["room members page %d" % page, reports(ready_voice(), {"room": room("in_room", {"members": members(14)})}), {"tab": "room", "page": page}])
+	all.append(["theater", reports(ready_voice(), {"room": room("in_room", {"members": members(1)}), "watch": {"status": "Nothing loaded.", "spatial": false}}), {"tab": "theater"}])
+	all.append(["theater spatial", reports(ready_voice(), {"room": room("in_room"), "watch": {"status": "Playing 01:02 / 10:00", "spatial": true}}), {"tab": "theater"}])
 	check(all.size() > 20, "there are states to check: %d" % all.size())
 	var first := PackedStringArray()
 	var mism := 0
@@ -128,6 +162,12 @@ func _init() -> void:
 	check(mism == 0, "the Control tree equals the tree in every state (%d states, %d mismatches)" % [all.size(), mism])
 	check(drift == 0, "panel size and every slot rectangle are the same in every state (%d shapes, %d drifts)" % [seen_shapes.size(), drift])
 	check(seen_shapes.size() >= 4, "several different row shapes were exercised")
+
+	# The window is opaque: the background stylebox it draws has alpha 1 (the dump line says so).
+	panel.inject(JSON.stringify(reports(ready_voice())))
+	check(panel.dump()[0].ends_with("|bg=1.00"), "the background draws opaque: " + panel.dump()[0])
+	var back_sb: StyleBoxFlat = panel.get_node("Back").get_theme_stylebox("panel")
+	check(back_sb.bg_color.a == 1.0, "the Back panel's own stylebox alpha is 1")
 
 	# The comparison itself is sharp: change one Control and it must fail.
 	panel.inject(JSON.stringify(reports(ready_voice())))
@@ -221,6 +261,54 @@ func _init() -> void:
 		if l.begins_with("notice.action|"):
 			note = l.split("|")[4]
 	check(note != "", "a press on a disabled control fills the notice: " + note)
+	# The Room page: typing is flushed into the press, the invite field is read-only.
+	panel.inject(JSON.stringify(reports(null, {"room": room("choose")})), JSON.stringify({"tab": "room"}))
+	check(panel._controls["room.name"] is LineEdit and panel._controls["room.name"].editable, "the name is an editable field")
+	panel._controls["room.name"].text = "Zed"
+	panel._controls["room.token"].text = "prim1abc"
+	panel.inject(JSON.stringify(reports(ready_voice(), {"room": room("in_room", {"invite": "prim1zzz", "members": members(1)})})), JSON.stringify({"tab": "room"}))
+	check(not panel._controls["room.invitetext"].editable, "the invite field is read-only")
+	check(_draw_of(panel, "room.invitetext") == "readonly", "and the dump says it draws read-only")
+
+	# The mute hint: muted and talking shows it, silence fades it, unmuted never, nothing is sent.
+	var t := 20000
+	panel.inject(JSON.stringify(hud_reports(t, null)))
+	check(panel.dump()[panel.dump().size() - 1] == "hud|mute|0|0.00||", "nothing shows at first: " + panel.dump()[panel.dump().size() - 1])
+	var hl := ""
+	for i in 10:
+		t += 100
+		panel.advance(JSON.stringify(hud_reports(t, -25.0)))
+	hl = panel.hud.dump_line()
+	check(hl == "hud|mute|1|1.00|speaking_muted|You are muted", "muted and talking: the hint is drawn: " + hl)
+	check(panel.hud.visible and panel.hud.modulate.a == 1.0, "the Control itself is visible at full alpha")
+	check(panel.dump()[panel.dump().size() - 1] == hl, "the panel dump carries the hint line")
+	check(panel.hud.mouse_filter == Control.MOUSE_FILTER_IGNORE, "the hint takes no clicks")
+	for i in 8:
+		t += 100
+		panel.advance(JSON.stringify(hud_reports(t, -80.0)))
+	check(panel.hud.visible and panel.hud.modulate.a == 1.0, "held right after the speech stops")
+	for i in 3:
+		t += 100
+		panel.advance(JSON.stringify(hud_reports(t, -80.0)))
+	var mid: float = panel.hud.modulate.a
+	check(mid > 0.0 and mid < 1.0, "then fading: alpha %.2f" % mid)
+	for i in 8:
+		t += 100
+		panel.advance(JSON.stringify(hud_reports(t, -80.0)))
+	check(not panel.hud.visible and panel.hud.modulate.a == 0.0, "gone within 1.9 s of the last speech: " + panel.hud.dump_line())
+	check(panel.menu.hud_monitor(), "while muted the hint wants the level")
+	# unmuted + talking: not shown (the unmute itself shows 'Mic on' for a moment, not the speech)
+	for i in 20:
+		t += 100
+		panel.advance(JSON.stringify(hud_reports(t, -20.0, true)))
+	check(panel.hud.dump_line().contains("unmuted") or not panel.hud.visible, "unmuted: no speech hint: " + panel.hud.dump_line())
+	for i in 30:
+		t += 100
+		panel.advance(JSON.stringify(hud_reports(t, -20.0, true)))
+	check(not panel.hud.visible and not panel.menu.hud_monitor(), "unmuted and talking: nothing, and no extra lease: " + panel.hud.dump_line())
+	# the tree and the Controls agree on the hint in every one of those states
+	check(panel.dump() == panel.menu.expected_dump(), "the hint line equals the tree's")
+
 	# Sliders and selects.
 	panel.inject(JSON.stringify(reports(ready_voice())), JSON.stringify({"tab": "volumes"}))
 	panel.set_slider("volume.media", 40.0)
@@ -240,6 +328,12 @@ class _Calls extends Node:
 	func short(k) -> String: return str(k)
 	func call_session(_op: String, _arg: String, _extra, _cb: Callable) -> void: pass
 	func _apply_session(_d) -> void: pass
+
+func _line_of(panel, id: String) -> String:
+	for l in panel.dump():
+		if l.begins_with(id + "|"):
+			return l
+	return ""
 
 func _draw_of(panel, id: String) -> String:
 	for l in panel.dump():

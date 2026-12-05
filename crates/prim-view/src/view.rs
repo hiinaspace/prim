@@ -266,18 +266,144 @@ pub fn volume_pages(people: usize) -> usize {
     }
 }
 
+/// Members on each page of the room tab after its first page (which holds the actions).
+pub const MEMBERS_PER_PAGE: usize = ROWS;
+
 pub fn pages_of(tab: Tab, r: &Reports) -> usize {
     match tab {
         Tab::Own => 1,
         Tab::Volumes => volume_pages(r.people.len()),
+        Tab::Theater => 1,
+        Tab::Room => {
+            if r.room.phase == "in_room" && !r.room.members.is_empty() && rule!(room_pages) {
+                1 + r.room.members.len().div_ceil(MEMBERS_PER_PAGE)
+            } else {
+                1
+            }
+        }
     }
+}
+
+fn button(id: &str, label: &str) -> Node {
+    let mut n = Node::new(id, Role::Button, label);
+    n.actions = vec![Action::Activate];
+    n.label = label.into();
+    n
+}
+
+fn field(id: &str, placeholder: &str, text: String, editable: bool) -> Node {
+    let mut n = Node::new(id, Role::Field, placeholder);
+    n.value = Value::Text(text);
+    if editable {
+        n.actions = vec![Action::SetText];
+    }
+    n
+}
+
+fn label_node(id: &str, text: &str, tone: Tone) -> Node {
+    let mut n = Node::new(id, Role::Label, "");
+    n.text = text.into();
+    n.tone = tone;
+    n
+}
+
+fn typed(ui: &UiState, id: &str, default: &str) -> String {
+    ui.fields.get(id).cloned().unwrap_or_else(|| default.to_string())
+}
+
+/// The room page: what you can do about the room right now (first page), then who is here.
+fn room_rows(r: &Reports, ui: &UiState, page: usize) -> Vec<Node> {
+    let room = &r.room;
+    let mut rows: Vec<Node> = vec![];
+    let quit = button("room.quit", "Quit Prim (ends the room session and voice)");
+    let name_row = |label_on_row: bool| {
+        let _ = label_on_row;
+        let mut f = field("room.name", "Display name", typed(ui, "room.name", &room.name), true);
+        f.weight = 5;
+        let mut b = button("room.setname", "Set name");
+        b.weight = 2;
+        vec![(f, 5u8), (b, 2u8)]
+    };
+    match room.phase.as_str() {
+        "choose" | "removed" if page == 0 => {
+            rows.push(row(0, name_row(false)));
+            rows.push(row(1, vec![(button("room.host", "Host a room"), 1)]));
+            rows.push(row(2, vec![(label_node("room.joinhint", "Join a friend's room: paste the invite they sent you", Tone::Normal), 1)]));
+            let token = typed(ui, "room.token", "");
+            let mut join = button("room.join", "Join");
+            disable(&mut join, token.trim().is_empty().then(|| "Paste an invite first.".to_string()));
+            rows.push(row(3, vec![(field("room.token", "prim1...", token, true), 5), (button("room.paste", "Paste"), 2), (join, 2)]));
+            rows.push(empty_row(4));
+            rows.push(row(5, vec![(quit, 1)]));
+        }
+        "pending" if page == 0 => {
+            rows.push(row(0, vec![(button("room.cancel", "Cancel"), 1)]));
+            for i in 1..5 {
+                rows.push(empty_row(i));
+            }
+            rows.push(row(5, vec![(quit, 1)]));
+        }
+        "in_room" if page == 0 => {
+            let you = if room.name.is_empty() { "unnamed".to_string() } else { room.name.clone() };
+            rows.push(row(0, vec![(label_node("room.you", &format!("You are {you}  (id {})", room.my_id), Tone::Normal), 1)]));
+            rows.push(row(1, name_row(true)));
+            let mut inv = button("room.invite", "Invite a friend");
+            disable(&mut inv, (room.lifecycle != "open").then(|| "The room is not open for invites right now.".to_string()));
+            rows.push(row(2, vec![(inv, 1)]));
+            let mut copy = button("room.copy", "Copy");
+            disable(&mut copy, room.invite.is_empty().then(|| "Make an invite first.".to_string()));
+            rows.push(row(3, vec![(field("room.invitetext", "one-time invite appears here", room.invite.clone(), false), 5), (copy, 2)]));
+            rows.push(row(4, vec![(button("room.leave", "Leave room"), 1)]));
+            rows.push(row(5, vec![(quit, 1)]));
+        }
+        "in_room" => {
+            let from = (page - 1) * MEMBERS_PER_PAGE;
+            for (i, m) in room.members.iter().skip(from).take(MEMBERS_PER_PAGE).enumerate() {
+                let who = if m.name.is_empty() { "unnamed".to_string() } else { m.name.clone() };
+                let text = format!("{who}{}  ({})  {}", if m.me { " (you)" } else { "" }, m.id, if m.online { "online" } else { "offline" });
+                rows.push(row(i, vec![(label_node(&format!("member.{}", m.id), &text, if m.online { Tone::Live } else { Tone::Normal }), 1)]));
+            }
+        }
+        _ => {
+            // connecting (or a session that never answered): nothing to do but quit
+            for i in 0..5 {
+                rows.push(empty_row(i));
+            }
+            rows.push(row(5, vec![(quit, 1)]));
+        }
+    }
+    rows
+}
+
+fn theater_rows(r: &Reports, ui: &UiState) -> Vec<Node> {
+    let w = r.watch.clone().unwrap_or_default();
+    let mut rows = vec![];
+    rows.push(row(0, vec![(field("theater.source", "video URL or file path", typed(ui, "theater.source", ""), true), 5), (button("theater.load", "Load"), 2)]));
+    rows.push(row(
+        1,
+        vec![
+            (button("theater.back30", "-30s"), 1),
+            (button("theater.back10", "-10s"), 1),
+            (button("theater.play", "Play / Pause"), 2),
+            (button("theater.fwd10", "+10s"), 1),
+            (button("theater.fwd30", "+30s"), 1),
+        ],
+    ));
+    let mut sp = Node::new("theater.spatial", Role::Toggle, "Sound from the room's speakers");
+    sp.actions = vec![Action::Activate];
+    sp.label = "Room speakers".into();
+    sp.value = Value::Bool(w.spatial);
+    sp.text = if w.spatial { "On".into() } else { "Off".into() };
+    rows.push(row(2, vec![(sp, 1)]));
+    rows.push(row(3, vec![(label_node("theater.status", &w.status, Tone::Info), 1)]));
+    rows
 }
 
 pub fn view(r: &Reports, ui: &UiState) -> UiTree {
     let ph = phase(r);
     let unavailable = matches!(ph, Phase::Unavailable(_));
     let v = r.voice.clone().unwrap_or_default();
-    let tab = ui.tab;
+    let tab = if ui.tab == Tab::Theater && r.watch.is_none() { Tab::Room } else { ui.tab };
     let pages = pages_of(tab, r);
     let page = (ui.page as usize).min(pages - 1);
 
@@ -294,13 +420,31 @@ pub fn view(r: &Reports, ui: &UiState) -> UiTree {
         Some(t) if r.now_ms < t.until_ms => t.text.clone(),
         _ => String::new(),
     };
+    // On the room page the two notices speak of the room (where it stands; what went wrong).
+    let (text, tone, action_note, action_tone) = if tab == Tab::Room {
+        let room = &r.room;
+        let (t, tn) = match room.phase.as_str() {
+            "choose" => ("No room yet.".to_string(), Tone::Normal),
+            "pending" if room.joining => ("Joining... an invite that is used up, expired or revoked is refused. Cancel stops waiting.".to_string(), Tone::Info),
+            "pending" => ("Starting the room...".to_string(), Tone::Info),
+            "in_room" => (format!("In the room ({}){}", room.lifecycle, if room.attached { "  - attached to a running daemon" } else { "" }), Tone::Live),
+            "removed" => ("You are not in a room.".to_string(), Tone::Warn),
+            _ => ("Looking for a running room...".to_string(), Tone::Info),
+        };
+        if !room.error.is_empty() {
+            (t, tn, room.error.clone(), Tone::Error)
+        } else {
+            (t, tn, action_note.clone(), if action_note.is_empty() { Tone::Normal } else { Tone::Info })
+        }
+    } else if tab == Tab::Own || tab == Tab::Volumes {
+        (text, tone, action_note.clone(), if action_note.is_empty() { Tone::Normal } else { Tone::Info })
+    } else {
+        (String::new(), Tone::Normal, action_note.clone(), if action_note.is_empty() { Tone::Normal } else { Tone::Info })
+    };
     let status = group(
         "voice.status",
         "Status",
-        vec![
-            notice("notice.voice", &text, tone, 2),
-            notice("notice.action", &action_note, if action_note.is_empty() { Tone::Normal } else { Tone::Info }, 2),
-        ],
+        vec![notice("notice.voice", &text, tone, 2), notice("notice.action", &action_note, action_tone, 2)],
     );
 
     // tabs
@@ -311,7 +455,11 @@ pub fn view(r: &Reports, ui: &UiState) -> UiTree {
         n.tone = if tab == me { Tone::Info } else { Tone::Normal };
         n
     };
-    let tabs = group("voice.tabs", "Tabs", vec![tab_node("tab.own", "Your voice", Tab::Own), tab_node("tab.volumes", "Volumes", Tab::Volumes)]);
+    let mut tab_nodes = vec![tab_node("tab.room", "Room", Tab::Room), tab_node("tab.own", "Your voice", Tab::Own), tab_node("tab.volumes", "Volumes", Tab::Volumes)];
+    if r.watch.is_some() {
+        tab_nodes.push(tab_node("tab.theater", "Theater", Tab::Theater));
+    }
+    let tabs = group("voice.tabs", "Tabs", tab_nodes);
 
     // the dev block shared by the volume and device controls
     let dev_block = match &ph {
@@ -322,6 +470,8 @@ pub fn view(r: &Reports, ui: &UiState) -> UiTree {
     // rows
     let mut rows: Vec<Node> = vec![];
     match tab {
+        Tab::Room => rows = room_rows(r, ui, page),
+        Tab::Theater => rows = theater_rows(r, ui),
         Tab::Own => {
             // mic
             let mic_slot = ui.slot(Control::Mic);
@@ -495,7 +645,9 @@ pub fn view(r: &Reports, ui: &UiState) -> UiTree {
         monitor,
         width: 0,
         height: 0,
-        root: group("voice", "Voice and audio", slots),
+        background: if rule!(opaque) { 1.0 } else { 0.85 },
+        hud: crate::hud::view(r, ui),
+        root: group("voice", "Menu", slots),
     };
     crate::layout::apply(&mut t);
     t

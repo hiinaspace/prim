@@ -37,9 +37,14 @@ var _monitor_sent := false
 var _sock := ""
 # This panel's own requester id: two clients (or two panels) never share a meter lease.
 var _who := ""
+# The mute hint (ui/mute_hud.gd), owned here and placed by whoever shows it (room_menu puts it on
+# screen with the menu closed). It holds its own capture lease, apart from the meter's.
+var hud := preload("res://ui/mute_hud.gd").new()
+var _hud_sent := false
+var _hud_lease := 0.0
 
 
-func setup(s, v = null, sock := "") -> void:
+func setup(s, v = null, sock := "", first_tab := "") -> void:
 	_who = "menu-%d-%d" % [OS.get_process_id(), get_instance_id()]
 	session = s
 	video = v
@@ -49,6 +54,8 @@ func setup(s, v = null, sock := "") -> void:
 	menu.set_socket(_sock if _sock != "" else (s.socket if s != null and "socket" in s else ""))
 	menu.load_settings(_read_settings())
 	_apply_volumes_to_host()
+	if first_tab != "":
+		menu.set_ui(JSON.stringify({"tab": first_tab}))
 	_sync()
 	_apply()
 
@@ -79,8 +86,32 @@ func _process(dt: float) -> void:
 		if want != _monitor_sent or _lease <= 0.0:
 			_lease = LEASE_S
 			_leases(want)
+	if session != null:
+		_hud_lease -= dt
+		var hw: bool = menu.hud_monitor()
+		if hw != _hud_sent or _hud_lease <= 0.0:
+			_hud_lease = LEASE_S
+			_hud_leases(hw)
 	if is_visible_in_tree():
 		_apply()
+	else:
+		_apply_hud()
+
+
+func _apply_hud() -> void:
+	var h = JSON.parse_string(menu.hud_json())
+	if typeof(h) == TYPE_DICTIONARY:
+		hud.apply(h)
+
+
+## The hint's lease: while muted with devices open the capture stream stays open (nothing is
+## sent), under a requester id of its own so the meter's release never ends it.
+func _hud_leases(want: bool) -> void:
+	if want:
+		session.call_session("monitor_on", _who + "-hud", [], _take_status)
+	elif _hud_sent:
+		session.call_session("monitor_off", _who + "-hud", [], _take_status)
+	_hud_sent = want
 
 
 func _sync() -> void:
@@ -98,6 +129,21 @@ func _sync() -> void:
 		unwired.append("media_volume")
 	var age: int = session.voice_age_ms() if session.has_method("voice_age_ms") else 0
 	menu.sync("" if v.is_empty() else JSON.stringify(v), age, JSON.stringify(people), JSON.stringify(unwired))
+	if session.get("phase") != null:
+		menu.sync_room(JSON.stringify(_room_report()), "" if video == null or not video.available else JSON.stringify({"status": video.status_text, "spatial": video.is_spatial()}))
+
+
+## What the room session says, in the shape prim-view's `RoomInfo` reads.
+func _room_report() -> Dictionary:
+	var s = session
+	var members := []
+	var keys: Array = s.members.keys()
+	keys.sort_custom(func(a, b): return (a == s.me) and (b != s.me))
+	for k in keys:
+		members.append({"id": s.short(k), "name": s.names.get(k, ""), "me": k == s.me, "online": bool(s.members[k].get("online", false))})
+	return {"phase": str(s.phase), "joining": str(s.starting_kind) == "join", "lifecycle": str(s.lifecycle),
+		"attached": bool(s.attached), "error": str(s.error), "name": s.display_name(),
+		"my_id": s.short(s.me) if s.me != "" else "", "invite": str(s.invite), "members": members}
 
 
 ## One lease per requester (this panel's `_who`): the meter's, renewed about once a second while the meter
@@ -118,6 +164,9 @@ func _exit_tree() -> void:
 	if _monitor_sent and menu != null and session != null:
 		menu.release_monitor(_who)
 		_monitor_sent = false
+	if _hud_sent and menu != null and session != null:
+		menu.release_monitor(_who + "-hud")
+		_hud_sent = false
 
 
 func _take_status(d: Dictionary) -> void:
@@ -150,6 +199,37 @@ func _exec(i: Dictionary) -> void:
 						session._apply_session(d)
 					else:
 						menu.note("Test not started: %s" % str(d.get("error", "the session did not answer"))))
+		"room_set_name":
+			session.set_display_name(str(i["name"]))
+		"room_host":
+			if str(i["name"]) != "":
+				session.set_display_name(str(i["name"]))
+			session.host_room()
+		"room_join":
+			if str(i["name"]) != "":
+				session.set_display_name(str(i["name"]))
+			session.join_room(str(i["token"]))
+		"room_cancel":
+			session.cancel_start()
+		"room_invite":
+			session.make_invite()
+		"room_copy_invite":
+			DisplayServer.clipboard_set(str(i["text"]))
+			menu.note("Invite copied.")
+		"room_paste":
+			_do(menu.event(JSON.stringify({"t": "set_text", "id": "room.token", "text": DisplayServer.clipboard_get().strip_edges()})))
+		"room_leave":
+			session.leave_room()
+		"room_quit":
+			session.leave_and_quit()
+		"watch_load":
+			video.load_source(str(i["source"]))
+		"watch_seek":
+			video.seek_by(float(i["secs"]))
+		"watch_toggle":
+			video.toggle()
+		"watch_spatial":
+			video.set_spatial(bool(i["on"]))
 		"set_media_volume":
 			volume_changed.emit("media", "", float(i["percent"]))
 			_apply_volumes_to_host()
@@ -211,6 +291,7 @@ func _apply() -> void:
 		custom_minimum_size = sz
 		size = sz
 	_update(t["root"])
+	hud.apply(t["hud"])
 
 
 func _shape_of(n: Dictionary) -> String:
@@ -241,6 +322,12 @@ func _rebuild(t: Dictionary) -> void:
 	back.name = "Back"
 	back.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	back.set_anchors_preset(Control.PRESET_FULL_RECT)
+	var sb := StyleBoxFlat.new()
+	sb.bg_color = Color(0.12, 0.13, 0.16, float(t.get("background", 1.0)))
+	sb.border_color = Color(0.35, 0.38, 0.45, 1.0)
+	sb.set_border_width_all(2)
+	sb.set_corner_radius_all(6)
+	back.add_theme_stylebox_override("panel", sb)
 	add_child(back)
 	_make_all(t["root"])
 
@@ -273,7 +360,9 @@ func _make(n: Dictionary) -> Control:
 			var b := Button.new()
 			b.toggle_mode = n["role"] != "button"
 			b.clip_text = true
-			b.pressed.connect(func(): _do(menu.activate(id)))
+			b.pressed.connect(func():
+				_flush_fields()
+				_do(menu.activate(id)))
 			b.gui_input.connect(func(e): _disabled_press(e, b, id))
 			if n["role"] == "toggle":
 				# a request is outstanding: a bar along the bottom edge, shown until it is answered
@@ -340,6 +429,11 @@ func _make(n: Dictionary) -> Control:
 			peak.mouse_filter = Control.MOUSE_FILTER_IGNORE
 			c.add_child(peak)
 			return c
+		"field":
+			var le := LineEdit.new()
+			le.clip_contents = true
+			le.text_changed.connect(func(t): _do(menu.event(JSON.stringify({"t": "set_text", "id": id, "text": t}))))
+			return le
 		"select":
 			var c := Control.new()
 			var txt := Label.new()
@@ -405,6 +499,13 @@ func _update(n: Dictionary) -> void:
 				c.text = str(n["label"])
 				c.disabled = not on
 				c.set_pressed_no_signal(n["value"]["t"] == "bool" and n["value"]["v"] == true)
+			"field":
+				c.placeholder_text = str(n["label"])
+				c.editable = "set_text" in n["actions"]
+				var want: String = str(n["value"]["v"]) if n["value"]["t"] == "text" else ""
+				if c.text != want and not c.has_focus():
+					c.text = want
+				c.set_meta("editable", c.editable)
 			"slider":
 				_update_slider(c, n, on)
 			"meter":
@@ -522,6 +623,15 @@ func _update_select(c: Control, n: Dictionary, on: bool) -> void:
 
 # ---- what a person does -----------------------------------------------------------------
 
+## Text typed or set straight into a field (a script's `text = ...` sends no signal) reaches the
+## state before a press that reads it.
+func _flush_fields() -> void:
+	for id in _controls:
+		var c: Control = _controls[id]
+		if c is LineEdit and c.editable:
+			_do(menu.event(JSON.stringify({"t": "set_text", "id": id, "text": c.text})))
+
+
 ## A press on a disabled control still reaches the panel: it answers by saying why.
 func _disabled_press(e: InputEvent, b: Button, id: String) -> void:
 	if e is InputEventMouseButton and e.pressed and e.button_index == MOUSE_BUTTON_LEFT and b.disabled:
@@ -596,6 +706,15 @@ func inject(reports_json: String, ui_json := "") -> void:
 	_apply()
 
 
+## Test hook: one tick of time passing with these reports (their `now_ms` is the clock), the
+## state kept: what the host does about every 100 ms.
+func advance(reports_json: String) -> void:
+	session = null
+	menu.inject_reports(reports_json)
+	_do(menu.tick())
+	_apply()
+
+
 func _clean(s: String) -> String:
 	return s.replace("|", " ").replace("\n", " ")
 
@@ -619,12 +738,22 @@ func dump() -> PackedStringArray:
 			var m := rx.search(c.text)
 			if m != null:
 				pages = "%s/%s" % [m.get_string(1), m.get_string(2)]
-	out.append("panel|%dx%d|%s|%s" % [int(size.x), int(size.y), tab, pages])
+	out.append("panel|%dx%d|%s|%s|bg=%.2f" % [int(size.x), int(size.y), tab, pages, _bg_alpha()])
 	for c in get_children():
 		if not c.has_meta("id"):
 			continue
 		out.append(_line(c))
+	out.append(hud.dump_line())
 	return out
+
+
+## The alpha the background is really painted with (read back from its own stylebox).
+func _bg_alpha() -> float:
+	var back := get_node_or_null("Back")
+	if back == null:
+		return 0.0
+	var sb = back.get_theme_stylebox("panel")
+	return sb.bg_color.a if sb is StyleBoxFlat else 0.0
 
 
 func _line(c: Control) -> String:
@@ -655,6 +784,9 @@ func _line(c: Control) -> String:
 			text = c.get_node("Text").text
 			var bar: ProgressBar = c.get_node("Bar")
 			value = "none" if bar.get_meta("none", true) else "%.1f" % bar.value
+		"field":
+			value = c.text
+			text = c.placeholder_text
 		"select":
 			enabled = not c.get_node("Next").disabled
 			text = c.get_node("Text").text
@@ -667,6 +799,8 @@ func _line(c: Control) -> String:
 ## What the Control paints beyond its text and value, read back from the Controls themselves
 ## (the meter's fill, the peak and the marks as fractions of the bar; a pending toggle).
 func _painted(c: Control, role: String) -> String:
+	if role == "field":
+		return "" if c.editable else "readonly"
 	if role == "toggle":
 		return "pending" if c.get_node("Pending").visible else ""
 	if role != "meter":

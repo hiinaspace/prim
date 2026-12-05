@@ -26,12 +26,20 @@ pub fn update(mut ui: UiState, r: &Reports, ev: Event) -> (UiState, Vec<Intent>)
         Event::Reply { control, seq, outcome, reason } => reply(&mut ui, r, control, seq, outcome, reason, &mut out),
         Event::Tick { now_ms } => tick(&mut ui, r, now_ms, &mut out),
         Event::Note { text } => explain(&mut ui, r, text),
+        Event::SetText { id, text } => set_text(&mut ui, r, &id, text),
     }
     (ui, out)
 }
 
 fn explain(ui: &mut UiState, r: &Reports, text: String) {
     ui.notice = Some(Transient { text, until_ms: r.now_ms + NOTICE_MS });
+}
+
+fn set_text(ui: &mut UiState, r: &Reports, id: &str, text: String) {
+    let t = view(r, ui);
+    if t.find(id).is_some_and(|n| n.role == crate::tree::Role::Field && n.actions.contains(&crate::tree::Action::SetText)) {
+        ui.fields.insert(id.to_string(), text);
+    }
 }
 
 fn shown_bool(r: &Reports, c: Control) -> bool {
@@ -83,6 +91,8 @@ fn go_tab(ui: &mut UiState, tab: Tab) {
 
 fn activate(ui: &mut UiState, r: &Reports, id: &str, out: &mut Vec<Intent>) {
     match id {
+        "tab.room" => return go_tab(ui, Tab::Room),
+        "tab.theater" => return go_tab(ui, Tab::Theater),
         "tab.own" => return go_tab(ui, Tab::Own),
         "tab.volumes" => return go_tab(ui, Tab::Volumes),
         "pager.prev" | "pager.next" => {
@@ -121,6 +131,27 @@ fn activate(ui: &mut UiState, r: &Reports, id: &str, out: &mut Vec<Intent>) {
             let active = r.voice.as_ref().is_some_and(|v| matches!(v.loopback.state.as_str(), "recording" | "playing"));
             out.push(Intent::MicTest { action: if active { TestAction::Cancel } else { TestAction::Start } });
         }
+        "room.setname" | "room.host" | "room.join" | "room.cancel" | "room.invite" | "room.copy" | "room.paste" | "room.leave" | "room.quit" => {
+            let name = ui.fields.get("room.name").cloned().unwrap_or_else(|| r.room.name.clone()).trim().to_string();
+            out.push(match id {
+                "room.setname" => Intent::RoomSetName { name },
+                "room.host" => Intent::RoomHost { name },
+                "room.join" => Intent::RoomJoin { token: ui.fields.get("room.token").cloned().unwrap_or_default().trim().to_string(), name },
+                "room.cancel" => Intent::RoomCancel,
+                "room.invite" => Intent::RoomInvite,
+                "room.copy" => Intent::RoomCopyInvite { text: r.room.invite.clone() },
+                "room.paste" => Intent::RoomPaste,
+                "room.leave" => Intent::RoomLeave,
+                _ => Intent::RoomQuit,
+            });
+        }
+        "theater.load" => out.push(Intent::WatchLoad { source: ui.fields.get("theater.source").cloned().unwrap_or_default() }),
+        "theater.back30" => out.push(Intent::WatchSeek { secs: -30.0 }),
+        "theater.back10" => out.push(Intent::WatchSeek { secs: -10.0 }),
+        "theater.fwd10" => out.push(Intent::WatchSeek { secs: 10.0 }),
+        "theater.fwd30" => out.push(Intent::WatchSeek { secs: 30.0 }),
+        "theater.play" => out.push(Intent::WatchToggle),
+        "theater.spatial" => out.push(Intent::WatchSpatial { on: !r.watch.as_ref().is_some_and(|w| w.spatial) }),
         _ => {
             if let Some(pid) = id.strip_prefix("person.").and_then(|s| s.strip_suffix(".mute")) {
                 let e = ui.settings.people.entry(pid.to_string()).or_insert(PersonVol { vol: 100.0, premute: None });
@@ -219,6 +250,7 @@ fn reply(ui: &mut UiState, r: &Reports, c: Control, seq: u64, outcome: Outcome, 
 
 /// Time passes: withdraw what was not confirmed in time, on the unsafe side only.
 fn tick(ui: &mut UiState, r: &Reports, now_ms: u64, out: &mut Vec<Intent>) {
+    crate::hud::tick(ui, r, now_ms);
     if !rule!(withdraw) {
         return;
     }

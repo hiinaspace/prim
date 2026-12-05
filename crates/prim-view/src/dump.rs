@@ -25,6 +25,7 @@ pub fn role_name(r: Role) -> &'static str {
         Role::Meter => "meter",
         Role::Tab => "tab",
         Role::Select => "select",
+        Role::Field => "field",
     }
 }
 
@@ -46,6 +47,7 @@ pub fn value_of(n: &Node) -> String {
         },
         (Role::Meter, _) => "none".into(),
         (Role::Select, Value::Text(s)) => s.clone(),
+        (Role::Field, Value::Text(s)) => s.clone(),
         _ => String::new(),
     }
 }
@@ -54,7 +56,7 @@ pub fn text_of(n: &Node) -> String {
     match n.role {
         Role::Notice | Role::Label => n.text.clone(),
         Role::Toggle | Role::Select => format!("{}: {}", n.label, n.text),
-        Role::Button | Role::Tab => n.label.clone(),
+        Role::Button | Role::Tab | Role::Field => n.label.clone(),
         Role::Slider => format!("{} {}", n.label, n.text),
         Role::Meter => format!("{} {}", n.label, n.text).trim().to_string(),
         Role::Group => String::new(),
@@ -68,6 +70,7 @@ fn frac(r: &Range, v: f64) -> String {
 pub fn draw_of(n: &Node) -> String {
     match n.role {
         Role::Toggle if n.pending => "pending".into(),
+        Role::Field if !n.actions.contains(&Action::SetText) => "readonly".into(),
         Role::Meter => {
             let Some(r) = &n.range else { return String::new() };
             let fill = match &n.value {
@@ -103,7 +106,13 @@ pub fn line(n: &Node) -> String {
 
 /// The first line is the panel: size, tab, page and page count.
 pub fn dump(t: &UiTree) -> Vec<String> {
-    let mut out = vec![format!("panel|{}x{}|{}|{}/{}", t.width, t.height, t.tab, t.page + 1, t.pages)];
+    let mut out = vec![format!("panel|{}x{}|{}|{}/{}|bg={:.2}", t.width, t.height, t.tab, t.page + 1, t.pages, t.background)];
     t.root.walk(&mut |n| out.push(line(n)));
+    out.push(hud_line(&t.hud));
     out
+}
+
+/// `hud|kind|visible|opacity|reason|text`: what the hint draws (opacity to two decimals).
+pub fn hud_line(h: &Hud) -> String {
+    format!("hud|{}|{}|{:.2}|{}|{}", h.kind, h.visible as u8, h.opacity, h.reason, clean(&h.text))
 }

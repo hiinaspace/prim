@@ -18,6 +18,7 @@
 //!   pointer needs no hover to learn why.
 //! - The wasm build (`ffi.rs`) is what tools/ui-mockup runs; the extension links the rlib.
 
+pub mod hud;
 pub mod dump;
 pub mod layout;
 pub mod model;

@@ -84,6 +84,44 @@ pub struct Person {
     pub speaking: bool,
 }
 
+/// One member of the room, as the session lists them.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default)]
+pub struct Member {
+    /// The short form of the member's id.
+    pub id: String,
+    pub name: String,
+    pub me: bool,
+    pub online: bool,
+}
+
+/// What the room session says about the room (`RoomSession` in the Godot client).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default)]
+pub struct RoomInfo {
+    /// "connecting", "choose", "pending", "in_room" or "removed" ("" counts as connecting).
+    pub phase: String,
+    /// Pending, and the request is a join (not a host).
+    pub joining: bool,
+    /// "open", "closed", ... as the room reports.
+    pub lifecycle: String,
+    pub attached: bool,
+    pub error: String,
+    /// My display name as the room has it.
+    pub name: String,
+    pub my_id: String,
+    pub invite: String,
+    pub members: Vec<Member>,
+}
+
+/// The theater screen, when this client can play video.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default)]
+pub struct WatchInfo {
+    pub status: String,
+    pub spatial: bool,
+}
+
 /// Everything the owners last said, with when. `now_ms` is the host's monotonic clock.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
 #[serde(default)]
@@ -98,6 +136,9 @@ pub struct Reports {
     pub level_at_ms: Option<u64>,
     pub devices: Devices,
     pub people: Vec<Person>,
+    pub room: RoomInfo,
+    /// None: this client cannot play video, and the theater page is absent.
+    pub watch: Option<WatchInfo>,
     /// What this host cannot do yet, by name: "devices", "media_volume", "voice_volume",
     /// "person_volume". Those controls are shown off, with the reason.
     pub unwired: Vec<String>,
@@ -166,28 +207,36 @@ pub struct Settings {
     pub media: f64,
     pub voice: f64,
     pub people: BTreeMap<String, PersonVol>,
+    /// Show the mute hint when the microphone hears you while muted. It needs the capture stream
+    /// open while muted (nothing is sent), which is why it is a setting and not a given.
+    pub mute_hint: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { media: 100.0, voice: 100.0, people: BTreeMap::new() }
+        Settings { media: 100.0, voice: 100.0, people: BTreeMap::new(), mute_hint: true }
     }
 }
 
-/// The two tabs: your own voice, and volumes.
+/// The menu's pages: the room (host, join, invite, who is here), your own voice, volumes, and the
+/// theater screen (only when the client can play video).
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum Tab {
+    Room,
     #[default]
     Own,
     Volumes,
+    Theater,
 }
 
 impl Tab {
     pub fn name(self) -> &'static str {
         match self {
+            Tab::Room => "room",
             Tab::Own => "own",
             Tab::Volumes => "volumes",
+            Tab::Theater => "theater",
         }
     }
 }
@@ -203,6 +252,26 @@ pub struct UiState {
     pub slots: BTreeMap<Control, Slot>,
     pub notice: Option<Transient>,
     pub settings: Settings,
+    /// What the person has typed into the text fields, by node id.
+    pub fields: BTreeMap<String, String>,
+    pub hud: HudState,
+}
+
+/// What the on-screen hint remembers between ticks (see `rules.rs` for the numbers).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default)]
+pub struct HudState {
+    /// The microphone's state at the last tick that knew it (a change shows the hint).
+    pub last_mic: Option<bool>,
+    /// The level has been above the on-threshold since then (the attack has not elapsed yet).
+    pub above_since: Option<u64>,
+    /// The hint is held on by speech (hysteresis latch).
+    pub active: bool,
+    /// The last tick on which the latch was on and the level was above the off-threshold.
+    pub last_loud_ms: Option<u64>,
+    /// A change of mute shows the hint until this time, with this word.
+    pub pulse_until_ms: u64,
+    pub pulse: String,
 }
 
 impl UiState {
@@ -225,6 +294,8 @@ pub enum Event {
     Activate { id: String },
     SetValue { id: String, value: f64 },
     Select { id: String, option: String },
+    /// The person typed into a text field (or the host filled it, as a paste does).
+    SetText { id: String, text: String },
     /// Something the host wants said in the notice slot (a refused test, a failed request).
     Note { text: String },
     /// The owner answered request `seq` (stale answers are dropped).
@@ -251,4 +322,19 @@ pub enum Intent {
     SetMediaVolume { percent: f64 },
     SetVoiceVolume { percent: f64 },
     SetPersonVolume { id: String, percent: f64 },
+    RoomSetName { name: String },
+    RoomHost { name: String },
+    RoomJoin { token: String, name: String },
+    RoomCancel,
+    RoomInvite,
+    RoomCopyInvite { text: String },
+    /// Read the clipboard into the invite field (the host answers with `SetText`).
+    RoomPaste,
+    RoomLeave,
+    RoomQuit,
+    WatchLoad { source: String },
+    WatchSeek { secs: f64 },
+    WatchToggle,
+    WatchSpatial { on: bool },
 }
+

@@ -12,6 +12,17 @@ pub const LEVEL_FRESH_MS: u64 = 500;
 /// How long a one-off notice (withdrawn, refused, explained) stays.
 pub const NOTICE_MS: u64 = 4000;
 
+/// The mute hint: a muted microphone shows the hint once the level has stayed above `HUD_ON_DB` for
+/// `HUD_ATTACK_MS` (a breath or a click does not), keeps showing while it stays above `HUD_OFF_DB`
+/// (the 6 dB between the two is the hysteresis), holds `HUD_HOLD_MS` after the last loud frame,
+/// then fades out over `HUD_FADE_MS`. A change of mute shows it for `HUD_PULSE_MS` the same way.
+pub const HUD_ON_DB: f32 = -40.0;
+pub const HUD_OFF_DB: f32 = -46.0;
+pub const HUD_ATTACK_MS: u64 = 120;
+pub const HUD_HOLD_MS: u64 = 800;
+pub const HUD_FADE_MS: u64 = 600;
+pub const HUD_PULSE_MS: u64 = 1500;
+
 #[macro_export]
 macro_rules! rule {
     (inflight) => { !cfg!(feature = "mutant-inflight") };
@@ -26,5 +37,11 @@ macro_rules! rule {
     (mute_unavailable) => { !cfg!(feature = "mutant-mute-unavailable") };
     (monitor) => { !cfg!(feature = "mutant-monitor") };
     (unwired) => { !cfg!(feature = "mutant-unwired") };
+    (opaque) => { !cfg!(feature = "mutant-opaque") };
+    (room_pages) => { !cfg!(feature = "mutant-room-pages") };
+    (hud_hysteresis) => { !cfg!(feature = "mutant-hud-hysteresis") };
+    (hud_attack) => { !cfg!(feature = "mutant-hud-attack") };
+    (hud_muted_only) => { !cfg!(feature = "mutant-hud-muted-only") };
+    (hud_fade) => { !cfg!(feature = "mutant-hud-fade") };
     (phase_field) => { !cfg!(feature = "mutant-phase-field") };
 }

@@ -236,13 +236,14 @@ fn the_real_reply_shapes_parse_and_show() {
 fn the_dump_is_one_stable_line_per_node() {
     let t = tree(&ready(), &UiState::default());
     let d = dump::dump(&t);
-    assert_eq!(d[0], format!("panel|{}x{}|own|1/1", WIDTH, height()));
-    assert_eq!(d.len(), 1 + t.nodes().len());
+    assert_eq!(d[0], format!("panel|{}x{}|own|1/1|bg=1.00", WIDTH, height()));
+    assert_eq!(d.last().unwrap(), "hud|mute|0|0.00||", "the hint is the last line");
+    assert_eq!(d.len(), 2 + t.nodes().len());
     assert!(d.iter().any(|l| l.starts_with("voice.mic|toggle|1|off|Microphone: Muted|")), "{d:#?}");
     assert!(d.iter().any(|l| l.starts_with("voice.meter|meter|0|none|Microphone level|")), "{d:#?}");
     assert!(d.iter().any(|l| l.starts_with("tab.own|tab|1|selected|Your voice|")));
     // Every line has the same seven fields.
-    for l in &d[1..] {
+    for l in &d[1..d.len() - 1] {
         assert_eq!(l.split('|').count(), 7, "{l}");
     }
 }
@@ -268,4 +269,110 @@ fn a_note_from_the_host_shows_in_the_notice_slot_and_goes() {
     let (ui, _) = update(UiState::default(), &r, Event::Note { text: "Test not started: a test is already running.".into() });
     assert!(node(&tree(&r, &ui), "notice.action").text.starts_with("Test not started"));
     assert!(node(&tree(&at(r, T0 + 4001), &ui), "notice.action").text.is_empty());
+}
+
+fn in_room(n: usize) -> Reports {
+    let mut r = ready();
+    r.room = RoomInfo {
+        phase: "in_room".into(),
+        lifecycle: "open".into(),
+        name: "Ana".into(),
+        my_id: "ab12".into(),
+        members: (0..n).map(|i| Member { id: format!("m{i}"), name: format!("Person {i}"), me: i == 0, online: true }).collect(),
+        ..Default::default()
+    };
+    r
+}
+
+fn at_tab(tab: Tab, page: u32) -> UiState {
+    UiState { tab, page, ..Default::default() }
+}
+
+#[test]
+fn rule_the_menu_background_is_opaque() {
+    let t = tree(&ready(), &UiState::default());
+    assert_eq!(t.background, 1.0);
+    assert!(dump::dump(&t)[0].ends_with("|bg=1.00"));
+}
+
+#[test]
+fn rule_the_room_lists_its_members_on_pages() {
+    // 1 action page + ceil(n / 6) member pages; every page has the same six slots
+    for (n, pages) in [(1, 2), (6, 2), (7, 3), (13, 4)] {
+        let r = in_room(n);
+        let t = tree(&r, &at_tab(Tab::Room, 0));
+        assert_eq!(t.pages as usize, pages, "{n} members");
+        let last = tree(&r, &at_tab(Tab::Room, pages as u32 - 1));
+        let shown = last.nodes().iter().filter(|x| x.id.starts_with("member.")).count();
+        assert_eq!(shown, n - (pages - 2) * 6, "{n} members, last page");
+        assert_eq!(last.root.find("voice.page").unwrap().children.len(), ROWS);
+    }
+}
+
+#[test]
+fn the_room_page_follows_the_room_phase() {
+    let mut r = ready();
+    for (phase, has, hasnt) in [
+        ("choose", "room.host", "room.leave"),
+        ("pending", "room.cancel", "room.host"),
+        ("in_room", "room.invite", "room.host"),
+        ("connecting", "room.quit", "room.host"),
+    ] {
+        r.room.phase = phase.into();
+        let t = tree(&r, &at_tab(Tab::Room, 0));
+        assert!(t.find(has).is_some(), "{phase}: {has}");
+        assert!(t.find(hasnt).is_none(), "{phase}: not {hasnt}");
+        // the panel keeps its size and slots whatever the phase says
+        assert_eq!((t.width, t.height), (WIDTH, height()));
+        assert_eq!(t.root.find("voice.page").unwrap().children.len(), ROWS);
+    }
+}
+
+#[test]
+fn typing_and_pressing_on_the_room_page_make_the_hosts_requests() {
+    let mut r = ready();
+    r.room.phase = "choose".into();
+    let ui = at_tab(Tab::Room, 0);
+    let (ui, _) = update(ui, &r, Event::SetText { id: "room.name".into(), text: "Hiina".into() });
+    let (ui, _) = update(ui, &r, Event::SetText { id: "room.token".into(), text: "prim1abc ".into() });
+    // join is off until there is something to join with, and says why
+    let t = tree(&r, &at_tab(Tab::Room, 0));
+    assert!(!t.find("room.join").unwrap().enabled && t.find("room.join").unwrap().disabled_reason.is_some());
+    let (_, out) = update(ui.clone(), &r, Event::Activate { id: "room.join".into() });
+    assert_eq!(out, vec![Intent::RoomJoin { token: "prim1abc".into(), name: "Hiina".into() }]);
+    let (_, out) = update(ui, &r, Event::Activate { id: "room.host".into() });
+    assert_eq!(out, vec![Intent::RoomHost { name: "Hiina".into() }]);
+    // a read-only field takes no typing
+    let mut r2 = in_room(1);
+    r2.room.invite = "prim1zzz".into();
+    let (ui2, _) = update(at_tab(Tab::Room, 0), &r2, Event::SetText { id: "room.invitetext".into(), text: "other".into() });
+    assert!(ui2.fields.is_empty());
+    let d = dump::dump(&tree(&r2, &at_tab(Tab::Room, 0)));
+    assert!(d.iter().any(|l| l.starts_with("room.invitetext|field|1|prim1zzz|") && l.ends_with("|readonly")), "{d:#?}");
+}
+
+#[test]
+fn the_theater_page_exists_only_with_video() {
+    let mut r = in_room(1);
+    assert!(tree(&r, &UiState::default()).find("tab.theater").is_none());
+    // an old "theater" tab on a client with no video falls back to the room page
+    assert_eq!(tree(&r, &at_tab(Tab::Theater, 0)).tab, "room");
+    r.watch = Some(WatchInfo { status: "Nothing loaded.".into(), spatial: true });
+    let t = tree(&r, &at_tab(Tab::Theater, 0));
+    assert_eq!(t.tab, "theater");
+    assert!(t.find("theater.play").is_some() && t.find("theater.spatial").is_some());
+    let (_, out) = update(at_tab(Tab::Theater, 0), &r, Event::Activate { id: "theater.back30".into() });
+    assert_eq!(out, vec![Intent::WatchSeek { secs: -30.0 }]);
+    let (_, out) = update(at_tab(Tab::Theater, 0), &r, Event::Activate { id: "theater.spatial".into() });
+    assert_eq!(out, vec![Intent::WatchSpatial { on: false }]);
+}
+
+#[test]
+fn a_room_error_shows_in_the_notice_and_the_voice_notice_stays_on_the_voice_pages() {
+    let mut r = in_room(1);
+    r.room.error = "the invite was refused".into();
+    let t = tree(&r, &at_tab(Tab::Room, 0));
+    assert_eq!(t.find("notice.action").unwrap().text, "the invite was refused");
+    let t = tree(&r, &at_tab(Tab::Own, 0));
+    assert_eq!(t.find("notice.action").unwrap().text, "");
 }
