@@ -96,9 +96,9 @@ try {
         $env:XDG_RUNTIME_DIR = Join-Path (Join-Path $root 'a') 'xdg_runtime_dir'
         $env:XDG_DATA_HOME = Join-Path $td 'data'
         $env:PRIM_BIN = $Prim
-        if ($Windowed) { $shots = Join-Path $td 'shots'; New-Item -ItemType Directory -Force $shots | Out-Null; $env:POSE_TEST_SHOTS = $shots }
-        $eargs = $(if ($Windowed) { @('--rendering-driver', $(if ($Driver) { $Driver } else { 'vulkan' })) } else { @('--headless') }) + $(if ($ClientDir) { @('--path', $ClientDir) } else { @() }) + @('--xr-mode', 'off', '--', '--desktop', '--pose-test', 'main', '--test-dir', $td, '--socket', $A.Sock, '--name', 'godot-me')
-        $e = Start-Process -FilePath $Engine -ArgumentList ($eargs | ForEach-Object { Quote $_ }) -PassThru $(if ($Windowed) { '-WindowStyle', 'Normal' } else { '-WindowStyle', 'Hidden' }) -RedirectStandardOutput (Join-Path $td 'godot.out') -RedirectStandardError (Join-Path $td 'godot.err')
+        if ($Windowed) { $env:PRIM_SOFT_RENDER = '1'; $shots = Join-Path $td 'shots'; New-Item -ItemType Directory -Force $shots | Out-Null; $env:POSE_TEST_SHOTS = $shots }
+        $eargs = $(if ($Windowed) { $(if ($Driver -like 'opengl3*') { @('--rendering-method', 'gl_compatibility', '--rendering-driver', $Driver) } elseif ($Driver) { @('--rendering-driver', $Driver) } else { @() }) } else { @('--headless') }) + $(if ($ClientDir) { @('--path', $ClientDir) } else { @() }) + @('--xr-mode', 'off', '--', '--desktop', '--pose-test', 'main', '--test-dir', $td, '--socket', $A.Sock, '--name', 'godot-me')
+        $e = Start-Process -FilePath $Engine -ArgumentList ($eargs | ForEach-Object { Quote $_ }) -PassThru -WindowStyle $(if ($Windowed) { 'Normal' } else { 'Hidden' }) -RedirectStandardOutput (Join-Path $td 'godot.out') -RedirectStandardError (Join-Path $td 'godot.err')
         $null = $e.Handle
         if (-not $e.WaitForExit(90000)) { Write-Host ("engine still running; threads=" + (Get-Process -Id $e.Id).Threads.Count + "; children: " + ((Get-CimInstance Win32_Process -Filter "ParentProcessId=$($e.Id)" | ForEach-Object { $_.Name + ' ' + $_.ProcessId }) -join ', ')); Stop-Process -Id $e.Id -Force -ErrorAction SilentlyContinue; Stage 'pose' 'FAIL' 'engine timed out (killed)' }
         else {
@@ -106,11 +106,13 @@ try {
             if (Test-Path $rep) {
                 $checks = (Get-Content $rep -Raw | ConvertFrom-Json).checks
                 $failed = @($checks | Where-Object { -not $_.pass })
-                if ($failed.Count -eq 0 -and $e.ExitCode -eq 0) { Stage 'pose' 'PASS' "$(@($checks).Count) checks" }
-                else { Stage 'pose' 'FAIL' ("engine exit $($e.ExitCode); failed: " + (($failed | ForEach-Object { $_.name }) -join '; ')) }
+                $fr = ($checks | Where-Object { $_.name -like '*moves smoothly*' } | Select-Object -First 1).detail.frames
+                if ($failed.Count -eq 0 -and $e.ExitCode -eq 0) { Stage 'pose' 'PASS' "$(@($checks).Count) checks, $fr frames in 9 s" }
+                else { Stage 'pose' 'FAIL' ("engine exit $($e.ExitCode); failed: " + (($failed | ForEach-Object { $_.name + ' ' + ($_.detail | ConvertTo-Json -Compress) }) -join '; ')) }
             } else { Stage 'pose' 'FAIL' ("engine exit $($e.ExitCode), no report; " + ((Get-Content (Join-Path $td 'godot.out') -Tail 8 -ErrorAction SilentlyContinue) -join ' | ')) }
         }
         if ($Windowed) {
+            Write-Host ('[INFO] renderer: ' + ((Get-Content (Join-Path $td 'godot.out') -ErrorAction SilentlyContinue | Where-Object { $_ -match '^(OpenGL|D3D12|Vulkan|ANGLE)|Using Device' } | Select-Object -First 2) -join ' | '))
             # A real frame from inside the client (viewport capture): not black, not one flat colour.
             $png = Get-ChildItem (Join-Path $td 'shots') -Filter *.png -ErrorAction SilentlyContinue | Select-Object -First 1
             if (-not $png) { Stage 'frame' 'FAIL' 'the client wrote no frame (it did not render)' }
