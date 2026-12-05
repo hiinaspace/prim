@@ -162,10 +162,36 @@ fn slider(id: &str, label: &str, v: f64, max: f64, notches: Vec<f64>) -> Node {
     n
 }
 
+/// The devices the panel offers: voice's own list when it has published one, else what the host
+/// found.
+pub fn devices_of(r: &Reports) -> Devices {
+    match r.voice.as_ref().and_then(|v| v.audio.as_ref()) {
+        Some(a) => Devices {
+            inputs: a.inputs.iter().map(|d| Device { id: d.id.clone(), name: d.name.clone() }).collect(),
+            outputs: a.outputs.iter().map(|d| Device { id: d.id.clone(), name: d.name.clone() }).collect(),
+            input: a.input.selected.clone().filter(|s| !s.is_empty()),
+            output: a.output.selected.clone().filter(|s| !s.is_empty()),
+        },
+        None => r.devices.clone(),
+    }
+}
+
+/// A name that fits the select's line: the start of it and an ellipsis.
+pub fn clip(name: &str) -> String {
+    if !rule!(clip) || name.chars().count() <= NAME_MAX {
+        return name.to_string();
+    }
+    let head: String = name.chars().take(NAME_MAX - 1).collect();
+    format!("{}\u{2026}", head.trim_end())
+}
+
 fn select(id: &str, label: &str, opts: &[Device], sel: &Option<String>, slot: &Slot) -> Node {
     let mut n = Node::new(id, Role::Select, label);
     n.actions = vec![Action::Select];
-    n.options = opts.iter().map(|d| OptionItem { id: d.id.clone(), label: d.name.clone() }).collect();
+    // "System default" is a choice of its own (id ""): it follows the system's.
+    n.options = std::iter::once(OptionItem { id: String::new(), label: "System default".into() })
+        .chain(opts.iter().map(|d| OptionItem { id: d.id.clone(), label: d.name.clone() }))
+        .collect();
     n.value = match sel {
         Some(s) => Value::Text(s.clone()),
         None => Value::Text(String::new()),
@@ -175,11 +201,14 @@ fn select(id: &str, label: &str, opts: &[Device], sel: &Option<String>, slot: &S
         Want::Device(d) => Some(Value::Text(d.clone())),
         _ => None,
     });
-    n.text = sel
-        .as_ref()
-        .and_then(|s| opts.iter().find(|d| &d.id == s))
-        .map(|d| d.name.clone())
-        .unwrap_or_else(|| "System default".into());
+    n.text = match sel {
+        None => "System default".into(),
+        Some(s) => match opts.iter().find(|d| &d.id == s) {
+            Some(d) => clip(&d.name),
+            // Chosen before and not connected now: voice is using the system default instead.
+            None => "Not connected (using the default)".into(),
+        },
+    };
     n
 }
 
@@ -418,7 +447,8 @@ pub fn view(r: &Reports, ui: &UiState) -> UiTree {
     };
     let action_note = match &ui.notice {
         Some(t) if r.now_ms < t.until_ms => t.text.clone(),
-        _ => String::new(),
+        // What voice itself says about the devices (a switch that failed, one that went away).
+        _ => v.audio.as_ref().map(|a| a.notice.clone()).unwrap_or_default(),
     };
     // On the room page the two notices speak of the room (where it stands; what went wrong).
     let (text, tone, action_note, action_tone) = if tab == Tab::Room {
@@ -542,11 +572,12 @@ pub fn view(r: &Reports, ui: &UiState) -> UiTree {
             // devices
             let in_slot = ui.slot(Control::Input);
             let out_slot = ui.slot(Control::Output);
-            let mut input = select("voice.input", "Microphone device", &r.devices.inputs, &r.devices.input, &in_slot);
-            let mut output = select("voice.output", "Speakers", &r.devices.outputs, &r.devices.output, &out_slot);
+            let devs = devices_of(r);
+            let mut input = select("voice.input", "Microphone device", &devs.inputs, &devs.input, &in_slot);
+            let mut output = select("voice.output", "Speakers", &devs.outputs, &devs.output, &out_slot);
             let unw = unwired(r, "devices");
-            disable(&mut input, unw.clone().or(dev_block.clone()).or_else(|| r.devices.inputs.is_empty().then(|| "No microphones found.".to_string())));
-            disable(&mut output, unw.or(dev_block.clone()).or_else(|| r.devices.outputs.is_empty().then(|| "No speakers found.".to_string())));
+            disable(&mut input, unw.clone().or(dev_block.clone()).or_else(|| devs.inputs.is_empty().then(|| "No microphones found.".to_string())));
+            disable(&mut output, unw.or(dev_block.clone()).or_else(|| devs.outputs.is_empty().then(|| "No speakers found.".to_string())));
 
             rows.push(row(0, vec![(mic, 1)]));
             rows.push(row(1, vec![(deaf, 1)]));
@@ -569,7 +600,7 @@ pub fn view(r: &Reports, ui: &UiState) -> UiTree {
             if page == 0 {
                 let mut media = slider("volume.media", "Media volume", ui.settings.media, 100.0, vec![]);
                 disable(&mut media, unwired(r, "media_volume"));
-                let mut voice_vol = slider("volume.voice", "Voices volume", ui.settings.voice, 100.0, vec![]);
+                let mut voice_vol = slider("volume.voice", "Voices volume", ui.settings.voice, 200.0, vec![100.0]);
                 disable(&mut voice_vol, unwired(r, "voice_volume").or(dev_block.clone()));
                 rows.push(row(0, vec![(media, 1)]));
                 rows.push(row(1, vec![(voice_vol, 1)]));

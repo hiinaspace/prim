@@ -100,7 +100,7 @@ pub enum Request {
     /// Change a device choice or a gain in the voice client (see `prim_room::local::Request`).
     VoiceSetting {
         req: u64,
-        op: String,
+        what: String,
         #[serde(default)]
         id: Option<String>,
         #[serde(default)]

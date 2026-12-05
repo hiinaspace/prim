@@ -161,9 +161,43 @@ fn activate(ui: &mut UiState, r: &Reports, id: &str, out: &mut Vec<Intent>) {
                 } else {
                     e.vol = e.premute.take().filter(|p| *p > 0.0).unwrap_or(100.0);
                 }
-                out.push(Intent::SetPersonVolume { id: pid.to_string(), percent: e.vol });
+                ui.gain_edit_ms = Some(r.now_ms);
+                out.push(person_intent(pid, e.vol));
             }
         }
+    }
+}
+
+fn person_intent(id: &str, percent: f64) -> Intent {
+    Intent::SetPersonVolume { id: id.to_string(), percent, cdb: crate::curve::percent_to_cdb(percent.round() as u32) }
+}
+
+/// Take voice's own word for the gains: the sliders show what voice keeps (its file survives a
+/// restart; a change made from `prim ctl` shows up). Not while a volume was just moved here,
+/// and only when voice's report changed, so a slider is never dragged back by an old report.
+pub fn adopt(ui: &mut UiState, r: &Reports) {
+    use crate::curve::{cdb_to_percent, percent_to_cdb};
+    let Some(a) = r.voice.as_ref().and_then(|v| v.audio.as_ref()) else { return };
+    let seen = (a.voice_cdb, a.people.clone());
+    if ui.gains_seen.as_ref() == Some(&seen) {
+        return;
+    }
+    if rule!(adopt_hold) && ui.gain_edit_ms.is_some_and(|t| r.now_ms.saturating_sub(t) < GAIN_HOLD_MS) {
+        return;
+    }
+    ui.gains_seen = Some(seen);
+    if percent_to_cdb(ui.settings.voice.round() as u32) != a.voice_cdb {
+        ui.settings.voice = cdb_to_percent(a.voice_cdb) as f64;
+    }
+    for (id, pv) in ui.settings.people.iter_mut() {
+        let want = a.people.get(id).copied().unwrap_or(0);
+        if percent_to_cdb(pv.vol.round() as u32) != want {
+            pv.vol = cdb_to_percent(want) as f64;
+            pv.premute = None;
+        }
+    }
+    for (id, c) in &a.people {
+        ui.settings.people.entry(id.clone()).or_insert(PersonVol { vol: cdb_to_percent(*c) as f64, premute: None });
     }
 }
 
@@ -184,7 +218,8 @@ fn set_value(ui: &mut UiState, r: &Reports, id: &str, value: f64, out: &mut Vec<
         }
         "volume.voice" => {
             ui.settings.voice = v;
-            out.push(Intent::SetVoiceVolume { percent: v });
+            ui.gain_edit_ms = Some(r.now_ms);
+            out.push(Intent::SetVoiceVolume { percent: v, cdb: crate::curve::percent_to_cdb(v.round() as u32) });
         }
         _ => {
             if let Some(pid) = id.strip_prefix("person.").and_then(|s| s.strip_suffix(".volume")) {
@@ -192,7 +227,8 @@ fn set_value(ui: &mut UiState, r: &Reports, id: &str, value: f64, out: &mut Vec<
                 e.vol = v;
                 // Moving the slider is a new choice: the old pre-mute value no longer applies.
                 e.premute = None;
-                out.push(Intent::SetPersonVolume { id: pid.to_string(), percent: v });
+                ui.gain_edit_ms = Some(r.now_ms);
+                out.push(person_intent(pid, v));
             }
         }
     }
@@ -238,8 +274,8 @@ fn reply(ui: &mut UiState, r: &Reports, c: Control, seq: u64, outcome: Outcome, 
         // Latest wish, if it still differs from what the owner now reports.
         let differs = match (&w, c) {
             (Want::Bool(b), Control::Mic | Control::Deaf) => *b != shown_bool(r, c),
-            (Want::Device(d), Control::Input) => r.devices.input.as_deref() != Some(d.as_str()),
-            (Want::Device(d), Control::Output) => r.devices.output.as_deref() != Some(d.as_str()),
+            (Want::Device(d), Control::Input) => crate::view::devices_of(r).input.as_deref().unwrap_or("") != d.as_str(),
+            (Want::Device(d), Control::Output) => crate::view::devices_of(r).output.as_deref().unwrap_or("") != d.as_str(),
             _ => true,
         };
         if differs {

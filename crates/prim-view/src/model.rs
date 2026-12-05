@@ -32,6 +32,41 @@ pub struct VoiceState {
     /// coarse copy at the 0.5 s poll (`Reports::level` is the smooth one).
     pub mic_level: Option<MicLevel>,
     pub loopback: Loopback,
+    /// The device lists, the selection and the gains, as voice publishes them (None until it
+    /// has). When present they are the devices the panel offers (`Reports::devices` is for hosts
+    /// that have no voice process).
+    pub audio: Option<AudioState>,
+}
+
+/// `prim_client::audiostate::AudioState`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default)]
+pub struct AudioState {
+    pub inputs: Vec<AudioDevice>,
+    pub outputs: Vec<AudioDevice>,
+    pub input: AudioChoice,
+    pub output: AudioChoice,
+    pub voice_cdb: i32,
+    pub people: BTreeMap<String, i32>,
+    pub notice: String,
+    pub seq: u32,
+}
+
+/// `prim_client::audiostate::AudioDevice`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default)]
+pub struct AudioDevice {
+    pub id: String,
+    pub name: String,
+    pub default: bool,
+}
+
+/// `prim_client::audiostate::AudioChoice`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default)]
+pub struct AudioChoice {
+    pub selected: Option<String>,
+    pub active: String,
 }
 
 /// `prim_client::wire::MicLevel`: dBFS, floor -100. About 20 Hz from the levels file.
@@ -254,6 +289,11 @@ pub struct UiState {
     pub settings: Settings,
     /// What the person has typed into the text fields, by node id.
     pub fields: BTreeMap<String, String>,
+    /// When a volume was last moved here (host clock): voice's report of it is not taken over
+    /// the slider for a moment after.
+    pub gain_edit_ms: Option<u64>,
+    /// The gains voice last reported, as already taken over (`adopt`).
+    pub gains_seen: Option<(i32, BTreeMap<String, i32>)>,
     pub hud: HudState,
 }
 
@@ -320,8 +360,9 @@ pub enum Intent {
     SetOutput { seq: u64, id: String },
     MicTest { action: TestAction },
     SetMediaVolume { percent: f64 },
-    SetVoiceVolume { percent: f64 },
-    SetPersonVolume { id: String, percent: f64 },
+    /// `cdb`: the gain in hundredths of a dB (`curve`), what voice is asked for.
+    SetVoiceVolume { percent: f64, cdb: i32 },
+    SetPersonVolume { id: String, percent: f64, cdb: i32 },
     RoomSetName { name: String },
     RoomHost { name: String },
     RoomJoin { token: String, name: String },

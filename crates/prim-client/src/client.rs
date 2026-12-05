@@ -452,7 +452,7 @@ impl Client {
     ) -> std::result::Result<VoiceStatus, VoiceError> {
         self.voice_call(|req| Request::VoiceSetting {
             req,
-            op: op.to_string(),
+            what: op.to_string(),
             id: id.map(str::to_string),
             key: key.map(str::to_string),
             cdb,

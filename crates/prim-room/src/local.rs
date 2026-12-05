@@ -179,7 +179,7 @@ pub enum Request {
     /// `bad_request` for an unknown `op`, a bad key or a device id over 200 bytes.
     VoiceSetting {
         req: u64,
-        op: String,
+        what: String,
         #[serde(default)]
         id: Option<String>,
         #[serde(default)]
@@ -997,14 +997,14 @@ async fn voice_reply(req: &Request, rt: &Option<RtShared>) -> ReplyJson {
                 Err(code) => err(code),
             }
         }
-        Request::VoiceSetting { op, id, key, cdb, .. } => {
+        Request::VoiceSetting { what, id, key, cdb, .. } => {
             use room_core::rt::{Setting, DEVICE_ID_MAX, GAIN_SILENT};
             let id = id.clone().filter(|i| !i.is_empty());
             if id.as_ref().is_some_and(|i| i.len() > DEVICE_ID_MAX) {
                 return err("bad_request");
             }
             let gain = || cdb.map(|c| c.clamp(GAIN_SILENT as i32, i16::MAX as i32) as i16).unwrap_or(GAIN_SILENT);
-            let setting = match op.as_str() {
+            let setting = match what.as_str() {
                 "input" => Setting::Input(id),
                 "output" => Setting::Output(id),
                 "voice_gain" => Setting::VoiceGain(gain()),

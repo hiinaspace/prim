@@ -80,12 +80,12 @@ pub enum SessionRequest {
         #[serde(default)]
         renew: bool,
     },
-    /// A device or gain choice in the voice client. `op`: `input` or `output` (`id` the
+    /// A device or gain choice in the voice client. `what`: `input` or `output` (`id` the
     /// device, absent: the system default), `voice_gain`, `person_gain` (`key`, a member's key
     /// in hex) or `rescan`. `cdb`: hundredths of a dB, absent for silence. An error reply says why
     /// the choice was not taken (a device that is not connected, one that would not open).
     VoiceSetting {
-        op: String,
+        what: String,
         #[serde(default)]
         id: Option<String>,
         #[serde(default)]

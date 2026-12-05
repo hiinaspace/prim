@@ -520,14 +520,14 @@ fn voice_audio(socket: &std::path::Path, args: &Args) -> ExitCode {
     let req = match (word, p.len()) {
         ("devices", 2) => None,
         ("input" | "output", 3) => Some(SessionRequest::VoiceSetting {
-            op: word.to_string(),
+            what: word.to_string(),
             id: if p[2] == "default" { None } else { Some(p[2].clone()) },
             key: None,
             cdb: None,
         }),
         ("volume", 3) => match parse_percent(&p[2]) {
             Ok(v) => Some(SessionRequest::VoiceSetting {
-                op: "voice_gain".into(),
+                what: "voice_gain".into(),
                 id: None,
                 key: None,
                 cdb: Some(prim_client::audiostate::percent_to_cdb(v)),
@@ -539,7 +539,7 @@ fn voice_audio(socket: &std::path::Path, args: &Args) -> ExitCode {
         },
         ("person-volume", 4) => match parse_percent(&p[3]) {
             Ok(v) => Some(SessionRequest::VoiceSetting {
-                op: "person_gain".into(),
+                what: "person_gain".into(),
                 id: None,
                 key: Some(p[2].clone()),
                 cdb: Some(prim_client::audiostate::percent_to_cdb(v)),
@@ -550,7 +550,7 @@ fn voice_audio(socket: &std::path::Path, args: &Args) -> ExitCode {
             }
         },
         _ => {
-            eprintln!("prim ctl: usage: voice devices | input ID|default | output ID|default | volume 0-150 | person-volume KEY 0-150");
+            eprintln!("prim ctl: usage: voice devices | input ID|default | output ID|default | volume 0-200 | person-volume KEY 0-200");
             return ExitCode::from(2);
         }
     };

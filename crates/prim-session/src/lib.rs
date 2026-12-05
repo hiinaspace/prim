@@ -343,7 +343,7 @@ fn handle(c: &Control, req: SessionRequest) -> Result<SessionStatus, String> {
         VoiceTest { seconds, cancel, .. } => {
             c.voice_audio(None, Some(if cancel { "cancel" } else { "start" }), Some(seconds))
         }
-        VoiceSetting { op, id, key, cdb } => c.voice_setting(&op, id, key, cdb),
+        VoiceSetting { what, id, key, cdb } => c.voice_setting(&what, id, key, cdb),
         Quit => Ok(c.quit()),
     }
 }

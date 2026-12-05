@@ -12,18 +12,18 @@ use std::collections::BTreeMap;
 /// A gain of "off" on the wire and in the files (`prim_voice::gains::SILENT`).
 pub const SILENT: i32 = i16::MIN as i32;
 /// The slider's top (+6 dB) and unity.
-pub const MAX_PERCENT: u32 = 150;
+pub const MAX_PERCENT: u32 = 200;
 pub const UNITY_PERCENT: u32 = 100;
 
-/// Slider position (0..=150) to hundredths of a dB.
+/// Slider position (0..=200) to hundredths of a dB.
 ///
 /// 0 is silent. 1..=100 is amplitude-linear (the position is the gain: 50 is -6.0 dB, 10 is
-/// -20 dB, 1 is -40 dB), 100 is unity. 101..=150 adds 0.12 dB a step, up to +6 dB.
+/// -20 dB, 1 is -40 dB), 100 is unity. 101..=200 adds 0.06 dB a step, up to +6 dB.
 pub fn percent_to_cdb(p: u32) -> i32 {
     match p {
         0 => SILENT,
         1..=100 => (2000.0 * (p as f64 / 100.0).log10()).round() as i32,
-        _ => (p.min(MAX_PERCENT) as i32 - 100) * 12,
+        _ => (p.min(MAX_PERCENT) as i32 - 100) * 6,
     }
 }
 
@@ -34,7 +34,7 @@ pub fn cdb_to_percent(c: i32) -> u32 {
     } else if c <= 0 {
         ((100.0 * 10f64.powf(c as f64 / 2000.0)).round() as u32).clamp(1, 100)
     } else {
-        (100 + (c as f64 / 12.0).round() as u32).min(MAX_PERCENT)
+        (100 + (c as f64 / 6.0).round() as u32).min(MAX_PERCENT)
     }
 }
 
@@ -106,7 +106,8 @@ mod tests {
         assert_eq!(percent_to_cdb(50), -602);
         assert_eq!(percent_to_cdb(10), -2000);
         assert_eq!(percent_to_cdb(1), -4000);
-        assert_eq!(percent_to_cdb(150), 600);
+        assert_eq!(percent_to_cdb(150), 300);
+        assert_eq!(percent_to_cdb(200), 600);
         assert_eq!(percent_to_cdb(999), 600);
     }
 
