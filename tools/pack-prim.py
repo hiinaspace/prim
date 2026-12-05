@@ -1,0 +1,65 @@
+#!/usr/bin/env python3
+"""Velopack-pack an installed tree (tools/package-prim.py output) into a local beta feed.
+
+  tools/pack-prim.py --dir dist/prim-linux --version 0.4.0-beta.1 --output .local/beta-feed --key beta-test.pem \
+      --notes notes.md [--vpk-dll PATH]
+
+Not the friends feed: packId PrimBeta, channel beta-linux, `prim` as the main exe, no launcher.
+Writes the packages, releases.beta-linux.json (Velopack's own feed) and
+releases.beta-linux.signed.json (the RSA-PSS envelope the friends feed uses, same format as
+pack-launcher.py, so the signed-source code can be ported to `prim` in R2). Output is local;
+publication is a separate explicit operation. The key is a path to an existing PEM that never
+goes into the package (make a throwaway one with `openssl genrsa -out K.pem 3072`).
+Run it where `dotnet` (8+) and squashfs-tools exist (launcher/shell.nix, or nix-shell -p dotnet-sdk_8 squashfsTools).
+"""
+import argparse, importlib.util, json, os, shutil, subprocess, sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+VPK_VERSION = "1.2.0"
+PACK_ID = "PrimBeta"
+CHANNEL = "beta-linux"
+
+
+def signed_feed_fn():
+    spec = importlib.util.spec_from_file_location("pack_launcher", ROOT / "tools/pack-launcher.py")
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m.signed_feed
+
+
+def main() -> None:
+    p = argparse.ArgumentParser()
+    p.add_argument("--dir", type=Path, required=True)
+    p.add_argument("--version", required=True)
+    p.add_argument("--output", type=Path, required=True)
+    p.add_argument("--key", type=Path, required=True)
+    p.add_argument("--notes", type=Path, required=True)
+    p.add_argument("--vpk-dll", type=Path)
+    a = p.parse_args()
+    if not (a.dir / "prim").is_file() or not a.key.is_file():
+        p.error("--dir must hold the prim main exe and --key must exist")
+    for f in a.dir.rglob("*"):
+        if f.is_symlink():
+            p.error(f"stage regular files, not symlinks: {f}")
+    out = a.output.resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    dll = a.vpk_dll or ROOT / f".local/vpk/.store/vpk/{VPK_VERSION}/vpk/{VPK_VERSION}/tools/net8.0/any/vpk.dll"
+    if not dll.exists():
+        sys.exit(f"vpk {VPK_VERSION} not installed at {dll}: dotnet tool install vpk --version {VPK_VERSION} --tool-path <dir>")
+    if list(out.glob(f"{PACK_ID}-{a.version}-*-full.nupkg")):
+        p.error("that version already exists in the feed; versions are immutable")
+    cmd = ["dotnet", str(dll), "[linux]", "pack", "--packId", PACK_ID, "--packTitle", "prim beta", "--packVersion", a.version,
+           "--packDir", str(a.dir), "--mainExe", "prim", "--channel", CHANNEL, "--runtime", "linux-x64",
+           "--releaseNotes", str(a.notes.resolve()), "--outputDir", str(out), "--yes"]
+    subprocess.run(cmd, check=True)
+    feed = json.loads((out / f"releases.{CHANNEL}.json").read_text())
+    signed = out / f"releases.{CHANNEL}.signed.json"
+    tmp = signed.with_suffix(".tmp")
+    tmp.write_text(json.dumps(signed_feed_fn()(feed, CHANNEL, a.key, out)))
+    tmp.replace(signed)
+    print("local signed feed:", signed)
+
+
+if __name__ == "__main__":
+    main()

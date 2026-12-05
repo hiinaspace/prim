@@ -3,6 +3,7 @@
 //! `prim-room`, `prim-ctl` or `prim-voice` it dispatches on its own name.
 
 mod ctl;
+mod play;
 mod room;
 mod session;
 mod voice;
@@ -17,6 +18,7 @@ fn usage() -> ExitCode {
          prim voice [track] [options]\n       \
          prim watch [URL-or-file]   cowatch a video in mpv\n\
          prim session [--socket PATH] [--no-voice]   the supervisor: keeps the room daemon and voice running\n\
+         prim play [--xr] [--profile NAME] [-- client args]   start the room client from an installed copy\n\
          prim ui                    the room window (dev tool)\n\
          \n\
          run `prim room --help`, `prim ctl --help` or `prim voice --help` for the options"
@@ -62,6 +64,7 @@ fn main() -> ExitCode {
         "voice" => voice::run(rest),
         "watch" => watch::run(rest),
         "session" => session::run(rest),
+        "play" => play::run(rest),
         "ui" => run_ui(rest),
         _ => return usage(),
     };
