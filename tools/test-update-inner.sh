@@ -10,8 +10,24 @@ mkdir -p "$OUT"
 export APPIMAGE_EXTRACT_AND_RUN=1
 sock() { echo "$XDG_RUNTIME_DIR/prim/profiles/u/room.sock"; }
 rm -f "$OUT/menu-u.json" "$OUT/status.json"
+RUN=${RUN:-$APP}   # RUN: another entry point (the extracted tree) so that a given APPIMAGE is honoured
+if [[ -n ${RACE:-} ]]; then
+    # two windows (profiles u and v) of one install, started a few seconds apart, sharing HOME and APPIMAGE
+    "$RUN" play --headless --profile u -- --menu-test "$OUT/menu-u.json" --menu-keep --no-publish >"$OUT/play.log" 2>&1 &
+    PA=$!; sleep 4
+    "$RUN" play --headless --profile v -- --menu-test "$OUT/menu-v.json" --menu-keep --no-publish >"$OUT/play-v.log" 2>&1 &
+    PB=$!
+    for _ in $(seq 1 480); do [[ -s $OUT/menu-v.json && -s $OUT/menu-u.json ]] && break; sleep 0.25; done
+    sleep 2
+    for d in /proc/[0-9]*; do c=$(tr '\0' ' ' <"$d/cmdline" 2>/dev/null) || continue
+        case $c in "prim play "*) kill -TERM ${d#/proc/} 2>/dev/null;; esac; done
+    wait $PA $PB 2>/dev/null
+    "$APP" --version >"$OUT/version.txt" 2>&1
+    sleep 2; echo 0 >"$OUT/leftover"; [[ -s $OUT/menu-u.json ]] && echo started >"$OUT/started"
+    exit 0
+fi
 # shellcheck disable=SC2086
-"$APP" play --headless --profile u ${ARGS:-} -- --menu-test "$OUT/menu-u.json" --menu-keep --no-publish >"$OUT/play.log" 2>&1 &
+"$RUN" play --headless --profile u ${ARGS:-} -- --menu-test "$OUT/menu-u.json" --menu-keep --no-publish >"$OUT/play.log" 2>&1 &
 P=$!
 for _ in $(seq 1 600); do [[ -s $OUT/menu-u.json ]] && break; kill -0 $P 2>/dev/null || break; sleep 0.25; done
 if [[ -s $OUT/menu-u.json ]]; then

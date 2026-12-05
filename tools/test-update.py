@@ -23,6 +23,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 CHANNEL = "beta-linux"
+MARKER = ".prim-update-test-work"
 
 
 def load_signer():
@@ -39,6 +40,9 @@ class Feed:
         self.dir: Path | None = None
         self.cut: str | None = None
         self.requests: list[str] = []
+        self.sig_dirs: list[Path] = []   # if set: the Nth signed-feed request is served from sig_dirs[min(N, last)]
+        self.hold: tuple[str, str] | None = None  # (file to hold, file whose service releases it)
+        self.gate = threading.Event()
         outer = self
 
         class H(http.server.BaseHTTPRequestHandler):
@@ -49,6 +53,11 @@ class Feed:
                 name = self.path.lstrip("/").split("?")[0]
                 outer.requests.append(name)
                 f = outer.dir / name if outer.dir and "/" not in name else None
+                if f and outer.sig_dirs and name.endswith(".signed.json"):
+                    n = sum(1 for x in outer.requests if x.endswith(".signed.json")) - 1
+                    f = outer.sig_dirs[min(n, len(outer.sig_dirs) - 1)] / name
+                if outer.hold and name == outer.hold[0]:
+                    outer.gate.wait(90)
                 if not f or not f.is_file():
                     self.send_response(404); self.send_header("Content-Length", "0"); self.end_headers(); return
                 data = f.read_bytes()
@@ -61,6 +70,8 @@ class Feed:
                     self.connection.close()  # the server "dies" here
                     return
                 self.wfile.write(data)
+                if outer.hold and name == outer.hold[1]:
+                    outer.gate.set()
 
         self.srv = http.server.ThreadingHTTPServer(("127.0.0.1", port), H)
         assert self.srv.server_address[0] == "127.0.0.1"
@@ -80,15 +91,17 @@ class Run:
         if not ok:
             self.fails.append(msg)
 
-    def sandbox(self, inst: Path, home: Path, rt: Path, args: str, timeout: int = 300):
+    def sandbox(self, inst: Path, home: Path, rt: Path, args: str, timeout: int = 300, ro: bool = False, extra: list[str] | None = None,
+                env: dict[str, str] | None = None):
         cmd = ["bwrap", "--unshare-user", "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--die-with-parent", "--new-session",
                "--uid", "1000", "--gid", "1000",
                "--ro-bind", str(self.a.rootfs), "/", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--tmpfs", "/var/tmp",  # Velopack's apply works in /var/tmp/velopack, whatever --packageDir says
-               "--bind", str(inst), "/opt/app", "--bind", str(home), "/home/prim", "--bind", str(rt), "/run/user/1000",
+               "--ro-bind" if ro else "--bind", str(inst), "/opt/app", "--bind", str(home), "/home/prim", "--bind", str(rt), "/run/user/1000",
                "--ro-bind", str(HERE / "test-update-inner.sh"), "/opt/test-inner.sh",
                "--clearenv", "--setenv", "HOME", "/home/prim", "--setenv", "XDG_RUNTIME_DIR", "/run/user/1000",
                "--setenv", "PATH", "/usr/local/bin:/usr/bin:/bin", "--setenv", "OUT", "/home/prim/out",
                "--setenv", "APP", "/opt/app/PrimBeta.AppImage", "--setenv", "ARGS", args, "--setenv", "LANG", "C.UTF-8",
+               *(extra or []), *[x for k, v in (env or {}).items() for x in ("--setenv", k, v)],
                "--share-net", "/bin/bash", "/opt/test-inner.sh"]
         try:
             subprocess.run(cmd, text=True, capture_output=True, timeout=timeout)
@@ -102,7 +115,7 @@ class Run:
         except ValueError:
             pass
         return {"started": (o / "started").exists(), "running": st.get("version"), "disk": read("version.txt").strip(),
-                "log": read("play.log"), "leftover": read("leftover").strip(), "leftover_cmd": read("leftover.txt").strip()}
+                "log": read("play.log"), "log_v": read("play-v.log"), "leftover": read("leftover").strip(), "leftover_cmd": read("leftover.txt").strip()}
 
 
 def sha(p: Path) -> str:
@@ -123,8 +136,13 @@ def main():
     v1, v2, v10 = [v for v, _ in pkgs]
     r = Run(a)
     work = a.work.resolve()
-    shutil.rmtree(work, ignore_errors=True)
-    work.mkdir(parents=True)
+    # only ever remove a directory this tool made (it carries the marker) or an empty one
+    if work.exists() and any(work.iterdir()):
+        if not (work / MARKER).exists():
+            sys.exit(f"{work} is not empty and was not made by this tool (no {MARKER}); refusing to remove it. Pass another --work.")
+        shutil.rmtree(work)
+    work.mkdir(parents=True, exist_ok=True)
+    (work / MARKER).write_text("made by tools/test-update.py\n")
     (work / "CACHEDIR.TAG").write_text("Signature: 8a477f597d28d172789f06886806bc55\n# regenerable test output\n")
     for d in ("opt/app", "home/prim", "run/user/1000"):
         (a.rootfs / d).mkdir(parents=True, exist_ok=True)
@@ -188,13 +206,13 @@ def main():
             shutil.copy2(app1, inst / "PrimBeta.AppImage")
             return inst, home, rt
 
-        def go(feeddir: Path | None, args: str = "", cut: str | None = None, keep=None, serve: bool = True):
+        def go(feeddir: Path | None, args: str = "", cut: str | None = None, keep=None, serve: bool = True, ro: bool = False):
             inst, home, rt = keep or fresh()
             shutil.rmtree(home / "out", ignore_errors=True)
             srv.dir, srv.cut = feeddir, cut
             srv.requests.clear()
             before = sha(inst / "PrimBeta.AppImage")
-            res = r.sandbox(inst, home, rt, args)
+            res = r.sandbox(inst, home, rt, args, ro=ro)
             res["changed"] = sha(inst / "PrimBeta.AppImage") != before
             res["requests"] = list(srv.requests)
             res["keep"] = (inst, home, rt)
@@ -233,6 +251,51 @@ def main():
         stays("--no-update", nu)
         r.check(nu["requests"] == [], f"--no-update: no request at all ({nu['requests']})")
 
+        print("== replay: a feed older than one already seen is refused")
+        inst, home, rt = fresh()
+        up_d = home / ".cache/prim/updates"
+        up_d.mkdir(parents=True, mode=0o700)
+        (up_d / f"sequence.{CHANNEL}").write_text(str(2**63))
+        rp = go(snaps["12"], keep=(inst, home, rt))
+        stays("replay", rp)
+        r.check("older than one already seen" in rp["log"], "replay: said so")
+        r.check(not any("nupkg" in x for x in rp["requests"]), f"replay: no package downloaded ({rp['requests']})")
+
+        print("== read-only install: refused with a plain message, never elevated")
+        ro = go(snaps["12"], keep=fresh(), ro=True)
+        stays("read-only install", ro)
+        r.check("cannot write" in ro["log"], "read-only install: said it cannot write")
+
+        print("== two updaters racing on one install: beta.2 held back until beta.10 has been applied")
+        inst, home, rt = fresh()
+        srv.dir, srv.cut, srv.hold = snaps["123"], None, (f"PrimBeta-{v2}-{CHANNEL}-full.nupkg", f"PrimBeta-{v10}-{CHANNEL}-full.nupkg")
+        srv.sig_dirs = [snaps["12"], snaps["123"]]
+        srv.gate.clear(); srv.requests.clear()
+        rc = r.sandbox(inst, home, rt, "", env={"RACE": "1"})
+        srv.hold, srv.sig_dirs = None, []
+        r.check(rc["disk"].endswith(v10), f"race: the AppImage on disk ends on {v10} ({rc['disk']!r})")
+        r.check("not newer" in rc["log"] + rc["log_v"], "race: the slower beta.2 updater refused to put beta.2 over beta.10")
+        r.check(rc["leftover"] == "0", f"race: nothing left running ({rc['leftover']})")
+
+        print("== an APPIMAGE of another pack is refused")
+        other = work / "otherpack"
+        p = subprocess.run([sys.executable, str(HERE / "pack-prim.py"), "--dir", pkgs[0][1], "--version", v1, "--output", str(other),
+                            "--key", str(a.key), "--notes", str(a.notes), "--pack-id", "PrimOther"], text=True, capture_output=True)
+        if p.returncode:
+            r.check(False, f"wrong pack: could not build the other pack: {p.stderr[-300:]}")
+        else:
+            tree = work / "tree"; tree.mkdir()
+            subprocess.run([str(app1), "--appimage-extract"], cwd=tree, capture_output=True, check=True, env={"PATH": "/usr/bin:/bin"})
+            oi = work / "oi"; oi.mkdir()
+            shutil.copy2(other / f"PrimOther-{CHANNEL}.AppImage", oi / "PrimOther.AppImage")
+            h = sha(oi / "PrimOther.AppImage")
+            inst, home, rt = fresh()
+            res = r.sandbox(tree / "squashfs-root", home, rt, "", extra=["--bind", str(oi), "/opt/other"],
+                            env={"RUN": "/opt/app/AppRun", "APPIMAGE": "/opt/other/PrimOther.AppImage"})
+            r.check(res["started"], "wrong pack: still starts")
+            r.check(sha(oi / "PrimOther.AppImage") == h, "wrong pack: the other pack's file is untouched")
+            r.check("PrimOther" in res["log"] and "refusing" in res["log"], f"wrong pack: refused ({[l for l in res['log'].splitlines() if l.startswith('prim:')][:2]})")
+
         print("== negative cases: beta.1 must stay installed, running and startable")
         full2 = f"PrimBeta-{v2}-{CHANNEL}-full.nupkg"
         cases = [
@@ -241,7 +304,7 @@ def main():
             ("unsigned feed (no signed file)", variant("unsigned", "12", lambda d: (d / sig_name).unlink()), None, "no update check"),
             ("unsigned feed (empty signature)", variant("emptysig", "12", empty_sig), None, "no update check"),
             ("feed signed by a different key", variant("otherkey", "12", resign(a.other_key, CHANNEL)), None, "no update check"),
-            ("wrong channel", variant("channel", "12", resign(a.key, "friends-linux")), None, "no update check"),
+            ("wrong channel", variant("channel", "12", resign(a.key, "test-not-a-channel")), None, "no update check"),
             ("server dies mid-download", snaps["12"], full2, "update failed"),
             ("feed gone (404 for everything)", None, None, "no update check"),
         ]

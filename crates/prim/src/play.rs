@@ -154,8 +154,10 @@ pub fn run(args: Vec<String>) -> Result<ExitCode> {
         }
         std::thread::sleep(Duration::from_millis(100));
     };
-    if !keep && reg.leave_was_last() {
-        stop_session(&sock);
+    if keep {
+        reg.close(|| {}); // deregister only
+    } else {
+        reg.close(|| stop_session(&sock));
     }
     use std::os::unix::process::ExitStatusExt;
     Ok(match (status.code(), status.signal()) {
@@ -175,11 +177,18 @@ fn profile_socket(name: &str) -> PathBuf {
     runtime_dir().join("prim/profiles").join(name).join("room.sock")
 }
 
+/// Where sockets live: `$XDG_RUNTIME_DIR`, or the predictable per-user fallback. Either must be a
+/// directory only we can use; an unsafe one is refused rather than used.
 fn runtime_dir() -> PathBuf {
-    std::env::var_os("XDG_RUNTIME_DIR")
+    let d = std::env::var_os("XDG_RUNTIME_DIR")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(format!("/tmp/prim-{}", unsafe { libc_uid() })))
+        .unwrap_or_else(|| PathBuf::from(format!("/tmp/prim-{}", unsafe { libc_uid() })));
+    if let Err(e) = crate::update::private_dir(&d) {
+        eprintln!("prim play: the runtime directory is not safe to use: {e:#}");
+        std::process::exit(1);
+    }
+    d
 }
 
 /// A session already on our socket from another version is not ours to attach to (`prim-try`
@@ -219,49 +228,84 @@ fn stop_session(sock: &Path) {
     }
 }
 
-/// The windows (`prim play` processes) using one session. A directory of one file per live
-/// process, under a lock, so two windows closing together cannot both think the other is left.
+/// The windows (`prim play` processes) using one session: a directory (owner-only) of one file per
+/// live window, named by pid and holding that process's start time (so a reused pid is not taken
+/// for the window that had it). A lock is held across "was I the last window" and stopping the
+/// session, so a window starting meanwhile waits and then starts its own session. Any trouble with
+/// the registry means "do not stop a session that may be in use", and says so.
 struct Registry {
-    dir: PathBuf,
+    dir: Option<PathBuf>,
+}
+
+fn start_time(pid: u32) -> Option<String> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // pid (comm) state ... : the command name may hold spaces and parentheses, so split after the last ')'
+    let rest = &stat[stat.rfind(')')? + 1..];
+    rest.split_whitespace().nth(19).map(str::to_string) // field 22, starttime
 }
 
 impl Registry {
     fn join(sock: &Path) -> Registry {
-        let dir = sock.parent().unwrap_or(Path::new("/tmp")).join("play-clients");
-        let _ = std::fs::create_dir_all(&dir);
-        let r = Registry { dir };
-        let _g = r.lock();
-        let _ = std::fs::write(r.dir.join(std::process::id().to_string()), b"");
-        r
-    }
-
-    fn lock(&self) -> Option<std::fs::File> {
-        use std::os::fd::AsRawFd;
-        let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(self.dir.join(".lock")).ok()?;
-        // SAFETY: plain flock on an fd we own; released when the file drops.
-        unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) };
-        Some(f)
-    }
-
-    /// Remove ourselves; true when no other live window is registered.
-    fn leave_was_last(&self) -> bool {
-        let _g = self.lock();
-        let _ = std::fs::remove_file(self.dir.join(std::process::id().to_string()));
-        let mut others = false;
-        if let Ok(rd) = std::fs::read_dir(&self.dir) {
-            for e in rd.flatten() {
-                let n = e.file_name().to_string_lossy().to_string();
-                let Ok(pid) = n.parse::<u32>() else { continue };
-                let comm = std::fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default();
-                if comm.trim() == "prim" {
-                    others = true;
-                } else {
-                    let _ = std::fs::remove_file(e.path()); // died without cleaning up
-                }
+        let r = (|| -> Result<PathBuf> {
+            let dir = crate::update::private_dir(&sock.parent().context("socket has no directory")?.join("play-clients"))?;
+            let _g = lock_dir(&dir)?;
+            let me = std::process::id();
+            std::fs::write(dir.join(me.to_string()), start_time(me).context("no start time for this process")?)?;
+            Ok(dir)
+        })();
+        match r {
+            Ok(dir) => Registry { dir: Some(dir) },
+            Err(e) => {
+                eprintln!("prim: cannot track this window's session ({e:#}); it will not be stopped when this window closes");
+                Registry { dir: None }
             }
         }
-        !others
     }
+
+    /// Deregister this window and, when no other live window is registered, run `stop` while the
+    /// lock is still held. On any registry problem `stop` is not run.
+    fn close(&self, stop: impl FnOnce()) {
+        let Some(dir) = &self.dir else {
+            eprintln!("prim: leaving the session running (this window could not be tracked)");
+            return;
+        };
+        let r = (|| -> Result<bool> {
+            let _g = lock_dir(dir)?;
+            let me = std::process::id();
+            let _ = std::fs::remove_file(dir.join(me.to_string()));
+            let mut others = false;
+            for e in std::fs::read_dir(dir)? {
+                let e = e?;
+                let n = e.file_name().to_string_lossy().to_string();
+                let Ok(pid) = n.parse::<u32>() else { continue };
+                let recorded = std::fs::read_to_string(e.path()).unwrap_or_default();
+                let comm = std::fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default();
+                if comm.trim() == "prim" && start_time(pid).is_some_and(|t| t == recorded.trim()) {
+                    others = true;
+                } else {
+                    let _ = std::fs::remove_file(e.path()); // died without cleaning up, or the pid was reused
+                }
+            }
+            if !others {
+                stop();
+            }
+            Ok(!others)
+        })();
+        if let Err(e) = r {
+            eprintln!("prim: could not tell whether other windows use this session ({e:#}); leaving it running");
+        }
+    }
+}
+
+fn lock_dir(dir: &Path) -> Result<std::fs::File> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(dir.join(".lock"))?;
+    // SAFETY: plain flock on an fd we own; released when the file drops.
+    if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        bail!("cannot lock the window registry: {}", std::io::Error::last_os_error());
+    }
+    Ok(f)
 }
 
 /// The libraries and glibc this package takes from the system (`package-info.json`), checked by

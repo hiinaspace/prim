@@ -8,6 +8,10 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 VERSION=$1 OUT=$2 KEY=${3:-}
 ENGINE=${PRIM_ENGINE:-/nix/store/4p758fbwqkv4k3akwj8p26jsdwnm2i2l-godot-4.7.2-stable}
+# Friends release identities are not for test builds (crates/prim/build.rs refuses them too).
+if [[ ${PRIM_UPDATE_PACK_ID:-PrimBeta} == Prim || ${PRIM_UPDATE_CHANNEL:-beta-linux} == friends-* ]]; then
+    echo "refusing: pack id Prim and friends-* channels belong to the friends release" >&2; exit 2
+fi
 export PRIM_PACKAGE_VERSION=$VERSION
 if [[ -n $KEY ]]; then
     export PRIM_UPDATE_PUBKEY_FILE=$(readlink -f "$KEY")

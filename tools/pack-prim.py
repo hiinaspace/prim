@@ -36,7 +36,14 @@ def main() -> None:
     p.add_argument("--key", type=Path, required=True)
     p.add_argument("--notes", type=Path, required=True)
     p.add_argument("--vpk-dll", type=Path)
+    p.add_argument("--pack-id", default=PACK_ID, help="test-only override (e.g. to make a different pack for a refusal test); never Prim")
     a = p.parse_args()
+    if a.pack_id == "Prim" or CHANNEL.startswith("friends-"):
+        p.error("pack id Prim and friends-* channels belong to the friends release; this packer does not make them")
+    import version_marker
+    bad = version_marker.check(a.dir / "prim", a.version)
+    if bad:
+        p.error(bad)
     if not (a.dir / "prim").is_file() or not a.key.is_file():
         p.error("--dir must hold the prim main exe and --key must exist")
     for f in a.dir.rglob("*"):
@@ -60,9 +67,9 @@ def main() -> None:
     dll = a.vpk_dll or ROOT / f".local/vpk/.store/vpk/{VPK_VERSION}/vpk/{VPK_VERSION}/tools/net8.0/any/vpk.dll"
     if not dll.exists():
         sys.exit(f"vpk {VPK_VERSION} not installed at {dll}: dotnet tool install vpk --version {VPK_VERSION} --tool-path <dir>")
-    if list(out.glob(f"{PACK_ID}-{a.version}-*-full.nupkg")):
+    if list(out.glob(f"{a.pack_id}-{a.version}-*-full.nupkg")):
         p.error("that version already exists in the feed; versions are immutable")
-    cmd = ["dotnet", str(dll), "[linux]", "pack", "--packId", PACK_ID, "--packTitle", "prim beta", "--packVersion", a.version,
+    cmd = ["dotnet", str(dll), "[linux]", "pack", "--packId", a.pack_id, "--packTitle", "prim beta", "--packVersion", a.version,
            "--packDir", str(a.dir), "--mainExe", "prim", "--channel", CHANNEL, "--runtime", "linux-x64",
            "--releaseNotes", str(a.notes.resolve()), "--outputDir", str(out), "--yes"]
     subprocess.run(cmd, check=True)

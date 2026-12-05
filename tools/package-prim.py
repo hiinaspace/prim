@@ -381,8 +381,10 @@ def main() -> None:
         shutil.rmtree(scratch, ignore_errors=True)
     # The version is part of the binary (PRIM_PACKAGE_VERSION at cargo build time); a package labelled
     # one version around a binary built as another would defeat every update check.
-    if a.version.encode() not in (dest / "prim").read_bytes():
-        sys.exit(f"prim was not built as {a.version}: rebuild with PRIM_PACKAGE_VERSION={a.version} cargo build --release -p prim")
+    import version_marker
+    bad = version_marker.check(dest / "prim", a.version)
+    if bad:
+        sys.exit(bad)
     chk = subprocess.run([sys.executable, str(ROOT / "tools/check-no-nix.py"), str(dest)], text=True, capture_output=True)
     sys.stdout.write("\n".join(l for l in chk.stdout.splitlines() if not l.startswith("warn ")) + "\n")
     if chk.returncode != 0:

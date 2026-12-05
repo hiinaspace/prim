@@ -5,6 +5,10 @@
 mod ctl;
 mod play;
 mod update;
+
+/// The package version as an exact, NUL-terminated marker the packers look for in the binary.
+#[used]
+static VERSION_MARKER: &str = concat!(env!("PRIM_VERSION_MARKER"), "\0");
 mod room;
 mod session;
 mod voice;
