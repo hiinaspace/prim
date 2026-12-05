@@ -32,6 +32,7 @@ base64 = "0.22"
 libc = "0.2"
 ring = "0.17"
 semver = "1"
+flate2 = "1"
 
 [dev-dependencies]
 tempfile = "3"

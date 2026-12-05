@@ -13,7 +13,7 @@ if [[ -n $KEY ]]; then
     export PRIM_UPDATE_PUBKEY_FILE=$(readlink -f "$KEY")
     export PRIM_UPDATE_FEED_URL=http://127.0.0.1:${PRIM_TEST_FEED_PORT:-18741}/
 fi
-nix develop path:. -c cargo build --release --locked -p prim -p prim_native 2>&1 | grep -v "evaluation warning" | tail -2
+nix develop path:. -c cargo build --release -p prim -p prim_native 2>&1 | grep -v "evaluation warning" | tail -2
 nix develop path:. -c python3 tools/package-prim.py --release target/release --engine "$ENGINE" \
     --mpv .local/mpv --video-ext .local/video-build/bin --out "$OUT" --version "$VERSION" \
     --source-sha "$(git rev-parse --short HEAD 2>/dev/null || echo ${PRIM_SOURCE_SHA:-unknown})" \

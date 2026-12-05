@@ -52,6 +52,9 @@ pub struct Plan {
     pub full: Asset,
     /// A delta whose base is exactly `current`, with the target's full asset to check the result.
     pub delta: Option<Asset>,
+    /// The signed per-file digests of the full package (`PackageContents`): a patched package is
+    /// not byte-identical to the full one, so its files are compared one by one instead.
+    pub contents: Option<Value>,
 }
 
 pub fn current_version() -> Option<Version> {
@@ -164,7 +167,8 @@ pub fn plan(payload: &Value, channel: &str, pack_id: &str, current: &Version) ->
     };
     let before = fulls.iter().rev().find(|a| a.version < full.version).map(|a| &a.version);
     let delta = deltas.into_iter().find(|d| d.version == full.version).filter(|_| before == Some(current));
-    Ok(Some(Plan { full, delta }))
+    let contents = payload["PackageContents"].get(&full.file).cloned();
+    Ok(Some(Plan { full, delta, contents }))
 }
 
 // ---- a small HTTP client (plain http on loopback) -------------------------------------------
@@ -271,6 +275,81 @@ fn sha256_file(p: &Path) -> Result<String> {
     Ok(ctx.finish().as_ref().iter().map(|b| format!("{b:02x}")).collect())
 }
 
+/// Compare every file in a zip (nupkg) with the signed `PackageContents` entry: same names, sizes
+/// and sha256. Reads the central directory itself; stored and deflate members only.
+fn verify_contents(zip: &Path, want: &Value) -> Result<()> {
+    use std::io::{Seek, SeekFrom};
+    let want = want.as_object().context("contents is not a map")?;
+    let mut f = std::fs::File::open(zip)?;
+    let len = f.metadata()?.len();
+    let tail_len = len.min(70_000);
+    f.seek(SeekFrom::Start(len - tail_len))?;
+    let mut tail = vec![0u8; tail_len as usize];
+    f.read_exact(&mut tail)?;
+    let eocd = tail.windows(4).rposition(|w| w == b"PK\x05\x06").context("no zip directory")?;
+    let u16at = |b: &[u8], o: usize| u16::from_le_bytes([b[o], b[o + 1]]) as u64;
+    let u32at = |b: &[u8], o: usize| u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]) as u64;
+    let count = u16at(&tail, eocd + 10);
+    let (cd_size, cd_off) = (u32at(&tail, eocd + 12), u32at(&tail, eocd + 16));
+    if cd_off == 0xFFFF_FFFF || count == 0xFFFF || cd_off + cd_size > len {
+        bail!("unsupported or damaged zip directory");
+    }
+    f.seek(SeekFrom::Start(cd_off))?;
+    let mut cd = vec![0u8; cd_size as usize];
+    f.read_exact(&mut cd)?;
+    let mut seen = 0usize;
+    let mut o = 0usize;
+    for _ in 0..count {
+        if cd.get(o..o + 46).is_none() || &cd[o..o + 4] != b"PK\x01\x02" {
+            bail!("damaged zip directory");
+        }
+        let (method, csize, usize_, nlen, xlen, clen, lho) =
+            (u16at(&cd, o + 10), u32at(&cd, o + 20), u32at(&cd, o + 24), u16at(&cd, o + 28) as usize, u16at(&cd, o + 30) as usize, u16at(&cd, o + 32) as usize, u32at(&cd, o + 42));
+        let name = String::from_utf8_lossy(cd.get(o + 46..o + 46 + nlen).context("damaged zip directory")?).to_string();
+        o += 46 + nlen + xlen + clen;
+        if name.ends_with('/') {
+            continue;
+        }
+        let entry = want.get(&name).with_context(|| format!("unexpected file {name} in the package"))?;
+        if entry["Size"].as_u64() != Some(usize_) {
+            bail!("{name}: size differs");
+        }
+        f.seek(SeekFrom::Start(lho))?;
+        let mut lh = [0u8; 30];
+        f.read_exact(&mut lh)?;
+        if &lh[..4] != b"PK\x03\x04" {
+            bail!("damaged local header");
+        }
+        f.seek(SeekFrom::Start(lho + 30 + u16at(&lh, 26) + u16at(&lh, 28)))?;
+        let data = (&mut f).take(csize);
+        let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+        let mut buf = vec![0u8; 1 << 16];
+        let mut total = 0u64;
+        let mut rd: Box<dyn Read> = match method {
+            0 => Box::new(data),
+            8 => Box::new(flate2::read::DeflateDecoder::new(data)),
+            m => bail!("{name}: compression method {m} is not supported"),
+        };
+        loop {
+            let n = rd.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            ctx.update(&buf[..n]);
+            total += n as u64;
+        }
+        let hex: String = ctx.finish().as_ref().iter().map(|b| format!("{b:02x}")).collect();
+        if total != usize_ || entry["Sha256"].as_str().map(str::to_ascii_lowercase).as_deref() != Some(hex.as_str()) {
+            bail!("{name}: digest differs");
+        }
+        seen += 1;
+    }
+    if seen != want.len() {
+        bail!("the package holds {seen} files, the feed lists {}", want.len());
+    }
+    Ok(())
+}
+
 // ---- the steps -----------------------------------------------------------------------------
 
 pub enum Found {
@@ -316,9 +395,10 @@ pub fn apply(plan: &Plan) -> Result<()> {
             if !st.success() {
                 bail!("UpdateNix patch failed ({st})");
             }
-            if sha256_file(&out)? != plan.full.sha256 {
+            let want = plan.contents.as_ref().context("the signed feed lists no contents for the full package")?;
+            if let Err(e) = verify_contents(&out, want) {
                 let _ = std::fs::remove_file(&out);
-                bail!("the patched package does not match the signed feed");
+                return Err(e.context("the patched package does not match the signed feed"));
             }
             let final_path = dir.join(&plan.full.file);
             std::fs::rename(&out, &final_path)?;

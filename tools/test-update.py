@@ -1,118 +1,267 @@
 #!/usr/bin/env python3
-"""Gate: a beta.1 install updates to beta.2 from a signed feed served on 127.0.0.1 only.
+"""Gate for the in-app updater: an installed beta.1 started alone updates itself, and every bad feed leaves it alone.
 
-  tools/test-update.py --installed PrimBeta-beta.1.AppImage --feed .local/beta-feed --key .local/keys/beta-test.pem
+  nix-shell -p dotnet-sdk_8 squashfsTools openssl patchelf binutils --run \
+    'tools/test-update.py --pkg 0.4.0-beta.1=DIR --pkg 0.4.0-beta.2=DIR --pkg 0.4.0-beta.10=DIR \
+        --key .local/keys/beta-test.pem --other-key .local/keys/other.pem --rootfs .local/ubuntu/root'
 
-Serves --feed on 127.0.0.1 (random port), fetches releases.beta-linux.signed.json over HTTP, verifies the RSA-PSS
-signature with the public half of --key, picks the newest Full asset above the installed version, downloads it and
-checks sha256 against the signed feed, then applies it with Velopack's own UpdateNix (taken from the installed
-copy) and checks that the AppImage on disk is now the new version and starts (`prim play --help`).
-A throwaway HOME and --rootDir-free apply: only the copied AppImage is touched. Nothing is published.
+The packages are test builds from tools/build-test-package.sh: they pin the throwaway public key and the loopback
+feed http://127.0.0.1:PORT/ at compile time (the binary reads neither from the environment). Everything here runs
+on 127.0.0.1: the feed server is this process; the apps run in a bwrap sandbox on a clean distro root, with a
+read-only root and a fresh HOME, started with `prim play` and nothing else. Versions are read from the running
+binary (the supervisor's own status) and from `prim --version` of the AppImage on disk afterwards. Nothing is
+published; no real key is involved.
+
+Cases: update; start again when current; update again from a cache that holds the base (a delta, beta.2 to
+beta.10, which also orders beta.10 above beta.2); beta.1 straight to beta.10; --no-update does not touch the
+network; tampered package, tampered feed, unsigned feed (missing and empty signature), feed signed by another key,
+wrong channel, a server that dies mid-download, a 404 feed, no server at all: each of these must leave beta.1 on
+disk and running, and still start.
 """
-import argparse, base64, hashlib, http.server, json, os, shutil, subprocess, sys, tempfile, threading, urllib.request
+import argparse, base64, hashlib, http.server, importlib.util, json, shutil, subprocess, sys, threading
 from pathlib import Path
 
+HERE = Path(__file__).resolve().parent
 CHANNEL = "beta-linux"
 
 
-def ver(v: str):
-    core, _, pre = v.partition("-")
-    return tuple(int(x) for x in core.split(".")), pre.split(".") if pre else ["~"]
+def load_signer():
+    spec = importlib.util.spec_from_file_location("pack_launcher", HERE / "pack-launcher.py")
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m.signed_feed
 
 
-def run(cmd, **k):
-    return subprocess.run(cmd, text=True, capture_output=True, **k)
+class Feed:
+    """A loopback-only feed server. `cut` names a file to serve half of and then drop the connection."""
+
+    def __init__(self, port: int):
+        self.dir: Path | None = None
+        self.cut: str | None = None
+        self.requests: list[str] = []
+        outer = self
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                name = self.path.lstrip("/").split("?")[0]
+                outer.requests.append(name)
+                f = outer.dir / name if outer.dir and "/" not in name else None
+                if not f or not f.is_file():
+                    self.send_response(404); self.send_header("Content-Length", "0"); self.end_headers(); return
+                data = f.read_bytes()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                if outer.cut and name == outer.cut:
+                    self.wfile.write(data[: len(data) // 2])
+                    self.wfile.flush()
+                    self.connection.close()  # the server "dies" here
+                    return
+                self.wfile.write(data)
+
+        self.srv = http.server.ThreadingHTTPServer(("127.0.0.1", port), H)
+        assert self.srv.server_address[0] == "127.0.0.1"
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+
+    def stop(self):
+        self.srv.shutdown(); self.srv.server_close()
 
 
-def info(appimage: Path, work: Path, tag: str) -> dict:
-    d = work / f"x-{tag}"
-    shutil.rmtree(d, ignore_errors=True)
-    d.mkdir(parents=True)
-    r = run([str(appimage), "--appimage-extract", "usr/bin/package-info.json"], cwd=d)
-    return json.loads((d / "squashfs-root/usr/bin/package-info.json").read_text())
+class Run:
+    def __init__(self, a):
+        self.a = a
+        self.fails: list[str] = []
+
+    def check(self, ok: bool, msg: str):
+        print(("  ok   " if ok else "  FAIL ") + msg, flush=True)
+        if not ok:
+            self.fails.append(msg)
+
+    def sandbox(self, inst: Path, home: Path, rt: Path, args: str, timeout: int = 300):
+        cmd = ["bwrap", "--unshare-user", "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--die-with-parent", "--new-session",
+               "--uid", "1000", "--gid", "1000",
+               "--ro-bind", str(self.a.rootfs), "/", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--tmpfs", "/var/tmp",  # Velopack's apply works in /var/tmp/velopack, whatever --packageDir says
+               "--bind", str(inst), "/opt/app", "--bind", str(home), "/home/prim", "--bind", str(rt), "/run/user/1000",
+               "--ro-bind", str(HERE / "test-update-inner.sh"), "/opt/test-inner.sh",
+               "--clearenv", "--setenv", "HOME", "/home/prim", "--setenv", "XDG_RUNTIME_DIR", "/run/user/1000",
+               "--setenv", "PATH", "/usr/local/bin:/usr/bin:/bin", "--setenv", "OUT", "/home/prim/out",
+               "--setenv", "APP", "/opt/app/PrimBeta.AppImage", "--setenv", "ARGS", args, "--setenv", "LANG", "C.UTF-8",
+               "--share-net", "/bin/bash", "/opt/test-inner.sh"]
+        try:
+            subprocess.run(cmd, text=True, capture_output=True, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            print("  (sandbox timed out)")
+        o = home / "out"
+        read = lambda n: (o / n).read_text(errors="replace") if (o / n).exists() else ""
+        st = {}
+        try:
+            st = json.loads(read("status.json"))
+        except ValueError:
+            pass
+        return {"started": (o / "started").exists(), "running": st.get("version"), "disk": read("version.txt").strip(),
+                "log": read("play.log"), "leftover": read("leftover").strip(), "leftover_cmd": read("leftover.txt").strip()}
+
+
+def sha(p: Path) -> str:
+    return hashlib.sha256(p.read_bytes()).hexdigest()
 
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--installed", type=Path, required=True)
-    ap.add_argument("--feed", type=Path, required=True)
+    ap.add_argument("--pkg", action="append", required=True, help="VERSION=DIR of a test package, oldest first (beta.1, beta.2, beta.10)")
     ap.add_argument("--key", type=Path, required=True)
-    ap.add_argument("--rootfs", type=Path, help="clean distro root (as tools/test-package.py): start the updated copy inside bwrap with it, since the dev host lacks the host libraries")
+    ap.add_argument("--other-key", type=Path, required=True)
+    ap.add_argument("--rootfs", type=Path, required=True)
+    ap.add_argument("--work", type=Path, default=Path.home() / ".cache/prim-update-test")
+    ap.add_argument("--port", type=int, default=18741, help="the loopback port the test builds have baked in")
+    ap.add_argument("--notes", type=Path, default=Path(".local/notes.md"))
     a = ap.parse_args()
-    fails = []
+    pkgs = [p.split("=", 1) for p in a.pkg]
+    v1, v2, v10 = [v for v, _ in pkgs]
+    r = Run(a)
+    work = a.work.resolve()
+    shutil.rmtree(work, ignore_errors=True)
+    work.mkdir(parents=True)
+    (work / "CACHEDIR.TAG").write_text("Signature: 8a477f597d28d172789f06886806bc55\n# regenerable test output\n")
+    for d in ("opt/app", "home/prim", "run/user/1000"):
+        (a.rootfs / d).mkdir(parents=True, exist_ok=True)
 
-    def check(ok, msg):
-        print(("  ok   " if ok else "  FAIL ") + msg)
-        if not ok:
-            fails.append(msg)
+    # feeds: pack the three versions in order with Velopack, snapshot after beta.2 and after beta.10
+    feed = work / "feed"
+    snaps = {}
+    app1 = work / "PrimBeta-b1.AppImage"
+    for i, (v, d) in enumerate(pkgs):
+        p = subprocess.run([sys.executable, str(HERE / "pack-prim.py"), "--dir", d, "--version", v, "--output", str(feed),
+                            "--key", str(a.key), "--notes", str(a.notes)], text=True, capture_output=True)
+        if p.returncode:
+            sys.exit(f"pack {v} failed:\n{p.stdout[-1500:]}\n{p.stderr[-1500:]}")
+        if i == 0:
+            shutil.copy2(feed / "PrimBeta-beta-linux.AppImage", app1)
+        if i == 1:
+            snaps["12"] = work / "feed-12"; shutil.copytree(feed, snaps["12"])
+    snaps["123"] = work / "feed-123"; shutil.copytree(feed, snaps["123"])
+    mb = lambda p: p.stat().st_size >> 20
+    print(f"packed {v1}, {v2}, {v10}; AppImage {mb(app1)} MB, full beta.2 {mb(feed / f'PrimBeta-{v2}-{CHANNEL}-full.nupkg')} MB, "
+          f"delta beta.2 {mb(feed / f'PrimBeta-{v2}-{CHANNEL}-delta.nupkg')} MB, delta beta.10 {mb(feed / f'PrimBeta-{v10}-{CHANNEL}-delta.nupkg')} MB")
+    signed_feed = load_signer()
+    sig_name = f"releases.{CHANNEL}.signed.json"
 
-    work = Path(tempfile.mkdtemp(prefix="prim-update-"))
-    app = work / "app/PrimBeta.AppImage"
-    app.parent.mkdir()
-    shutil.copy2(a.installed, app)
-    before = info(app, work, "before")["version"]
-    updater = work / "x-before/squashfs-root/usr/bin/UpdateNix"
-    run([str(app), "--appimage-extract"], cwd=work / "x-before")
-    check(updater.exists(), f"installed {before}: UpdateNix present")
+    def variant(name: str, base: str, edit) -> Path:
+        d = work / f"feed-{name}"
+        shutil.copytree(snaps[base], d)
+        edit(d)
+        return d
 
-    class Q(http.server.SimpleHTTPRequestHandler):
-        def log_message(self, *x): pass
-    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), lambda *x, **k: Q(*x, directory=str(a.feed), **k))
-    port = srv.server_address[1]
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
-    base = f"http://127.0.0.1:{port}"
+    def resign(key: Path, channel: str):
+        def f(d: Path):
+            feed_json = json.loads((d / f"releases.{CHANNEL}.json").read_text())
+            (d / sig_name).write_text(json.dumps(signed_feed(feed_json, channel, key, d)))
+        return f
+
+    def flip_package(d: Path):
+        p = d / f"PrimBeta-{v2}-{CHANNEL}-full.nupkg"
+        b = bytearray(p.read_bytes()); b[len(b) // 2] ^= 0xFF; p.write_bytes(bytes(b))
+
+    def tamper_feed(d: Path):
+        p = d / sig_name
+        env = json.loads(p.read_text())
+        env["Payload"] = base64.b64encode(base64.b64decode(env["Payload"]) + b" ").decode()
+        p.write_text(json.dumps(env))
+
+    def empty_sig(d: Path):
+        p = d / sig_name
+        env = json.loads(p.read_text()); env["Signature"] = ""
+        p.write_text(json.dumps(env))
+
+    srv = Feed(a.port)
+    counter = [0]
     try:
-        env_ok = srv.server_address[0] == "127.0.0.1"
-        check(env_ok, f"feed bound to 127.0.0.1:{port} only")
-        env = json.loads(urllib.request.urlopen(f"{base}/releases.{CHANNEL}.signed.json").read())
-        payload = base64.b64decode(env["Payload"])
-        sig = work / "sig"; sig.write_bytes(base64.b64decode(env["Signature"]))
-        pub = work / "pub.pem"
-        pub.write_text(run(["openssl", "pkey", "-in", str(a.key), "-pubout"]).stdout)
-        pl = work / "payload"; pl.write_bytes(payload)
-        v = run(["openssl", "dgst", "-sha256", "-verify", str(pub), "-sigopt", "rsa_padding_mode:pss",
-                 "-sigopt", "rsa_pss_saltlen:digest", "-signature", str(sig), str(pl)])
-        check(v.returncode == 0, "signed feed verifies against the throwaway public key")
-        bad = work / "bad"; bad.write_bytes(payload + b" ")
-        v2 = run(["openssl", "dgst", "-sha256", "-verify", str(pub), "-sigopt", "rsa_padding_mode:pss",
-                  "-sigopt", "rsa_pss_saltlen:digest", "-signature", str(sig), str(bad)])
-        check(v2.returncode != 0, "a tampered payload does not verify")
-        feed = json.loads(payload)
-        check(feed["Channel"] == CHANNEL, f"channel is {CHANNEL}")
-        fulls = [x for x in feed["Feed"]["Assets"] if x["Type"] == "Full" and ver(x["Version"]) > ver(before)]
-        check(bool(fulls), f"feed offers a version newer than {before}")
-        if not fulls:
-            return finish(fails, srv)
-        new = max(fulls, key=lambda x: ver(x["Version"]))
-        pkg = work / new["FileName"]
-        with urllib.request.urlopen(f"{base}/{new['FileName']}") as r, open(pkg, "wb") as f:
-            shutil.copyfileobj(r, f)
-        check(hashlib.sha256(pkg.read_bytes()).hexdigest().upper() == new["SHA256"].upper(), "downloaded package sha256 matches the signed feed")
-        home = work / "home"; home.mkdir()
-        env2 = dict(os.environ, HOME=str(home), APPIMAGE=str(app), APPDIR=str(work / "x-before/squashfs-root"))
-        r = run([str(updater), "apply", "--package", str(pkg), "--norestart", "--silent"], env=env2, timeout=300)
-        check(r.returncode == 0, f"UpdateNix apply exit {r.returncode}")
-        after = info(app, work, "after")["version"]
-        check(after == new["Version"] and after != before, f"installed copy went {before} -> {after}")
-        if a.rootfs:
-            cmd = ["bwrap", "--unshare-user", "--unshare-pid", "--die-with-parent", "--ro-bind", str(a.rootfs), "/", "--proc", "/proc", "--dev", "/dev",
-                   "--tmpfs", "/tmp", "--ro-bind", str(app.parent), "/opt/prim", "--bind", str(home), "/home/prim", "--clearenv",
-                   "--setenv", "HOME", "/home/prim", "--setenv", "PATH", "/usr/bin:/bin", "/opt/prim/PrimBeta.AppImage", "--appimage-extract-and-run", "play", "--help"]
-        else:
-            cmd = [str(app), "--appimage-extract-and-run", "play", "--help"]
-        s = run(cmd, timeout=120)
-        check(s.returncode in (0, 2) and "prim play" in (s.stdout + s.stderr), "updated copy starts (prim play --help)" + ("" if s.returncode in (0, 2) else " rc=%d %s" % (s.returncode, (s.stdout + s.stderr)[-300:])))
+        def fresh():
+            counter[0] += 1
+            base = work / f"run{counter[0]}"
+            inst, home, rt = base / "inst", base / "home", base / "rt"
+            inst.mkdir(parents=True); home.mkdir()
+            rt.mkdir(mode=0o700)
+            shutil.copy2(app1, inst / "PrimBeta.AppImage")
+            return inst, home, rt
+
+        def go(feeddir: Path | None, args: str = "", cut: str | None = None, keep=None, serve: bool = True):
+            inst, home, rt = keep or fresh()
+            shutil.rmtree(home / "out", ignore_errors=True)
+            srv.dir, srv.cut = feeddir, cut
+            srv.requests.clear()
+            before = sha(inst / "PrimBeta.AppImage")
+            res = r.sandbox(inst, home, rt, args)
+            res["changed"] = sha(inst / "PrimBeta.AppImage") != before
+            res["requests"] = list(srv.requests)
+            res["keep"] = (inst, home, rt)
+            return res
+
+        def stays(label: str, res):
+            r.check(res["started"], f"{label}: still starts")
+            r.check(res["running"] == v1, f"{label}: the running supervisor reports {v1} (got {res['running']})")
+            r.check(res["disk"].endswith(v1), f"{label}: `prim --version` of the AppImage on disk says {v1} ({res['disk']!r})")
+            r.check(not res["changed"], f"{label}: the AppImage file on disk is byte-identical")
+            r.check(res["leftover"] == "0", f"{label}: nothing left running ({res['leftover']} {res['leftover_cmd'][:200]})")
+
+        print("== positive: beta.1 started alone")
+        up = go(snaps["12"])
+        r.check(up["started"], "update: starts")
+        r.check(f"updating {v1} to {v2}" in up["log"], "update: says it is updating")
+        r.check(up["running"] == v2, f"update: the running supervisor reports {v2} (got {up['running']})")
+        r.check(up["disk"].endswith(v2), f"update: `prim --version` of the AppImage on disk says {v2} ({up['disk']!r})")
+        r.check(up["changed"] and up["leftover"] == "0", "update: the AppImage was replaced, nothing left running")
+        r.check(set(up["requests"]) == {sig_name, f"PrimBeta-{v2}-{CHANNEL}-full.nupkg"},
+                f"update: only the signed feed and the full package were requested ({up['requests']})")
+        print("== started again, current: no download")
+        cur = go(snaps["12"], keep=up["keep"])
+        r.check(cur["started"] and cur["running"] == v2 and "updating" not in cur["log"], "current: starts as beta.2, no update attempted")
+        r.check(cur["requests"] == [sig_name], f"current: asked only for the feed ({cur['requests']})")
+        print("== delta and semver: the beta.2 install, feed now offers beta.10 (beta.10 > beta.2)")
+        dl = go(snaps["123"], keep=up["keep"])
+        r.check(dl["running"] == v10 and dl["disk"].endswith(v10), f"delta: now running {v10} ({dl['running']}, {dl['disk']!r})")
+        r.check(f"patched {v10} from the small delta" in dl["log"], "delta: applied from the small delta")
+        r.check(not any("full.nupkg" in x for x in dl["requests"]), f"delta: the full package was not downloaded ({dl['requests']})")
+        print("== semver, from scratch: beta.1 against a feed with beta.1, beta.2 and beta.10")
+        sv = go(snaps["123"])
+        r.check(sv["running"] == v10 and sv["disk"].endswith(v10), f"semver: beta.1 went to {v10}, not {v2} ({sv['running']})")
+        print("== --no-update")
+        nu = go(snaps["12"], args="--no-update")
+        stays("--no-update", nu)
+        r.check(nu["requests"] == [], f"--no-update: no request at all ({nu['requests']})")
+
+        print("== negative cases: beta.1 must stay installed, running and startable")
+        full2 = f"PrimBeta-{v2}-{CHANNEL}-full.nupkg"
+        cases = [
+            ("tampered package (digest mismatch)", variant("pkg", "12", flip_package), None, "update failed"),
+            ("tampered feed (bad signature)", variant("feed", "12", tamper_feed), None, "no update check"),
+            ("unsigned feed (no signed file)", variant("unsigned", "12", lambda d: (d / sig_name).unlink()), None, "no update check"),
+            ("unsigned feed (empty signature)", variant("emptysig", "12", empty_sig), None, "no update check"),
+            ("feed signed by a different key", variant("otherkey", "12", resign(a.other_key, CHANNEL)), None, "no update check"),
+            ("wrong channel", variant("channel", "12", resign(a.key, "friends-linux")), None, "no update check"),
+            ("server dies mid-download", snaps["12"], full2, "update failed"),
+            ("feed gone (404 for everything)", None, None, "no update check"),
+        ]
+        for label, d, cut, expect in cases:
+            res = go(d, cut=cut)
+            stays(label, res)
+            says = [l for l in res["log"].splitlines() if l.startswith("prim:")]
+            r.check(any(expect in l for l in says), f"{label}: said so ({says[:1]})")
+        srv.stop()
+        res = go(None)
+        stays("no server at all", res)
+        r.check(any("no update check" in l for l in res["log"].splitlines()), "no server at all: said so")
     finally:
-        srv.shutdown()
-        srv.server_close()
-        shutil.rmtree(work, ignore_errors=True)
-    finish(fails, srv)
-
-
-def finish(fails, srv):
-    print("not checked here: in-app Rust updater (R2), delta apply, a fresh machine without FUSE, Windows")
-    print("PASS" if not fails else "FAIL")
-    sys.exit(1 if fails else 0)
+        try:
+            srv.stop()
+        except Exception:
+            pass
+    print("not checked here: Windows, a machine without FUSE (the sandbox uses extract-and-run), a real feed, a real GPU")
+    print("PASS" if not r.fails else f"FAIL ({len(r.fails)})")
+    sys.exit(1 if r.fails else 0)
 
 
 main()
