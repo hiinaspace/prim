@@ -1,13 +1,13 @@
 # Desktop-loop smoke for Prim on Windows, PowerShell edition (a clean Windows has no Python).
 #
-#   powershell -ExecutionPolicy Bypass -File scripts\windows-smoke.ps1 -Prim C:\path\prim.exe [-Engine C:\path\prim-client.exe -Bot C:\path\prim-bot.exe -ClientDir C:\path\client]
+#   powershell -ExecutionPolicy Bypass -File scripts\windows-smoke.ps1 -Prim C:\path\prim.exe [-Windowed [-Driver opengl3_angle|d3d12|opengl3]] [-Engine C:\path\prim-client.exe -Bot C:\path\prim-bot.exe -ClientDir C:\path\client]
 #
 # Stages: found, ctl (open room, 1 member), join (second daemon joins by invite; both see 2
 # members), pose (only with -Engine: the desktop client's --pose-test; else SKIP), exit
 # (both daemons stop through the protocol, endpoint files are gone, no process we started
 # is left). Exit code 0 unless a stage FAILed. Runs in a private temp directory and
 # redirects the per-user directories into it. Signals only PIDs this script started.
-param([Parameter(Mandatory = $true)][string]$Prim, [string]$Engine, [string]$Bot, [string]$ClientDir, [string]$Remote, [string]$RemotePeer)
+param([Parameter(Mandatory = $true)][string]$Prim, [string]$Engine, [string]$Bot, [string]$ClientDir, [string]$Remote, [string]$RemotePeer, [switch]$Windowed, [string]$Driver)
 $ErrorActionPreference = 'Stop'
 $Prim = (Resolve-Path $Prim).Path
 $root = Join-Path ([IO.Path]::GetTempPath()) ("prim-smoke-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
@@ -96,8 +96,9 @@ try {
         $env:XDG_RUNTIME_DIR = Join-Path (Join-Path $root 'a') 'xdg_runtime_dir'
         $env:XDG_DATA_HOME = Join-Path $td 'data'
         $env:PRIM_BIN = $Prim
-        $eargs = @('--headless') + $(if ($ClientDir) { @('--path', $ClientDir) } else { @() }) + @('--xr-mode', 'off', '--', '--desktop', '--pose-test', 'main', '--test-dir', $td, '--socket', $A.Sock, '--name', 'godot-me')
-        $e = Start-Process -FilePath $Engine -ArgumentList ($eargs | ForEach-Object { Quote $_ }) -PassThru -WindowStyle Hidden -RedirectStandardOutput (Join-Path $td 'godot.out') -RedirectStandardError (Join-Path $td 'godot.err')
+        if ($Windowed) { $shots = Join-Path $td 'shots'; New-Item -ItemType Directory -Force $shots | Out-Null; $env:POSE_TEST_SHOTS = $shots }
+        $eargs = $(if ($Windowed) { @('--rendering-driver', $(if ($Driver) { $Driver } else { 'vulkan' })) } else { @('--headless') }) + $(if ($ClientDir) { @('--path', $ClientDir) } else { @() }) + @('--xr-mode', 'off', '--', '--desktop', '--pose-test', 'main', '--test-dir', $td, '--socket', $A.Sock, '--name', 'godot-me')
+        $e = Start-Process -FilePath $Engine -ArgumentList ($eargs | ForEach-Object { Quote $_ }) -PassThru $(if ($Windowed) { '-WindowStyle', 'Normal' } else { '-WindowStyle', 'Hidden' }) -RedirectStandardOutput (Join-Path $td 'godot.out') -RedirectStandardError (Join-Path $td 'godot.err')
         $null = $e.Handle
         if (-not $e.WaitForExit(90000)) { Write-Host ("engine still running; threads=" + (Get-Process -Id $e.Id).Threads.Count + "; children: " + ((Get-CimInstance Win32_Process -Filter "ParentProcessId=$($e.Id)" | ForEach-Object { $_.Name + ' ' + $_.ProcessId }) -join ', ')); Stop-Process -Id $e.Id -Force -ErrorAction SilentlyContinue; Stage 'pose' 'FAIL' 'engine timed out (killed)' }
         else {
@@ -108,6 +109,24 @@ try {
                 if ($failed.Count -eq 0 -and $e.ExitCode -eq 0) { Stage 'pose' 'PASS' "$(@($checks).Count) checks" }
                 else { Stage 'pose' 'FAIL' ("engine exit $($e.ExitCode); failed: " + (($failed | ForEach-Object { $_.name }) -join '; ')) }
             } else { Stage 'pose' 'FAIL' ("engine exit $($e.ExitCode), no report; " + ((Get-Content (Join-Path $td 'godot.out') -Tail 8 -ErrorAction SilentlyContinue) -join ' | ')) }
+        }
+        if ($Windowed) {
+            # A real frame from inside the client (viewport capture): not black, not one flat colour.
+            $png = Get-ChildItem (Join-Path $td 'shots') -Filter *.png -ErrorAction SilentlyContinue | Select-Object -First 1
+            if (-not $png) { Stage 'frame' 'FAIL' 'the client wrote no frame (it did not render)' }
+            else {
+                Add-Type -AssemblyName System.Drawing
+                $bmp = [System.Drawing.Bitmap]::FromFile($png.FullName)
+                $n = 0; $sum = 0.0; $sq = 0.0; $mn = 255.0; $mx = 0.0
+                for ($y = 0; $y -lt $bmp.Height; $y += 9) { for ($x = 0; $x -lt $bmp.Width; $x += 9) {
+                    $c = $bmp.GetPixel($x, $y); $l = 0.2126 * $c.R + 0.7152 * $c.G + 0.0722 * $c.B
+                    $n++; $sum += $l; $sq += $l * $l; if ($l -lt $mn) { $mn = $l }; if ($l -gt $mx) { $mx = $l } } }
+                $w = $bmp.Width; $h = $bmp.Height; $bmp.Dispose()
+                $mean = $sum / $n; $sd = [math]::Sqrt([math]::Max(0, $sq / $n - $mean * $mean))
+                $detail = ('{0}x{1} mean {2:N1} sd {3:N1} range {4:N0}-{5:N0}' -f $w, $h, $mean, $sd, $mn, $mx)
+                if ($mean -gt 8 -and $sd -gt 6 -and ($mx - $mn) -gt 40) { Stage 'frame' 'PASS' $detail } else { Stage 'frame' 'FAIL' ('looks blank: ' + $detail) }
+                Copy-Item $png.FullName (Join-Path ([IO.Path]::GetTempPath()) 'prim-smoke-last-frame.png') -Force
+            }
         }
         if ($results[-1][1] -eq 'FAIL') { foreach ($f in 'godot.out', 'godot.err', 'bot.err') { Write-Host "--- pose/$f"; Get-Content (Join-Path $td $f) -Tail 25 -ErrorAction SilentlyContinue | Write-Host } }
         if ($botp -and -not $botp.HasExited) { Stop-Process -Id $botp.Id -Force -ErrorAction SilentlyContinue }   # our own child
