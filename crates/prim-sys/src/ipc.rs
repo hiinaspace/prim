@@ -489,7 +489,7 @@ mod imp {
                         if ok {
                             let _ = tx.send((s, peer));
                         }
-                        pending.fetch_sub(1, Ordering::SeqCst);
+                        pending2.fetch_sub(1, Ordering::SeqCst);
                     });
                 }
             });
