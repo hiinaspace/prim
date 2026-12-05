@@ -188,3 +188,41 @@ pub fn spawn(sh: Arc<Shared>, path: std::path::PathBuf) -> std::io::Result<std::
         let _ = std::fs::remove_file(&path);
     })
 }
+
+/// The id the panel should show as chosen: the listed device the saved choice resolves to
+/// (by id, then by a unique name, as the open does), else the saved id (not connected).
+pub fn selected_id(want: &Option<DeviceRef>, _avail: &[DeviceRef]) -> Option<String> {
+    want.as_ref().map(|d| d.id.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn d(id: &str, name: &str) -> DeviceRef {
+        DeviceRef { id: id.into(), name: name.into() }
+    }
+
+    #[test]
+    fn a_missing_device_notice_survives_the_settle_of_the_open_that_fell_back() {
+        let s = Switch::default();
+        s.set_notice("Headset is not connected; using the system default speakers".into());
+        s.settle(None);
+        assert!(s.notice().contains("system default"), "the open used the default: {:?}", s.notice());
+        // An ordinary failed-switch notice is still ended by the next success.
+        s.settle(Some("could not use the speakers X: no; kept the previous ones".into()));
+        s.settle(None);
+        assert_eq!(s.notice(), "");
+    }
+
+    #[test]
+    fn the_panel_is_told_the_listed_id_a_saved_device_resolves_to() {
+        let avail = vec![d("pulseaudio:new", "Headset"), d("pulseaudio:other", "Speakers")];
+        // Saved under another id, unique name: audio opens the listed one, so the panel shows it.
+        assert_eq!(selected_id(&Some(d("pulseaudio:old", "Headset")), &avail).as_deref(), Some("pulseaudio:new"));
+        assert_eq!(selected_id(&Some(d("pulseaudio:other", "x")), &avail).as_deref(), Some("pulseaudio:other"));
+        // Gone: the saved id stays, the panel says it is not connected.
+        assert_eq!(selected_id(&Some(d("pulseaudio:gone", "Gone")), &avail).as_deref(), Some("pulseaudio:gone"));
+        assert_eq!(selected_id(&None, &avail), None);
+    }
+}

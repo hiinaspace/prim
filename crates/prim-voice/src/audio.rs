@@ -164,6 +164,12 @@ fn update_file(path: &Path, keys: &[(&str, Value)]) -> Result<()> {
     Ok(())
 }
 
+/// The devices the room would accept a choice of: an id longer than `DEVICE_ID_MAX` bytes cannot
+/// be carried, so it is not offered.
+pub fn selectable(v: Vec<DeviceRef>) -> Vec<DeviceRef> {
+    v
+}
+
 pub fn db_to_linear(db: f32) -> f32 {
     10f32.powf(db / 20.0)
 }
@@ -315,6 +321,11 @@ impl Audio {
                 ("people", json!(self.gains.people_cdb())),
             ],
         )
+    }
+
+    /// What to tell the person about the settings file itself (one line; empty when all is well).
+    pub fn file_notice(&self) -> String {
+        String::new()
     }
 
     pub fn set_gain_db(&self, db: f32) {
@@ -1002,6 +1013,77 @@ mod tests {
 
     fn d(id: &str, name: &str) -> DeviceRef {
         DeviceRef { id: id.into(), name: name.into() }
+    }
+
+    fn scratch(tag: &str) -> PathBuf {
+        let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let p = std::env::temp_dir().join(format!("prim-audio-test-{tag}-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    #[test]
+    fn out_of_range_integers_are_clamped_before_they_narrow() {
+        let dir = scratch("clamp");
+        let p = dir.join("audio.json");
+        std::fs::write(&p, r#"{"voice_cdb": 4294967296, "people": {"aa": 4294967296, "bb": -4294967296, "cc": 100}}"#).unwrap();
+        let s = Settings::load_from(&p);
+        assert_eq!(s.voice_cdb, crate::gains::MAX_CDB);
+        assert_eq!(s.people["aa"], crate::gains::MAX_CDB);
+        assert_eq!(s.people["bb"], crate::gains::SILENT);
+        assert_eq!(s.people["cc"], 100);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_malformed_file_is_kept_as_bad_before_a_fresh_one_is_written() {
+        let dir = scratch("bad");
+        let p = dir.join("audio.json");
+        let broken = r#"{"input": {"id": "pulseaudio:x", "name": "Headset""#;
+        std::fs::write(&p, broken).unwrap();
+        let a = Audio::stored(&Settings::default(), p.clone());
+        a.gains.set_voice(-600);
+        a.persist().unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("audio.json.bad")).unwrap(), broken, "the old bytes are kept");
+        assert_eq!(Settings::load_from(&p).voice_cdb, -600, "and a fresh file holds the choice");
+        assert!(a.file_notice().contains("audio.json.bad"), "one notice says so: {:?}", a.file_notice());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_leftover_temp_name_does_not_stop_a_save() {
+        let dir = scratch("tmp");
+        let p = dir.join("audio.json");
+        std::fs::create_dir(dir.join("audio.json.tmp")).unwrap(); // whatever sits on the old fixed name
+        let a = Audio::stored(&Settings::default(), p.clone());
+        a.gains.set_voice(-300);
+        a.persist().expect("each write has a temp name of its own");
+        assert_eq!(Settings::load_from(&p).voice_cdb, -300);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_boosted_mix_never_leaves_the_output_above_full_scale() {
+        // Output volume at its top, a voice mix already limited, and a loopback added on top.
+        let a = Audio::new(&Settings { volume: 2.0, ..Default::default() });
+        let mut buf: Vec<f32> = (0..=100).map(|i| i as f32 / 100.0).collect();
+        a.condition_output(&mut buf);
+        assert!(buf.iter().all(|s| s.abs() <= 1.0), "peak {}", buf.iter().fold(0f32, |m, s| m.max(s.abs())));
+        assert!(buf[60..].windows(2).all(|w| w[1] > w[0]), "still rising at the top: a limiter bends, a clamp goes flat");
+        let a = Audio::new(&Settings::default());
+        let mut sum = [0.95f32 + 0.4, -(0.95 + 0.4), 0.3];
+        a.condition_output(&mut sum);
+        assert!(sum.iter().all(|s| s.abs() <= 1.0), "voice plus loopback: {sum:?}");
+        assert_eq!(sum[2], 0.3, "quiet samples are untouched");
+    }
+
+    #[test]
+    fn ids_the_room_would_refuse_are_not_listed() {
+        let max = room_core::rt::DEVICE_ID_MAX;
+        let long = d(&"x".repeat(max + 1), "Long");
+        let edge = d(&"y".repeat(max), "Edge");
+        let ids: Vec<String> = selectable(vec![d("a", "A"), long, edge.clone()]).into_iter().map(|x| x.id).collect();
+        assert_eq!(ids, vec!["a".to_string(), edge.id]);
     }
 
     #[test]

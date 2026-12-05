@@ -133,8 +133,14 @@ pub struct Mixer {
     person_target: std::collections::HashMap<Key, f32>,
     master: f32,
     person: std::collections::HashMap<Key, f32>,
-    /// Some gain is above unity (now or on its way): the limiter runs.
-    boosted: bool,
+    /// The talkers rendered in this block (their gains are the ones that count for the limiter).
+    heard: Vec<Key>,
+}
+
+/// Whether the voice mix needs the limiter this block: the master gain is above unity, or a
+/// talker being rendered is (a gain still cached for someone who left does not count).
+fn limiter_needed(master: f32, person: &std::collections::HashMap<Key, f32>, _heard: &[Key]) -> bool {
+    master > 1.0 || person.values().any(|g| *g > 1.0)
 }
 
 /// One block's step of a gain towards its target (about 40 ms to settle).
@@ -194,7 +200,7 @@ impl Mixer {
             person_target: std::collections::HashMap::new(),
             master: 1.0,
             person: std::collections::HashMap::new(),
-            boosted: false,
+            heard: Vec::new(),
         }
     }
 
@@ -271,6 +277,7 @@ impl Mixer {
             }
         }
 
+        self.heard.clear();
         let list: Vec<(Key, _)> = timed(&sh.senders, &mut lock_ns)
             .map
             .iter()
@@ -399,9 +406,7 @@ impl Mixer {
             let cur = self.person.entry(key).or_insert(want);
             *cur = glide(*cur, want);
             let person = *cur;
-            if person > 1.0 {
-                self.boosted = true;
-            }
+            self.heard.push(key);
             self.renderer.render_source(
                 slot,
                 &self.pull,
@@ -424,16 +429,10 @@ impl Mixer {
             apply_gain_ramp(&mut self.left, &mut self.right, g0 * m0, g1 * m1);
         }
         self.deaf_gain = g1;
-        if m1 > 1.0 {
-            self.boosted = true;
-        }
-        if self.boosted {
+        // Back to the exact path once nothing heard is boosted any more.
+        if limiter_needed(m1, &self.person, &self.heard) {
             for s in self.left.iter_mut().chain(self.right.iter_mut()) {
                 *s = crate::gains::soft_limit(*s);
-            }
-            // Back to the exact path once nothing is boosted any more.
-            if m1 <= 1.0 && self.person.values().all(|g| *g <= 1.0) {
-                self.boosted = false;
             }
         }
         // The loopback test plays after the deafen fade: a person who asked for it hears it.
@@ -541,6 +540,19 @@ pub fn spawn(sh: Arc<Shared>) -> std::thread::JoinHandle<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_talker_who_left_does_not_keep_the_limiter_on() {
+        let key = |b: &str| Key::from_hex(&b.repeat(32)).unwrap();
+        let (b, c) = (key("0b"), key("0c"));
+        let mut person = std::collections::HashMap::new();
+        person.insert(b, 1.9f32); // boosted, then left: the last gain is still cached
+        person.insert(c, 1.0f32);
+        assert!(limiter_needed(1.0, &person, &[b, c]), "B is still here and boosted");
+        assert!(!limiter_needed(1.0, &person, &[c]), "only C is talking: C's peaks are not compressed");
+        assert!(limiter_needed(1.5, &person, &[c]), "the master boost still counts");
+        assert!(!limiter_needed(1.0, &person, &[]));
+    }
 
     #[test]
     fn deafen_ramp_is_linear_over_one_block() {

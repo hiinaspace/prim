@@ -690,6 +690,33 @@ mod tests {
         assert_eq!((v2.input.is_none(), v2.output.map(|d| d.name), v2.gain_db, v2.volume), (true, Some("Out".to_string()), -3.0, 1.5));
     }
 
+    /// The window keeps a copy of the file from when it opened. Saving a gain from it must not
+    /// put back a device another writer (Esc, `prim ctl`) chose since.
+    #[test]
+    fn a_stale_window_does_not_restore_a_device_another_writer_chose() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("audio.json");
+        let dev = |id: &str| Some(prim_voice::audio::DeviceRef { id: id.into(), name: id.into() });
+        let old = prim_voice::audio::Settings { output: dev("speakers-a"), ..Default::default() };
+        old.save_to(&p).unwrap();
+        let mut window = Settings::load_from(&p);
+        prim_voice::audio::Settings { output: dev("speakers-b"), ..Default::default() }.save_to(&p).unwrap();
+        window.gain_db = 3.0;
+        window.save_to(&p).unwrap();
+        let now = prim_voice::audio::Settings::load_from(&p);
+        assert_eq!(now.output.map(|d| d.id), Some("speakers-b".to_string()), "the newer choice stays");
+        assert_eq!(now.gain_db, 3.0, "and the gain is saved");
+    }
+
+    #[test]
+    fn a_leftover_temp_name_does_not_stop_the_window_saving() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("audio.json");
+        std::fs::create_dir(d.path().join("audio.json.tmp")).unwrap();
+        Settings { gain_db: 2.0, ..Default::default() }.save_to(&p).expect("a temp name of its own");
+        assert_eq!(Settings::load_from(&p).gain_db, 2.0);
+    }
+
     #[test]
     fn missing_device_is_detected_by_id_or_name() {
         let avail = vec![DeviceRef { id: "a".into(), name: "A".into() }];
