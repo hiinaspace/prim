@@ -13,6 +13,15 @@ let
     name = "prim-mingw-prefix";
     paths = [ cc cc.bintools.bintools cc.cc ];
   };
+  # ANGLE (OpenGL ES over Direct3D 11) for `--rendering-driver opengl3_angle`: the static libraries
+  # Godot's own builds link (godotengine/godot-angle-static, the tag install_angle.py of 4.7.2 names).
+  # Vulkan stays the default; this is the opt-in software-capable path (D3D11 WARP) for machines
+  # without a GPU, e.g. the Windows smoke.
+  angle = pkgs.fetchzip {
+    url = "https://github.com/godotengine/godot-angle-static/releases/download/chromium/7219/godot-angle-static-x86_64-gcc-release.zip";
+    hash = "sha256-WT0UEKgWCVm8NyRbT528pz4ejkgLvT5MFwib6NcnIus=";
+    stripRoot = false;
+  };
 in pkgs.stdenv.mkDerivation {
   pname = "prim-godot-windows";
   inherit (pkgs.godot_4) version src;
@@ -38,7 +47,7 @@ in pkgs.stdenv.mkDerivation {
     scons -j$NIX_BUILD_CORES platform=windows arch=x86_64 target=template_debug \
       use_mingw=yes use_static_cpp=yes d3d12=no opengl3=yes debug_symbols=no lto=none \
       production=no module_mono_enabled=false precision=single \
-      ccflags="-I${mingw.windows.mcfgthreads.dev}/include" linkflags="-L${mingw.windows.mcfgthreads}/lib"
+      ccflags="-I${mingw.windows.mcfgthreads.dev}/include" angle=yes angle_libs=${angle} linkflags="-L${mingw.windows.mcfgthreads}/lib"
     runHook postBuild
   '';
   installPhase = ''
