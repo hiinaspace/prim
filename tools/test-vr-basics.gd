@@ -148,6 +148,7 @@ func _initialize() -> void:
 		quit(1)
 		return
 	await _desktop_size()
+	await _desktop_keys()
 	await _desktop_icon()
 	await _vr()
 	print("test-vr-basics: %s" % ("FAILED (%d)" % bad if bad > 0 else "all passed"))
@@ -211,6 +212,42 @@ func _desktop_size() -> void:
 	s.queue_free()
 
 
+# ---- the V key on the desktop --------------------------------------------------------------------
+
+func _desktop_keys() -> void:
+	var s := _Session.new()
+	s.voice = ready_voice()
+	root.add_child(s)
+	var menu = load("res://ui/room_menu.gd").new()
+	root.add_child(menu)
+	menu.setup(s, null)
+	await frames()
+	# the V key toggles the microphone, but not while a text field has the keyboard
+	var kev := InputEventKey.new()
+	kev.physical_keycode = KEY_V
+	kev.keycode = KEY_V
+	kev.pressed = true
+	var mics0: int = s.count("mic_on") + s.count("mic_off")
+	if menu.has_method("_input"):
+		menu._input(kev)
+	await frames()
+	check(s.count("mic_on") + s.count("mic_off") == mics0 + 1, "V toggles the microphone from the desktop")
+	menu.set_open(true)
+	await frames()
+	var name_edit: LineEdit = menu.voice_panel._controls.get("room.name")
+	if name_edit != null:
+		name_edit.grab_focus()
+		await frames()
+		menu._input(kev)
+		await frames()
+		check(s.count("mic_on") + s.count("mic_off") == mics0 + 1, "V typed into a text field does not toggle it")
+		name_edit.release_focus()
+	menu.set_open(false)
+	await frames()
+	menu.queue_free()
+	s.queue_free()
+
+
 # ---- the mute icon on the desktop --------------------------------------------------------------
 
 func _desktop_icon() -> void:
@@ -255,28 +292,6 @@ func _desktop_icon() -> void:
 	menu.set_open(false)
 	await frames()
 	check(hud.icon_visible(), "the menu closed again: it is back")
-	# the V key toggles the microphone, but not while a text field has the keyboard
-	var kev := InputEventKey.new()
-	kev.physical_keycode = KEY_V
-	kev.keycode = KEY_V
-	kev.pressed = true
-	var mics0: int = s.count("mic_on") + s.count("mic_off")
-	if menu.has_method("_input"):
-		menu._input(kev)
-	await frames()
-	check(s.count("mic_on") + s.count("mic_off") == mics0 + 1, "V toggles the microphone from the desktop")
-	menu.set_open(true)
-	await frames()
-	var name_edit: LineEdit = menu.voice_panel._controls.get("room.name")
-	if name_edit != null:
-		name_edit.grab_focus()
-		await frames()
-		menu._input(kev)
-		await frames()
-		check(s.count("mic_on") + s.count("mic_off") == mics0 + 1, "V typed into a text field does not toggle it")
-		name_edit.release_focus()
-	menu.set_open(false)
-	await frames()
 	# the fade: a few ticks after the speech stops, the icon is dimmer and still red
 	var t := 30000 + 1000
 	var seen_dim := false
@@ -484,7 +499,7 @@ func _vr() -> void:
 	await frames()
 	# aim at a fraction along the bar itself
 	var c: Control = menu.voice_panel._controls["volume.voice"]
-	var y := c.position.y + c.size.y * 0.7
+	var y := c.position.y + bar.position.y + bar.size.y / 2.0
 	var x0: float = c.position.x + bar.position.x + bar.size.x * 0.25
 	var x1: float = c.position.x + bar.position.x + bar.size.x * 0.75
 	var n: Vector3 = vr.quad.global_basis.z
@@ -521,19 +536,19 @@ func _vr() -> void:
 	await frames()
 	pull("right", 1.0)
 	await frames()
-	check(vr.owner_side == "right", "the right hand owns the pointer after its press")
+	check(vr.get("owner_side") == "right", "the right hand owns the pointer after its press")
 	aim("right", p1 + n * 0.35, p1)
 	await frames()
 	point_at(menu, "left", "tab.room")
 	await frames()
 	pull("left", 1.0)
 	await frames()
-	check(vr.owner_side == "right" and not vr.hands["left"].captured, "a second trigger on a control is ignored while the first is held")
+	check(vr.get("owner_side") == "right" and not vr.hands["left"].captured, "a second trigger on a control is ignored while the first is held")
 	check(tab_of(menu) == "volumes", "and clicks nothing")
 	pull("right", 0.0)
 	await frames()
 	var vh := float(menu.voice_panel._controls["volume.voice"].get_node("Bar").value)
-	check(absf(vh - 150.0) <= 6.0 and vr.owner_side == "", "the first hand's release lands at its own position (%.0f) and frees the pointer" % vh)
+	check(absf(vh - 150.0) <= 6.0 and vr.get("owner_side") == "", "the first hand's release lands at its own position (%.0f) and frees the pointer" % vh)
 	pull("left", 0.0)
 	await frames()
 	check(tab_of(menu) == "volumes", "the other hand's later release does not click the tab it was pressed over")
@@ -541,10 +556,9 @@ func _vr() -> void:
 	await frames()
 
 	# -- a release with no hit cancels instead of clicking
-	var tab_own: Button = menu.voice_panel._controls["tab.own"]
 	point_at(menu, "right", "tab.own")
 	await frames()
-	check(tab_own.is_hovered(), "pointing at a tab hovers it")
+	check(menu.voice_panel._controls["tab.own"].is_hovered(), "pointing at a tab hovers it")
 	pull("right", 1.0)
 	await frames()
 	var ro: Vector3 = rig.hand_nodes["right"].global_position
@@ -553,22 +567,22 @@ func _vr() -> void:
 	pull("right", 0.0)
 	await frames()
 	check(tab_of(menu) == "volumes", "the ray turned parallel to the panel, then released: the press is cancelled, no click")
-	check(vr.owner_side == "" and not tab_own.is_hovered(), "and the hover is gone")
+	check(vr.get("owner_side") == "" and not menu.voice_panel._controls["tab.own"].is_hovered(), "and the hover is gone")
 	point_at(menu, "right", "tab.own")
 	await frames()
 	pull("right", 1.0)
 	await frames()
-	aim("right", ro, ro - vr.quad.global_basis.z * 3.0) # pointing away from the panel (into the room)
+	aim("right", ro, ro + vr.quad.global_basis.z * 3.0) # pointing away from the panel (into the room)
 	await frames()
 	pull("right", 0.0)
 	await frames()
 	check(tab_of(menu) == "volumes", "pointing away, then released: no click either")
 	point_at(menu, "right", "tab.own")
 	await frames()
-	check(tab_own.is_hovered(), "hovering again")
+	check(menu.voice_panel._controls["tab.own"].is_hovered(), "hovering again")
 	aim("right", ro, ro + vr.quad.global_basis.x * 2.0)
 	await frames()
-	check(not tab_own.is_hovered(), "the ray leaves the menu with nothing held: the hover clears")
+	check(not menu.voice_panel._controls["tab.own"].is_hovered(), "the ray leaves the menu with nothing held: the hover clears")
 	# pressed on a tab and released off the panel's edge (ray still hits the plane): cancelled
 	point_at(menu, "right", "tab.own")
 	await frames()
@@ -595,7 +609,7 @@ func _vr() -> void:
 	# a ray along the room's X, with the hit 0.35 m away: the old scaling left it 1 m long
 	var hx := Vector3(-0.2, 1.3, -0.3)
 	var rx_hit: Dictionary = vr.ray_hit(hx, Vector3.RIGHT)
-	var ps_len := vr.STUB
+	var ps_len: float = vr.STUB
 	aim("right", hx, hx + Vector3.RIGHT)
 	await frames()
 	var e2: Vector3 = lz.global_transform * Vector3(0, 0, -0.5)

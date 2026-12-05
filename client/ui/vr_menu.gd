@@ -270,6 +270,8 @@ func _pointers() -> void:
 				owner_side = side
 				active = side
 				hands[side].captured = true
+				_send_motion(_clamped(hands[side]), false)
+				_send_button(_clamped(hands[side]), true)
 				break
 	var own: Hand = hands.get(owner_side)
 	if own != null:
