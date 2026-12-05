@@ -243,7 +243,8 @@ mod tests {
                 tie_to_parent(&mut c, true);
                 let child = c.spawn().unwrap();
                 adopt(&child).unwrap();
-                println!("CHILD {}", child.id());
+                // libtest leaves its "test ... " prefix on the line: start ours fresh.
+                println!("\nCHILD {}", child.id());
                 use std::io::Write;
                 std::io::stdout().flush().unwrap();
                 std::thread::sleep(Duration::from_secs(120));
@@ -284,7 +285,7 @@ mod tests {
         let mut lines = BufReader::new(middle.stdout.take().unwrap()).lines();
         let pid: u32 = loop {
             let l = lines.next().expect("helper exited before reporting").unwrap();
-            if let Some(p) = l.strip_prefix("CHILD ") {
+            if let Some(p) = l.trim().strip_prefix("CHILD ") {
                 break p.trim().parse().unwrap();
             }
         };
