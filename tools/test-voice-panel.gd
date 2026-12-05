@@ -234,6 +234,27 @@ func _init() -> void:
 		check(lines >= 1 and lines * nc.get_line_height() <= nc.size.y, "%s shows at most %d whole lines of %d px in its %d px slot" % [id, lines, nc.get_line_height(), nc.size.y])
 		check(nc.text_overrun_behavior == TextServer.OVERRUN_TRIM_ELLIPSIS and nc.autowrap_mode != TextServer.AUTOWRAP_OFF, "%s wraps and ends a long text in an ellipsis" % id)
 	check(panel._controls["notice.voice"].tooltip_text.length() > 100, "the full error is on the tooltip")
+	# Long member and person names stay in their row slot: ellipsis, the whole name on the tooltip.
+	# (Headless Godot has no text shaping; the Control's settings are what keep a shaped font in.)
+	var longname := "Wolfeschlegelsteinhausenbergerdorff ".repeat(4).strip_edges()
+	var lm := members(3)
+	lm[1]["name"] = longname
+	var lp := people(3)
+	lp[0]["name"] = longname
+	var long_views := [["room", "member.m0", reports(ready_voice(), {"room": room("in_room", {"members": lm})}), {"tab": "room", "page": 1}],
+		["volumes", "person.%s.name" % str(lp[0]["id"]), reports(ready_voice(), {"people": lp}), {"tab": "volumes"}]]
+	for lview in long_views:
+		panel.inject(JSON.stringify(lview[2]), JSON.stringify(lview[3]))
+		var lc: Control = panel._controls.get(lview[1])
+		check(lc != null, "%s page: the long name's control exists (%s)" % [lview[0], lview[1]])
+		if lc == null:
+			continue
+		var slot := 48.0
+		check(lc.size.y <= slot and lc.position.x >= 0 and lc.position.x + lc.size.x <= panel.size.x and lc.get_minimum_size().y <= slot,
+			"%s page: a long name stays inside its row: size %s, wants %s" % [lview[0], lc.size, lc.get_minimum_size()])
+		check(lc.clip_text and lc.text_overrun_behavior == TextServer.OVERRUN_TRIM_ELLIPSIS and lc.max_lines_visible >= 1 and lc.max_lines_visible * lc.get_line_height() <= lc.size.y,
+			"%s page: it is clipped to whole lines with an ellipsis" % lview[0])
+		check(lc.tooltip_text.contains("Wolfeschlegelstein") and lc.tooltip_text.length() > 100, "%s page: the whole name is on the tooltip" % lview[0])
 	# Only a test this panel started is renewed.
 	var rec := ready_voice()
 	rec["loopback"] = {"state": "recording", "t": 1.0, "of": 4.0, "reason": "", "refused": ""}

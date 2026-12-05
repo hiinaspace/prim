@@ -25,8 +25,25 @@ class _Session extends Node:
 	func voice_age_ms() -> int: return 0
 	func short(k) -> String: return str(k)
 	func display_name() -> String: return ""
-	func call_session(_op: String, _arg: String, _extra, _cb: Callable) -> void: pass
+	var ops: Array = []
+	var replies := {}
+	func call_session(op: String, arg: String, _extra, cb: Callable) -> void:
+		ops.append([op, arg])
+		if replies.has(op):
+			cb.call(replies[op])
+	func count(op: String) -> int:
+		var n := 0
+		for o in ops:
+			if o[0] == op:
+				n += 1
+		return n
 	func _apply_session(_d) -> void: pass
+
+
+class _Rig extends Node3D:
+	var camera: Camera3D
+	var xr_active := false
+	var hand_nodes := {}
 
 
 func _esc() -> InputEventKey:
@@ -170,5 +187,100 @@ func _initialize() -> void:
 	menu.set_open(false)
 	s.changed.emit()
 	check(not menu.open, "and does not reopen after being closed")
+
+	# The production input path: F2 (the wave drive) is the avatar's, not the open menu's.
+	var rig := _Rig.new()
+	var rcam := Camera3D.new()
+	rig.add_child(rcam)
+	rig.camera = rcam
+	root.add_child(rig)
+	var lb = load("res://avatar/local_body.gd").new()
+	root.add_child(lb)
+	lb.rig = rig
+	lb.chase = Camera3D.new()
+	rig.add_child(lb.chase)
+	var f2 := InputEventKey.new()
+	f2.keycode = KEY_F2
+	f2.physical_keycode = KEY_F2
+	f2.pressed = true
+	menu.set_open(true)
+	Input.parse_input_event(f2)  # dispatched like a real key: _input, then _unhandled_key_input
+	await process_frame
+	check(lb.drive_name == "", "menu open: F2 does not start the wave drive")
+	menu.set_open(false)
+	Input.parse_input_event(f2)
+	await process_frame
+	check(lb.drive_name == "wave", "menu closed: F2 starts it as before")
+	lb.stop_drive()
+
+	# Saved settings survive startup: the shell's first call sets only the tab.
+	var spath := "/tmp/menu-r2-settings-%d.json" % OS.get_process_id()
+	var sf := FileAccess.open(spath, FileAccess.WRITE)
+	sf.store_string(JSON.stringify({"mute_hint": false, "voice": 42.0, "media": 37.0}))
+	sf.close()
+	var s2 := _Session.new()
+	s2.voice = s.voice.duplicate()
+	root.add_child(s2)
+	var m2 = load("res://ui/room_menu.gd").new()
+	m2.set("settings_path", spath)  # (a bundle without the property would read the real user settings)
+	root.add_child(m2)
+	m2.setup(s2, null)
+	for i in 6:
+		await process_frame
+	var saved = JSON.parse_string(m2.voice_panel.menu.settings_json())
+	check(typeof(saved) == TYPE_DICTIONARY and absf(float(saved.get("voice", 0)) - 42.0) < 0.01 and absf(float(saved.get("media", 0)) - 37.0) < 0.01 and saved.get("mute_hint", true) == false,
+		"saved settings survive the shell's startup tab change: %s" % [saved])
+	check(s2.count("monitor_on") == 0, "saved mute_hint=false, muted, menu closed: no hint lease is sent (%d monitor_on)" % s2.count("monitor_on"))
+	DirAccess.remove_absolute(spath)
+	# control: with the default setting the same state does ask for the hint's lease
+	var s3 := _Session.new()
+	s3.voice = s.voice.duplicate()
+	root.add_child(s3)
+	var m3 = load("res://ui/room_menu.gd").new()
+	root.add_child(m3)
+	m3.setup(s3, null)
+	for i in 6:
+		await process_frame
+	var hud_asks := 0
+	for o in s3.ops:
+		if o[0] == "monitor_on" and str(o[1]).ends_with("-hud"):
+			hud_asks += 1
+	check(hud_asks > 0, "control: default settings, muted, menu closed: the hint asks for its lease (%d)" % hud_asks)
+
+	# A client whose Test was refused (another requester's test runs) does not renew that test.
+	var s4 := _Session.new()
+	s4.voice = s.voice.duplicate()
+	s4.replies["test_start"] = {"ok": false, "error": "a loopback test is already running"}
+	root.add_child(s4)
+	var m4 = load("res://ui/room_menu.gd").new()
+	root.add_child(m4)
+	m4.setup(s4, null)
+	m4.set_open(true)
+	m4.voice_panel.activate("tab.own")
+	await process_frame
+	m4.voice_panel.activate("voice.test")
+	await process_frame
+	check(s4.count("test_start") == 1, "the losing client pressed Test: one test_start sent")
+	s4.voice["loopback"] = {"state": "recording", "t": 1.0, "of": 4.0, "reason": "", "refused": ""}
+	s4.changed.emit()
+	await create_timer(2.5).timeout  # the panel renews about once a second
+	check(s4.count("test_renew") == 0, "refused: it never renews the other requester's test (%d test_renew)" % s4.count("test_renew"))
+	# control: a start that was accepted is renewed
+	var s5 := _Session.new()
+	s5.voice = s.voice.duplicate()
+	s5.replies["test_start"] = {"ok": true}
+	root.add_child(s5)
+	var m5 = load("res://ui/room_menu.gd").new()
+	root.add_child(m5)
+	m5.setup(s5, null)
+	m5.set_open(true)
+	m5.voice_panel.activate("tab.own")
+	await process_frame
+	m5.voice_panel.activate("voice.test")
+	await process_frame
+	s5.voice["loopback"] = {"state": "recording", "t": 1.0, "of": 4.0, "reason": "", "refused": ""}
+	s5.changed.emit()
+	await create_timer(2.5).timeout
+	check(s5.count("test_renew") > 0, "control: a test this client started is renewed (%d test_renew)" % s5.count("test_renew"))
 
 	quit(1 if bad > 0 else 0)

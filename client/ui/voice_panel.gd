@@ -22,6 +22,7 @@ extends Control
 signal volume_changed(kind: String, id: String, percent: float)
 
 const SETTINGS_PATH := "user://prim-menu.json"
+var settings_path := SETTINGS_PATH  # (tests point it elsewhere)
 const LEASE_S := 1.0
 
 var session # RoomSession, or null (headless: reports come from inject())
@@ -198,6 +199,8 @@ func _exec(i: Dictionary) -> void:
 					if d.get("ok", false):
 						session._apply_session(d)
 					else:
+						if op == "test_start":
+							menu.test_refused()  # someone else's test is running: not ours to renew
 						menu.note("Test not started: %s" % str(d.get("error", "the session did not answer"))))
 		"room_set_name":
 			session.set_display_name(str(i["name"]))
@@ -264,13 +267,13 @@ func _apply_volumes_to_host() -> void:
 
 
 func _read_settings() -> String:
-	if not FileAccess.file_exists(SETTINGS_PATH):
+	if not FileAccess.file_exists(settings_path):
 		return ""
-	return FileAccess.get_file_as_string(SETTINGS_PATH)
+	return FileAccess.get_file_as_string(settings_path)
 
 
 func _save_settings() -> void:
-	var f := FileAccess.open(SETTINGS_PATH, FileAccess.WRITE)
+	var f := FileAccess.open(settings_path, FileAccess.WRITE)
 	if f != null:
 		f.store_string(menu.settings_json())
 		f.close()

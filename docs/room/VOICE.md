@@ -220,7 +220,8 @@ voice --SetState (peers)--> daemon       voice --VoiceReport{ack,state}--> daemo
   structured `voice.phase` (ready, starting, device_error, unavailable, restarting, busy, off) so a
   client reads the word and not the text of `audio_error`. The owner-state contract above is unchanged.
 - **Mute** drops frames before the encoder. With a real device the capture stream is closed
-  while muted (no OS microphone indicator, and a machine with no microphone can listen) and
+  while muted (no OS microphone indicator, and a machine with no microphone can listen), unless
+  a meter lease holds it open (the desktop's mute hint does, while `mute_hint` is on; see above), and
   opened again at unmute. The gate cuts capture into 20 ms frames and reads the target
   at each frame boundary: the first muted frame fades out over 10 ms, then whole frames are
   dropped. The first muted frame ends the talkspurt (END marker, consumes a seq with the
@@ -332,7 +333,8 @@ filling) can read low; `prim ctl voice level --once` skips them.
 - *Chosen:* polled-coarse plus file, not a subscribed stream. A stream through the daemon would
   put 20 messages a second on the rt socket, the local API and the session for a number only the
   machine that owns the microphone ever shows.
-- *Monitor lease:* the capture stream is normally closed while muted (no microphone indicator).
+- *Monitor lease:* the capture stream is closed while muted (no microphone indicator) unless a lease
+  holds it; the desktop client holds one for its mute hint by default (setting `mute_hint`).
   To meter while muted, a front end holds a lease: `VoiceAudioControl{monitor: true}` (rt 0x89)
   opens the stream without opening the gate, and it lapses 3 s after the last renewal (renew
   about once a second), so a front end that dies cannot leave it open. It does not change

@@ -23,6 +23,9 @@ var _hud_holder: Control
 var _first := true
 
 
+var settings_path := ""  # (tests point the saved settings elsewhere)
+
+
 func setup(s, v = null, sock := "") -> void:
 	session = s
 	video = v
@@ -37,6 +40,8 @@ func setup(s, v = null, sock := "") -> void:
 	add_child(_shade)
 	voice_panel = preload("res://ui/voice_panel.gd").new()
 	voice_panel.visible = false
+	if settings_path != "":
+		voice_panel.settings_path = settings_path
 	add_child(voice_panel)
 	voice_panel.setup(session, video, sock, "room")
 	var sz: Vector2 = voice_panel.custom_minimum_size

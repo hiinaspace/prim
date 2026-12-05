@@ -150,7 +150,22 @@ impl PrimMenu {
 
     #[func]
     fn set_ui(&mut self, ui_json: GString) {
+        // The saved settings (volumes, the mute hint) are not part of a screen state: a state that
+        // does not carry its own `settings` keeps the ones already loaded. (The desktop shell's
+        // first call sets only the tab; it must not put the defaults back over the saved ones.)
+        let has_settings = serde_json::from_str::<serde_json::Value>(&ui_json.to_string()).ok().is_some_and(|v| v.get("settings").is_some());
+        let keep = self.ui.settings.clone();
         self.ui = parse("ui", &ui_json);
+        if !has_settings {
+            self.ui.settings = keep;
+        }
+    }
+
+    /// The session refused the test this panel asked for (another requester's is running): it is
+    /// not this panel's to keep alive.
+    #[func]
+    fn test_refused(&mut self) {
+        self.mine = None;
     }
 
     /// Move the frozen clock (tests); a negative value returns to the real one.

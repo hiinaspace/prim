@@ -400,9 +400,18 @@ def run(rig, prim: Path, env: dict, out: Path, leak: bool, godot: str | None = N
         check(r.sent() == sent_h, "and still nothing was sent", f"sent {sent_h} -> {r.sent()}")
         feeder = vda.start_feeder(rig, env, wav, SOURCE)
         click.do("mic", True)  # unmute with the tone in
-        wait_for(lambda: r.voice().get("mic"), 10)
-        time.sleep(2.6)  # the 1.5 s change pulse is over
-        check(hint()[0] is False, "unmuted with speech-level input: no hint", f"hint {hint()}")
+        # A change of mute shows the hint on purpose ("Mic on", 1.5 s): assert that pulse, then that
+        # speech-level input while unmuted never shows "You are muted".
+        pulse = wait_for(lambda: hint() == (True, "unmuted") or None, 3, 0.1)
+        check(bool(pulse), "unmuting shows the one-off change pulse (Mic on), as intended", f"hint {hint()}")
+        gone_p = wait_for(lambda: (not hint()[0]) or None, 5, 0.1)
+        check(bool(gone_p), "the pulse ends by itself while the speech goes on", f"hint {hint()}")
+        seen = set()
+        end = time.time() + 2.0
+        while time.time() < end:
+            seen.add(hint())
+            time.sleep(0.1)
+        check(seen == {(False, "")}, "unmuted with speech-level input: no hint after the pulse", f"saw {sorted(seen)}")
         click.do("mic", False)
         wait_for(lambda: not r.voice().get("mic"), 10)
         click.do("show", True, wait=60)
