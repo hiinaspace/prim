@@ -452,6 +452,13 @@ impl PrimClient {
                 "mic_off" => SessionRequest::SetMic { on: false },
                 "deafen_on" => SessionRequest::SetDeafen { on: true },
                 "deafen_off" => SessionRequest::SetDeafen { on: false },
+                // The microphone's level meter: `arg` names the requester, one lease each.
+                "monitor_on" => SessionRequest::VoiceMonitor { on: true, who: arg },
+                "monitor_off" => SessionRequest::VoiceMonitor { on: false, who: arg },
+                // The loopback test: `arg` is the seconds ("" = the default).
+                "test_start" => SessionRequest::VoiceTest { seconds: arg.parse().unwrap_or(0), cancel: false, renew: false },
+                "test_cancel" => SessionRequest::VoiceTest { seconds: 0, cancel: true, renew: false },
+                "test_renew" => SessionRequest::VoiceTest { seconds: 0, cancel: false, renew: true },
                 "quit" => SessionRequest::Quit,
                 other => {
                     let _ = tx.send((id, Err(format!("unknown session op {other:?}"))));

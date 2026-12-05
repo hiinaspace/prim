@@ -1,0 +1,616 @@
+extends Control
+## The voice and audio panel: dumb Controls bound to prim-view's tree.
+##
+## Every decision (what is enabled, what is pending, which tab and page, what the meter shows,
+## when a request is withdrawn) is made by `PrimMenu` in the native extension, which runs the
+## same prim-view crate the mockup runs as WebAssembly. This script does three things only:
+##   1. map each tree node (by role) to a Control, once per tree shape, and copy the node's
+##      rectangle, text, enabled and value onto it every frame;
+##   2. forward what a person does (press, set a value, pick an option) as an event, by node id;
+##   3. carry out the intents the extension returns (session requests, volume changes) and
+##      report the session's answers back.
+## It owns no state of its own, so the same scene can sit in a SubViewport (VR) unchanged: it
+## draws only inside its own rectangle and reads nothing from the window.
+##
+## The panel has one size, set from the tree, and every slot keeps its rectangle in every
+## state, so nothing moves when the state changes.
+##
+## Headless: `dump()` writes the real Control tree as text in the format of prim-view's dump
+## (id|role|enabled|value|text|x,y,w,h), `activate(id)` / `set_slider(id, v)` / `choose(id,
+## option)` do what a click does, and `inject(reports_json)` shows one fixed state.
+
+signal volume_changed(kind: String, id: String, percent: float)
+
+const SETTINGS_PATH := "user://prim-menu.json"
+const LEASE_S := 1.0
+
+var session # RoomSession, or null (headless: reports come from inject())
+var video # RoomVideo or null; media volume is only wired when it can play
+var menu # PrimMenu (native)
+
+var _controls := {} # node id -> Control
+var _roles := {} # node id -> role
+var _shape := ""
+var _tick := 0.0
+var _lease := 0.0
+var _monitor_sent := false
+var _sock := ""
+
+
+func setup(s, v = null, sock := "") -> void:
+	session = s
+	video = v
+	_sock = sock
+	if menu == null:
+		menu = ClassDB.instantiate("PrimMenu")
+	menu.set_socket(_sock if _sock != "" else (s.socket if s != null and "socket" in s else ""))
+	menu.load_settings(_read_settings())
+	_apply_volumes_to_host()
+	_sync()
+	_apply()
+
+
+func _init() -> void:
+	name = "VoicePanel"
+	clip_contents = true
+	mouse_filter = Control.MOUSE_FILTER_STOP
+	if menu == null and ClassDB.class_exists("PrimMenu"):
+		menu = ClassDB.instantiate("PrimMenu")
+
+
+# ---- the frame loop ---------------------------------------------------------------------
+
+func _process(dt: float) -> void:
+	if menu == null:
+		return
+	menu.set_open(is_visible_in_tree())
+	if session != null:
+		_sync()
+	_tick -= dt
+	if _tick <= 0.0:
+		_tick = 0.1
+		_do(menu.tick())
+	if session != null:
+		_lease -= dt
+		var want: bool = menu.monitor()
+		if want != _monitor_sent or _lease <= 0.0:
+			_lease = LEASE_S
+			_leases(want)
+	if is_visible_in_tree():
+		_apply()
+
+
+func _sync() -> void:
+	var v: Dictionary = session.voice
+	var people := []
+	for k in session.members.keys():
+		if k == session.me:
+			continue
+		var nm: String = session.names.get(k, "")
+		people.append({"id": k, "name": nm if nm != "" else session.short(k), "speaking": false})
+	var unwired := ["devices", "voice_volume", "person_volume"]
+	if video == null or not video.available:
+		unwired.append("media_volume")
+	var age: int = session.voice_age_ms() if session.has_method("voice_age_ms") else 0
+	menu.sync("" if v.is_empty() else JSON.stringify(v), age, JSON.stringify(people), JSON.stringify(unwired))
+
+
+## One lease per requester ("menu"): the meter's, renewed about once a second while the meter
+## is showing, released the moment it is not; and the test's, renewed while a test runs.
+func _leases(want: bool) -> void:
+	if want:
+		session.call_session("monitor_on", "menu", [], _take_status)
+	elif _monitor_sent:
+		session.call_session("monitor_off", "menu", [], _take_status)
+	_monitor_sent = want
+	if menu.test_running():
+		session.call_session("test_renew", "", [], _take_status)
+
+
+func _take_status(d: Dictionary) -> void:
+	if d.get("ok", false):
+		session._apply_session(d)
+
+
+# ---- intents ----------------------------------------------------------------------------
+
+func _do(intents_json: String) -> void:
+	if intents_json == "[]" or intents_json == "":
+		return
+	var list = JSON.parse_string(intents_json)
+	if typeof(list) != TYPE_ARRAY:
+		return
+	for i in list:
+		_exec(i)
+	if is_visible_in_tree() or session == null:
+		_apply()
+
+
+func _exec(i: Dictionary) -> void:
+	match str(i.get("t", "")):
+		"set_mic":
+			_toggle_call("mic", int(i["seq"]), "mic_on" if i["on"] else "mic_off")
+		"set_deaf":
+			_toggle_call("deaf", int(i["seq"]), "deafen_on" if i["on"] else "deafen_off")
+		"mic_test":
+			var op := "test_cancel" if str(i.get("action", "")) == "cancel" else "test_start"
+			if session != null:
+				session.call_session(op, "", [], func(d):
+					if d.get("ok", false):
+						session._apply_session(d)
+					else:
+						menu.note("Test not started: %s" % str(d.get("error", "the session did not answer"))))
+		"set_media_volume":
+			volume_changed.emit("media", "", float(i["percent"]))
+			_apply_volumes_to_host()
+			_save_settings()
+		"set_voice_volume":
+			volume_changed.emit("voice", "", float(i["percent"]))
+			_save_settings()
+		"set_person_volume":
+			volume_changed.emit("person", str(i["id"]), float(i["percent"]))
+			_save_settings()
+		_:
+			# Devices (nothing to ask yet): the notice says so; the request is not sent.
+			menu.note("That is not available in this version yet.")
+
+
+func _toggle_call(control: String, seq: int, op: String) -> void:
+	if session == null:
+		return
+	session.call_session(op, "", [], func(d):
+		var ok: bool = d.get("ok", false)
+		if ok:
+			session._apply_session(d)
+		_sync()
+		_do(menu.reply(control, seq, ok, "" if ok else str(d.get("error", "the session did not answer")))))
+
+
+func _apply_volumes_to_host() -> void:
+	if video != null and video.available and video.has_method("set_media_volume"):
+		var s = JSON.parse_string(menu.settings_json())
+		if typeof(s) == TYPE_DICTIONARY:
+			video.set_media_volume(float(s.get("media", 100.0)))
+
+
+func _read_settings() -> String:
+	if not FileAccess.file_exists(SETTINGS_PATH):
+		return ""
+	return FileAccess.get_file_as_string(SETTINGS_PATH)
+
+
+func _save_settings() -> void:
+	var f := FileAccess.open(SETTINGS_PATH, FileAccess.WRITE)
+	if f != null:
+		f.store_string(menu.settings_json())
+		f.close()
+
+
+# ---- the tree -> Controls ---------------------------------------------------------------
+
+func _apply() -> void:
+	var t = JSON.parse_string(menu.tree_json())
+	if typeof(t) != TYPE_DICTIONARY:
+		return
+	var shape := _shape_of(t["root"])
+	if shape != _shape:
+		_rebuild(t)
+		_shape = shape
+	var sz := Vector2(int(t["width"]), int(t["height"]))
+	if size != sz:
+		custom_minimum_size = sz
+		size = sz
+	_update(t["root"])
+
+
+func _shape_of(n: Dictionary) -> String:
+	var parts := PackedStringArray()
+	_collect_shape(n, parts)
+	return ",".join(parts)
+
+
+func _collect_shape(n: Dictionary, parts: PackedStringArray) -> void:
+	var extra := ""
+	if n["role"] == "select":
+		var ids := []
+		for o in n["options"]:
+			ids.append(o["id"])
+		extra = ":" + "/".join(PackedStringArray(ids))
+	parts.append("%s=%s%s" % [n["id"], n["role"], extra])
+	for k in n["children"]:
+		_collect_shape(k, parts)
+
+
+func _rebuild(t: Dictionary) -> void:
+	for c in get_children():
+		c.queue_free()
+		remove_child(c)
+	_controls.clear()
+	_roles.clear()
+	var back := Panel.new()
+	back.name = "Back"
+	back.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	back.set_anchors_preset(Control.PRESET_FULL_RECT)
+	add_child(back)
+	_make_all(t["root"])
+
+
+func _make_all(n: Dictionary) -> void:
+	var c: Control = _make(n)
+	c.set_meta("id", n["id"])
+	c.set_meta("role", n["role"])
+	c.name = str(n["id"]).replace(".", "_")
+	add_child(c)
+	_controls[n["id"]] = c
+	_roles[n["id"]] = n["role"]
+	for k in n["children"]:
+		_make_all(k)
+
+
+func _make(n: Dictionary) -> Control:
+	var id: String = n["id"]
+	match str(n["role"]):
+		"label", "notice":
+			var l := Label.new()
+			l.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+			l.clip_text = true
+			l.mouse_filter = Control.MOUSE_FILTER_IGNORE
+			l.vertical_alignment = VERTICAL_ALIGNMENT_CENTER if n["role"] == "label" else VERTICAL_ALIGNMENT_TOP
+			return l
+		"button", "toggle", "tab":
+			var b := Button.new()
+			b.toggle_mode = n["role"] != "button"
+			b.clip_text = true
+			b.pressed.connect(func(): _do(menu.activate(id)))
+			b.gui_input.connect(func(e): _disabled_press(e, b, id))
+			if n["role"] == "button":
+				var pr := ProgressBar.new()
+				pr.name = "Progress"
+				pr.show_percentage = false
+				pr.min_value = 0.0
+				pr.max_value = 1.0
+				pr.step = 0.0
+				pr.mouse_filter = Control.MOUSE_FILTER_IGNORE
+				pr.visible = false
+				b.add_child(pr)
+			return b
+		"slider":
+			var c := Control.new()
+			var txt := Label.new()
+			txt.name = "Text"
+			txt.clip_text = true
+			txt.mouse_filter = Control.MOUSE_FILTER_IGNORE
+			c.add_child(txt)
+			var dec := Button.new()
+			dec.name = "Dec"
+			dec.text = "-"
+			dec.pressed.connect(func(): _nudge(id, -1))
+			dec.gui_input.connect(func(e): _disabled_press(e, dec, id))
+			c.add_child(dec)
+			var bar := ProgressBar.new()
+			bar.name = "Bar"
+			bar.show_percentage = false
+			bar.step = 0.0
+			bar.gui_input.connect(func(e): _bar_input(e, id))
+			c.add_child(bar)
+			var inc := Button.new()
+			inc.name = "Inc"
+			inc.text = "+"
+			inc.pressed.connect(func(): _nudge(id, 1))
+			inc.gui_input.connect(func(e): _disabled_press(e, inc, id))
+			c.add_child(inc)
+			return c
+		"meter":
+			var c := Control.new()
+			c.mouse_filter = Control.MOUSE_FILTER_IGNORE
+			var txt := Label.new()
+			txt.name = "Text"
+			txt.clip_text = true
+			txt.mouse_filter = Control.MOUSE_FILTER_IGNORE
+			c.add_child(txt)
+			var bar := ProgressBar.new()
+			bar.name = "Bar"
+			bar.show_percentage = false
+			bar.step = 0.0
+			bar.min_value = -100.0
+			bar.max_value = 0.0
+			bar.mouse_filter = Control.MOUSE_FILTER_IGNORE
+			c.add_child(bar)
+			var peak := ColorRect.new()
+			peak.name = "Peak"
+			peak.color = Color(1.0, 0.85, 0.3)
+			peak.mouse_filter = Control.MOUSE_FILTER_IGNORE
+			c.add_child(peak)
+			return c
+		"select":
+			var c := Control.new()
+			var txt := Label.new()
+			txt.name = "Text"
+			txt.clip_text = true
+			txt.mouse_filter = Control.MOUSE_FILTER_IGNORE
+			c.add_child(txt)
+			var prev := Button.new()
+			prev.name = "Prev"
+			prev.text = "<"
+			prev.pressed.connect(func(): _step_option(id, -1))
+			prev.gui_input.connect(func(e): _disabled_press(e, prev, id))
+			c.add_child(prev)
+			var nxt := Button.new()
+			nxt.name = "Next"
+			nxt.text = ">"
+			nxt.pressed.connect(func(): _step_option(id, 1))
+			nxt.gui_input.connect(func(e): _disabled_press(e, nxt, id))
+			c.add_child(nxt)
+			return c
+	var g := Control.new() # group
+	g.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	return g
+
+
+func _update(n: Dictionary) -> void:
+	var c: Control = _controls.get(n["id"])
+	if c != null:
+		var r: Dictionary = n["rect"]
+		c.position = Vector2(int(r["x"]), int(r["y"]))
+		c.size = Vector2(int(r["w"]), int(r["h"]))
+		var on: bool = n["enabled"]
+		var tip: String = "" if on else str(n.get("disabled_reason", ""))
+		c.tooltip_text = tip
+		match str(n["role"]):
+			"label", "notice":
+				c.text = str(n["text"])
+				c.add_theme_color_override("font_color", _tone(str(n["tone"])))
+			"button":
+				c.text = str(n["label"])
+				c.disabled = not on
+				var pr: ProgressBar = c.get_node("Progress")
+				pr.visible = n["secondary"] != null
+				pr.position = Vector2(4, c.size.y - 8)
+				pr.size = Vector2(c.size.x - 8, 5)
+				pr.value = float(n["secondary"]) if n["secondary"] != null else 0.0
+			"toggle":
+				c.text = "%s: %s" % [n["label"], n["text"]]
+				c.disabled = not on
+				c.set_meta("unknown", n["value"]["t"] == "unknown")
+				c.set_pressed_no_signal(n["value"]["t"] == "bool" and n["value"]["v"] == true)
+				c.add_theme_color_override("font_color", _tone(str(n["tone"])))
+			"tab":
+				c.text = str(n["label"])
+				c.disabled = not on
+				c.set_pressed_no_signal(n["value"]["t"] == "bool" and n["value"]["v"] == true)
+			"slider":
+				_update_slider(c, n, on)
+			"meter":
+				_update_meter(c, n)
+			"select":
+				_update_select(c, n, on)
+	for k in n["children"]:
+		_update(k)
+
+
+func _tone(tone: String) -> Color:
+	match tone:
+		"warn":
+			return Color(1.0, 0.75, 0.4)
+		"error":
+			return Color(1.0, 0.5, 0.45)
+		"live":
+			return Color(0.55, 1.0, 0.65)
+		"info":
+			return Color(0.75, 0.85, 1.0)
+	return Color(1, 1, 1)
+
+
+func _update_slider(c: Control, n: Dictionary, on: bool) -> void:
+	var w := c.size.x
+	var h := c.size.y
+	var txt: Label = c.get_node("Text")
+	txt.text = "%s %s" % [n["label"], n["text"]]
+	txt.position = Vector2(0, 0)
+	txt.size = Vector2(w, 22)
+	var dec: Button = c.get_node("Dec")
+	var inc: Button = c.get_node("Inc")
+	var bar: ProgressBar = c.get_node("Bar")
+	dec.position = Vector2(0, 24)
+	dec.size = Vector2(32, h - 24)
+	inc.position = Vector2(w - 32, 24)
+	inc.size = Vector2(32, h - 24)
+	bar.position = Vector2(36, 24)
+	bar.size = Vector2(w - 72, h - 24)
+	var rg: Dictionary = n["range"]
+	bar.min_value = float(rg["min"])
+	bar.max_value = float(rg["max"])
+	bar.value = float(n["value"]["v"]) if n["value"]["t"] == "number" else float(rg["min"])
+	bar.set_meta("step", float(rg["step"]))
+	dec.disabled = not on
+	inc.disabled = not on
+	c.set_meta("enabled", on)
+
+
+func _update_meter(c: Control, n: Dictionary) -> void:
+	var w := c.size.x
+	var h := c.size.y
+	var txt: Label = c.get_node("Text")
+	txt.text = ("%s %s" % [n["label"], n["text"]]).strip_edges()
+	txt.position = Vector2(0, 0)
+	txt.size = Vector2(w, 22)
+	var bar: ProgressBar = c.get_node("Bar")
+	bar.position = Vector2(0, 24)
+	bar.size = Vector2(w, h - 24)
+	var has: bool = n["value"]["t"] == "number"
+	bar.set_meta("none", not has)
+	bar.value = float(n["value"]["v"]) if has else bar.min_value
+	var peak: ColorRect = c.get_node("Peak")
+	peak.visible = n["secondary"] != null and has
+	if peak.visible:
+		var f := clampf((float(n["secondary"]) - bar.min_value) / (bar.max_value - bar.min_value), 0.0, 1.0)
+		peak.position = Vector2(f * (w - 2), 24)
+		peak.size = Vector2(2, h - 24)
+	c.set_meta("enabled", n["enabled"])
+
+
+func _update_select(c: Control, n: Dictionary, on: bool) -> void:
+	var w := c.size.x
+	var h := c.size.y
+	var txt: Label = c.get_node("Text")
+	txt.text = "%s: %s" % [n["label"], n["text"]]
+	txt.position = Vector2(0, 0)
+	txt.size = Vector2(w - 72, h)
+	txt.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	var prev: Button = c.get_node("Prev")
+	var nxt: Button = c.get_node("Next")
+	prev.position = Vector2(w - 68, 0)
+	prev.size = Vector2(32, h)
+	nxt.position = Vector2(w - 34, 0)
+	nxt.size = Vector2(32, h)
+	prev.disabled = not on
+	nxt.disabled = not on
+	var ids := []
+	for o in n["options"]:
+		ids.append(o["id"])
+	c.set_meta("options", ids)
+	c.set_meta("selected", str(n["value"]["v"]) if n["value"]["t"] == "text" else "")
+
+
+# ---- what a person does -----------------------------------------------------------------
+
+## A press on a disabled control still reaches the panel: it answers by saying why.
+func _disabled_press(e: InputEvent, b: Button, id: String) -> void:
+	if e is InputEventMouseButton and e.pressed and e.button_index == MOUSE_BUTTON_LEFT and b.disabled:
+		_do(menu.activate(id))
+
+
+func _value_of(id: String) -> float:
+	var bar: ProgressBar = _controls[id].get_node("Bar")
+	return bar.value
+
+
+func _nudge(id: String, dir: int) -> void:
+	var bar: ProgressBar = _controls[id].get_node("Bar")
+	var step := float(bar.get_meta("step", 5.0))
+	set_slider(id, clampf(bar.value + dir * step, bar.min_value, bar.max_value))
+
+
+func _bar_input(e: InputEvent, id: String) -> void:
+	if e is InputEventMouseButton and e.pressed and e.button_index == MOUSE_BUTTON_LEFT:
+		var bar: ProgressBar = _controls[id].get_node("Bar")
+		if _controls[id].get_meta("enabled", true) == false:
+			_do(menu.activate(id))
+			return
+		var f := clampf(e.position.x / maxf(bar.size.x, 1.0), 0.0, 1.0)
+		var v: float = bar.min_value + f * (bar.max_value - bar.min_value)
+		var step := float(bar.get_meta("step", 1.0))
+		set_slider(id, clampf(roundf(v / step) * step, bar.min_value, bar.max_value))
+
+
+func _step_option(id: String, dir: int) -> void:
+	var c: Control = _controls[id]
+	var ids: Array = c.get_meta("options", [])
+	if ids.is_empty():
+		return
+	var i := ids.find(c.get_meta("selected", ""))
+	i = wrapi(i + dir, 0, ids.size())
+	choose(id, str(ids[i]))
+
+
+# ---- headless: do what a click does, and say what is on screen --------------------------
+
+## Press the control with this node id, through its own signal (so a disabled control takes the
+## disabled-press path a laser pointer takes). Returns false when no such control exists.
+func activate(id: String) -> bool:
+	var c: Control = _controls.get(id)
+	if c == null:
+		return false
+	if c is Button and not c.disabled:
+		c.pressed.emit()
+	elif c is Button:
+		_do(menu.activate(id))
+	elif _roles.get(id, "") == "slider" or _roles.get(id, "") == "select":
+		_do(menu.activate(id))
+	else:
+		return false
+	return true
+
+
+func set_slider(id: String, value: float) -> void:
+	_do(menu.set_value(id, value))
+
+
+func choose(id: String, option: String) -> void:
+	_do(menu.select(id, option))
+
+
+## Show one fixed state: a `Reports` as JSON (the clock freezes at its `now_ms`).
+func inject(reports_json: String, ui_json := "") -> void:
+	session = null
+	menu.inject_reports(reports_json)
+	menu.set_ui(ui_json)
+	_apply()
+
+
+func _clean(s: String) -> String:
+	return s.replace("|", " ").replace("\n", " ")
+
+
+func _bool(b: bool) -> String:
+	return "1" if b else "0"
+
+
+## One line per Control with a node id, in tree order, from the Controls' own state.
+func dump() -> PackedStringArray:
+	var out := PackedStringArray()
+	var tab := ""
+	var pages := "1/1"
+	for id in _controls.keys():
+		var c: Control = _controls[id]
+		if id.begins_with("tab.") and c is Button and c.button_pressed:
+			tab = id.substr(4)
+		if id == "pager.label":
+			var rx := RegEx.new()
+			rx.compile("Page (\\d+) of (\\d+)")
+			var m := rx.search(c.text)
+			if m != null:
+				pages = "%s/%s" % [m.get_string(1), m.get_string(2)]
+	out.append("panel|%dx%d|%s|%s" % [int(size.x), int(size.y), tab, pages])
+	for c in get_children():
+		if not c.has_meta("id"):
+			continue
+		out.append(_line(c))
+	return out
+
+
+func _line(c: Control) -> String:
+	var role: String = c.get_meta("role")
+	var enabled := true
+	var value := ""
+	var text := ""
+	match role:
+		"label", "notice":
+			text = c.text
+		"button":
+			enabled = not c.disabled
+			text = c.text
+		"toggle":
+			enabled = not c.disabled
+			text = c.text
+			value = "unknown" if c.get_meta("unknown", false) else ("on" if c.button_pressed else "off")
+		"tab":
+			enabled = not c.disabled
+			text = c.text
+			value = "selected" if c.button_pressed else ""
+		"slider":
+			enabled = not c.get_node("Inc").disabled
+			text = c.get_node("Text").text
+			value = str(roundi(c.get_node("Bar").value))
+		"meter":
+			enabled = c.get_meta("enabled", true)
+			text = c.get_node("Text").text
+			var bar: ProgressBar = c.get_node("Bar")
+			value = "none" if bar.get_meta("none", true) else "%.1f" % bar.value
+		"select":
+			enabled = not c.get_node("Next").disabled
+			text = c.get_node("Text").text
+			value = str(c.get_meta("selected", ""))
+	return "%s|%s|%s|%s|%s|%d,%d,%d,%d" % [
+		c.get_meta("id"), role, _bool(enabled), _clean(value), _clean(text),
+		int(c.position.x), int(c.position.y), int(c.size.x), int(c.size.y)]

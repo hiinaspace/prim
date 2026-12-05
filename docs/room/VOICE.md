@@ -202,6 +202,16 @@ voice --SetState (peers)--> daemon       voice --VoiceReport{ack,state}--> daemo
   answers, 0 for a change the client made itself). `TrackingLease{held}` (0x88, daemon to
   client; sent on voice acquire with the current state and on every tracking acquire/release).
   The client sends `SetState` (the `member/<id>/voice` flags) and then `VoiceReport`.
+- **Meter and test leases (one per requester).** The microphone's level meter and the loopback test
+  are two requesters, and each holds its own lease, so neither can end or prolong the other. A
+  *meter* lease is per `who` (`VoiceMonitor{on, who}`; "menu", "ctl-level-<pid>"): the session keeps
+  one 3 s lease for each and tells voice to monitor while any is live, so a second watcher leaving
+  never closes the microphone under the first. The *test* has its own lease inside voice
+  (`TestOp::Renew`, session `VoiceTest{renew}`): a requester that stops renewing it lets a recording
+  go within about 3 s, and a meter that is still renewing does not keep it alive. The test's lease does
+  not hold the capture stream open; only the recording itself does. The session also writes a
+  structured `voice.phase` (ready, starting, device_error, unavailable, restarting, busy, off) so a
+  client reads the word and not the text of `audio_error`. The owner-state contract above is unchanged.
 - **Mute** drops frames before the encoder. With a real device the capture stream is closed
   while muted (no OS microphone indicator, and a machine with no microphone can listen) and
   opened again at unmute. The gate cuts capture into 20 ms frames and reads the target

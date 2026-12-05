@@ -1,5 +1,6 @@
 mod cowatch;
 mod media;
+mod menu;
 mod movie;
 mod network;
 mod pose;

@@ -18,9 +18,8 @@ var invite_button: Button
 var invite_edit: LineEdit
 var copy_button: Button
 var leave_button: Button
-var voice_label: Label
-var mic_button: CheckButton
-var deafen_button: CheckButton
+var voice_button: Button
+var voice_panel # VoicePanel (ui/voice_panel.gd): the voice and audio menu, a popup beside this panel
 var quit_button: Button
 var status: Label
 var error_label: Label
@@ -143,20 +142,12 @@ func setup(s, v = null) -> void:
 	_room_box.add_child(roster)
 	if video != null:
 		_build_watch()
-	voice_label = Label.new()
-	voice_label.name = "VoiceOff"
-	voice_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	voice_label.add_theme_color_override("font_color", Color(1.0, 0.55, 0.45))
-	voice_label.visible = false
-	_room_box.add_child(voice_label)
-	mic_button = CheckButton.new()
-	mic_button.text = "Microphone on"
-	mic_button.toggled.connect(func(on): session.set_mic(on))
-	_room_box.add_child(mic_button)
-	deafen_button = CheckButton.new()
-	deafen_button.text = "Deafen (hear no one)"
-	deafen_button.toggled.connect(func(on): session.set_deafen(on))
-	_room_box.add_child(deafen_button)
+	voice_button = Button.new()
+	voice_button.name = "VoiceAudio"
+	voice_button.text = "Voice and audio"
+	voice_button.toggle_mode = true
+	voice_button.toggled.connect(func(on): voice_panel.visible = on)
+	_room_box.add_child(voice_button)
 	leave_button = Button.new()
 	leave_button.text = "Leave room"
 	leave_button.pressed.connect(func(): session.leave_room())
@@ -165,6 +156,18 @@ func setup(s, v = null) -> void:
 	quit_button.text = "Quit Prim (ends the room session and voice)"
 	quit_button.pressed.connect(func(): session.leave_and_quit())
 	root.add_child(quit_button)
+	# The voice and audio menu: a fixed-size popup to the left of this panel (top right of the
+	# screen, as the old toggles were). Closed until the person opens it; closed holds nothing.
+	voice_panel = preload("res://ui/voice_panel.gd").new()
+	voice_panel.visible = false
+	voice_panel.set_anchors_preset(Control.PRESET_TOP_RIGHT)
+	voice_panel.grow_horizontal = Control.GROW_DIRECTION_BEGIN
+	add_child(voice_panel)
+	voice_panel.setup(session, video)
+	voice_panel.offset_right = -472
+	voice_panel.offset_left = voice_panel.offset_right - voice_panel.custom_minimum_size.x
+	voice_panel.offset_top = 16
+	voice_panel.offset_bottom = 16 + voice_panel.custom_minimum_size.y
 	session.changed.connect(refresh)
 	refresh()
 
@@ -193,19 +196,8 @@ func refresh() -> void:
 	if invite_edit.text != s.invite:
 		invite_edit.text = s.invite
 		copy_button.text = "Copy"
-	if mic_button.button_pressed != s.voice.get("mic", false):
-		mic_button.set_pressed_no_signal(s.voice.get("mic", false))
-	if deafen_button.button_pressed != s.voice.get("deaf", false):
-		deafen_button.set_pressed_no_signal(s.voice.get("deaf", false))
-	# No voice process (no audio device, another program holds it, never started): say why and
-	# disable the controls, instead of toggles that snap back.
-	var off: String = s.voice_off_reason()
-	voice_label.visible = off != ""
-	voice_label.text = "Voice off: %s" % off if off != "" else ""
-	# Muting is always possible: a live microphone's toggle stays enabled even when the
-	# audio is not ready, so no state leaves the person unable to turn it off.
-	mic_button.disabled = not s.voice_ready() and not s.voice.get("mic", false)
-	deafen_button.disabled = not s.voice_ready()
+	if ph != "in_room" and voice_button.button_pressed:
+		voice_button.button_pressed = false # emits toggled: the popup closes with the room
 	invite_button.disabled = s.lifecycle != "open"
 	copy_button.disabled = s.invite == ""
 	var lines := PackedStringArray()

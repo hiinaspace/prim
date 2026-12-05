@@ -1,4 +1,4 @@
-# Drives the REAL room menu against a REAL `prim session` so a person's click on the microphone or
+# Drives the REAL voice panel (ui/voice_panel.gd, bound to prim-view) against a REAL `prim session` so a person's click on the microphone or
 # deafen toggle can be exercised end to end: godot --headless --audio-driver Dummy --path client --script <this> -- <dir>
 # (from a bundle with the native extension staged; PRIM_SOCKET names the session's room socket).
 #
@@ -19,7 +19,7 @@ func _init() -> void:
 	var args := OS.get_cmdline_user_args()
 	dir = args[0] if args.size() > 0 else ""
 	var S = load("res://net/room_session.gd")
-	var M = load("res://ui/room_menu.gd")
+	var M = load("res://ui/voice_panel.gd")
 	sess = S.new()
 	root.add_child(sess)
 	var client := PrimClient.new() # a node: it must be in the tree to receive replies
@@ -28,17 +28,39 @@ func _init() -> void:
 	sess.setup(client, OS.get_environment("PRIM_SOCKET"), "tester")
 	menu = M.new()
 	root.add_child(menu)
-	menu.setup(sess)
+	menu.setup(sess, null, OS.get_environment("PRIM_SOCKET"))
 
+func _line(id: String) -> PackedStringArray:
+	for l in menu.dump():
+		if l.begins_with(id + "|"):
+			return l.split("|")
+	return PackedStringArray()
+
+func _on(id: String) -> bool: return _line(id).size() > 3 and _line(id)[3] == "on"
+func _off(id: String) -> bool: return _line(id).size() > 2 and _line(id)[2] != "1"
+
+## What the panel's own Controls show, in the shape the driver (test-voice-desktop-audio.py) reads.
 func _snapshot(id: int, blocked: bool) -> Dictionary:
+	var notice := _line("notice.voice")
+	var text := notice[4] if notice.size() > 4 else ""
 	return {
 		"id": id, "blocked": blocked,
-		"mic_pressed": menu.mic_button.button_pressed, "deaf_pressed": menu.deafen_button.button_pressed,
-		"mic_disabled": menu.mic_button.disabled, "deaf_disabled": menu.deafen_button.disabled,
-		"label_visible": menu.voice_label.visible, "label": menu.voice_label.text,
+		"mic_pressed": _on("voice.mic"), "deaf_pressed": _on("voice.deaf"),
+		"mic_disabled": _off("voice.mic"), "deaf_disabled": _off("voice.deaf"),
+		"label_visible": text != "", "label": text,
+		"dump": menu.dump(),
 		"voice": sess.voice,
 		"session_ready": sess.session_ready, "session_error": sess._session_error, "phase": sess.phase, "error": sess.error,
 	}
+
+## A person's press on the toggle `id`, wanting it `on`: nothing to do when it already shows that
+## (the old check button did not emit then either); a disabled toggle is not pressed (blocked).
+func _press(id: String, on: bool) -> bool:
+	if _off(id):
+		return true
+	if _on(id) != on:
+		menu.activate(id)
+	return false
 
 func _process(dt: float) -> bool:
 	if dir == "":
@@ -64,25 +86,25 @@ func _process(dt: float) -> bool:
 			quit(0)
 			return false
 		"mic":
-			blocked = menu.mic_button.disabled
-			if not blocked:
-				menu.mic_button.button_pressed = bool(c.get("on", false)) # emits toggled, as a click does
+			blocked = _press("voice.mic", bool(c.get("on", false)))
 		"mic_rapid":
 			# Unmute and mute again before any reply: two clicks in one frame.
-			blocked = menu.mic_button.disabled
+			blocked = _off("voice.mic")
 			if not blocked:
-				menu.mic_button.button_pressed = true
-				menu.mic_button.button_pressed = false
+				menu.activate("voice.mic")
+				menu.activate("voice.mic")
 		"deaf_rapid":
-			blocked = menu.deafen_button.disabled
+			blocked = _off("voice.deaf")
 			if not blocked:
-				menu.deafen_button.button_pressed = true
-				menu.deafen_button.button_pressed = false
+				menu.activate("voice.deaf")
+				menu.activate("voice.deaf")
 		"deaf":
-			blocked = menu.deafen_button.disabled
-			if not blocked:
-				menu.deafen_button.button_pressed = bool(c.get("on", false))
+			blocked = _press("voice.deaf", bool(c.get("on", false)))
+		"press":
+			# Any control by node id, as a click: a disabled one answers in the notice instead.
+			blocked = _off(str(c.get("node", "")))
+			menu.activate(str(c.get("node", "")))
 	pending = {"id": int(c.get("id", 0)), "blocked": blocked}
 	# Let the session's reply and a couple of status polls reach the menu.
-	settle = 1.2
+	settle = 0.1 if str(c.get("op", "")) in ["snapshot", "press"] else 1.2
 	return false

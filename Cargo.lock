@@ -4468,6 +4468,7 @@ dependencies = [
  "prim-cowatch",
  "prim-events",
  "prim-movie",
+ "prim-view",
  "prim-watch",
  "rustfft",
  "serde",
