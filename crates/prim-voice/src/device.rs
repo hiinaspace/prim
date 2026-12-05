@@ -65,7 +65,7 @@ fn error_callback(sh: &Arc<Shared>) -> impl FnMut(cpal::Error) + Send + 'static 
 #[cfg(feature = "device")]
 fn test_fail_open(want: &Option<crate::audio::DeviceRef>) -> Result<()> {
     if let (Ok(bad), Some(w)) = (std::env::var("PRIM_VOICE_TEST_FAIL_OPEN"), want) {
-        if !bad.is_empty() && w.id == bad {
+        if bad.split(',').any(|b| !b.is_empty() && w.id == b) {
             anyhow::bail!("the device did not open (test fault)");
         }
     }

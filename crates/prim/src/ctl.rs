@@ -502,7 +502,7 @@ async fn voice(socket: &std::path::Path, args: &Args) -> Result<ExitCode> {
 /// The words that choose devices and volumes (through the session).
 const AUDIO_WORDS: &[&str] = &["devices", "input", "output", "volume", "person-volume"];
 
-/// Percent word to a slider position (0..=150).
+/// Percent word to a slider position (0..=200).
 fn parse_percent(s: &str) -> Result<u32, String> {
     let v: u32 = s.trim_end_matches('%').parse().map_err(|_| format!("{s:?} is not a number from 0 to {}", prim_client::audiostate::MAX_PERCENT))?;
     if v > prim_client::audiostate::MAX_PERCENT {
@@ -512,7 +512,7 @@ fn parse_percent(s: &str) -> Result<u32, String> {
 }
 
 /// `prim ctl voice devices | input ID|default | output ID|default | volume N | person-volume KEY N`
-/// (N is the slider position, 0..=150: 100 is unity, 0 is off). Each goes through the session.
+/// (N is the slider position, 0..=200: 100 is unity, 0 is off). Each goes through the session.
 fn voice_audio(socket: &std::path::Path, args: &Args) -> ExitCode {
     use prim_client::session::{SessionClient, SessionRequest};
     let p = &args.positional;
