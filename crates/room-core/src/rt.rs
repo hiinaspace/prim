@@ -729,7 +729,8 @@ mod tests {
             vec![0x87, 1, 0, 0, 0, 1, 1],
             // audio control: req 0, unknown op, a seconds value on a cancel, too long a test
             vec![0x89, 0, 0, 0, 0, 0, 0, 0],
-            vec![0x89, 1, 0, 0, 0, 0, 3, 0],
+            vec![0x89, 1, 0, 0, 0, 0, 4, 0],
+            vec![0x89, 1, 0, 0, 0, 0, 3, 2],
             vec![0x89, 1, 0, 0, 0, 0, 1, 4],
             vec![0x89, 1, 0, 0, 0, 0, 2, 11],
             // audio report: absent level with numbers, unknown state, a reason that is not text
