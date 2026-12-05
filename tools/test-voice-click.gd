@@ -29,8 +29,13 @@ func _init() -> void:
 	menu = M.new()
 	root.add_child(menu)
 	menu.setup(sess, null, OS.get_environment("PRIM_SOCKET"))
+	# The popup is closed, as when a person only clicks the toggles in passing: no meter is held
+	# open by it (the meter's own lease has its own checks in test-voice-meter.py). The Controls
+	# of a closed panel are only refreshed on demand, below.
+	menu.visible = false
 
 func _line(id: String) -> PackedStringArray:
+	menu._apply()
 	for l in menu.dump():
 		if l.begins_with(id + "|"):
 			return l.split("|")

@@ -115,13 +115,10 @@ func _take_status(d: Dictionary) -> void:
 # ---- intents ----------------------------------------------------------------------------
 
 func _do(intents_json: String) -> void:
-	if intents_json == "[]" or intents_json == "":
-		return
-	var list = JSON.parse_string(intents_json)
-	if typeof(list) != TYPE_ARRAY:
-		return
-	for i in list:
-		_exec(i)
+	var list = JSON.parse_string(intents_json) if intents_json != "" else []
+	if typeof(list) == TYPE_ARRAY:
+		for i in list:
+			_exec(i)
 	if is_visible_in_tree() or session == null:
 		_apply()
 

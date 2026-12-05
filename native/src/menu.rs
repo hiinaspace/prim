@@ -54,7 +54,8 @@ impl PrimMenu {
         if self.fixed_ms >= 0 {
             self.fixed_ms as u64
         } else {
-            self.t0.elapsed().as_millis() as u64
+            // An hour past zero: a report's age is subtracted from this and must not underflow.
+            3_600_000 + self.t0.elapsed().as_millis() as u64
         }
     }
 
