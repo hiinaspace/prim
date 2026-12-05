@@ -1,7 +1,6 @@
 //! Spawning children of the session: detached (the room daemon) or tied to it (voice).
 
 use std::fs::File;
-use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 
 use prim_client::paths;
@@ -62,11 +61,10 @@ pub fn spawn(args: &[String], log: &str) -> std::io::Result<Child> {
 
 type Job = (Vec<String>, String, std::sync::mpsc::Sender<std::io::Result<Child>>);
 
-/// Like [`spawn`], but the child dies with this session (Linux parent-death signal, SIGTERM),
+/// Like [`spawn`], but the child dies with this session (Linux parent-death signal, SIGTERM; a kill-on-close Job Object on Windows),
 /// so a voice client can never outlive the program that decides whether its microphone may
 /// be live. The signal fires when the *thread* that forked exits, so the fork is done by one
-/// thread that lives as long as the process. (On Windows the same rule is a Job Object with
-/// kill-on-close; see docs/room/VOICE.md.)
+/// thread that lives as long as the process (the Job Object on Windows has no such rule).
 pub fn spawn_tied(args: &[String], log: &str) -> std::io::Result<Child> {
     use std::sync::{mpsc, Mutex, OnceLock};
     static TX: OnceLock<Mutex<mpsc::Sender<Job>>> = OnceLock::new();
@@ -96,28 +94,27 @@ fn spawn_with(args: &[String], log: &str, tied: bool) -> std::io::Result<Child> 
         .stdin(Stdio::null())
         .stdout(log_file(log)?)
         .stderr(log_file(log)?);
-    // SAFETY: setsid is async-signal-safe; own session so nothing that happens to the
-    // launcher (its terminal, scope or process group) reaches this process.
-    let parent = unsafe { libc::getpid() };
-    unsafe {
-        c.pre_exec(move || {
-            libc::setsid();
-            if tied {
-                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM as libc::c_ulong);
-                // The parent may have died before the signal was armed.
-                if libc::getppid() != parent {
-                    libc::_exit(1);
-                }
-            }
-            Ok(())
-        });
+    // Own session/console, so nothing that happens to the launcher (its terminal, scope or
+    // process group) reaches this process.
+    if tied {
+        prim_sys::proc::detach(&mut c);
+        prim_sys::proc::tie_to_parent(&mut c, false)?;
+    } else {
+        // Meant to outlive this process, so it must not join its kill-on-close job.
+        prim_sys::proc::survive_parent(&mut c);
     }
-    c.spawn()
+    let child = c.spawn()?;
+    if tied {
+        if let Err(e) = prim_sys::proc::adopt(&child) {
+            let mut child = child;
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(e);
+        }
+    }
+    Ok(child)
 }
 
 pub fn terminate(pid: i32) {
-    // SAFETY: plain signal to a pid this process spawned or verified from /proc.
-    unsafe {
-        libc::kill(pid, libc::SIGTERM);
-    }
+    prim_sys::proc::terminate(pid as u32);
 }

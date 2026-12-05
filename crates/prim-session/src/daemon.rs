@@ -1,7 +1,6 @@
 //! The room daemon as a child of the session: start it, notice when it is up or gone,
 //! stop it with a protocol request (not signals), adopt one that is already running.
 
-use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::process::Child;
 use std::time::{Duration, Instant};
@@ -9,7 +8,7 @@ use std::time::{Duration, Instant};
 use prim_client::chat::clip;
 use prim_client::client::Client;
 use prim_client::paths;
-use prim_client::transport::UnixTransport;
+use prim_client::transport::LocalTransport;
 use prim_client::wire::{ReplyJson, Request};
 
 use crate::procs;
@@ -38,7 +37,7 @@ pub struct Room {
 }
 
 pub fn alive(sock: &Path) -> bool {
-    UnixStream::connect(sock).is_ok()
+    prim_sys::ipc::alive(sock)
 }
 
 impl Room {
@@ -102,7 +101,10 @@ impl Room {
             }
         };
         args.push(format!("--socket={}", sock.display()));
-        args.push(format!("--rt-socket={}", paths::rt_socket(sock).display()));
+        // The realtime voice lane exists on Linux only so far (W2 brings it to Windows).
+        if cfg!(unix) {
+            args.push(format!("--rt-socket={}", paths::rt_socket(sock).display()));
+        }
         args.extend(extra);
         for var in ["PRIM_SESSION_DAEMON_ARGS", "PRIM_UI_DAEMON_ARGS"] {
             if let Ok(extra) = std::env::var(var) {
@@ -178,7 +180,7 @@ impl Room {
     /// go. Falls back to SIGTERM on a child we started.
     pub fn stop(&mut self, sock: &Path) {
         if alive(sock) {
-            let c = Client::start(UnixTransport::new(sock));
+            let c = Client::start(LocalTransport::new(sock));
             let deadline = Instant::now() + Duration::from_secs(2);
             while !c.is_connected() && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(10));
@@ -210,7 +212,7 @@ impl Room {
     /// Tell the room we are leaving (so others see it), then stop the daemon.
     pub fn leave_and_stop(&mut self, sock: &Path) {
         if alive(sock) {
-            let c = Client::start(UnixTransport::new(sock));
+            let c = Client::start(LocalTransport::new(sock));
             let deadline = Instant::now() + Duration::from_secs(2);
             while !c.is_connected() && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(10));

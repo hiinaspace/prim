@@ -7,6 +7,9 @@
 //!
 //! Each test starts its own session in its own directory, so they run side by side.
 
+// Linux-only for now: these drive unix sockets, signals and /proc (Windows round W2).
+#![cfg(unix)]
+
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};

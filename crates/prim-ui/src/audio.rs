@@ -8,8 +8,6 @@
 //! `audio.json` (the same file `prim voice` reads), never in room state.
 
 use std::io::BufRead;
-use std::os::unix::fs::FileExt;
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{channel, Receiver};
@@ -59,11 +57,7 @@ pub fn settings_path() -> PathBuf {
     if let Some(p) = std::env::var_os("PRIM_AUDIO_SETTINGS").filter(|v| !v.is_empty()) {
         return PathBuf::from(p);
     }
-    let base = std::env::var_os("XDG_CONFIG_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
-        .unwrap_or_else(|| PathBuf::from("."));
+    let base = prim_sys::paths::config_home();
     base.join("prim").join("audio.json")
 }
 
@@ -152,7 +146,7 @@ pub struct Reading {
 pub fn read_levels(path: &Path) -> Option<Reading> {
     let f = std::fs::File::open(path).ok()?;
     let mut b = [0u8; 32];
-    f.read_exact_at(&mut b, 0).ok()?;
+    prim_sys::fs::read_exact_at(&f, &mut b, 0).ok()?;
     if &b[0..4] != b"LVL1" {
         return None;
     }
@@ -162,14 +156,22 @@ pub fn read_levels(path: &Path) -> Option<Reading> {
 
 /// Helpers die with the window: unlike voice (which keeps you in the room), the meter and
 /// the test only make sense while the panel is on screen.
-fn die_with_parent(c: &mut Command) -> &mut Command {
-    unsafe {
-        c.pre_exec(|| {
-            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
-            Ok(())
-        });
+fn die_with_parent(c: &mut Command) -> std::io::Result<&mut Command> {
+    prim_sys::proc::own_group(c);
+    prim_sys::proc::tie_to_parent(c, false)?;
+    Ok(c)
+}
+
+/// Start a helper that dies with this process. If it cannot be confirmed inside the
+/// kill-on-close job it is killed and reaped, never left running untied.
+fn spawn_tied(c: &mut Command) -> std::io::Result<std::process::Child> {
+    let mut child = die_with_parent(c)?.spawn()?;
+    if let Err(e) = prim_sys::proc::adopt(&child) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(e);
     }
-    c
+    Ok(child)
 }
 
 /// Frequency of the private tone "microphone" in test mode (0: silence).
@@ -291,12 +293,13 @@ impl Panel {
             args.push(format!("--capture=tone:{}", test_tone()));
             args.push("--output=null".into());
         }
-        let spawned = die_with_parent(Command::new(supervise::exe()).args(&args))
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .process_group(0)
-            .spawn();
+        let spawned = spawn_tied(
+            Command::new(supervise::exe())
+                .args(&args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null()),
+        );
         match spawned {
             Ok(mut child) => {
                 let out = child.stdout.take().unwrap();
@@ -341,13 +344,14 @@ impl Panel {
         if self.test_mode {
             args.push(format!("--capture=tone:{}", test_tone()));
         }
-        self.meter = die_with_parent(Command::new(supervise::exe()).args(&args))
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .process_group(0)
-            .spawn()
-            .ok();
+        self.meter = spawn_tied(
+            Command::new(supervise::exe())
+                .args(&args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null()),
+        )
+        .ok();
     }
 
     /// The meter child must follow the settings that choose the device.

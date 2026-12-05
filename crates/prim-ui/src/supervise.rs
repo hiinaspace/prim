@@ -1,13 +1,11 @@
 //! What the dev window still does by itself: launch other clients (`prim watch`) and short
 //! audio helpers. The room daemon and `prim voice` are the session supervisor's
 //! (`prim session`, crate `prim-session`); [`start_daemon`], [`stop_daemon`] and [`Voice`]
-//! here only send it requests. Unix only, like the daemon itself.
+//! here only send it requests.
 
 use std::collections::VecDeque;
 use prim_client::session::{SessionClient, SessionRequest};
 use std::fs::File;
-use std::os::unix::net::UnixStream;
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -24,11 +22,7 @@ pub fn exe() -> PathBuf {
 
 /// Where the window keeps logs of what it spawned.
 pub fn log_dir() -> PathBuf {
-    let base = std::env::var_os("XDG_STATE_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))
-        .unwrap_or_else(|| PathBuf::from("."));
+    let base = prim_sys::paths::state_home();
     let d = base.join("prim").join("ui");
     let _ = std::fs::create_dir_all(&d);
     d
@@ -53,7 +47,7 @@ pub fn meter_levels_path(socket: &Path) -> PathBuf {
 }
 
 pub fn daemon_alive(socket: &Path) -> bool {
-    UnixStream::connect(socket).is_ok()
+    prim_sys::ipc::alive(socket)
 }
 
 fn log_file(name: &str) -> Result<File> {
@@ -83,8 +77,8 @@ pub(crate) fn command(args: &[String], log: &str) -> Result<Command> {
     c.args(args)
         .stdin(Stdio::null())
         .stdout(log_file(log)?)
-        .stderr(log_file(log)?)
-        .process_group(0);
+        .stderr(log_file(log)?);
+    prim_sys::proc::own_group(&mut c);
     Ok(c)
 }
 
@@ -108,10 +102,7 @@ pub fn start_daemon(mode: &StartMode, socket: &Path) -> Result<()> {
 }
 
 pub fn terminate(pid: i32) {
-    // SAFETY: plain signal to a pid we started ourselves.
-    unsafe {
-        libc::kill(pid, libc::SIGTERM);
-    }
+    prim_sys::proc::terminate(pid as u32);
 }
 
 /// Leave the room and stop the daemon (and voice), through the session.
@@ -177,7 +168,16 @@ impl Supervised {
 
     pub fn start(&mut self, args: &[String]) -> Result<()> {
         self.stop(); // never overwrite (and so orphan) a live child
-        let c = command(args, &format!("{}.log", self.id))?.spawn()?;
+        let mut cmd = command(args, &format!("{}.log", self.id))?;
+        // Helpers started from the window go away with it, even if it dies abruptly.
+        prim_sys::proc::tie_to_parent(&mut cmd, false)?;
+        let mut c = cmd.spawn()?;
+        if let Err(e) = prim_sys::proc::adopt(&c) {
+            // Never drop a live child we could not tie down.
+            let _ = c.kill();
+            let _ = c.wait();
+            return Err(e.into());
+        }
         self.child = Some(c);
         self.state = ProcState::Running;
         Ok(())

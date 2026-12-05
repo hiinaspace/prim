@@ -1,11 +1,10 @@
 //! The daemon's state directory: `identity.key`, `incarnation`, `room.bin`.
 //!
-//! Default location `$XDG_STATE_HOME/prim/rooms/<room-hex>/` (or `~/.local/state/...`).
+//! Default location `$XDG_STATE_HOME/prim/rooms/<room-hex>/` (or `~/.local/state/...`; `%LOCALAPPDATA%\prim\rooms\...` on Windows).
 //! These are small and worth keeping, so no `CACHEDIR.TAG` here.
 
 use std::fs;
 use std::io::Write;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use room_core::ids::{Identity, RoomId};
@@ -14,12 +13,9 @@ use room_core::ids::{Identity, RoomId};
 pub fn atomic_write(path: &Path, bytes: &[u8], mode: u32) -> std::io::Result<()> {
     let tmp = path.with_extension("tmp");
     {
-        let mut f = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(mode)
-            .open(&tmp)?;
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        let mut f = prim_sys::fs::create_mode(&mut opts, mode).open(&tmp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
     }
@@ -28,11 +24,7 @@ pub fn atomic_write(path: &Path, bytes: &[u8], mode: u32) -> std::io::Result<()>
 
 /// Root of all rooms' state dirs.
 pub fn rooms_root() -> PathBuf {
-    let base = std::env::var_os("XDG_STATE_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local").join("state")))
-        .unwrap_or_else(|| PathBuf::from("."));
+    let base = prim_sys::paths::state_home();
     base.join("prim").join("rooms")
 }
 
@@ -57,8 +49,7 @@ impl StateDir {
     /// Open (creating, mode 0700) a state dir.
     pub fn open(path: impl Into<PathBuf>) -> std::io::Result<Self> {
         let path = path.into();
-        fs::create_dir_all(&path)?;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
+        prim_sys::fs::private_dir(&path)?;
         Ok(Self { path })
     }
 
@@ -146,17 +137,22 @@ mod tests {
 
     #[test]
     fn identity_incarnation_and_modes() {
+        #[cfg(unix)]
+        use std::os::unix::fs::PermissionsExt;
         let d = tempfile::tempdir().unwrap();
         let s = StateDir::open(d.path().join("r")).unwrap();
         let a = s.load_or_create_identity().unwrap();
         let b = s.load_or_create_identity().unwrap();
         assert_eq!(a.key(), b.key());
-        let mode = fs::metadata(s.identity_path())
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(mode, 0o600);
+        #[cfg(unix)]
+        {
+            let mode = fs::metadata(s.identity_path())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
         assert_eq!(s.bump_incarnation().unwrap(), 1);
         assert_eq!(s.bump_incarnation().unwrap(), 2);
         assert_eq!(s.bump_incarnation().unwrap(), 3);

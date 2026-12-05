@@ -262,7 +262,7 @@ impl Owner {
     /// The link thread: keep asking voice, and keep telling it what is wanted until it
     /// agrees. Runs for the life of the session.
     pub fn run_link(self: Arc<Self>, sock: PathBuf) {
-        let client = prim_client::Client::start(prim_client::transport::UnixTransport::new(sock));
+        let client = prim_client::Client::start(prim_client::transport::LocalTransport::new(sock));
         loop {
             let (pid, incarnation, epoch, gen, want_mic, want_deaf, push) = {
                 let mut g = self.lock();
@@ -488,6 +488,12 @@ impl Voice {
     /// Keep this a single place: how a start is made.
     fn start(&mut self, sock: &Path, takeover: bool) {
         self.retry_at = None;
+        if !cfg!(unix) {
+            // No realtime voice socket on this platform yet: say so instead of retrying.
+            self.state = "failed";
+            self.detail = "voice is not available on Windows yet".into();
+            return;
+        }
         self.audio_state = Some(paths::voice_audio_state(sock));
         let incarnation = random_incarnation();
         let args = self.args(sock, takeover, incarnation);

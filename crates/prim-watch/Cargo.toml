@@ -10,6 +10,7 @@ description = "prim watch: a standalone mpv player that cowatches through the ro
 anyhow = "1"
 data-encoding = "2"
 libc = "0.2"
+prim-sys = { path = "../prim-sys" }
 prim-client = { path = "../prim-client" }
 prim-cowatch = { path = "../prim-cowatch" }
 prim-room = { path = "../prim-room" }

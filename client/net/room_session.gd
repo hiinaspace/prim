@@ -68,7 +68,7 @@ func setup(c: PrimClient, sock: String, default_name: String) -> void:
 		extra_args = PackedStringArray(env_args.split(" ", false))
 	# The session spawns `prim` itself; point it at a dev build when there is one.
 	if OS.get_environment("PRIM_BIN") == "":
-		var dev := ProjectSettings.globalize_path("res://../target/debug/prim")
+		var dev := ProjectSettings.globalize_path("res://../target/debug/prim" + (".exe" if OS.get_name() == "Windows" else ""))
 		if FileAccess.file_exists(dev):
 			OS.set_environment("PRIM_BIN", dev)
 	# The name a member gets when it has none is written by PrimClient (prim-client).

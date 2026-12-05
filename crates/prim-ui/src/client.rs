@@ -8,6 +8,6 @@ pub use prim_client::room::RoomOpts as AttachOpts;
 
 /// Attach to the daemon at `socket`; fails if nothing answers there.
 pub async fn attach(socket: &std::path::Path, opts: AttachOpts) -> std::io::Result<Handle> {
-    drop(std::os::unix::net::UnixStream::connect(socket)?);
-    Ok(Handle::attach(prim_client::transport::UnixTransport::new(socket), opts))
+    drop(prim_sys::ipc::connect(socket)?);
+    Ok(Handle::attach(prim_client::transport::LocalTransport::new(socket), opts))
 }

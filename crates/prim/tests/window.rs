@@ -4,6 +4,9 @@
 //! reads every frame, and voice runs under a real `prim session` process. Voice uses the private test sinks (a tone "microphone", a null
 //! output): never real speakers or a real microphone.
 
+// Linux-only for now: these drive unix sockets, signals and /proc (Windows round W2).
+#![cfg(unix)]
+
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -15,7 +18,7 @@ use prim_room::transport::iroh::{IrohConfig, IrohTransport, PeerAddrs, RelaySett
 use prim_client::chat::Clients;
 use prim_client::room::{send_chat_once, Cmd, Delivery, Handle, Model, Presence, RoomOpts};
 use prim_client::session::{SessionClient, SessionRequest};
-use prim_client::transport::UnixTransport;
+use prim_client::transport::LocalTransport;
 use room_core::api::Timing;
 
 /// The blocking waits of `Handle`, usable from async tests without stalling the runtime.
@@ -93,7 +96,7 @@ impl Fleet {
         .await
         .unwrap();
         let win = Handle::attach(
-            UnixTransport::new(&socket),
+            LocalTransport::new(&socket),
             RoomOpts {
                 chat: true,
                 default_name: Some(name.to_string()),
@@ -192,7 +195,7 @@ async fn roster_chat_voice_and_non_members() {
         .unwrap();
 
     // `prim ctl chat send` reaches the other member and this machine's own window.
-    let (ok, total, failed) = tokio::task::block_in_place(|| send_chat_once(UnixTransport::new(&a.socket), "from a script", Duration::from_secs(5))).unwrap();
+    let (ok, total, failed) = tokio::task::block_in_place(|| send_chat_once(LocalTransport::new(&a.socket), "from a script", Duration::from_secs(5))).unwrap();
     assert_eq!((ok, total, failed.len()), (1, 1, 0));
     b.win.wait_until_a(5, "script line at bob", || lines(&b.win).contains(&("alice".into(), "from a script".into()))).await.unwrap();
     a.win.wait_until_a(5, "script line at own window", || lines(&a.win).contains(&("alice".into(), "from a script".into()))).await.unwrap();
