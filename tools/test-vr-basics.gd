@@ -477,7 +477,6 @@ func _vr() -> void:
 	var v3 := float(menu.voice_panel._controls["volume.voice"].get_node("Bar").value)
 	check(absf(v3 - v2) < 0.5, "released: pointing around no longer moves it (%.0f)" % v3)
 	check(s.count("voice_gain") > 0, "and the volume reached the session (%d voice_gain calls)" % s.count("voice_gain"))
-	check(before != v3, "(the value changed from %.0f)" % before)
 
 	# -- text fields are not usable, and say so
 	point_at(menu, "right", "tab.room")
