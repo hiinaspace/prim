@@ -271,40 +271,40 @@ func _init() -> void:
 	check(_draw_of(panel, "room.invitetext") == "readonly", "and the dump says it draws read-only")
 
 	# The mute hint: muted and talking shows it, silence fades it, unmuted never, nothing is sent.
-	var t := 20000
-	panel.inject(JSON.stringify(hud_reports(t, null)))
+	var tm := 20000
+	panel.inject(JSON.stringify(hud_reports(tm, null)))
 	check(panel.dump()[panel.dump().size() - 1] == "hud|mute|0|0.00||", "nothing shows at first: " + panel.dump()[panel.dump().size() - 1])
 	var hl := ""
 	for i in 10:
-		t += 100
-		panel.advance(JSON.stringify(hud_reports(t, -25.0)))
+		tm += 100
+		panel.advance(JSON.stringify(hud_reports(tm, -25.0)))
 	hl = panel.hud.dump_line()
 	check(hl == "hud|mute|1|1.00|speaking_muted|You are muted", "muted and talking: the hint is drawn: " + hl)
 	check(panel.hud.visible and panel.hud.modulate.a == 1.0, "the Control itself is visible at full alpha")
 	check(panel.dump()[panel.dump().size() - 1] == hl, "the panel dump carries the hint line")
 	check(panel.hud.mouse_filter == Control.MOUSE_FILTER_IGNORE, "the hint takes no clicks")
 	for i in 8:
-		t += 100
-		panel.advance(JSON.stringify(hud_reports(t, -80.0)))
+		tm += 100
+		panel.advance(JSON.stringify(hud_reports(tm, -80.0)))
 	check(panel.hud.visible and panel.hud.modulate.a == 1.0, "held right after the speech stops")
 	for i in 3:
-		t += 100
-		panel.advance(JSON.stringify(hud_reports(t, -80.0)))
+		tm += 100
+		panel.advance(JSON.stringify(hud_reports(tm, -80.0)))
 	var mid: float = panel.hud.modulate.a
 	check(mid > 0.0 and mid < 1.0, "then fading: alpha %.2f" % mid)
 	for i in 8:
-		t += 100
-		panel.advance(JSON.stringify(hud_reports(t, -80.0)))
+		tm += 100
+		panel.advance(JSON.stringify(hud_reports(tm, -80.0)))
 	check(not panel.hud.visible and panel.hud.modulate.a == 0.0, "gone within 1.9 s of the last speech: " + panel.hud.dump_line())
 	check(panel.menu.hud_monitor(), "while muted the hint wants the level")
 	# unmuted + talking: not shown (the unmute itself shows 'Mic on' for a moment, not the speech)
 	for i in 20:
-		t += 100
-		panel.advance(JSON.stringify(hud_reports(t, -20.0, true)))
+		tm += 100
+		panel.advance(JSON.stringify(hud_reports(tm, -20.0, true)))
 	check(panel.hud.dump_line().contains("unmuted") or not panel.hud.visible, "unmuted: no speech hint: " + panel.hud.dump_line())
 	for i in 30:
-		t += 100
-		panel.advance(JSON.stringify(hud_reports(t, -20.0, true)))
+		tm += 100
+		panel.advance(JSON.stringify(hud_reports(tm, -20.0, true)))
 	check(not panel.hud.visible and not panel.menu.hud_monitor(), "unmuted and talking: nothing, and no extra lease: " + panel.hud.dump_line())
 	# the tree and the Controls agree on the hint in every one of those states
 	check(panel.dump() == panel.menu.expected_dump(), "the hint line equals the tree's")

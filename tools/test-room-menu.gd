@@ -54,7 +54,10 @@ func _initialize() -> void:
 		check(false, "the native extension provides PrimMenu")
 		quit(1)
 		return
+	root.size = Vector2i(1280, 720)
 	var s := _Session.new()
+	s.voice = {"running": true, "wanted": true, "mic": false, "deaf": false, "state": "running", "detail": "", "pid": 7, "starts": 1,
+		"audio_open": true, "audio_error": "", "phase": "ready"}
 	root.add_child(s)
 	var menu = load("res://ui/room_menu.gd").new()
 	root.add_child(menu)
@@ -65,7 +68,9 @@ func _initialize() -> void:
 	# Closed: nothing of the menu is on screen. Only the one-line hint remains.
 	check(not menu.open and not menu.menu_visible(), "the menu starts closed")
 	var vis: Array = _visible_controls(menu)
-	check(vis == ["Hint"], "closed: the only visible Control is the Esc hint: %s" % [vis])
+	# (HudHolder is the empty frame the mute hint sits in; the hint itself is hidden until muted speech)
+	check(vis == ["HudHolder", "Hint"] or vis == ["Hint", "HudHolder"], "closed: nothing but the Esc hint line and the hint's empty frame: %s" % [vis])
+	check(not menu.hud().visible, "closed and quiet: the mute hint itself is not shown")
 	check(not menu.voice_panel.visible and not menu.get_node("Shade").visible, "closed: no window, no shade")
 	check(not menu.voice_panel.menu.monitor(), "closed: the meter lease is not wanted")
 
@@ -80,7 +85,7 @@ func _initialize() -> void:
 	await process_frame
 	check(not menu.open and not menu.menu_visible() and not menu.is_in_group("menu_open"), "Esc closes it again")
 	vis = _visible_controls(menu)
-	check(vis == ["Hint"] or vis == ["Hint", "HudHolder"], "closed again: nothing else visible: %s" % [vis])
+	check(vis == ["HudHolder", "Hint"] or vis == ["Hint", "HudHolder"], "closed again: nothing else visible: %s" % [vis])
 	menu._input(_esc())
 	await process_frame
 	await process_frame
@@ -109,6 +114,8 @@ func _initialize() -> void:
 			windows += 1
 	check(windows == 1, "exactly one window while open (%d)" % windows)
 	menu.voice_panel.activate("tab.own")
+	await process_frame
+	await process_frame
 	check(menu.voice_panel.dump()[0].contains("|own|"), "the Your voice page is a tab of the same window")
 	check(menu.voice_panel.menu.monitor(), "open on the voice page: the meter lease is wanted (follows visibility)")
 	menu.voice_panel.activate("tab.room")
