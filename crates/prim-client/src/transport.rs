@@ -67,3 +67,20 @@ impl Transport for LocalTransport {
         format!("local:{}", self.path.display())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Logs and tools grep for the old prefix on Linux.
+    #[test]
+    fn describe_keeps_its_platform_prefix() {
+        let t = LocalTransport::new(std::path::PathBuf::from("/x/room.sock"));
+        let d = t.describe();
+        if cfg!(unix) {
+            assert!(d.starts_with("unix:"), "{d}");
+        } else {
+            assert!(d.starts_with("local:"), "{d}");
+        }
+    }
+}

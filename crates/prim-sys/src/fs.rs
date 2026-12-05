@@ -176,3 +176,45 @@ mod tests {
         std::fs::remove_dir_all(&d).unwrap();
     }
 }
+
+#[cfg(all(test, windows))]
+mod win_tests {
+    use super::*;
+
+    fn tmp(name: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("prim-sys-fsW-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn restrict_file_really_restricts() {
+        let d = tmp("rf");
+        let f = d.join("secret");
+        std::fs::write(&f, b"x").unwrap();
+        restrict_file(&f).unwrap();
+        let r = crate::acl_test::report(&f);
+        assert!(r.protected);
+        assert_eq!(r.entries, vec![(crate::acl_test::current_sid(), "Allow".to_string())]);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn private_dir_refuses_a_directory_other_accounts_can_write() {
+        let d = tmp("open");
+        crate::acl_test::grant_everyone(&d);
+        assert!(private_dir(&d).is_err(), "a directory Everyone can write is not a place for a secret");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_new_private_dir_is_owner_only() {
+        let d = tmp("new").join("sub");
+        private_dir(&d).unwrap();
+        let r = crate::acl_test::report(&d);
+        assert!(r.protected);
+        assert_eq!(r.entries, vec![(crate::acl_test::current_sid(), "Allow".to_string())]);
+        std::fs::remove_dir_all(d.parent().unwrap()).unwrap();
+    }
+}

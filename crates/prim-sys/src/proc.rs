@@ -249,6 +249,17 @@ mod tests {
                 std::io::stdout().flush().unwrap();
                 std::thread::sleep(Duration::from_secs(120));
             }
+            Ok("middle_noadopt") => {
+                // As "middle", but the supervisor never gets to call `adopt`: it dies first.
+                let mut c = me("sleeper");
+                c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+                let _ = tie_to_parent(&mut c, true);
+                let child = c.spawn().unwrap();
+                println!("\nCHILD {}", child.id());
+                use std::io::Write;
+                std::io::stdout().flush().unwrap();
+                std::thread::sleep(Duration::from_secs(120));
+            }
             _ => {}
         }
     }
@@ -291,6 +302,26 @@ mod tests {
         };
         assert!(pid_alive(pid), "the tied child must be running while its parent lives");
         // The parent dies without any chance to clean up.
+        kill(middle.id());
+        middle.wait().unwrap();
+        assert!(wait_until(10, || !pid_alive(pid)), "tied child {pid} outlived its parent");
+    }
+
+    /// The supervisor can die between `spawn` and `adopt`; the child must still not outlive it.
+    #[test]
+    fn a_tied_child_dies_with_its_parent_even_if_the_parent_never_adopted_it() {
+        let mut c = me("middle_noadopt");
+        c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+        detach(&mut c);
+        let mut middle = c.spawn().unwrap();
+        let mut lines = BufReader::new(middle.stdout.take().unwrap()).lines();
+        let pid: u32 = loop {
+            let l = lines.next().expect("helper exited before reporting").unwrap();
+            if let Some(p) = l.trim().strip_prefix("CHILD ") {
+                break p.trim().parse().unwrap();
+            }
+        };
+        assert!(pid_alive(pid));
         kill(middle.id());
         middle.wait().unwrap();
         assert!(wait_until(10, || !pid_alive(pid)), "tied child {pid} outlived its parent");

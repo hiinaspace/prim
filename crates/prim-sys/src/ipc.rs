@@ -353,3 +353,157 @@ mod tests {
         assert!(!eq(b"abc", b"ab"));
     }
 }
+
+#[cfg(all(test, windows))]
+mod hardening_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::{Arc, Barrier, Mutex};
+    use std::time::{Duration, Instant};
+
+    fn endpoint(name: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("prim-sys-ipcH-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d.join("e.sock")
+    }
+
+    /// A crash leaves the endpoint file behind; later something else owns the port. The
+    /// client must neither call that "alive" nor hand it any secret.
+    #[test]
+    fn a_stale_endpoint_whose_port_was_reused_is_not_alive_and_gets_no_secret() {
+        let p = endpoint("reuse");
+        let l = bind(&p).unwrap();
+        let text = std::fs::read_to_string(&p).unwrap();
+        let (addr, secret) = super::imp::__read_endpoint_for_tests(&p).unwrap();
+        drop(l);
+        std::fs::write(&p, &text).unwrap(); // what a crash leaves
+        let dummy = TcpListener::bind(addr).unwrap();
+        dummy.set_nonblocking(true).unwrap();
+        let got = Arc::new(Mutex::new(Vec::new()));
+        let t = {
+            let got = got.clone();
+            std::thread::spawn(move || {
+                let end = Instant::now() + Duration::from_secs(4);
+                while Instant::now() < end {
+                    if let Ok((mut s, _)) = dummy.accept() {
+                        s.set_nonblocking(false).unwrap();
+                        s.set_read_timeout(Some(Duration::from_millis(800))).unwrap();
+                        let mut b = [0u8; 256];
+                        while let Ok(n) = s.read(&mut b) {
+                            if n == 0 {
+                                break;
+                            }
+                            got.lock().unwrap().extend_from_slice(&b[..n]);
+                        }
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            })
+        };
+        assert!(!alive(&p), "an impostor on the old port must not count as the daemon");
+        t.join().unwrap();
+        let seen = String::from_utf8_lossy(&got.lock().unwrap()).into_owned();
+        assert!(!seen.contains(&secret), "the endpoint secret was sent to a stranger: {seen:?}");
+        std::fs::remove_dir_all(p.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn an_endpoint_that_names_a_non_loopback_address_is_rejected() {
+        let p = endpoint("remote");
+        std::fs::write(&p, format!("prim-ipc1 192.0.2.7:9 {}\n", "ab".repeat(32))).unwrap();
+        let t = Instant::now();
+        let e = connect(&p).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{e}");
+        assert!(t.elapsed() < Duration::from_millis(500), "must not even dial it");
+        std::fs::remove_dir_all(p.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn two_concurrent_binds_one_wins_and_the_loser_leaves_the_winners_endpoint_alone() {
+        for round in 0..8 {
+            let p = endpoint(&format!("race{round}"));
+            let gate = Arc::new(Barrier::new(2));
+            let ts: Vec<_> = (0..2)
+                .map(|_| {
+                    let (p, gate) = (p.clone(), gate.clone());
+                    std::thread::spawn(move || {
+                        gate.wait();
+                        bind(&p)
+                    })
+                })
+                .collect();
+            let r: Vec<_> = ts.into_iter().map(|t| t.join().unwrap()).collect();
+            let wins: Vec<_> = r.into_iter().filter_map(Result::ok).collect();
+            assert_eq!(wins.len(), 1, "round {round}: exactly one daemon may own the endpoint");
+            let l = wins.into_iter().next().unwrap();
+            let server = std::thread::spawn(move || {
+                let _ = l.accept();
+                l
+            });
+            assert!(connect(&p).is_ok(), "round {round}: the loser's exit must not have removed the winner's endpoint");
+            drop(server.join().unwrap());
+            std::fs::remove_dir_all(p.parent().unwrap()).unwrap();
+        }
+    }
+
+    /// A client that connects and says nothing must not hold up the next client.
+    #[test]
+    fn a_stalled_hello_does_not_delay_a_real_client() {
+        let p = endpoint("stall");
+        let l = bind(&p).unwrap();
+        let (addr, _) = super::imp::__read_endpoint_for_tests(&p).unwrap();
+        let mut stalled = TcpStream::connect(addr).unwrap();
+        stalled.write_all(b"partial").unwrap();
+        let start = Instant::now();
+        let server = std::thread::spawn(move || loop {
+            if let Ok(x) = l.accept() {
+                return (x, start.elapsed());
+            }
+        });
+        let _c = connect(&p).unwrap();
+        let (_, took) = server.join().unwrap();
+        assert!(took < Duration::from_millis(1000), "the real client waited {took:?} behind a stalled one");
+        drop(stalled);
+        std::fs::remove_dir_all(p.parent().unwrap()).unwrap();
+    }
+
+    /// The session polls a non-blocking accept so it can see its quit flag.
+    #[test]
+    fn a_non_blocking_accept_returns_at_once_even_with_a_stalled_client_waiting() {
+        let p = endpoint("poll");
+        let l = bind(&p).unwrap();
+        let (addr, _) = super::imp::__read_endpoint_for_tests(&p).unwrap();
+        let mut stalled = TcpStream::connect(addr).unwrap();
+        stalled.write_all(b"x").unwrap();
+        l.set_nonblocking(true).unwrap();
+        let mut worst = Duration::ZERO;
+        for _ in 0..20 {
+            let t = Instant::now();
+            let r = l.accept();
+            worst = worst.max(t.elapsed());
+            assert!(r.is_err());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(worst < Duration::from_millis(300), "one accept call took {worst:?}");
+        drop(stalled);
+        std::fs::remove_dir_all(p.parent().unwrap()).unwrap();
+    }
+
+    /// The endpoint holds the live secret: only its owner may read it, from the first byte.
+    #[test]
+    fn the_published_endpoint_file_is_readable_by_the_current_user_only() {
+        let p = endpoint("acl");
+        let _l = bind(&p).unwrap();
+        let r = crate::acl_test::report(&p);
+        let me = crate::acl_test::current_sid();
+        assert!(r.protected, "the DACL must not inherit from the directory");
+        assert_eq!(r.entries, vec![(me, "Allow".to_string())]);
+        // No leftovers from the temporary file used to publish it.
+        let names: Vec<_> = std::fs::read_dir(p.parent().unwrap()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        assert!(!names.iter().any(|n| n.ends_with(".tmp")), "{names:?}");
+        std::fs::remove_dir_all(p.parent().unwrap()).unwrap();
+    }
+}

@@ -17,3 +17,6 @@ pub mod mpv_ipc;
 pub mod paths;
 pub mod proc;
 pub mod signals;
+
+#[cfg(all(test, windows))]
+mod acl_test;

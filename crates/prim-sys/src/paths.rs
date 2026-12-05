@@ -113,4 +113,15 @@ mod tests {
             assert!(!h.is_empty() && !h.contains('\n'));
         }
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn hostname_is_trimmed_like_the_code_it_replaced() {
+        // The old inline code trimmed the kernel's answer and ignored an empty one.
+        if let Ok(raw) = std::fs::read_to_string("/proc/sys/kernel/hostname") {
+            if !raw.trim().is_empty() {
+                assert_eq!(hostname().unwrap(), raw.trim());
+            }
+        }
+    }
 }

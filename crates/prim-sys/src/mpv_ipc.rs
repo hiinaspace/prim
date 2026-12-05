@@ -20,6 +20,13 @@ pub fn connect(path: &Path) -> io::Result<Conn> {
     imp::connect(path).map(Conn)
 }
 
+/// Like [`connect`], for an mpv this process started as `child_pid`: on Windows the pipe's
+/// server must be that process (or one it started), so a stranger that created a pipe of
+/// the same name first cannot receive our commands. (Stub: not verifying yet.)
+pub fn connect_child(path: &Path, _child_pid: u32) -> io::Result<Conn> {
+    connect(path)
+}
+
 /// One connection to mpv: read events and replies from one clone, write commands to another.
 pub struct Conn(imp::Conn);
 
@@ -218,6 +225,48 @@ mod tests {
         server.join().unwrap();
         w.shutdown();
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[cfg(all(test, windows))]
+mod pipe_identity_tests {
+    use super::*;
+    use std::os::windows::io::FromRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::PIPE_ACCESS_DUPLEX;
+    use windows_sys::Win32::System::Pipes::{ConnectNamedPipe, CreateNamedPipeW, PIPE_TYPE_BYTE, PIPE_WAIT};
+
+    #[test]
+    fn endpoint_names_are_not_guessable_from_the_pid() {
+        let a = endpoint(Path::new(""), 4242);
+        let b = endpoint(Path::new(""), 4242);
+        assert_ne!(a, b, "two endpoints for one pid must differ: the name carries a random part");
+        let tail = a.to_string_lossy().rsplit('-').next().unwrap().to_string();
+        assert!(tail.len() >= 16, "random part too short: {a:?}");
+    }
+
+    /// A pipe of the right name served by some process that is not the mpv we started.
+    #[test]
+    fn a_pipe_served_by_a_stranger_is_refused() {
+        let path = endpoint(Path::new(""), std::process::id());
+        let wide: Vec<u16> = path.to_string_lossy().encode_utf16().chain(Some(0)).collect();
+        // SAFETY: valid NUL-terminated name; byte-mode blocking single-instance pipe.
+        let h = unsafe {
+            CreateNamedPipeW(wide.as_ptr(), PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE | PIPE_WAIT, 1, 4096, 4096, 0, std::ptr::null())
+        };
+        assert!(!h.is_null() && h as isize != -1, "{}", io::Error::last_os_error());
+        let hv = h as usize;
+        let server = std::thread::spawn(move || {
+            let h = hv as *mut std::ffi::c_void;
+            // SAFETY: the handle was just created and is used by this thread only.
+            unsafe { ConnectNamedPipe(h, std::ptr::null_mut()) };
+            let _f = unsafe { std::fs::File::from_raw_handle(h) };
+            std::thread::sleep(std::time::Duration::from_millis(800));
+        });
+        // The "child" we expect is some other pid; the server here is this test process.
+        let r = connect_child(&path, u32::MAX - 11);
+        assert!(r.is_err(), "connected to a pipe whose server is not our mpv");
+        drop(r);
+        let _ = server.join();
     }
 }
 
