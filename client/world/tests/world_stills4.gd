@@ -2,7 +2,7 @@ extends Node
 ## Iteration-4 stills of a PRIM_world through the real client (`--avatar-test worldstills4 --test-dir DIR --world PATH`, tools/grown-stills.py --mode worldstills4).
 ## The world's own materials, area light (PrimWorld.add_screen_light) and SSR setting are used as loaded; only the ambient, the sun and the
 ## screen picture are set per state: film-warm and film-cool (room dark, screen bright, the area light carries the picture's colour into the room)
-## and work (neutral light). Four fixed views (same for every world, so before/after pairs match): 1-screen from spawn, 2-back from spawn turned around, 3-rock 0.5 m from a rock face, 4-floor from eye height looking down 45 degrees. One state (film-warm). DIR/<n>-<view>.png.
+## and work (neutral light). Five fixed views (same for every world, so before/after pairs match): 1-screen from spawn, 2-back from spawn turned around, 3-rock 0.5 m from a rock face, 4-floor from eye height looking down 45 degrees, 5-glow a closer look at the back wall (iteration 5). One state (film-warm). DIR/<n>-<view>.png.
 
 const Body := preload("res://avatar/body.gd")
 const PrimWorld := preload("res://world/prim_world.gd")
@@ -81,7 +81,8 @@ func _go() -> void:
 		["1-screen", eye, eye + Vector3(0, 0, -10), 70.0, Vector3.UP],
 		["2-back", eye, eye + Vector3(0, 0.3, 10), 75.0, Vector3.UP],
 		["3-rock", Vector3(-2.801, 1.389, 0.948), Vector3(-3.272, 1.4, 0.781), 70.0, Vector3.UP],
-		["4-floor", Vector3(1.0, 1.7, 1.5), Vector3(1.0, 0.0, -0.2), 70.0, Vector3.UP]]
+		["4-floor", Vector3(1.0, 1.7, 1.5), Vector3(1.0, 0.0, -0.2), 70.0, Vector3.UP],
+		["5-glow", Vector3(0.0, 1.7, 1.5), Vector3(2.8, 2.4, 6.0), 62.0, Vector3.UP]]
 	var tex := _frame("warm")
 	sm.albedo_texture = tex
 	sm.albedo_color = Color.WHITE

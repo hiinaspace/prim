@@ -1,0 +1,37 @@
+{
+ "tiles": {
+  "steep08": {
+   "mean_albedo": 0.7710296175725286,
+   "max_tilt_deg": 44.710622455169606,
+   "cells": {
+    "groundmass": 12994,
+    "coarse": 2916,
+    "phenocrysts": 146,
+    "phenocryst_area": 0.11597251892089844
+   }
+  },
+  "bed08": {
+   "mean_albedo": 0.7716596594734372,
+   "max_tilt_deg": 44.710622455169606,
+   "cells": {
+    "groundmass": 13300,
+    "coarse": 3050,
+    "phenocrysts": 154,
+    "phenocryst_area": 0.10535621643066406
+   }
+  },
+  "floor": {
+   "mean_albedo": 0.8457448963807934,
+   "max_tilt_deg": 48.94300695254329
+  }
+ },
+ "rock_emissive_texel_frac": 0.057482827661108654,
+ "floor_strike": [
+  0.22693405026722327,
+  -0.9739101276962435
+ ],
+ "floor_rough_mean": 0.08515415340662003,
+ "floor_vein_frac": 0.019011974334716797,
+ "floor_vein_segments": 23438,
+ "rib_emissive_frac": 0.15581798553466797
+}

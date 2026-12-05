@@ -1,0 +1,80 @@
+{
+ "A": {
+  "path": "/w/out/glb5-full/A-theater5.glb",
+  "bytes": 15466028,
+  "texture_bytes": 10001838,
+  "triangles": 98839,
+  "rock_tris": {
+   "RockSteep": 30818,
+   "RockBed": 11535
+  },
+  "rib_tris": 56440,
+  "detail_texels_per_m": 1280.0,
+  "emissive": 0.9
+ },
+ "A-viewer": {
+  "path": "/w/out/glb5/A-theater5-viewer.glb",
+  "bytes": 5476544,
+  "texture_bytes": 1658566,
+  "triangles": 98839,
+  "rock_tris": {
+   "RockSteep": 30818,
+   "RockBed": 11535
+  },
+  "rib_tris": 56440,
+  "detail_texels_per_m": 1280.0,
+  "emissive": 0.9
+ },
+ "B": {
+  "path": "/w/out/glb5-full/B-theater5.glb",
+  "bytes": 15466024,
+  "texture_bytes": 10001838,
+  "triangles": 98839,
+  "rock_tris": {
+   "RockSteep": 30818,
+   "RockBed": 11535
+  },
+  "rib_tris": 56440,
+  "detail_texels_per_m": 1280.0,
+  "emissive": 0.5
+ },
+ "B-viewer": {
+  "path": "/w/out/glb5/B-theater5-viewer.glb",
+  "bytes": 5476540,
+  "texture_bytes": 1658566,
+  "triangles": 98839,
+  "rock_tris": {
+   "RockSteep": 30818,
+   "RockBed": 11535
+  },
+  "rib_tris": 56440,
+  "detail_texels_per_m": 1280.0,
+  "emissive": 0.5
+ },
+ "C": {
+  "path": "/w/out/glb5-full/C-theater5.glb",
+  "bytes": 15466028,
+  "texture_bytes": 10001838,
+  "triangles": 98839,
+  "rock_tris": {
+   "RockSteep": 30818,
+   "RockBed": 11535
+  },
+  "rib_tris": 56440,
+  "detail_texels_per_m": 2048.0,
+  "emissive": 0.9
+ },
+ "C-viewer": {
+  "path": "/w/out/glb5/C-theater5-viewer.glb",
+  "bytes": 5476544,
+  "texture_bytes": 1658566,
+  "triangles": 98839,
+  "rock_tris": {
+   "RockSteep": 30818,
+   "RockBed": 11535
+  },
+  "rib_tris": 56440,
+  "detail_texels_per_m": 2048.0,
+  "emissive": 0.9
+ }
+}
