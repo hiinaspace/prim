@@ -291,6 +291,9 @@ mod imp {
         stop: Arc<AtomicBool>,
         addr: SocketAddr,
         acceptor: Option<std::thread::JoinHandle<()>>,
+        /// Test seam: make the wake-up connect in `drop` do nothing, as if it had failed.
+        #[cfg(test)]
+        pub(crate) break_wake: AtomicBool,
         // Dropped in this order: the endpoint file goes before the lock that guards it.
         _owned: Owned,
         _lock: std::fs::File,
@@ -319,6 +322,8 @@ mod imp {
             stop,
             addr,
             acceptor: Some(acceptor),
+            #[cfg(test)]
+            break_wake: AtomicBool::new(false),
             _owned: Owned { path: path.to_path_buf(), secret },
             _lock: lock,
         })
@@ -381,6 +386,13 @@ mod imp {
         fn drop(&mut self) {
             self.stop.store(true, Ordering::SeqCst);
             // Wake the blocked accept so the port is really closed when drop returns.
+            #[cfg(test)]
+            if self.break_wake.load(Ordering::SeqCst) {
+                if let Some(t) = self.acceptor.take() {
+                    let _ = t.join();
+                }
+                return;
+            }
             let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(500)).map(|s| s.shutdown(Shutdown::Both));
             if let Some(t) = self.acceptor.take() {
                 let _ = t.join();
@@ -815,5 +827,210 @@ mod hardening_tests {
         assert!(!names.iter().any(|n| n.ends_with(".tmp")), "{names:?}");
         drop(_l);
         std::fs::remove_dir_all(p.parent().unwrap()).unwrap();
+    }
+
+    // ---- follow-up round: starvation, stale fast path, junk/reflected proofs, async ------
+
+    fn rewrite_endpoint(p: &std::path::Path, addr: std::net::SocketAddr, secret: &str) {
+        std::fs::write(p, format!("prim-ipc1 {addr} {secret}\n")).unwrap();
+    }
+
+    /// Any local account can open connections to a loopback port. Silent ones must not
+    /// keep a real client out, however many there are.
+    #[test]
+    fn many_silent_connections_do_not_lock_out_a_real_client() {
+        let p = endpoint("flood");
+        let l = bind(&p).unwrap();
+        let (addr, _) = super::imp::__read_endpoint_for_tests(&p).unwrap();
+        let silent: Vec<_> = (0..48).filter_map(|_| TcpStream::connect(addr).ok()).collect();
+        assert!(silent.len() >= 40);
+        let server = std::thread::spawn(move || loop {
+            if let Ok(x) = l.accept() {
+                return x;
+            }
+        });
+        let t = Instant::now();
+        let c = connect(&p);
+        assert!(c.is_ok(), "a real client was refused behind {} silent connections: {:?}", silent.len(), c.err());
+        assert!(t.elapsed() < Duration::from_secs(2), "took {:?}", t.elapsed());
+        drop(server.join().unwrap());
+        drop(silent);
+        std::fs::remove_dir_all(p.parent().unwrap()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn many_silent_connections_do_not_lock_out_a_real_async_client() {
+        let p = endpoint("floodA");
+        let l = aio::bind(&p).unwrap();
+        let (addr, _) = super::imp::__read_endpoint_for_tests(&p).unwrap();
+        let mut silent = Vec::new();
+        for _ in 0..48 {
+            if let Ok(s) = tokio::net::TcpStream::connect(addr).await {
+                silent.push(s);
+            }
+        }
+        let server = tokio::spawn(async move { l.accept().await.map(|_| ()) });
+        let c = aio::connect(&p).await;
+        assert!(c.is_ok(), "a real async client was refused behind silent connections: {:?}", c.err());
+        server.await.unwrap().unwrap();
+        drop(silent);
+        std::fs::remove_dir_all(p.parent().unwrap()).unwrap();
+    }
+
+    /// A crash leaves the endpoint file; nobody owns the endpoint any more. Even if some
+    /// other program answers slowly on the old port, the probe must say "not alive" at
+    /// once, not after the handshake deadline: the window asks every second or so.
+    #[test]
+    fn a_stale_endpoint_is_recognised_without_dialling_it() {
+        let p = endpoint("fast");
+        let l = bind(&p).unwrap();
+        let (addr, secret) = super::imp::__read_endpoint_for_tests(&p).unwrap();
+        drop(l);
+        rewrite_endpoint(&p, addr, &secret);
+        let _silent = TcpListener::bind(addr).unwrap(); // accepts into its backlog, never replies
+        let t = Instant::now();
+        assert!(!alive(&p));
+        assert!(t.elapsed() < Duration::from_millis(400), "the stale probe took {:?}", t.elapsed());
+        std::fs::remove_dir_all(p.parent().unwrap()).unwrap();
+    }
+
+    /// Run `serve` against whatever connects to a fresh port while a real daemon owns the
+    /// endpoint; point the endpoint file at that port, and return what `connect` said.
+    fn connect_to_impostor(name: &str, serve: impl FnOnce(TcpStream, &str) + Send + 'static) -> io::Result<()> {
+        let p = endpoint(name);
+        let real = bind(&p).unwrap();
+        let (_, secret) = super::imp::__read_endpoint_for_tests(&p).unwrap();
+        let dummy = TcpListener::bind("127.0.0.1:0").unwrap();
+        rewrite_endpoint(&p, dummy.local_addr().unwrap(), &secret);
+        let sec = secret.clone();
+        let t = std::thread::spawn(move || {
+            if let Ok((s, _)) = dummy.accept() {
+                serve(s, &sec);
+            }
+        });
+        let r = connect(&p).map(|_| ());
+        t.join().unwrap();
+        drop(real);
+        std::fs::remove_dir_all(p.parent().unwrap()).unwrap();
+        r
+    }
+
+    #[test]
+    fn a_server_that_answers_with_junk_is_refused() {
+        let r = connect_to_impostor("junk", |mut s, _| {
+            let mut cn = [0u8; 16];
+            s.read_exact(&mut cn).unwrap();
+            s.write_all(&[0x5a; 48]).unwrap();
+            std::thread::sleep(Duration::from_millis(300));
+        });
+        assert_eq!(r.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    /// A server that hands back the proof the *client* role would make is refused.
+    #[test]
+    fn a_server_that_answers_with_the_client_role_proof_is_refused() {
+        let r = connect_to_impostor("reflect", |mut s, secret| {
+            let mut cn = [0u8; 16];
+            s.read_exact(&mut cn).unwrap();
+            let sn = [9u8; 16];
+            let m = super::imp::__mac_for_tests(secret, "client", &cn, &sn);
+            s.write_all(&sn).unwrap();
+            s.write_all(&m).unwrap();
+            std::thread::sleep(Duration::from_millis(300));
+        });
+        assert_eq!(r.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    /// The server must not accept its own proof played back to it as the client's.
+    #[test]
+    fn a_client_that_plays_the_servers_proof_back_never_reaches_accept() {
+        let p = endpoint("roles");
+        let l = bind(&p).unwrap();
+        let (addr, _) = super::imp::__read_endpoint_for_tests(&p).unwrap();
+        let mut c = TcpStream::connect(addr).unwrap();
+        c.write_all(&[3u8; 16]).unwrap();
+        let mut reply = [0u8; 48];
+        c.read_exact(&mut reply).unwrap();
+        c.write_all(&reply[16..]).unwrap(); // the server's own MAC, as the "client" proof
+        l.set_nonblocking(true).unwrap();
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(l.accept().is_err(), "the reflected proof was accepted");
+        let mut b = [0u8; 1];
+        c.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        assert!(matches!(c.read(&mut b), Ok(0) | Err(_)), "the server kept talking");
+        drop(l);
+        std::fs::remove_dir_all(p.parent().unwrap()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_async_client_refuses_a_server_that_answers_with_junk() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let p = endpoint("ajunk");
+        let real = bind(&p).unwrap();
+        let (_, secret) = super::imp::__read_endpoint_for_tests(&p).unwrap();
+        let dummy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        rewrite_endpoint(&p, dummy.local_addr().unwrap(), &secret);
+        let t = tokio::spawn(async move {
+            let (mut s, _) = dummy.accept().await.unwrap();
+            let mut cn = [0u8; 16];
+            s.read_exact(&mut cn).await.unwrap();
+            s.write_all(&[0x5a; 48]).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        });
+        let r = aio::connect(&p).await;
+        assert_eq!(r.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        t.await.unwrap();
+        drop(real);
+        std::fs::remove_dir_all(p.parent().unwrap()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_async_server_does_not_accept_a_client_with_a_wrong_proof() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let p = endpoint("abad");
+        let l = aio::bind(&p).unwrap();
+        let (addr, _) = super::imp::__read_endpoint_for_tests(&p).unwrap();
+        let mut c = tokio::net::TcpStream::connect(addr).await.unwrap();
+        c.write_all(&[3u8; 16]).await.unwrap();
+        let mut reply = [0u8; 48];
+        c.read_exact(&mut reply).await.unwrap();
+        c.write_all(&reply[16..]).await.unwrap(); // reflected
+        let got = tokio::time::timeout(Duration::from_millis(500), l.accept()).await;
+        assert!(got.is_err(), "the async server accepted a reflected proof");
+        // And a real client still gets through afterwards.
+        let server = tokio::spawn(async move { l.accept().await.map(|_| ()) });
+        aio::connect(&p).await.unwrap();
+        server.await.unwrap().unwrap();
+        std::fs::remove_dir_all(p.parent().unwrap()).unwrap();
+    }
+
+    /// An antivirus scanner or backup tool that merely opens the lock file must not make
+    /// the daemon think another daemon owns the endpoint.
+    #[test]
+    fn a_program_that_merely_opens_the_lock_file_does_not_block_bind() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let p = endpoint("scanner");
+        let lock = p.with_file_name("e.sock.bind");
+        std::fs::write(&lock, b"").unwrap();
+        let _scanner = std::fs::OpenOptions::new().read(true).share_mode(7).open(&lock).unwrap();
+        let l = bind(&p);
+        assert!(l.is_ok(), "bind refused because a scanner had the lock file open: {:?}", l.err());
+        drop(l);
+        std::fs::remove_dir_all(p.parent().unwrap()).unwrap();
+    }
+
+    /// Dropping a listener must finish even if the wake-up connection could not be made.
+    #[test]
+    fn dropping_a_blocking_listener_is_bounded_even_if_the_wake_up_fails() {
+        let p = endpoint("dropb");
+        let l = bind(&p).unwrap();
+        l.break_wake.store(true, std::sync::atomic::Ordering::SeqCst);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            drop(l);
+            let _ = tx.send(());
+        });
+        assert!(rx.recv_timeout(Duration::from_secs(3)).is_ok(), "Listener::drop hung");
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
     }
 }

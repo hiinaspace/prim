@@ -327,6 +327,26 @@ mod tests {
                 std::io::stdout().flush().unwrap();
                 std::thread::sleep(Duration::from_secs(120));
             }
+            #[cfg(windows)]
+            Ok("launcher") => {
+                // A window: ties a helper, starts a session that must outlive it, then waits
+                // to be killed. Waits for "go" so the test can first put it in an outer job.
+                let mut line = String::new();
+                std::io::stdin().read_line(&mut line).unwrap();
+                let mut t = me("sleeper");
+                t.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+                tie_to_parent(&mut t, true).unwrap();
+                let tied = t.spawn().unwrap();
+                adopt(&tied).unwrap();
+                let mut sv = me("sleeper");
+                sv.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+                survive_parent(&mut sv);
+                let survivor = sv.spawn().unwrap();
+                println!("\nPIDS {} {}", tied.id(), survivor.id());
+                use std::io::Write;
+                std::io::stdout().flush().unwrap();
+                std::thread::sleep(Duration::from_secs(120));
+            }
             _ => {}
         }
     }
@@ -392,6 +412,43 @@ mod tests {
         kill(middle.id());
         middle.wait().unwrap();
         assert!(wait_until(10, || !pid_alive(pid)), "tied child {pid} outlived its parent");
+    }
+
+    /// A window that was itself started inside some job (cargo, an IDE terminal) and has
+    /// tied a helper must still be able to start a session that outlives it: the session
+    /// may not end up in the window's kill-on-close job.
+    #[cfg(windows)]
+    #[test]
+    fn a_survive_parent_child_outlives_a_launcher_that_tied_a_helper_even_inside_an_outer_job() {
+        use std::io::Write;
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW};
+        // An outer job with no limits at all: in particular no permission to break away.
+        // SAFETY: plain Win32 calls; the handle is kept open for the whole test.
+        let outer = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        assert!(!outer.is_null());
+        let mut c = me("launcher");
+        c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+        detach(&mut c);
+        let mut launcher = c.spawn().unwrap();
+        assert_ne!(unsafe { AssignProcessToJobObject(outer, launcher.as_raw_handle() as _) }, 0);
+        writeln!(launcher.stdin.as_mut().unwrap(), "go").unwrap();
+        let mut lines = BufReader::new(launcher.stdout.take().unwrap()).lines();
+        let (tied, survivor): (u32, u32) = loop {
+            let l = lines.next().expect("launcher exited before reporting").unwrap();
+            if let Some(p) = l.trim().strip_prefix("PIDS ") {
+                let mut it = p.split_whitespace().map(|x| x.parse().unwrap());
+                break (it.next().unwrap(), it.next().unwrap());
+            }
+        };
+        assert!(pid_alive(tied) && pid_alive(survivor));
+        kill(launcher.id());
+        launcher.wait().unwrap();
+        assert!(wait_until(10, || !pid_alive(tied)), "the tied helper {tied} outlived its launcher");
+        std::thread::sleep(Duration::from_millis(1500));
+        let lived = pid_alive(survivor);
+        kill(survivor);
+        assert!(lived, "the session {survivor} died with the launcher's job");
     }
 
     #[test]

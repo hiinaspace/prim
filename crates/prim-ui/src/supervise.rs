@@ -319,3 +319,48 @@ impl Voice {
         }
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader};
+
+    /// The window starts `prim watch` through `Supervised`. Before the Windows port it
+    /// ran in its own process group and survived the window; it must still.
+    #[test]
+    fn a_supervised_helper_survives_the_window_that_started_it() {
+        if std::env::var("PRIM_UI_TEST_ROLE").as_deref() == Ok("window") {
+            let dir = std::env::var("PRIM_UI_TEST_STATE").unwrap();
+            std::env::set_var("XDG_STATE_HOME", dir);
+            std::env::set_var("PRIM_UI_EXE", "/bin/sleep");
+            let mut s = Supervised::new("t");
+            s.start(&["30".into()]).unwrap();
+            println!("\nHELPER {}", s.child.as_ref().unwrap().id());
+            use std::io::Write;
+            std::io::stdout().flush().unwrap();
+            std::process::exit(0);
+        }
+        let state = tempfile::tempdir().unwrap();
+        let mut c = Command::new(std::env::current_exe().unwrap());
+        c.args(["--exact", "supervise::tests::a_supervised_helper_survives_the_window_that_started_it", "--nocapture", "--test-threads=1"])
+            .env("PRIM_UI_TEST_ROLE", "window")
+            .env("PRIM_UI_TEST_STATE", state.path())
+            .stdout(Stdio::piped());
+        let mut window = c.spawn().unwrap();
+        let mut lines = BufReader::new(window.stdout.take().unwrap()).lines();
+        let pid: i32 = loop {
+            let l = lines.next().expect("the window exited before reporting").unwrap();
+            if let Some(p) = l.trim().strip_prefix("HELPER ") {
+                break p.trim().parse().unwrap();
+            }
+        };
+        window.wait().unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        let state_of = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .ok()
+            .and_then(|s| s.rsplit(')').next().map(|r| r.trim().chars().next().unwrap_or('?')));
+        // SAFETY: a signal to a process this test started.
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+        assert!(matches!(state_of, Some(c) if c != 'Z'), "the helper died with the window (state {state_of:?})");
+    }
+}

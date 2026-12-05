@@ -449,6 +449,17 @@ mod win_tests {
         std::fs::remove_dir_all(&d).unwrap();
     }
 
+    /// Whoever can rename or replace a parent can swap our directory for theirs, so a
+    /// parent other accounts can write is as bad as an open leaf.
+    #[test]
+    fn private_dir_refuses_a_directory_whose_parent_other_accounts_can_write() {
+        let d = tmp("anc");
+        crate::acl_test::grant_everyone(&d);
+        let r = private_dir(&d.join("prim"));
+        assert!(r.is_err(), "a new private dir under a world-writable parent was accepted");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
     #[test]
     fn a_new_private_dir_is_owner_only() {
         let d = tmp("new").join("sub");
