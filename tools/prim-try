@@ -30,6 +30,11 @@ REF is a branch, tag or sha of the public repository (default: main). `c2-pose-a
 also finds `claude/c2-pose-avatars`. `--mirror` looks in the private CI mirror instead
 (also tries `ci/REF`), for commits that are not public yet.
 
+A local bundle store (optional): when PRIM_TRY_STORE is set to a base URL, or ~/.config/prim-try/store
+holds one, prim-try looks there first for <URL>/try/<sha>/bundle.tar.gz, verifies it against
+<URL>/try/<sha>/bundle.sha256 and uses it; a miss, an incomplete upload or a checksum mismatch
+falls back to the GitHub artifact and then to a CI build, as before. Unset (the default): GitHub only.
+
 Needs on PATH: gh (logged in, with access to the CI mirror) and nix (for the engine's
 store path). Bundles are kept under ~/.cache/prim-try (newest 5; --keep N).
 
@@ -39,6 +44,7 @@ nothing in a checkout.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import shutil
@@ -46,6 +52,8 @@ import subprocess
 import sys
 import tarfile
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 OWNER = "hiinaspace"
@@ -139,6 +147,91 @@ def build_on_ci(sha: str, repo: str) -> int:
         time.sleep(10)
 
 
+def store_url() -> str | None:
+    """Base URL of the local bundle store: $PRIM_TRY_STORE, else the first line of
+    ~/.config/prim-try/store that is not a comment. None means GitHub only."""
+    url = os.environ.get("PRIM_TRY_STORE", "").strip()
+    if not url:
+        cfg = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "prim-try" / "store"
+        try:
+            lines = [l.strip() for l in cfg.read_text().splitlines()]
+        except OSError:
+            return None
+        url = next((l for l in lines if l and not l.startswith("#")), "")
+    return url.rstrip("/") or None
+
+
+def _get(url: str):
+    return urllib.request.urlopen(url, timeout=30)
+
+
+def store_fetch(sha: str, dest: Path) -> Path | None:
+    """Download and verify the bundle for sha from the local store into dest. None on any miss
+    (not configured, unknown sha, no completion marker, unreachable, checksum mismatch); never raises."""
+    base = store_url()
+    if not base:
+        return None
+    root = f"{base}/try/{sha}"
+    try:
+        # bundle.sha256 is uploaded last: its presence means the bundle is complete.
+        with _get(f"{root}/bundle.sha256") as r:
+            fields = r.read(4096).decode("ascii", "replace").split()
+    except urllib.error.HTTPError as e:
+        if e.code != 404:
+            say(f"local store answered {e.code} for {sha[:12]}; using GitHub")
+        return None
+    except (OSError, ValueError) as e:
+        say(f"local store not reachable ({e}); using GitHub")
+        return None
+    want = fields[0].lower() if fields else ""
+    if len(want) != 64 or any(c not in "0123456789abcdef" for c in want):
+        say(f"local store has a malformed checksum for {sha[:12]}; using GitHub")
+        return None
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    part = dest.with_name(dest.name + ".part")
+    h = hashlib.sha256()
+    try:
+        with _get(f"{root}/bundle.tar.gz") as r, open(part, "wb") as f:
+            while chunk := r.read(1 << 20):
+                h.update(chunk)
+                f.write(chunk)
+    except (OSError, ValueError) as e:
+        say(f"local store download failed ({e}); using GitHub")
+        part.unlink(missing_ok=True)
+        return None
+    if h.hexdigest() != want:
+        say(f"local store bundle for {sha[:12]} does not match its checksum; using GitHub")
+        part.unlink(missing_ok=True)
+        return None
+    part.rename(dest)
+    return dest
+
+
+def github_download(sha: str, rid: int, dl: Path) -> Path:
+    gh("run", "download", str(rid), "-R", f"{OWNER}/{MIRROR}", "-n", f"prim-try-{sha}", "-D", str(dl))
+    return dl / "bundle.tar.gz"
+
+
+def obtain_tarball(sha: str, repo: str, dl: Path) -> Path:
+    """The bundle tarball for sha: the local store, else the GitHub artifact, else a CI build
+    (whose result is looked for in the store again, then on GitHub)."""
+    dest = dl / "bundle.tar.gz"
+    got = store_fetch(sha, dest)
+    if got:
+        say(f"bundle for {sha[:12]} from the local store (checksum verified)")
+        return got
+    rid = find_artifact(sha)
+    if rid is None:
+        rid = build_on_ci(sha, repo)
+        got = store_fetch(sha, dest)
+        if got:
+            say(f"bundle for {sha[:12]} from the local store (checksum verified)")
+            return got
+    say(f"downloading the bundle for {sha[:12]} from GitHub")
+    dl.mkdir(parents=True, exist_ok=True)
+    return github_download(sha, rid, dl)
+
+
 def fetch(sha: str, repo: str, ref: str) -> Path:
     dest = BUILDS / sha[:12]
     if (dest / ".complete").exists():
@@ -148,13 +241,11 @@ def fetch(sha: str, repo: str, ref: str) -> Path:
     tag = CACHE / "CACHEDIR.TAG"
     if not tag.exists():
         tag.write_text("Signature: 8a477f597d28d172789f06886806bc55\n# prim-try: bundles re-fetchable from CI\n")
-    rid = find_artifact(sha) or build_on_ci(sha, repo)
     tmp = BUILDS / f".{sha[:12]}.{os.getpid()}"
     shutil.rmtree(tmp, ignore_errors=True)
     (tmp / "dl").mkdir(parents=True)
-    say(f"downloading the bundle for {sha[:12]}")
-    gh("run", "download", str(rid), "-R", f"{OWNER}/{MIRROR}", "-n", f"prim-try-{sha}", "-D", str(tmp / "dl"))
-    with tarfile.open(tmp / "dl" / "bundle.tar.gz") as t:
+    tarball = obtain_tarball(sha, repo, tmp / "dl")
+    with tarfile.open(tarball) as t:
         t.extractall(tmp / "tree", filter="tar")
     shutil.rmtree(dest, ignore_errors=True)
     (tmp / "tree").rename(dest)
