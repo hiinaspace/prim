@@ -197,7 +197,7 @@ def main() -> int:
     (rootfs / "opt/test-inner.sh").touch()
     cases = ["pair", "menu"] if a.case == "all" else [a.case]
     ok = all([run_case(a, c, install, rootfs) for c in cases])
-    print("not checked here: a real GPU window (sayu-run refuses while a VR runtime is up), input, a headset, an HTTPS media load")
+    print("not checked here: a real GPU window, input, a headset, an HTTPS media load")
     print("PASS" if ok else "FAIL")
     return 0 if ok else 1
 

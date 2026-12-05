@@ -1,7 +1,7 @@
 #!/bin/bash
-# Build and assemble one test package version on a machine with the nix toolchain (sayu).
+# Build and assemble one test package version on a machine with the nix toolchain.
 #   tools/build-test-package.sh VERSION OUT_DIR [PUBKEY_FILE]
-# Heavy: run it through `local-job --cpus 12 -- tools/build-test-package.sh ...`, never on kami.
+# Heavy: run it on a build machine with spare cores, under whatever job limiter that machine uses.
 # The test build pins the throwaway key PUBKEY_FILE and the loopback feed http://127.0.0.1:$PRIM_TEST_FEED_PORT
 # (default 18741) at compile time (crates/prim/build.rs); the binary reads neither at run time.
 set -euo pipefail
