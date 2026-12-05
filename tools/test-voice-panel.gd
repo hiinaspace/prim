@@ -185,7 +185,7 @@ func _init() -> void:
 
 	# Driven by node id, as a click does.
 	panel.inject(JSON.stringify(reports(ready_voice(), {"people": people(9)})))
-	check(panel.dump()[0].begins_with("panel|520x"), "panel line: " + panel.dump()[0])
+	check(panel.dump()[0].begins_with("panel|804x"), "panel line: " + panel.dump()[0])
 	check(panel.activate("tab.volumes"), "activate tab.volumes")
 	check(panel.dump()[0].contains("|volumes|1/2"), "the volumes tab, page 1 of 2: " + panel.dump()[0])
 	check(panel.activate("pager.next"), "activate pager.next")

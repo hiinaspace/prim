@@ -377,3 +377,29 @@ fn a_room_error_shows_in_the_notice_and_the_voice_notice_stays_on_the_voice_page
     let t = tree(&r, &at_tab(Tab::Own, 0));
     assert_eq!(t.find("notice.action").unwrap().text, "");
 }
+
+#[test]
+fn the_microphone_toggles_from_any_page() {
+    // A controller button presses "voice.mic" with the Room (or Volumes) page showing: it still
+    // asks voice for the opposite of what the microphone is now.
+    let r = ready(); // muted
+    for tab in [Tab::Room, Tab::Volumes, Tab::Own] {
+        let (_, out) = update(at_tab(tab, 0), &r, Event::Activate { id: "voice.mic".into() });
+        assert!(matches!(out.as_slice(), [Intent::SetMic { on: true, .. }]), "{tab:?}: {out:?}");
+    }
+    let mut live = ready();
+    live.voice = Some(voice(true, false));
+    let (_, out) = update(at_tab(Tab::Room, 0), &live, Event::Activate { id: "voice.mic".into() });
+    assert!(matches!(out.as_slice(), [Intent::SetMic { on: false, .. }]), "{out:?}");
+    // Still the tab's own state: pressing it does not change the page.
+    let (ui, _) = update(at_tab(Tab::Room, 0), &r, Event::Activate { id: "voice.mic".into() });
+    assert_eq!(ui.tab, Tab::Room);
+}
+
+#[test]
+fn the_panel_has_the_shape_of_a_wide_menu() {
+    // 0.75 x 0.51 m in the headset and about 63% x 76% of a 16:9 screen on the desktop: the
+    // ratio is what matters, and it must stay close to 1500 : 1020.
+    let ratio = WIDTH as f64 / height() as f64;
+    assert!((ratio - 1500.0 / 1020.0).abs() < 0.01, "ratio {ratio}");
+}

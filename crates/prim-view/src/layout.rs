@@ -7,7 +7,9 @@
 
 use crate::tree::*;
 
-pub const WIDTH: i32 = 520;
+/// 804 x 546 is the ratio of the menu panel Basis uses (1500 x 1020): the same shape fills about
+/// three quarters of a desktop window's height and sits as 0.75 x 0.51 m in the headset.
+pub const WIDTH: i32 = 804;
 pub const PAD: i32 = 12;
 pub const GAP: i32 = 6;
 pub const NOTICE_H: i32 = 44;
