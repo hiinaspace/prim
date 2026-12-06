@@ -224,8 +224,11 @@ def main() -> None:
     ap.add_argument("--out", required=True)
     ap.add_argument("--version", required=True)
     ap.add_argument("--sample-avatar", action="store_true", help="keep client/avatar/models in the pack (off by default)")
-    ap.add_argument("--source-sha", default=os.environ.get("PRIM_SOURCE_SHA"), help="commit the tree was built from (default: git HEAD)")
+    ap.add_argument("--source-sha", default=os.environ.get("PRIM_SOURCE_SHA"), help="commit the tree was built from (default: git HEAD; not recorded with --layer binaries)")
     ap.add_argument("--keep-scratch", action="store_true")
+    ap.add_argument("--pck", help="use this prebuilt client pack (the flake's `content` output) instead of exporting one")
+    ap.add_argument("--layer", choices=["all", "binaries"], default="all",
+                    help="binaries: everything but client/prim.pck and the source revision (the layer that does not change when only client/ does; tools/package-finish.py completes it)")
     ap.add_argument("--source-client-out", help="also leave the imported client source tree (extensions staged, sample avatar out) here, for tools/test-package.py --src-client; not part of the package")
     a = ap.parse_args()
     dest = safe_out(Path(a.out))
@@ -320,34 +323,14 @@ def main() -> None:
             if n:
                 f.write_bytes(data.replace(b"/nix/store/", b"/var/empty/"))
                 scrubbed[str(f.relative_to(dest))] = n
-    # --- the client pack. The pack needs the extensions loadable at export time, from a scratch copy.
-    src = scratch / "client-src"
-    shutil.copytree(ROOT / "client", src, ignore=shutil.ignore_patterns(".godot", "linux", "*.import~"))
-    (src / "bin/linux").mkdir(parents=True, exist_ok=True)
-    shutil.copy2(scratch / "video/bin/libmpv_zero.gdextension", src / "bin/libmpv_zero.gdextension")
-    for f in (scratch / "video/bin/linux").iterdir():
-        shutil.copy2(f, src / "bin/linux" / f.name)
-    for e in exts:
-        shutil.copy2(a.video_ext + "/" + e.name, src / "bin/linux" / e.name)
-    shutil.copy2(native_real, src / "bin/linux/libprim_native.so")
-    if not a.sample_avatar:
-        shutil.rmtree(src / "avatar/models", ignore_errors=True)
-    # Files the client reads as raw bytes at run time (GLTFDocument.append_from_file) must travel as
-    # themselves: the editor would import them and a pack carries only the import's product.
-    for raw in RAW_FILES:
-        (src / (raw + ".import")).write_text('[remap]\n\nimporter="keep"\n')
-    godot = Path(a.engine) / "bin/godot"
-    env = dict(os.environ, HOME=str(scratch / "home"))
-    (scratch / "home").mkdir()
-    base = [godot, "--headless", "--xr-mode", "off", "--path", src]
-    run(*base, "--import", env=env, stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
-    pck = dest / "client/prim.pck"
-    p = subprocess.run([str(x) for x in base] + ["--export-pack", "Linux", str(pck)], env=env, text=True, capture_output=True)
-    if p.returncode != 0 or not pck.exists():
-        sys.exit(f"pack export failed ({p.returncode}):\n{p.stdout[-2000:]}\n{p.stderr[-2000:]}")
-    if a.source_client_out:
-        sc = safe_out(Path(a.source_client_out))
-        shutil.copytree(src, sc, dirs_exist_ok=True, symlinks=True)
+    # --- the client pack (tools/client_pack.py); a binaries-layer build leaves it to the content layer
+    if a.pck:
+        shutil.copy2(a.pck, dest / "client/prim.pck")
+    elif a.layer != "binaries":
+        import client_pack
+        client_pack.export_pack(client=ROOT / "client", godot=Path(a.engine) / "bin/godot", mpv=Path(a.mpv), video_ext=Path(a.video_ext),
+                                native_so=native_real, out_pck=dest / "client/prim.pck", sample_avatar=a.sample_avatar, scratch=scratch / "pack",
+                                source_client_out=safe_out(Path(a.source_client_out)) if a.source_client_out else None)
     # --- licences and notices that exist in the tree
     for rel_, to in [("UNLICENSE", "UNLICENSE"), ("LICENSES.md", "LICENSES.md"), ("docs/LICENSING_PLAN.md", "LICENSING_PLAN.md"),
                      ("native/viseme-model/LICENSE", "viseme-model-LICENSE-Apache-2.0"),
@@ -361,15 +344,15 @@ def main() -> None:
         s = ROOT / rel_
         if s.exists():
             shutil.copy2(s, dest / "licenses" / to)
-    if a.sample_avatar:
+    if a.sample_avatar and a.layer != "binaries":
         shutil.copy2(ROOT / "client/avatar/models/ATTRIBUTION.md", dest / "licenses/avatar-ATTRIBUTION.md")
-    sha = a.source_sha or out("git", "-C", ROOT, "rev-parse", "HEAD")
+    sha = None if a.layer == "binaries" else (a.source_sha or out("git", "-C", ROOT, "rev-parse", "HEAD"))
     store_names = sorted({p.parts[3] for p in list(libs.values()) + [eng_real, Path(a.mpv).resolve()] if p.parts[:3] == ("/", "nix", "store")} if False else
                          {Path(*p.parts[:4]).name for p in list(libs.values()) + [eng_real] if p.parts[:3] == ("/", "nix", "store")})
     (dest / "licenses/BUNDLED_COMPONENTS.txt").write_text(
         "Components bundled in engine/lib and engine/bin/linux, by the name of the build they were copied from.\n"
         "The mpv/ffmpeg/libplacebo build is GPL (docs/LICENSING_PLAN.md); recipes and patches are in the Prim source\n"
-        f"at revision {sha} (dependencies/godot-libmpv-zero, build-support/godot).\n\n" + "\n".join(store_names) + "\n")
+        f"at the revision recorded in package-info.json (dependencies/godot-libmpv-zero, build-support/godot).\n\n" + "\n".join(store_names) + "\n")
     # --- facts
     elfs = [f for f in dest.rglob("*") if f.is_file() and f.read_bytes()[:4] == b"\x7fELF"]
     info = {"version": a.version, "source_sha": sha, "min_host_glibc": glibc_floor(elfs),
