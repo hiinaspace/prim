@@ -1,0 +1,25 @@
+[package]
+name = "prim-update"
+version = "0.1.0"
+edition = "2021"
+license = "Unlicense"
+publish = false
+description = "TUF-verified in-app updater for an installed Prim AppImage"
+
+[dependencies]
+anyhow = "1"
+async-trait = "0.1"
+futures = "0.3"
+libc = "0.2"
+ring = "0.17"
+semver = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt", "time"] }
+tough = { version = "=0.24.0", default-features = false, features = ["http"] }
+url = "2"
+
+[dev-dependencies]
+jiff = "0.2"
+olpc-cjson = "0.1"
+tempfile = "3"
