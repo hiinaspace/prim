@@ -107,6 +107,11 @@ fn two_updaters_of_one_install_never_overlap_and_never_go_backwards() {
         let b = s.spawn(&srv_b, &r, "update", &[], &slow);
         let out_a = s.wait(a, Duration::from_secs(60));
         let out_b = s.wait(b, Duration::from_secs(60));
+        // A program that started before the image changed refuses to replace the new image (it is
+        // not the file it started from); the next start of the newer program catches up.
+        assert!(out_b.code == 0 || out_b.has("ERROR Identity the AppImage changed"), "round {round}: {}", out_b.out);
+        let again = s.run(&srv_b, &r, "update", &[], &slow);
+        assert!(again.code == 0, "round {round}: {}", again.out);
         let log = s.log();
         // The order signal: begin/end pairs from the stand-in helper, with its own timestamps.
         let mut open: Option<String> = None;
@@ -130,7 +135,6 @@ fn two_updaters_of_one_install_never_overlap_and_never_go_backwards() {
         // up installed; the older feed's program either installed first or found it was behind.
         let last = log.iter().rev().find(|e| e.0 == "end").unwrap().2.clone();
         assert_eq!(last, "10.0.0", "round {round}: {log:?}\nA: {}\nB: {}", out_a.out, out_b.out);
-        assert_eq!(out_b.code, 0, "round {round}: {}", out_b.out);
         assert!(out_a.code == 0 || out_a.has("ERROR Behind") || out_a.has("ERROR State"), "round {round}: {}", out_a.out);
         assert_eq!(s.image_version(), last, "round {round}");
         assert!(s.leftover_after_grace().is_empty(), "round {round}: {:?}", s.leftover());
