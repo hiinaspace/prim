@@ -414,7 +414,7 @@ mod tests {
 
     fn dir() -> (tempfile::TempDir, Dir) {
         let t = tempfile::tempdir().expect("tempdir");
-        let d = Dir::open_private(t.path()).expect("private dir");
+        let d = Dir::open_private(&t.path().join("d")).expect("private dir");
         (t, d)
     }
 
