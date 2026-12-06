@@ -10,6 +10,7 @@ const GROUP_SPEAKER := "prim_speaker"
 const GROUP_SPAWN := "prim_spawn"
 
 const Extension := preload("res://world/prim_world_extension.gd")
+const RockShader := preload("res://world/rock_shader.gd")
 static var _ext: GLTFDocumentExtension
 
 
@@ -168,16 +169,28 @@ static func rootmeta_materials(root: Node) -> Variant:
 ## Maps glTF-inexpressible features onto built-in StandardMaterial3D settings only. Returns warnings (a named material that no mesh uses).
 static func apply_material_markup(root: Node, markup: Dictionary, textures: Array) -> Array:
 	var seen := {}
+	var shader_replacements := {}
+	var mip_done := {}
 	for mi in root.find_children("*", "MeshInstance3D", true, false):
 		var mesh: Mesh = (mi as MeshInstance3D).mesh
 		if mesh == null:
 			continue
 		for i in mesh.get_surface_count():
-			var m := mesh.surface_get_material(i) as BaseMaterial3D
+			var raw_mat := mesh.surface_get_material(i)
+			if shader_replacements.has(raw_mat):
+				mesh.surface_set_material(i, shader_replacements[raw_mat])
+				continue
+			var m := raw_mat as BaseMaterial3D
 			if m == null or seen.has(m) or not markup.has(m.resource_name):
 				continue
 			seen[m] = true
-			_configure_material(m, markup[m.resource_name], textures)
+			var cfg = markup[m.resource_name]
+			if cfg is Dictionary and str(cfg.get("shader", "")) == "rock_fracture":
+				var sm := RockShader.from_standard_material(m, cfg, func(t, nm): return _mipped(t, mip_done, nm))
+				shader_replacements[m] = sm
+				mesh.surface_set_material(i, sm)
+			else:
+				_configure_material(m, cfg, textures)
 	var warns := []
 	for name in markup:
 		if not _has_material(seen, name):
