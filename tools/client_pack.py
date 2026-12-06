@@ -27,6 +27,8 @@ def export_pack(*, client: Path, godot: Path, mpv: Path, video_ext: Path, native
                        check=True, text=True, stdout=subprocess.DEVNULL)
         src = scratch / "client-src"
         shutil.copytree(client, src, ignore=shutil.ignore_patterns(".godot", "linux", "*.import~"))
+        for d in [src, *src.rglob("*")]:
+            d.chmod(d.stat().st_mode | 0o200 | (0o100 if d.is_dir() else 0))  # a store source is read-only
         (src / "bin/linux").mkdir(parents=True, exist_ok=True)
         shutil.copy2(stage / "bin/libmpv_zero.gdextension", src / "bin/libmpv_zero.gdextension")
         for f in (stage / "bin/linux").iterdir():

@@ -139,7 +139,7 @@ let
     inherit (dev) godot-prim video prim-native prim;
 
     content = pkgs.runCommand "prim-content" {
-      nativeBuildInputs = with pkgs; [ python3 patchelf glibc.bin ];
+      nativeBuildInputs = with pkgs; [ python3 patchelf binutils glibc.bin ];
     } ''
       mkdir -p $out
       python3 -I ${clientSrc}/tools/client_pack.py --client ${clientSrc}/client --godot ${dev.godot-prim}/bin/godot \
@@ -158,7 +158,7 @@ let
     '';
 
     package = pkgs.runCommand "prim-linux-${version}" {
-      nativeBuildInputs = [ pkgs.python3 ];
+      nativeBuildInputs = with pkgs; [ python3 binutils patchelf glibc.bin ];
     } ''
       python3 -I ${finishSrc}/tools/package-finish.py ${binaries} $out --pck ${content}/prim.pck --source-sha ${sourceRev}
     '';

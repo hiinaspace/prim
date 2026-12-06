@@ -21,6 +21,7 @@ daemons or load GPU drivers). Needs patchelf, strip, ldd, readelf from the build
 """
 import argparse, hashlib, json, os, re, shutil, subprocess, sys, tempfile
 from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # python -I drops the script dir; version_marker and client_pack live beside this file
 
 ROOT = Path(__file__).resolve().parents[1]
 
