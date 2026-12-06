@@ -76,7 +76,7 @@ pub fn classify(e: &tough::error::Error) -> UpdateError {
         E::OlderMetadata { role, current_version, new_version, .. } => behind(&format!("{role} version {new_version}, after having seen {current_version}")),
         E::OlderSnapshotInTimestamp { snapshot_new, snapshot_old, .. } => behind(&format!("snapshot version {snapshot_new}, after having seen {snapshot_old}")),
         E::SnapshotRoleRollback { role, new_role_version, old_role_version, .. } => behind(&format!("{role} version {new_role_version}, after having seen {old_role_version}")),
-        E::SnapshotRoleMissing { role, .. } => behind(&format!("no {role}, which an earlier snapshot listed")),
+        E::SnapshotRoleMissing { role, .. } => UpdateError::new(Kind::WrongChannel, format!("this update feed no longer has {role}, which this install has seen in its feed before; it is another channel or an older mirror, ignoring it")),
         E::VerifyMetadata { role, .. } => UpdateError::new(Kind::Signature, format!("the update feed's {role} metadata is not signed by the keys this install trusts; refusing it")),
         E::VerifyRoleMetadata { role, .. } => UpdateError::new(Kind::Signature, format!("the update feed's {role} metadata is not signed by the keys this install trusts; refusing it")),
         E::VerifyTrustedMetadata { .. } => UpdateError::new(Kind::Signature, "the root metadata this install trusts does not verify; refusing to update"),

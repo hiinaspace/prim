@@ -24,7 +24,7 @@ fn a_good_feed_is_staged_and_remembered() {
     let r = s.check(&srv, &root);
     assert!(r.has("OUTCOME Staged(Version { major: 2"), "{}", r.out);
     assert_eq!(s.staged(), vec!["PrimBeta-2.0.0-full.nupkg".to_string(), "staged.json".to_string()]);
-    for n in ["root.json", "timestamp.json", "snapshot.json", "targets.json", "beta-linux.json"] {
+    for n in ["root.json", "timestamp.json", "snapshot.json", "targets.json", "2.beta-linux.json"] {
         assert!(s.saved(n).is_some(), "{n} not saved");
     }
     // Run again: nothing to do, nothing downloaded twice.
@@ -157,6 +157,33 @@ fn a_wrong_channel_feed_with_high_versions_is_refused_and_poisons_nothing() {
     let r = s.check(&srv, &root);
     assert!(r.has("OUTCOME Staged(Version { major: 3"), "{}", r.out);
     assert_eq!(s.saved("timestamp.json"), Some(3));
+}
+
+/// A first-ever check against another channel's feed with huge versions: refused, and nothing is
+/// saved, so the real feed (at ordinary versions) is still accepted afterwards.
+#[test]
+fn a_wrong_channel_feed_on_a_fresh_install_saves_nothing() {
+    let s = site();
+    let mut f = good();
+    let root = f.root_bytes();
+    let d2 = tempfile::tempdir().unwrap();
+    let mut w = Feed::new(&["try"]);
+    w.keys = f.keys.clone();
+    w.root_keys = f.root_keys.clone();
+    w.root_signers = f.root_signers.clone();
+    w.packages.push(Pkg::new("try", "PrimBeta", "99.0.0"));
+    w.publish(999);
+    w.write(d2.path());
+    let srv2 = Server::start(d2.path().to_path_buf());
+    let r = s.check(&srv2, &root);
+    assert!(r.has("ERROR WrongChannel"), "{}", r.out);
+    for n in ["timestamp.json", "snapshot.json", "targets.json"] {
+        assert!(s.saved(n).is_none(), "{n} was saved from a wrong-channel feed");
+    }
+    let d = tempfile::tempdir().unwrap();
+    published(&mut f, d.path(), &[2]);
+    let srv = Server::start(d.path().to_path_buf());
+    assert!(s.check(&srv, &root).has("OUTCOME Staged"));
 }
 
 #[test]
