@@ -34,6 +34,12 @@ in pkgs.stdenv.mkDerivation {
     ./0006-companion-overlay.patch
     ./0007-steamvr-vulkan-interop.patch
   ];
+  # The ANGLE archives were built against winpthreads; this toolchain's runtime is mcfgthread, so
+  # link winpthreads for the pthread_mutex_* symbols (line 980 is the mingw branch's ANGLE block).
+  postPatch = ''
+    sed -i '980s|$|\n                env.Append(LIBPATH=["${mingw.windows.pthreads}/lib"], LIBS=["winpthread"])|' platform/windows/detect.py
+    sed -n 978,983p platform/windows/detect.py
+  '';
   nativeBuildInputs = [ pkgs.scons pkgs.pkg-config pkgs.python3 cc ];
   strictDeps = true;
   dontConfigure = true;
