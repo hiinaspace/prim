@@ -333,3 +333,27 @@ fn a_missing_saved_role_fails_the_check_closed_and_names_the_file() {
         assert!(out.has("STARTED"), "{gone}: {}", out.out);
     }
 }
+
+// ---- housekeeping ----
+
+#[test]
+fn superseded_channel_metadata_is_pruned() {
+    let s = site();
+    let mut f = good();
+    let root = f.root_bytes();
+    let d = tempfile::tempdir().unwrap();
+    let srv = Server::start(d.path().to_path_buf());
+    for v in [1u64, 2, 3] {
+        f.publish(v);
+        f.write(d.path());
+        let r = s.check(&srv, &root);
+        assert!(r.has("OUTCOME"), "{}", r.out);
+    }
+    let mut roles: Vec<String> = std::fs::read_dir(s.state_dir().join("tuf"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.ends_with(".beta-linux.json") || n.ends_with(".try.json"))
+        .collect();
+    roles.sort();
+    assert_eq!(roles, vec!["3.beta-linux.json".to_string(), "3.try.json".to_string()], "old versions of the role files were kept");
+}
