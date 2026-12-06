@@ -442,7 +442,7 @@ mod imp {
 
     /// The process-wide job. Never closed: it closes when the process ends, which kills
     /// everything in it. This process itself never joins it.
-    fn app_job() -> io::Result<&'static Job> {
+    pub(crate) fn app_job() -> io::Result<&'static Job> {
         static JOB: OnceLock<Result<Job, i32>> = OnceLock::new();
         match JOB.get_or_init(|| Job::new().map_err(|e| e.raw_os_error().unwrap_or(-1))) {
             Ok(j) => Ok(j),
@@ -639,6 +639,7 @@ mod imp {
 
     /// Create the child inside `job`. Nothing runs between "the process exists" and "it is
     /// in the job": the kernel puts it there as part of creating it.
+    #[cfg(test)]
     pub(crate) fn spawn_in(job: &Job, s: Spawn) -> io::Result<Child> {
         spawn_with(Some(job), s)
     }
