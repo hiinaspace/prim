@@ -84,21 +84,27 @@ fn a_staged_file_changed_after_verification_is_not_installed() {
     assert!(s.staged().is_empty(), "the bad file was kept");
 }
 
-/// Two programs of one install, each with its own cache root and its own feed, update at once.
+/// Two programs of one install, each with its own cache root, update at once. Both trust the same
+/// root; the second has a newer feed with a newer package.
 #[test]
 fn two_updaters_of_one_install_never_overlap_and_never_go_backwards() {
     for round in 0..4 {
         let s = site();
-        let (srv_a, _da, root_a) = feed("2.0.0");
-        let (srv_b, _db, root_b) = feed("10.0.0");
-        let ra = s.write_root("root-a.json", &root_a);
-        let rb = s.write_root("root-b.json", &root_b);
+        let mut fa = Feed::new(&["beta-linux"]);
+        fa.packages.push(Pkg::new("beta-linux", "PrimBeta", "2.0.0"));
+        let root = fa.root_bytes();
+        let mut fb = fa.clone();
+        fb.packages = vec![Pkg::new("beta-linux", "PrimBeta", "10.0.0")];
+        fb.publish(2);
+        let (srv_a, _da) = serve(&mut fa);
+        let (srv_b, _db) = serve(&mut fb);
+        let r = s.write_root("root.json", &root);
         let slow = [("FAKE_SLEEP", "0.6")];
-        let a = s.spawn(&srv_a, &ra, "update", &[], &slow);
+        let a = s.spawn(&srv_a, &r, "update", &[], &slow);
         if round % 2 == 1 {
             std::thread::sleep(Duration::from_millis(30));
         }
-        let b = s.spawn(&srv_b, &rb, "update", &[], &slow);
+        let b = s.spawn(&srv_b, &r, "update", &[], &slow);
         let out_a = s.wait(a, Duration::from_secs(60));
         let out_b = s.wait(b, Duration::from_secs(60));
         let log = s.log();
@@ -120,10 +126,12 @@ fn two_updaters_of_one_install_never_overlap_and_never_go_backwards() {
         }
         assert!(!versions.is_empty(), "round {round}: nothing was installed\nA: {}\nB: {}", out_a.out, out_b.out);
         assert!(versions.windows(2).all(|w| w[0] < w[1]), "round {round}: went backwards: {log:?}");
+        // Whatever the order, the newer feed's program finishes cleanly and its package is what ends
+        // up installed; the older feed's program either installed first or found it was behind.
         let last = log.iter().rev().find(|e| e.0 == "end").unwrap().2.clone();
-        // Whatever the order, both programs finish cleanly and the newer one is what ends up installed.
-        assert_eq!(last, "10.0.0", "round {round}: {log:?}");
-        assert_eq!((out_a.code, out_b.code), (0, 0), "round {round}\nA: {}\nB: {}", out_a.out, out_b.out);
+        assert_eq!(last, "10.0.0", "round {round}: {log:?}\nA: {}\nB: {}", out_a.out, out_b.out);
+        assert_eq!(out_b.code, 0, "round {round}: {}", out_b.out);
+        assert!(out_a.code == 0 || out_a.has("ERROR Behind") || out_a.has("ERROR State"), "round {round}: {}", out_a.out);
         assert_eq!(s.image_version(), last, "round {round}");
         assert!(s.leftover_after_grace().is_empty(), "round {round}: {:?}", s.leftover());
     }

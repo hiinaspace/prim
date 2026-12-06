@@ -198,12 +198,19 @@ pub fn plan(scratch: &Dir, committed: &Committed) -> Result<Plan> {
     names.sort_by_key(|n| (rank(n), n.clone()));
     let mut p = Plan::default();
     let mut keep: BTreeSet<String> = BTreeSet::new();
+    // A root that rotated the timestamp or snapshot keys retires the old files of those roles as
+    // floors, whether or not an earlier run had already noticed.
+    let new_root = scratch.read_opt("root.json", META_LIMIT)?;
+    let retired = |n: &str, old: &[u8]| {
+        let role = if n == "timestamp.json" { "timestamp" } else if n == "snapshot.json" { "snapshot" } else { return false };
+        committed.stale.contains(n) || new_root.as_ref().is_some_and(|r| !signed_by_current_keys(r, role, old))
+    };
     for n in names {
         let Some(bytes) = scratch.read_opt(&n, META_LIMIT)? else { continue };
         let new = version_of(&bytes).map_err(|e| UpdateError::new(Kind::Other, format!("{n} from the feed: {e}")))?;
         keep.insert(n.clone());
         if let Some(old) = committed.files.get(&n) {
-            if !committed.stale.contains(&n) {
+            if !retired(&n, old) {
                 let old_v = version_of(old).map_err(|e| damaged(&n, e))?;
                 if new < old_v {
                     return Err(UpdateError::new(Kind::Behind, format!("{n} would go back from version {old_v} to {new}; not saved")));
