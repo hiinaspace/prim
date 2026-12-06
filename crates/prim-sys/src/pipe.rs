@@ -776,10 +776,13 @@ mod tests {
     #[test]
     fn a_client_refuses_a_pipe_whose_server_is_another_user_and_sends_nothing() {
         let p = endpoint("impostor");
-        let l = bind(&p).unwrap();
+        // The impostor is a bare server instance that checks nothing, as a real one would not.
+        let inst = create_instance(&pipe_name(&p).unwrap(), true).unwrap();
         // The impostor counts what reaches it.
         let server = std::thread::spawn(move || {
-            let (mut s, _) = l.accept().unwrap();
+            let stop = event(true).unwrap();
+            assert!(matches!(wait_for_client(&inst, &stop), Wait::Connected));
+            let mut s = Stream::new(inst).unwrap();
             s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
             let mut got = 0usize;
             let mut b = [0u8; 64];
@@ -806,7 +809,14 @@ mod tests {
     #[tokio::test]
     async fn an_async_client_refuses_a_pipe_whose_server_is_another_user() {
         let p = endpoint("impostoraio");
-        let _l = aio::bind(&p).unwrap();
+        let l = aio::bind(&p).unwrap();
+        // Keep accepting, so each client gets a fresh instance to open.
+        let _accepting = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((s, _)) = l.accept().await {
+                held.push(s);
+            }
+        });
         let stub = |_pid: u32| -> io::Result<String> { Ok("S-1-5-21-9-9-9-9999".to_string()) };
         let e = aio::connect_with(&p, &stub).await.err().expect("connected to a pipe served by another user");
         assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "{e}");
@@ -851,7 +861,8 @@ mod tests {
             windows_sys::Win32::Foundation::LocalFree(s as _);
             windows_sys::Win32::Foundation::LocalFree(sd as _);
         }
-        assert_eq!(text, format!("D:P(A;;GA;;;{})", acl::user_sid().unwrap()));
+        // GENERIC_ALL is mapped to FILE_ALL_ACCESS ("FA") when the descriptor is stored.
+        assert_eq!(text, format!("D:P(A;;FA;;;{})", acl::user_sid().unwrap()));
     }
 
     /// Another account cannot even open the pipe. Needs a second local account, so it runs
