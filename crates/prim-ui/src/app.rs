@@ -245,7 +245,12 @@ impl App {
         if !url.is_empty() {
             args.push(url.to_string());
         }
-        if let Err(e) = self.watch.start(&args) {
+        // The helper lives as long as the session (the app root), so it needs the session's pid.
+        let started = prim_client::session::SessionClient::new(&self.socket)
+            .status()
+            .map_err(|e| anyhow::anyhow!("Prim's session is not running ({e})"))
+            .and_then(|st| self.watch.start(&args, st.pid));
+        if let Err(e) = started {
             self.watch.state = ProcState::Failed(e.to_string());
         }
     }

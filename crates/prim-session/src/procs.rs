@@ -1,7 +1,8 @@
-//! Spawning children of the session: detached (the room daemon) or tied to it (voice).
+//! Spawning children of the session. All of them are tied to it: the session is the app
+//! root and nothing it starts outlives it.
 
 use std::fs::File;
-use std::process::{Child, Command, Stdio};
+use prim_sys::proc::{self, Child, Io, Spawn};
 
 use prim_client::paths;
 
@@ -53,18 +54,15 @@ pub fn last_run_log(name: &str) -> String {
     }
 }
 
-/// Run `prim <args>` in its own process group with output to `log`: closing or killing the
-/// session does not touch it.
-pub fn spawn(args: &[String], log: &str) -> std::io::Result<Child> {
-    spawn_with(args, log, false)
-}
-
 type Job = (Vec<String>, String, std::sync::mpsc::Sender<std::io::Result<Child>>);
 
-/// Like [`spawn`], but the child dies with this session (Linux parent-death signal, SIGTERM; a kill-on-close Job Object on Windows),
-/// so a voice client can never outlive the program that decides whether its microphone may
-/// be live. The signal fires when the *thread* that forked exits, so the fork is done by one
-/// thread that lives as long as the process (the Job Object on Windows has no such rule).
+/// Run `prim <args>` with output to `log`, as a child that dies with this session: the
+/// room daemon and the voice client are the session's, never anyone else's (Linux
+/// parent-death signal, SIGTERM so they can leave cleanly; a kill-on-close Job Object on
+/// Windows, in which the child is created). So a voice client can never outlive the program
+/// that decides whether its microphone may be live, and a daemon never outlives the call's
+/// owner. The Linux signal fires when the *thread* that forked exits, so the fork is done by
+/// one thread that lives as long as the process (the Job Object has no such rule).
 pub fn spawn_tied(args: &[String], log: &str) -> std::io::Result<Child> {
     use std::sync::{mpsc, Mutex, OnceLock};
     static TX: OnceLock<Mutex<mpsc::Sender<Job>>> = OnceLock::new();
@@ -74,7 +72,7 @@ pub fn spawn_tied(args: &[String], log: &str) -> std::io::Result<Child> {
             .name("spawner".into())
             .spawn(move || {
                 for (args, log, reply) in rx {
-                    let _ = reply.send(spawn_with(&args, &log, true));
+                    let _ = reply.send(spawn_with(&args, &log));
                 }
             })
             .expect("spawn the spawner thread");
@@ -88,31 +86,17 @@ pub fn spawn_tied(args: &[String], log: &str) -> std::io::Result<Child> {
     rrx.recv().map_err(|_| std::io::Error::other("the spawner thread is gone"))?
 }
 
-fn spawn_with(args: &[String], log: &str, tied: bool) -> std::io::Result<Child> {
-    let mut c = Command::new(paths::prim_exe());
-    c.args(args)
-        .stdin(Stdio::null())
-        .stdout(log_file(log)?)
-        .stderr(log_file(log)?);
+fn spawn_with(args: &[String], log: &str) -> std::io::Result<Child> {
     // Own session/console, so nothing that happens to the launcher (its terminal, scope or
-    // process group) reaches this process.
-    if tied {
-        prim_sys::proc::detach(&mut c);
-        prim_sys::proc::tie_to_parent(&mut c, false)?;
-    } else {
-        // Meant to outlive this process, so it must not join its kill-on-close job.
-        prim_sys::proc::survive_parent(&mut c);
-    }
-    let child = c.spawn()?;
-    if tied {
-        if let Err(e) = prim_sys::proc::adopt(&child) {
-            let mut child = child;
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(e);
-        }
-    }
-    Ok(child)
+    // process group) reaches this process; tied to the session, so nothing outlives it.
+    proc::spawn_tied(
+        Spawn::new(paths::prim_exe())
+            .args(args)
+            .stdout(Io::File(log_file(log)?))
+            .stderr(Io::File(log_file(log)?))
+            .soft()
+            .new_session(),
+    )
 }
 
 pub fn terminate(pid: i32) {

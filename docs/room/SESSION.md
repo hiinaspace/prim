@@ -10,24 +10,31 @@ are the same person in the same room with the same mute state
 ```
 Godot / prim ctl / prim ui / tray     (clients; any may come and go)
         |  session.sock  (one JSON request, one reply per connection)
-   prim session           supervisor: single instance, own process group
-     |-- prim room        daemon, one room (room.sock, rt.sock)
-     `-- prim voice       kept running, relaunched on lease loss
+   prim session           the app root: single instance, detached from whoever started it
+     |-- prim room        child: daemon, one room (room.sock, rt.sock)
+     `-- prim voice       child: kept running, relaunched on lease loss
 ```
 
-- **Sockets** sit beside `room.sock` (`$PRIM_SOCKET`, else `$XDG_RUNTIME_DIR/prim/`):
-  `session.sock` (mode 0600). Logs: `$XDG_STATE_HOME/prim/session/{session,room,voice}.log`.
+- **Endpoints** sit beside `room.sock` (`$PRIM_SOCKET`, else `$XDG_RUNTIME_DIR/prim/`):
+  `session.sock` (mode 0600). On Windows an endpoint is an owner-only named pipe
+  (`\\.\pipe\prim-<user>-<path hash>`), not a file: no secret, nothing left behind, and
+  the pipe's first instance is the single-instance lock. Logs: `$XDG_STATE_HOME/prim/session/{session,room,voice}.log`.
 - **Single instance**: a second `prim session` finds the first and exits; every client
-  calls `ensure` (start one if none answers, else use it). The children are spawned in their
-  own process group, so a session that is killed leaves them running, and the next session
-  **adopts** the live daemon and the live voice client (mic/deafen are read from its argv)
-  without restarting either.
+  calls `ensure` (start one if none answers, else use it). The session is the only Prim
+  process that outlives whoever started it (a front end closing or crashing leaves the call
+  up). Everything else is the session's child and dies with it, however it dies: the room
+  daemon and the voice client are created tied to the session (Linux: parent-death signal;
+  Windows: created inside one kill-on-close Job Object), as are helpers like `prim watch`'s
+  mpv. Helpers a window starts (`prim watch`) are given the session's pid
+  (`PRIM_DIE_WITH_PID`) and end when it does. A session that dies therefore drops the call;
+  the next one starts clean. It never adopts or stops a daemon it did not start (one run by
+  hand is reported as "a room daemon this session did not start" and left alone).
 - **Requests** (`{"op": ...}`): `status`, `create{name,args}`, `join{token,args}`,
   `resume{room,args}`, `leave`, `cancel`, `voice{on}`, `set_mic{on}`, `set_deafen{on}`,
   `quit`. The control surface is "set mic on/off, set deafen on/off, read the state":
   today a change replaces the voice client with `--takeover` (one function,
   `Control::set_voice_state`); round VC changes its body to a request to the running client.
-- **Status**: `{pid, room: none|starting|up|failed, kind: found|join|resume|attached,
+- **Status**: `{pid, room: none|starting|up|failed, kind: found|join|resume, room_pid,
   error, voice: {running, wanted, mic, deaf, state, detail, pid, starts}}`.
 - **Joining**: `join` returns once the daemon is up; whether the room answers is read from
   `status.join` (ROOM.md). The session never gives up by itself; `cancel` does.

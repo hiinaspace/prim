@@ -4,10 +4,11 @@
 #
 #   powershell -ExecutionPolicy Bypass -File scripts\test-windows-scripts.ps1 [-Play <windows-play.ps1>]
 #
-# A: the daemon never says ready (another daemon may own the endpoint): the script must not send it
-#    `ctl shutdown` or `session quit`, and must kill only the child it started.
-# B: normal run, the client starts a session supervisor: it is stopped (`session quit`), then the daemon.
-# C: a session was already running before this run: it is left alone.
+# A: the session never answers: the script must not send it `session quit` (it never saw it answer),
+#    must not start a room or the client, and must kill only the child it started.
+# B: normal run: it starts the session, asks it for the room (`session create`), runs the client, then
+#    `session quit`; nothing it started is left, and nothing still answers.
+# C: a session was already running before this run: it is refused and left alone.
 param([string]$Play = (Join-Path $PSScriptRoot 'windows-play.ps1'))
 $ErrorActionPreference = 'Stop'
 $root = Join-Path ([IO.Path]::GetTempPath()) ("prim-stub-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
@@ -19,16 +20,18 @@ class P { static int Main(string[] a) {
   string me = Path.GetFileNameWithoutExtension(Environment.GetCommandLineArgs()[0]).ToLower();
   File.AppendAllText(Path.Combine(dir, "calls.log"), me + " " + string.Join(" ", a) + "\n");
   string sess = Path.Combine(dir, "session"), down = Path.Combine(dir, "down");
-  if (me == "prim-client") { File.WriteAllText(sess, "1"); return 0; }
-  if (a.Length > 0 && a[0] == "room") {
+  if (me == "prim-client") return 0;
+  if (a.Length > 0 && a[0] == "session") {
+    // The supervisor: answers (the file) until told to quit.
     if (Environment.GetEnvironmentVariable("STUB_NOREADY") == "1") { Thread.Sleep(600000); return 0; }
-    Console.WriteLine("ready"); Console.Out.Flush();
+    File.WriteAllText(sess, "1");
     for (int i = 0; i < 600 && !File.Exists(down); i++) Thread.Sleep(100);
+    File.Delete(sess);
     return 0; }
   string j = string.Join(" ", a);
   if (j.Contains("session status")) return File.Exists(sess) ? 0 : 1;
-  if (j.Contains("session quit")) { File.Delete(sess); return 0; }
-  if (j.EndsWith("shutdown")) { File.WriteAllText(down, "1"); return 0; }
+  if (j.Contains("session quit")) { File.WriteAllText(down, "1"); return 0; }
+  if (j.EndsWith(" status")) return File.Exists(sess) ? 0 : 1;   // the room: only while its session lives
   return 0; } }
 '@
 $stub = Join-Path $root 'stub.exe'
@@ -51,19 +54,24 @@ function Case($name, [scriptblock]$setup, [hashtable]$envv, [scriptblock]$check)
 }
 Case 'A-never-ready' {} @{ STUB_NOREADY = '1' } {
     param($rc, $calls, $dir, $left)
-    if ($rc -eq 0) { return 'exit code 0 although the daemon never became ready' }
-    if ($calls -match 'shutdown') { return 'sent ctl shutdown to an endpoint this run never owned' }
-    if ($calls -match 'session quit') { return 'sent session quit before owning anything' }
+    if ($rc -eq 0) { return 'exit code 0 although the session never answered' }
+    if ($calls -match 'session quit') { return 'sent session quit to a session it never saw answer' }
+    if ($calls -match 'session create|session join') { return 'asked a session that never answered for a room' }
+    if ($calls -match 'prim-client') { return 'started the client without a session' }
     if ($left.Count) { return 'left the child it started running' } }
 Case 'B-normal' {} @{} {
     param($rc, $calls, $dir, $left)
-    if ($calls -notmatch 'session quit') { return 'did not stop the session supervisor the client started' }
-    if (Test-Path "$dir\session") { return 'the supervisor is still alive' }
-    if ($calls -notmatch 'shutdown') { return 'did not shut the daemon down through the protocol' }
-    if ($left.Count) { return 'left the daemon running' } }
+    if ($calls -notmatch 'session create') { return 'did not ask the session for the room' }
+    if ($calls -notmatch 'session quit') { return 'did not stop the session' }
+    if ($calls -match 'shutdown') { return 'still talks to a daemon directly' }
+    if (Test-Path "$dir\session") { return 'the session is still alive' }
+    if ($left.Count) { return 'left a process running' }
+    if ($rc -ne 0) { return "exit code $rc" } }
 Case 'C-session-already-running' { param($d) Set-Content "$d\session" '1' } @{} {
     param($rc, $calls, $dir, $left)
+    if ($rc -eq 0) { return 'ran over a session it did not start' }
     if ($calls -match 'session quit') { return 'stopped a session it did not start' }
+    if ($calls -match 'session create|session join|prim-client') { return 'started work over a session it did not start' }
     if (-not (Test-Path "$dir\session")) { return 'the pre-existing session is gone' } }
 Remove-Item -Recurse -Force $root -ErrorAction SilentlyContinue
 Write-Host ("TEST " + $(if ($fails) { "FAIL ($fails)" } else { 'OK' }))

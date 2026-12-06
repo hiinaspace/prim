@@ -9,7 +9,8 @@
 
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use prim_sys::proc::{Child, Io, Spawn};
+use std::process::{Command, Stdio};
 use std::sync::mpsc::{channel, Receiver};
 use std::time::{Duration, Instant};
 
@@ -154,24 +155,18 @@ pub fn read_levels(path: &Path) -> Option<Reading> {
     Some(Reading { seq: u(4), peak: f32::from_bits(u(8)), rms: f32::from_bits(u(12)), clips: u(16), out_peak: f32::from_bits(u(20)) })
 }
 
-/// Helpers die with the window: unlike voice (which keeps you in the room), the meter and
-/// the test only make sense while the panel is on screen.
-fn die_with_parent(c: &mut Command) -> std::io::Result<&mut Command> {
-    prim_sys::proc::own_group(c);
-    prim_sys::proc::tie_to_parent(c, false)?;
-    Ok(c)
-}
-
-/// Start a helper that dies with this process. If it cannot be confirmed inside the
-/// kill-on-close job it is killed and reaped, never left running untied.
-fn spawn_tied(c: &mut Command) -> std::io::Result<std::process::Child> {
-    let mut child = die_with_parent(c)?.spawn()?;
-    if let Err(e) = prim_sys::proc::adopt(&child) {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(e);
-    }
-    Ok(child)
+/// Start a helper that dies with the window: unlike voice (which keeps you in the room),
+/// the meter and the test only make sense while the panel is on screen. The child is born
+/// tied (parent-death signal; on Windows created inside the window's kill-on-close job),
+/// so a window that dies at any point leaves nothing behind.
+fn spawn_tied(args: &[String], pipe_stdout: bool) -> std::io::Result<Child> {
+    prim_sys::proc::spawn_tied(
+        Spawn::new(supervise::exe())
+            .args(args)
+            .stdin(Io::Null)
+            .stdout(if pipe_stdout { Io::Pipe } else { Io::Null })
+            .stderr(Io::Null),
+    )
 }
 
 /// Frequency of the private tone "microphone" in test mode (0: silence).
@@ -293,13 +288,7 @@ impl Panel {
             args.push(format!("--capture=tone:{}", test_tone()));
             args.push("--output=null".into());
         }
-        let spawned = spawn_tied(
-            Command::new(supervise::exe())
-                .args(&args)
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null()),
-        );
+        let spawned = spawn_tied(&args, true);
         match spawned {
             Ok(mut child) => {
                 let out = child.stdout.take().unwrap();
@@ -344,14 +333,7 @@ impl Panel {
         if self.test_mode {
             args.push(format!("--capture=tone:{}", test_tone()));
         }
-        self.meter = spawn_tied(
-            Command::new(supervise::exe())
-                .args(&args)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null()),
-        )
-        .ok();
+        self.meter = spawn_tied(&args, false).ok();
     }
 
     /// The meter child must follow the settings that choose the device.

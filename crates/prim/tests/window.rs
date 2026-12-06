@@ -240,17 +240,25 @@ async fn roster_chat_voice_and_non_members() {
         assert!(lines(h).iter().all(|(_, t)| t != "still here?"), "removed member's chat delivered");
     }
 
-    // Voice: a real `prim session` adopts alice's daemon and runs voice for it. Starting
-    // voice sets the member indicator; mic and stop change/clear it.
+    // Voice: a real `prim session` starts its own room daemon (a session never adopts a
+    // daemon it did not start) and joins this room as "dana" through an invite from alice,
+    // then runs voice for it. Starting voice sets the member indicator; mic and stop
+    // change/clear it.
+    let before = a.win.lock().invite.as_ref().map(|i| i.0).unwrap_or(0);
+    a.win.send(Cmd::Invite);
+    a.win.wait_for_a(5, "invite for dana", |m| m.invite.as_ref().is_some_and(|i| i.0 > before)).await.unwrap();
+    let token = a.win.lock().invite.clone().unwrap().1;
+    let dana_sock = f.dir.path().join("dana/room.sock");
+    std::fs::create_dir_all(dana_sock.parent().unwrap()).unwrap();
     let mut session = std::process::Command::new(env!("CARGO_BIN_EXE_prim"))
         .args(["session", "--socket"])
-        .arg(&a.socket)
+        .arg(&dana_sock)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
         .unwrap();
-    let sc = SessionClient::new(&a.socket);
+    let sc = SessionClient::new(&dana_sock);
     let mut tries = 0;
     let st = loop {
         match tokio::task::block_in_place(|| sc.status()) {
@@ -262,32 +270,49 @@ async fn roster_chat_voice_and_non_members() {
             }
         }
     };
-    assert_eq!(st.room, "up");
-    assert_eq!(st.kind, "attached", "the session adopts a daemon that is already running");
+    assert_eq!(st.room, "none", "a new session adopted a daemon it did not start");
+    let mut join_args = vec![
+        "--relay=none".to_string(),
+        "--bind=127.0.0.1:0".to_string(),
+        format!("--state-dir={}", f.dir.path().join("dana/state").display()),
+    ];
+    for (key, addrs) in f.addrs.lock().unwrap().iter() {
+        for addr in addrs {
+            join_args.push(format!("--peer-addr={}={addr}", key.hex()));
+        }
+    }
+    let st = tokio::task::block_in_place(|| sc.call(&SessionRequest::Join { token, args: join_args })).expect("the session joins the room");
+    assert_eq!(st.kind, "join");
+    let dana = Handle::attach(
+        LocalTransport::new(&dana_sock),
+        RoomOpts { chat: true, default_name: Some("dana".into()), ..Default::default() },
+    );
+    dana.wait_for_a(15, "dana in the room", |m| m.in_room()).await.unwrap();
+    b.win.wait_until_a(15, "bob sees dana", || online_names(&b.win).contains(&"dana".to_string())).await.unwrap();
     let call = |r: SessionRequest| tokio::task::block_in_place(|| sc.call(&r)).unwrap();
     let voice_of = |h: &Handle, name: &str| h.lock().members().into_iter().find(|r| r.name == name).and_then(|r| r.voice);
     call(SessionRequest::Voice { on: true });
-    b.win.wait_until_a(10, "alice listening, mic muted", || voice_of(&b.win, "alice") == Some((true, false))).await.unwrap();
-    a.win.wait_until_a(5, "lease visible in status", || a.win.lock().voice_lease_held()).await.unwrap();
+    b.win.wait_until_a(10, "dana listening, mic muted", || voice_of(&b.win, "dana") == Some((true, false))).await.unwrap();
+    dana.wait_until_a(5, "lease visible in status", || dana.lock().voice_lease_held()).await.unwrap();
     let st = call(SessionRequest::SetMic { on: true });
     assert!(st.voice.mic && !st.voice.deaf);
-    b.win.wait_until_a(10, "alice mic live", || voice_of(&b.win, "alice") == Some((true, true))).await.unwrap();
+    b.win.wait_until_a(10, "dana mic live", || voice_of(&b.win, "dana") == Some((true, true))).await.unwrap();
     // Deafen is carried by the window's own `clients` key.
-    a.win.send(Cmd::SetClients(Clients { deaf: true, ..Default::default() }));
-    b.win.wait_for_a(5, "alice deafened", |m| m.members().iter().any(|r| r.name == "alice" && r.clients.deaf)).await.unwrap();
+    dana.send(Cmd::SetClients(Clients { deaf: true, ..Default::default() }));
+    b.win.wait_for_a(5, "dana deafened", |m| m.members().iter().any(|r| r.name == "dana" && r.clients.deaf)).await.unwrap();
     // Muting again replaces the client; the indicator must follow (live -> muted).
     call(SessionRequest::SetMic { on: false });
-    b.win.wait_until_a(10, "alice muted again", || voice_of(&b.win, "alice") == Some((true, false))).await.unwrap();
+    b.win.wait_until_a(10, "dana muted again", || voice_of(&b.win, "dana") == Some((true, false))).await.unwrap();
     call(SessionRequest::Voice { on: false });
     b.win
-        .wait_until_a(10, "alice voice cleared", || voice_of(&b.win, "alice").is_none_or(|(l, m)| !l && !m))
+        .wait_until_a(10, "dana voice cleared", || voice_of(&b.win, "dana").is_none_or(|(l, m)| !l && !m))
         .await
         .unwrap();
-    a.win.wait_until_a(5, "lease released in status", || !a.win.lock().voice_lease_held()).await.unwrap();
+    dana.wait_until_a(5, "lease released in status", || !dana.lock().voice_lease_held()).await.unwrap();
 
     // The lease expires when the client is frozen; the client reconnects itself.
     call(SessionRequest::Voice { on: true });
-    b.win.wait_until_a(10, "voice back", || voice_of(&b.win, "alice") == Some((true, false))).await.unwrap();
+    b.win.wait_until_a(10, "voice back", || voice_of(&b.win, "dana") == Some((true, false))).await.unwrap();
     let st2 = call(SessionRequest::Status);
     let pid = st2.voice.pid.expect("voice pid") as i32;
     let starts = st2.voice.starts;
@@ -298,7 +323,7 @@ async fn roster_chat_voice_and_non_members() {
     let mut expired = false;
     for _ in 0..30 {
         tokio::time::sleep(Duration::from_millis(100)).await;
-        expired |= !a.win.lock().voice_lease_held();
+        expired |= !dana.lock().voice_lease_held();
     }
     assert!(expired, "the frozen client's lease never expired");
     unsafe { libc::kill(pid, libc::SIGCONT) };
@@ -314,10 +339,11 @@ async fn roster_chat_voice_and_non_members() {
         now.voice
     );
     // ... and the same process took the lease again.
-    a.win.wait_until_a(5, "lease held again", || a.win.lock().voice_lease_held()).await.unwrap();
-    b.win.wait_until_a(10, "voice listening again", || voice_of(&b.win, "alice") == Some((true, false))).await.unwrap();
+    dana.wait_until_a(5, "lease held again", || dana.lock().voice_lease_held()).await.unwrap();
+    b.win.wait_until_a(10, "voice listening again", || voice_of(&b.win, "dana") == Some((true, false))).await.unwrap();
     call(SessionRequest::Quit);
     let _ = session.wait();
+    drop(dana);
 
     for n in [a, b, c, d] {
         n.daemon.shutdown().await;

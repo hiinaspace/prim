@@ -147,9 +147,12 @@ pub struct SessionStatus {
     pub pid: u32,
     /// "none" (no daemon), "starting", "up" or "failed" (see `error`).
     pub room: String,
-    /// What the pending start is doing: "found", "join", "resume", or "attached" when the
-    /// daemon was already running when the session came up.
+    /// What the pending start is doing: "found", "join" or "resume". (The session never
+    /// takes over a daemon it did not start.)
     pub kind: String,
+    /// Process id of the room daemon this session started; it dies with the session.
+    #[serde(default)]
+    pub room_pid: Option<u32>,
     #[serde(default)]
     pub error: String,
     pub room_socket: String,

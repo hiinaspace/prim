@@ -23,7 +23,7 @@ pub trait Transport: Send + Sync + 'static {
     fn describe(&self) -> String;
 }
 
-/// The daemon's local endpoint (a Unix socket, or on Windows the loopback endpoint file;
+/// The daemon's local endpoint (a Unix socket, or on Windows an owner-only named pipe;
 /// see `prim_sys::ipc`).
 pub struct LocalTransport {
     pub path: std::path::PathBuf,

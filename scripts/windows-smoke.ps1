@@ -4,7 +4,7 @@
 #
 # Stages: found, ctl (open room, 1 member), join (second daemon joins by invite; both see 2
 # members), pose (only with -Engine: the desktop client's --pose-test; else SKIP), exit
-# (both daemons stop through the protocol, endpoint files are gone, no process we started
+# (both daemons stop through the protocol, nothing answers on their pipes any more, no process we started
 # is left, including a session supervisor the client started). -Windowed uses the hardware pose
 # thresholds unless -SoftRender is given or the machine has no GPU adapter (then the relaxed
 # software-renderer ones apply); the pose stage prints the thresholds it applied. Exit code 0 unless a stage FAILed. Runs in a private temp directory and
@@ -170,13 +170,13 @@ finally {
     foreach ($d in $daemons) { if (-not $d.Proc.HasExited) { $shutRc += (Ctl $d @('shutdown')).Rc } }
     foreach ($d in $daemons) { [void]$d.Proc.WaitForExit(15000) }
     $alive = @($daemons | Where-Object { -not $_.Proc.HasExited } | ForEach-Object { $_.Proc.Id })
-    $gone = -not ($daemons | Where-Object { Test-Path $_.Sock })
+    $gone = -not ($daemons | Where-Object { (Ctl $_ @('status')).Rc -eq 0 })   # the control pipe exists only while its daemon does
     $codes = $daemons | ForEach-Object { if ($_.Proc.HasExited) { $_.Proc.ExitCode } else { 'running' } }
     foreach ($id in $alive) { Stop-Process -Id $id -Force -ErrorAction SilentlyContinue }   # only our own children
     # Every exit code must be zero: a daemon that was killed or crashed is not a clean stop.
     $zero = -not ($codes | Where-Object { $_ -ne 0 }) -and -not ($shutRc | Where-Object { $_ -ne 0 })
     $clean = ($alive.Count -eq 0) -and $gone -and $zero
-    Stage 'exit' $(if ($clean) { 'PASS' } else { 'FAIL' }) "exit codes $($codes -join ','), shutdown rc $($shutRc -join ','), endpoints removed=$gone, still alive=$($alive -join ',')"
+    Stage 'exit' $(if ($clean) { 'PASS' } else { 'FAIL' }) "exit codes $($codes -join ','), shutdown rc $($shutRc -join ','), nothing answers=$gone, still alive=$($alive -join ',')"
     Remove-Item -Recurse -Force $root -ErrorAction SilentlyContinue
 }
 $bad = @($results | Where-Object { $_[1] -eq 'FAIL' })

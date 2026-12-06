@@ -28,7 +28,7 @@ var socket := ""
 var extra_args: PackedStringArray = [] # daemon args for the next create/join: --relay, --bind, --peer-addr ...
 var phase := "connecting"
 var error := ""
-var attached := false # true when the room was already running when the session came up
+var attached := false # always false now: a session never adopts a daemon it did not start
 var me := ""
 var lifecycle := "dead"
 var room_name := ""
@@ -292,7 +292,8 @@ func voice_off_reason() -> String:
 
 func _apply_session(d: Dictionary) -> void:
 	if not d.get("ok", false):
-		# The session went away (killed, crashed): bring one back, it adopts what is running.
+		# The session went away (killed, crashed): bring one back. Its room daemon and voice
+		# died with it, so the call is over; the next session starts clean.
 		# What it last said about voice is stale now; do not keep showing live controls.
 		voice = {}
 		_emit()
@@ -314,7 +315,7 @@ func _apply_session(d: Dictionary) -> void:
 	_voice_at = Time.get_ticks_msec()
 	tray_live = d.get("tray_live", false)
 	_session_room = d.get("room", "none")
-	attached = d.get("kind", "") == "attached"
+	attached = false
 	if _session_room == "failed" and error == "":
 		error = str(d.get("error", ""))
 	_emit()

@@ -45,12 +45,6 @@ pub fn lock_exclusive(path: &Path) -> Option<File> {
     imp::lock_exclusive(path)
 }
 
-/// Is `path` locked by another holder right now? (False when it does not exist.) Opening
-/// to look never disturbs the holder, and a free lock is not taken.
-pub fn is_locked(path: &Path) -> bool {
-    imp::is_locked(path)
-}
-
 /// Fill `buf` from `file` at `offset`, without moving a shared cursor.
 pub fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
     imp::read_exact_at(file, buf, offset)
@@ -91,13 +85,6 @@ mod imp {
         let f = OpenOptions::new().create(true).truncate(false).write(true).open(path).ok()?;
         // SAFETY: flock on a descriptor we own.
         (unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0).then_some(f)
-    }
-
-    pub fn is_locked(path: &Path) -> bool {
-        use std::os::fd::AsRawFd;
-        let Ok(f) = OpenOptions::new().read(true).open(path) else { return false };
-        // SAFETY: flock on a descriptor we own; a lock we win is released when `f` drops.
-        unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) != 0 }
     }
 
     pub fn read_exact_at(f: &File, buf: &mut [u8], off: u64) -> io::Result<()> {
@@ -162,13 +149,13 @@ mod imp {
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        let f = OpenOptions::new().create(true).truncate(false).read(true).write(true).share_mode(7).open(path).ok()?;
+        let f = OpenOptions::new().create(true).truncate(false).read(true).write(true)
+            // No FILE_SHARE_DELETE: while the lock is held the file cannot be renamed or
+            // deleted out from under the holder, so a replacement cannot be locked beside it.
+            .share_mode(3)
+            .open(path)
+            .ok()?;
         try_lock(&f).then_some(f)
-    }
-
-    pub fn is_locked(path: &Path) -> bool {
-        let Ok(f) = OpenOptions::new().read(true).share_mode(7).open(path) else { return false };
-        !try_lock(&f)
     }
 
     pub fn read_exact_at(f: &File, mut buf: &mut [u8], mut off: u64) -> io::Result<()> {
@@ -199,7 +186,7 @@ mod imp {
 }
 
 #[cfg(windows)]
-mod acl {
+pub(crate) mod acl {
     use std::fs::File;
     use std::io;
     use std::os::windows::ffi::OsStrExt;
@@ -216,7 +203,7 @@ mod acl {
         PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
     };
     use windows_sys::Win32::Storage::FileSystem::{CreateDirectoryW, CreateFileW, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ};
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION};
 
     fn wide(s: &std::ffi::OsStr) -> Vec<u16> {
         s.encode_wide().chain(Some(0)).collect()
@@ -240,27 +227,60 @@ mod acl {
         Ok(s)
     }
 
+    /// The user SID of a token, as `S-1-5-21-...`.
+    ///
+    /// # Safety
+    /// `tok` must be a valid token handle opened with `TOKEN_QUERY`.
+    unsafe fn token_user(tok: HANDLE) -> io::Result<String> {
+        let mut len = 0u32;
+        GetTokenInformation(tok, TokenUser, std::ptr::null_mut(), 0, &mut len);
+        let mut buf = vec![0u64; (len as usize).div_ceil(8).max(1)];
+        if GetTokenInformation(tok, TokenUser, buf.as_mut_ptr() as _, len, &mut len) == 0 {
+            return Err(last());
+        }
+        sid_string((*(buf.as_ptr() as *const TOKEN_USER)).User.Sid)
+    }
+
     /// The current user's SID in `S-1-5-21-...` form.
     pub fn user_sid() -> io::Result<String> {
-        // SAFETY: standard token query; the buffer is 8-aligned and sized by the first call.
+        // SAFETY: standard token query on our own process.
         unsafe {
             let mut tok: HANDLE = std::ptr::null_mut();
             if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut tok) == 0 {
                 return Err(last());
             }
-            let mut len = 0u32;
-            GetTokenInformation(tok, TokenUser, std::ptr::null_mut(), 0, &mut len);
-            let mut buf = vec![0u64; (len as usize).div_ceil(8).max(1)];
-            let ok = GetTokenInformation(tok, TokenUser, buf.as_mut_ptr() as _, len, &mut len);
-            let r = if ok == 0 { Err(last()) } else { sid_string((*(buf.as_ptr() as *const TOKEN_USER)).User.Sid) };
+            let r = token_user(tok);
             CloseHandle(tok);
+            r
+        }
+    }
+
+    /// The user SID that process `pid` runs as. Needs only limited query rights, which any
+    /// process of the same user grants and which a process of another user may refuse (that
+    /// refusal is an error here, and callers treat an error as "not us").
+    pub fn process_user_sid(pid: u32) -> io::Result<String> {
+        // SAFETY: open, query, close.
+        unsafe {
+            let p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if p.is_null() {
+                return Err(last());
+            }
+            let mut tok: HANDLE = std::ptr::null_mut();
+            let r = if OpenProcessToken(p, TOKEN_QUERY, &mut tok) == 0 {
+                Err(last())
+            } else {
+                let r = token_user(tok);
+                CloseHandle(tok);
+                r
+            };
+            CloseHandle(p);
             r
         }
     }
 
     /// A security descriptor (freed on drop) that allows the current user everything and
     /// nobody else anything, with inheritance from the parent switched off.
-    struct Sd(PSECURITY_DESCRIPTOR);
+    pub(crate) struct Sd(pub(crate) PSECURITY_DESCRIPTOR);
 
     impl Drop for Sd {
         fn drop(&mut self) {
@@ -269,7 +289,7 @@ mod acl {
         }
     }
 
-    fn owner_only(dir: bool) -> io::Result<Sd> {
+    pub(crate) fn owner_only(dir: bool) -> io::Result<Sd> {
         let sid = user_sid()?;
         let sddl = if dir { format!("D:P(A;OICI;FA;;;{sid})") } else { format!("D:P(A;;FA;;;{sid})") };
         let w = wide(std::ffi::OsStr::new(&sddl));
@@ -281,7 +301,20 @@ mod acl {
         Ok(Sd(sd))
     }
 
-    fn attrs(sd: &Sd) -> SECURITY_ATTRIBUTES {
+    /// The pipe's descriptor: the current user may do anything, nobody else anything at all
+    /// (not even SYSTEM or Administrators: those can still take ownership if they must).
+    pub(crate) fn pipe_sd() -> io::Result<Sd> {
+        let sid = user_sid()?;
+        let w = wide(std::ffi::OsStr::new(&format!("D:P(A;;GA;;;{sid})")));
+        let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        // SAFETY: NUL-terminated SDDL; the output pointer is valid.
+        if unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(w.as_ptr(), SDDL_REVISION_1, &mut sd, std::ptr::null_mut()) } == 0 {
+            return Err(last());
+        }
+        Ok(Sd(sd))
+    }
+
+    pub(crate) fn attrs(sd: &Sd) -> SECURITY_ATTRIBUTES {
         SECURITY_ATTRIBUTES { nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: sd.0, bInheritHandle: 0 }
     }
 
@@ -358,8 +391,12 @@ mod acl {
         pub sid: String,
     }
 
+    /// The one service SID that owns system files. Other `S-1-5-80-*` SIDs are per-service
+    /// accounts anyone can create, so they are not trusted by prefix.
+    const TRUSTED_INSTALLER: &str = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
+
     fn trusted(sid: &str, me: &str) -> bool {
-        sid == me || sid == "S-1-5-18" || sid == "S-1-5-32-544" || sid == "S-1-3-0" || sid.starts_with("S-1-5-80-")
+        sid == me || sid == "S-1-5-18" || sid == "S-1-5-32-544" || sid == "S-1-3-0" || sid == TRUSTED_INSTALLER
     }
 
     /// The rule, free of any OS call so it can be tested with made-up descriptors: the
@@ -511,12 +548,7 @@ mod tests {
         assert!(lock_exclusive(&p).is_none(), "second holder must be refused");
         drop(first);
         assert!(lock_exclusive(&p).is_some(), "free again after the holder is gone");
-        let held = lock_exclusive(&p).unwrap();
-        assert!(is_locked(&p), "a held lock must be seen as held");
-        drop(held);
-        assert!(!is_locked(&p), "a free lock must be seen as free, and must not stay taken by the probe");
         assert!(lock_exclusive(&p).is_some());
-        assert!(!is_locked(&d.join("missing")));
         std::fs::remove_dir_all(&d).unwrap();
     }
 
@@ -590,7 +622,28 @@ mod win_tests {
         assert!(acl::judge(OTHER, &[ace(0, 0, 0x1f01ff, ME)], ME, false).is_err());
         assert!(acl::judge(ME, &[ace(0, 0, 0x1f01ff, ME)], ME, false).is_ok());
         assert!(acl::judge("S-1-5-32-544", &[ace(0, 0, 0x1f01ff, "S-1-5-18")], ME, false).is_ok());
-        assert!(acl::judge("S-1-5-80-956008885-1", &[], ME, true).is_ok());
+        assert!(acl::judge("S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464", &[], ME, true).is_ok());
+    }
+
+    /// A per-service SID is not TrustedInstaller: it must not be trusted by its prefix.
+    #[test]
+    fn trusted_service_sid_is_exactly_trustedinstaller() {
+        assert!(acl::judge("S-1-5-80-956008885-1", &[], ME, true).is_err(), "a made-up service SID owns an ancestor");
+        assert!(acl::judge(ME, &[ace(0, 0, 0x1f01ff, "S-1-5-80-123-456")], ME, false).is_err(), "a service SID holds rights");
+    }
+
+    /// Whoever can delete or rename a held lock file can put another one beside it. The
+    /// holder opens without delete sharing, so neither is possible while it is held.
+    #[test]
+    fn a_held_lock_file_cannot_be_renamed_or_deleted() {
+        let d = tmp("lockdel");
+        let p = d.join("x.lock");
+        let held = lock_exclusive(&p).unwrap();
+        assert!(std::fs::remove_file(&p).is_err(), "a held lock file was deleted");
+        assert!(std::fs::rename(&p, d.join("y.lock")).is_err(), "a held lock file was renamed");
+        drop(held);
+        std::fs::remove_file(&p).unwrap();
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

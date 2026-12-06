@@ -1,15 +1,19 @@
-# One command: the Prim daemon plus the desktop client window, then a clean stop of both.
+# One command: the Prim session (it owns the room daemon and voice) plus the desktop client window,
+# then a clean stop of everything started here.
 #
 #   powershell -ExecutionPolicy Bypass -File windows-play.ps1 [-Join <invite>] [-Name <name>]
-#              [-Dir <folder>] [-Socket <path>] [-Headless] [-RoomArgs <extra `prim room` options>]
+#              [-Dir <folder>] [-Socket <path>] [-Headless] [-RoomArgs <extra room options>]
 #
 # <folder> (default: this script's folder) holds prim.exe, prim-client.exe (the engine),
 # prim-client.pck (the game), prim_native.dll. Without -Join this founds a room (print an
-# invite with `prim.exe ctl invite`); with -Join it joins that room. Closing the window stops
-# the daemon through the protocol and checks that nothing started here is left running: the
-# room daemon, and the session supervisor the client starts (only if none was running before
-# this run; an existing one is left alone). Nothing is sent to an endpoint this run has not
-# first seen its own daemon take: before that, only the child this script started is killed.
+# invite with `prim.exe ctl invite`); with -Join it joins that room.
+#
+# The session is the app root: it starts the room daemon and voice as its own children, so
+# stopping the session (`session quit`) ends them all, and nothing is left running if it is
+# killed instead. The control channel is an owner-only named pipe, not a file: there is no endpoint
+# to wait for or clean up. A session that is already running is not ours to stop, so this run refuses
+# to start over it. Nothing is sent to a session this run has not first seen answer: before that,
+# only the child this script started is killed.
 param([string]$Join, [string]$Name = $env:USERNAME, [string]$Dir = $PSScriptRoot, [string]$Socket, [switch]$Headless, [string[]]$RoomArgs, [int]$ReadyTimeoutSec = 60)
 $ErrorActionPreference = 'Stop'
 $prim = Join-Path $Dir 'prim.exe'; $engine = Join-Path $Dir 'prim-client.exe'
@@ -17,24 +21,26 @@ foreach ($f in $prim, $engine, (Join-Path $Dir 'prim-client.pck'), (Join-Path $D
     if (-not (Test-Path $f)) { Write-Error "missing $f"; exit 2 }
 }
 function Quote([string]$a) { '"' + ($a -replace '(\\*)"', '$1$1\"' -replace '(\\+)$', '$1$1') + '"' }
-$mode = if ($Join) { @('join', $Join) } else { @('found') }
-$argv = @('room') + $mode
-if ($Socket) { $argv += @('--socket', $Socket) }
-if ($RoomArgs) { $argv += $RoomArgs }
-function Ctl([string[]]$a) { $ErrorActionPreference = 'Continue'; $c = @('ctl'); if ($Socket) { $c += @('--socket', $Socket) }; & $prim @c @a 2>&1 | Out-Null; $LASTEXITCODE }
-$sessionBefore = ((Ctl @('session', 'status')) -eq 0)   # a supervisor that is already running is not ours to stop
+function Ctl([string[]]$a) { $ErrorActionPreference = 'Continue'; $c = @('ctl'); if ($Socket) { $c += @('--socket', $Socket) }; $script:ctlOut = (& $prim @c @a 2>&1 | Out-String).Trim(); $LASTEXITCODE }
+if ((Ctl @('session', 'status')) -eq 0) {
+    Write-Error 'a Prim session is already running; quit it first (it is not ours to stop)'; exit 2
+}
+$sargv = @('session'); if ($Socket) { $sargv += @('--socket', $Socket) }
 $out = Join-Path ([IO.Path]::GetTempPath()) ("prim-play-" + [guid]::NewGuid().ToString('N').Substring(0, 8) + '.log')
-$d = Start-Process -FilePath $prim -ArgumentList ($argv | ForEach-Object { Quote $_ }) -PassThru -WindowStyle Hidden -RedirectStandardOutput $out -RedirectStandardError "$out.err"
-$null = $d.Handle
+$s = Start-Process -FilePath $prim -ArgumentList ($sargv | ForEach-Object { Quote $_ }) -PassThru -WindowStyle Hidden -RedirectStandardOutput $out -RedirectStandardError "$out.err"
+$null = $s.Handle
 $rc = 1
-$owned = $false   # true once our own daemon has said ready, i.e. it holds the endpoint
+$owned = $false   # true once our own session has answered
 try {
     $ok = $false
     for ($i = 0; $i -lt ($ReadyTimeoutSec * 1000 / 300) -and -not $ok; $i++) {
-        if ((Test-Path $out) -and (Select-String -Path $out -Pattern '^ready' -Quiet)) { $ok = $true } elseif ($d.HasExited) { break } else { Start-Sleep -Milliseconds 300 }
+        if ((Ctl @('session', 'status')) -eq 0) { $ok = $true } elseif ($s.HasExited) { break } else { Start-Sleep -Milliseconds 300 }
     }
-    if (-not $ok) { Write-Error ("the daemon did not become ready: " + ((Get-Content $out, "$out.err" -ErrorAction SilentlyContinue) -join ' | ')); exit 1 }
+    if (-not $ok) { Write-Error ("the session did not answer: " + ((Get-Content $out, "$out.err" -ErrorAction SilentlyContinue) -join ' | ')); exit 1 }
     $owned = $true
+    $req = if ($Join) { @('session', 'join', $Join) } else { @('session', 'create', 'Prim room') }
+    if ($RoomArgs) { $req += $RoomArgs }
+    if ((Ctl $req) -ne 0) { Write-Error ("the session could not start the room: " + $script:ctlOut); exit 1 }
     $cargs = @('--', '--desktop', '--name', $Name)
     if ($Socket) { $cargs += @('--socket', $Socket) }
     if ($Headless) { $cargs = @('--headless') + $cargs }
@@ -44,16 +50,12 @@ try {
     $rc = $e.ExitCode
 } finally {
     if ($owned) {
-        if (-not $sessionBefore -and ((Ctl @('session', 'status')) -eq 0)) {
-            [void](Ctl @('session', 'quit'))
-            for ($i = 0; $i -lt 50 -and ((Ctl @('session', 'status')) -eq 0); $i++) { Start-Sleep -Milliseconds 200 }
-        }
-        if (-not $d.HasExited) {
-            [void](Ctl @('shutdown'))
-            if (-not $d.WaitForExit(15000)) { $d.Kill() }   # our own child
-        }
-    } elseif (-not $d.HasExited) {
-        $d.Kill()   # never ready: it may not own the endpoint, so no protocol message, only our own child
+        [void](Ctl @('session', 'quit'))   # ends the daemon and voice with it
+        if (-not $s.WaitForExit(15000)) { $s.Kill() }   # our own child
+        # Nothing may still answer: the room daemon went with the session.
+        if ((Ctl @('status')) -eq 0) { Write-Host 'the room daemon still answers after the session ended'; $rc = 1 }
+    } elseif (-not $s.HasExited) {
+        $s.Kill()   # never answered: no protocol message, only our own child
     }
     Remove-Item $out, "$out.err" -ErrorAction SilentlyContinue
 }
