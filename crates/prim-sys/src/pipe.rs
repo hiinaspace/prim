@@ -640,7 +640,12 @@ pub mod aio {
                 match g.connect().await {
                     Ok(()) => {}
                     // The client opened and left before we looked: reset the instance and wait again.
-                    Err(e) if e.raw_os_error() == Some(ERROR_NO_DATA as i32) => {
+                    Err(e)
+                        if matches!(
+                            e.raw_os_error().map(|c| c as u32),
+                            Some(ERROR_NO_DATA) | Some(ERROR_PIPE_NOT_CONNECTED) | Some(ERROR_BROKEN_PIPE)
+                        ) =>
+                    {
                         let _ = g.disconnect();
                         continue;
                     }
@@ -817,6 +822,7 @@ mod tests {
     async fn an_async_listener_survives_clients_that_connect_and_vanish() {
         let p = endpoint("vanishaio");
         let l = aio::bind(&p).unwrap();
+        let accept = tokio::spawn(async move { l.accept().await.map(|_| ()) });
         let name = wide(&pipe_name(&p).unwrap());
         for _ in 0..50 {
             // SAFETY: valid name; the handle is closed at once. READ_CONTROL only.
@@ -825,8 +831,7 @@ mod tests {
                 drop(Handle(h));
             }
         }
-        let accept = tokio::spawn(async move { l.accept().await.map(|_| ()) });
-        let c = aio::connect(&p).await.expect("a real client was not served after clients that vanished");
+        let c = aio::connect(&p).await.unwrap_or_else(|e| panic!("a real client was not served after clients that vanished: {e}; accept task: {:?}", accept.is_finished()));
         let r = tokio::time::timeout(Duration::from_secs(10), accept).await.expect("accept never returned").unwrap();
         assert!(r.is_ok(), "accept failed: {:?}", r.err());
         drop(c);

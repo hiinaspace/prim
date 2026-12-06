@@ -122,13 +122,15 @@ mod tests {
         r.read_exact(&mut got).unwrap();
         assert_eq!(&got, b"hello");
         // A reader blocked on one handle returns when another handle shuts the stream down.
-        let reader = std::thread::spawn(move || {
+        let (done, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
             let mut b = [0u8; 1];
-            r.read(&mut b).unwrap_or(0)
+            let _ = done.send(r.read(&mut b).unwrap_or(0));
         });
         std::thread::sleep(std::time::Duration::from_millis(100));
         c.shutdown(std::net::Shutdown::Both).unwrap();
-        assert_eq!(reader.join().unwrap(), 0);
+        let n = done_rx.recv_timeout(std::time::Duration::from_secs(5)).expect("a reader stayed blocked after shutdown");
+        assert_eq!(n, 0);
         drop(c);
         server.join().unwrap();
         let _ = std::fs::remove_dir_all(p.parent().unwrap());
