@@ -41,7 +41,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
 };
 use windows_sys::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId, GetNamedPipeServerProcessId,
+    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId, GetNamedPipeServerProcessId, PeekNamedPipe,
     WaitNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
 };
 use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent, WaitForMultipleObjects, WaitForSingleObject, INFINITE};
@@ -107,12 +107,38 @@ pub(crate) fn pipe_name(path: &Path) -> io::Result<String> {
 
 /// The decision, free of any OS call so a test can feed it any owner: the process at the
 /// other end must run as `me`. Failing to find out is a refusal.
-pub(crate) fn check_peer(what: &str, pid: io::Result<u32>, me: &str, owner_of: &dyn Fn(u32) -> io::Result<String>) -> io::Result<()> {
+///
+/// The pid is bound to the pipe, not trusted as a number: it is read from the pipe, the
+/// process it names is opened and its owner read (`owner_of` also refuses a process that
+/// has already exited), `settled` confirms the pipe's other end is still held, and the pid
+/// is read from the same pipe again. A pid that changed between the two reads, or a pipe
+/// whose far end is gone (so the number may now name an unrelated process), is a refusal.
+pub(crate) fn check_peer(
+    what: &str,
+    read_pid: &dyn Fn() -> io::Result<u32>,
+    me: &str,
+    owner_of: &dyn Fn(u32) -> io::Result<String>,
+    settled: &dyn Fn() -> io::Result<()>,
+) -> io::Result<()> {
     let denied = |why: String| io::Error::new(io::ErrorKind::PermissionDenied, why);
-    let pid = pid.map_err(|e| denied(format!("cannot tell which process is the {what}: {e}")))?;
+    let pid = read_pid().map_err(|e| denied(format!("cannot tell which process is the {what}: {e}")))?;
     let owner = owner_of(pid).map_err(|e| denied(format!("cannot tell who runs the {what} (pid {pid}): {e}")))?;
     if owner != me {
         return Err(denied(format!("the {what} (pid {pid}) is run by another user ({owner}), not by you")));
+    }
+    settled().map_err(|e| denied(format!("the {what} (pid {pid}) is no longer on the pipe: {e}")))?;
+    match read_pid() {
+        Ok(again) if again == pid => Ok(()),
+        Ok(again) => Err(denied(format!("the {what} changed from pid {pid} to {again} while it was being checked"))),
+        Err(e) => Err(denied(format!("cannot tell which process is the {what}: {e}"))),
+    }
+}
+
+/// The pipe's other end is still held by someone (a closed far end reads as broken).
+fn still_connected(h: HANDLE) -> io::Result<()> {
+    // SAFETY: a valid pipe handle; all out pointers are null (a bare probe).
+    if unsafe { PeekNamedPipe(h, std::ptr::null_mut(), 0, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()) } == 0 {
+        return Err(last());
     }
     Ok(())
 }
@@ -135,17 +161,27 @@ fn client_pid(h: HANDLE) -> io::Result<u32> {
     Ok(pid)
 }
 
-/// Client side: refuse a pipe whose server is not run by the current user.
-pub(crate) fn verify_server(h: HANDLE, owner_of: &dyn Fn(u32) -> io::Result<String>) -> io::Result<()> {
+/// Client side: refuse a pipe whose server is not run by the current user, and, when
+/// `expect` is given, one whose server is not that exact process.
+pub(crate) fn verify_server(h: HANDLE, owner_of: &dyn Fn(u32) -> io::Result<String>, expect: Option<u32>) -> io::Result<()> {
     if cfg!(feature = "mutant-skip-owner-check") {
         return Ok(());
     }
-    check_peer("server of this pipe", server_pid(h), me()?, owner_of)
+    if let Some(want) = expect {
+        let got = server_pid(h)?;
+        if got != want {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("the pipe is served by pid {got}, not by the process this program started (pid {want})"),
+            ));
+        }
+    }
+    check_peer("server of this pipe", &|| server_pid(h), me()?, owner_of, &|| still_connected(h))
 }
 
 /// Server side: a second line behind the DACL.
 pub(crate) fn verify_client(h: HANDLE) -> io::Result<()> {
-    check_peer("client of this pipe", client_pid(h), me()?, &acl::process_user_sid)
+    check_peer("client of this pipe", &|| client_pid(h), me()?, &acl::process_user_sid, &|| Ok(()))
 }
 
 // ---- server instances ----------------------------------------------------------------------
@@ -369,6 +405,10 @@ impl Write for Stream {
 
 /// Connect, checking the server's owner with `owner_of` before anything is sent.
 pub(crate) fn connect_with(path: &Path, owner_of: &dyn Fn(u32) -> io::Result<String>) -> io::Result<Stream> {
+    connect_checked(path, owner_of, None)
+}
+
+pub(crate) fn connect_checked(path: &Path, owner_of: &dyn Fn(u32) -> io::Result<String>, expect: Option<u32>) -> io::Result<Stream> {
     let name = pipe_name(path)?;
     let w = wide(&name);
     let end = Instant::now() + CONNECT_TOTAL;
@@ -381,7 +421,7 @@ pub(crate) fn connect_with(path: &Path, owner_of: &dyn Fn(u32) -> io::Result<Str
         let h = unsafe { CreateFileW(w.as_ptr(), GENERIC_READ | GENERIC_WRITE, 0, std::ptr::null(), OPEN_EXISTING, flags, std::ptr::null_mut()) };
         if h != INVALID_HANDLE_VALUE {
             let h = Handle(h);
-            verify_server(h.0, owner_of)?;
+            verify_server(h.0, owner_of, expect)?;
             return Stream::new(h);
         }
         let e = last();
@@ -396,6 +436,11 @@ pub(crate) fn connect_with(path: &Path, owner_of: &dyn Fn(u32) -> io::Result<Str
             _ => e,
         });
     }
+}
+
+/// Connect only if the server is the process `pid` (the one the caller started).
+pub fn connect_expecting(path: &Path, pid: u32) -> io::Result<Stream> {
+    connect_checked(path, &acl::process_user_sid, Some(pid))
 }
 
 pub fn connect(path: &Path) -> io::Result<Stream> {
@@ -669,6 +714,10 @@ pub mod aio {
     }
 
     pub(crate) async fn connect_with(path: &Path, owner_of: &dyn Fn(u32) -> io::Result<String>) -> io::Result<Stream> {
+        connect_checked(path, owner_of, None).await
+    }
+
+    pub(crate) async fn connect_checked(path: &Path, owner_of: &dyn Fn(u32) -> io::Result<String>, expect: Option<u32>) -> io::Result<Stream> {
         let name = pipe_name(path)?;
         let end = Instant::now() + CONNECT_TOTAL;
         loop {
@@ -676,7 +725,7 @@ pub mod aio {
             o.read(true).write(true).security_qos_flags(SECURITY_IDENTIFICATION | SECURITY_SQOS_PRESENT);
             match o.open(&name) {
                 Ok(c) => {
-                    verify_server(c.as_raw_handle() as HANDLE, owner_of)?;
+                    verify_server(c.as_raw_handle() as HANDLE, owner_of, expect)?;
                     return Ok(Stream::Client(c));
                 }
                 Err(e) if e.raw_os_error().map(|c| c as u32) == Some(ERROR_PIPE_BUSY) && Instant::now() < end => {
@@ -722,11 +771,49 @@ mod tests {
         let other = |_: u32| -> io::Result<String> { Ok("S-1-5-21-1-2-3-1002".to_string()) };
         let same = |_: u32| -> io::Result<String> { Ok("S-1-5-21-1-2-3-1001".to_string()) };
         let cannot = |_: u32| -> io::Result<String> { Err(io::Error::from(io::ErrorKind::PermissionDenied)) };
-        assert!(check_peer("server", Ok(7), me, &same).is_ok());
-        assert_eq!(check_peer("server", Ok(7), me, &other).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
-        assert_eq!(check_peer("server", Ok(7), me, &cannot).unwrap_err().kind(), io::ErrorKind::PermissionDenied, "not knowing is a refusal");
-        let no_pid = Err(io::Error::from(io::ErrorKind::NotFound));
-        assert_eq!(check_peer("server", no_pid, me, &same).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert!(check_peer("server", &|| Ok(7), me, &same, &|| Ok(())).is_ok());
+        assert_eq!(check_peer("server", &|| Ok(7), me, &other, &|| Ok(())).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(check_peer("server", &|| Ok(7), me, &cannot, &|| Ok(())).unwrap_err().kind(), io::ErrorKind::PermissionDenied, "not knowing is a refusal");
+        let no_pid = || -> io::Result<u32> { Err(io::Error::from(io::ErrorKind::NotFound)) };
+        assert_eq!(check_peer("server", &no_pid, me, &same, &|| Ok(())).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    /// PID reuse: the number read from the pipe must be the same on a second read, and the
+    /// far end must still be on the pipe. Each of these is accepted by a check that looks
+    /// the pid up once.
+    #[test]
+    fn a_pid_that_changes_or_a_far_end_that_left_is_refused() {
+        use std::cell::Cell;
+        let me = "S-1-5-21-1-2-3-1001";
+        let same = |_: u32| -> io::Result<String> { Ok("S-1-5-21-1-2-3-1001".to_string()) };
+        let reads = Cell::new(0u32);
+        let changing = || -> io::Result<u32> {
+            reads.set(reads.get() + 1);
+            Ok(if reads.get() == 1 { 7 } else { 8 })
+        };
+        let e = check_peer("server", &changing, me, &same, &|| Ok(())).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
+        assert!(e.to_string().contains("changed from pid 7 to 8"), "{e}");
+        let gone = || -> io::Result<()> { Err(io::Error::from(io::ErrorKind::BrokenPipe)) };
+        let e = check_peer("server", &|| Ok(7), me, &same, &gone).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
+        assert!(e.to_string().contains("no longer on the pipe"), "{e}");
+    }
+
+    /// The real lookup refuses a process that has exited (its number may be reused).
+    #[test]
+    fn the_owner_lookup_refuses_a_process_that_has_exited() {
+        let mut c = std::process::Command::new("cmd").args(["/C", "exit 0"]).spawn().unwrap();
+        let pid = c.id();
+        // Keep a handle so the pid stays valid and resolvable while the process is gone.
+        // SAFETY: open and close.
+        let keep = unsafe { windows_sys::Win32::System::Threading::OpenProcess(0x0010_0000, 0, pid) };
+        assert!(!keep.is_null());
+        c.wait().unwrap();
+        let r = acl::process_user_sid(pid);
+        // SAFETY: close our own handle.
+        unsafe { CloseHandle(keep) };
+        assert!(r.is_err(), "an exited process was accepted as an owner: {r:?}");
     }
 
     #[test]

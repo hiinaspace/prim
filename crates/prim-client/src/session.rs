@@ -153,6 +153,10 @@ pub struct SessionStatus {
     /// Process id of the room daemon this session started; it dies with the session.
     #[serde(default)]
     pub room_pid: Option<u32>,
+    /// The session's own start token (`prim_sys::proc::start_token`), so a helper can tell
+    /// that this pid still names this session.
+    #[serde(default)]
+    pub start: Option<String>,
     #[serde(default)]
     pub error: String,
     pub room_socket: String,

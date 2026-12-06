@@ -249,7 +249,7 @@ impl App {
         let started = prim_client::session::SessionClient::new(&self.socket)
             .status()
             .map_err(|e| anyhow::anyhow!("Prim's session is not running ({e})"))
-            .and_then(|st| self.watch.start(&args, st.pid));
+            .and_then(|st| self.watch.start(&args, st.pid, st.start));
         if let Err(e) = started {
             self.watch.state = ProcState::Failed(e.to_string());
         }

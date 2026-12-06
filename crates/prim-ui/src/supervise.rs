@@ -222,9 +222,16 @@ impl Supervised {
     /// Start a helper that lives as long as the session `session_pid`: not tied to this
     /// window (it survives the window closing or crashing) but to the program that owns
     /// the call, so it can never outlive it.
-    pub fn start(&mut self, args: &[String], session_pid: u32) -> Result<()> {
+    pub fn start(&mut self, args: &[String], session_pid: u32, session_start: Option<String>) -> Result<()> {
         self.stop(); // never overwrite (and so orphan) a live child
-        let c = command(args, &format!("{}.log", self.id))?.env(prim_sys::proc::DIE_WITH_ENV, session_pid.to_string()).spawn()?;
+        // The session reported its own pid and start time: the helper checks both, so a pid
+        // that was reused in the meantime cannot redirect it.
+        let mut cmd = command(args, &format!("{}.log", self.id))?;
+        cmd.env(prim_sys::proc::DIE_WITH_ENV, session_pid.to_string());
+        if let Some(start) = session_start.filter(|s| !s.is_empty()) {
+            cmd.env(prim_sys::proc::DIE_WITH_START_ENV, start);
+        }
+        let c = cmd.spawn()?;
         self.child = Some(c);
         self.state = ProcState::Running;
         Ok(())
@@ -408,7 +415,7 @@ mod tests {
         std::env::set_var("PRIM_UI_EXE", std::env::current_exe().unwrap());
         std::env::set_var(HELPER, "helper");
         let mut s = Supervised::new("t");
-        s.start(&["--exact".into(), "supervise::tests::helper_role".into(), "--nocapture".into()], session).unwrap();
+        s.start(&["--exact".into(), "supervise::tests::helper_role".into(), "--nocapture".into()], session, std::env::var("PRIM_UI_TEST_START").ok()).unwrap();
         println!("\nHELPER {}", s.child.as_ref().unwrap().id());
         use std::io::Write;
         std::io::stdout().flush().unwrap();
@@ -426,37 +433,79 @@ mod tests {
         f()
     }
 
-    /// A helper the window starts outlives the window (closing or crashing it does not end a
-    /// call) and ends with the session, which owns the call.
-    #[test]
-    fn a_helper_dies_with_the_session_not_with_the_window() {
+    /// Kills (and reaps) what a test started, even when an assertion unwinds first.
+    struct Reap(Option<std::process::Child>);
+    impl Drop for Reap {
+        fn drop(&mut self) {
+            if let Some(c) = &mut self.0 {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        }
+    }
+
+    /// Start a stand-in session and a window that starts a helper for it with `start` as the
+    /// session's start token. Returns the guard for the session, the helper's pid and a guard
+    /// that kills the helper if the test ends before it did.
+    fn start_helper(start: &str) -> (Reap, u32, HelperGuard) {
         let state = tempfile::tempdir().unwrap();
-        let mut session = me("supervise::tests::helper_role").env(HELPER, "session").stdout(Stdio::null()).spawn().unwrap();
-        let mut window = me("supervise::tests::window_role")
+        let session = me("supervise::tests::helper_role").env(HELPER, "session").stdout(Stdio::null()).spawn().unwrap();
+        let session_id = session.id();
+        let session = Reap(Some(session));
+        let start = if start.is_empty() { prim_sys::proc::start_token(session_id).expect("the stand-in session has a start time") } else { start.to_string() };
+        let window = me("supervise::tests::window_role")
             .env(ROLE, "window")
             .env("PRIM_UI_TEST_STATE", state.path())
-            .env("PRIM_UI_TEST_SESSION", session.id().to_string())
+            .env("PRIM_UI_TEST_SESSION", session_id.to_string())
+            .env("PRIM_UI_TEST_START", start)
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
-        let mut lines = BufReader::new(window.stdout.take().unwrap()).lines();
+        let mut window = Reap(Some(window));
+        let mut lines = BufReader::new(window.0.as_mut().unwrap().stdout.take().unwrap()).lines();
         let pid: u32 = loop {
             let l = lines.next().expect("the window exited before reporting").unwrap();
             if let Some(p) = l.trim().strip_prefix("HELPER ") {
                 break p.trim().parse().unwrap();
             }
         };
-        window.wait().unwrap();
+        let guard = HelperGuard(pid);
+        window.0.as_mut().unwrap().wait().unwrap();
+        (session, pid, guard)
+    }
+
+    /// Kills the helper by pid at the end of the test (only the one this test started).
+    struct HelperGuard(u32);
+    impl Drop for HelperGuard {
+        fn drop(&mut self) {
+            if prim_sys::proc::pid_alive(self.0) {
+                prim_sys::proc::kill(self.0);
+            }
+        }
+    }
+
+    /// A helper the window starts outlives the window (closing or crashing it does not end a
+    /// call) and ends with the session, which owns the call.
+    #[test]
+    fn a_helper_dies_with_the_session_not_with_the_window() {
+        let (mut session, pid, _guard) = start_helper("");
         std::thread::sleep(Duration::from_millis(700));
         let with_window = prim_sys::proc::pid_alive(pid);
-        session.kill().unwrap();
-        session.wait().unwrap();
+        let s = session.0.as_mut().unwrap();
+        s.kill().unwrap();
+        s.wait().unwrap();
         let after_session = wait_until(10, || !prim_sys::proc::pid_alive(pid));
-        if !after_session {
-            prim_sys::proc::kill(pid); // only the helper this test started
-        }
         assert!(with_window, "the helper died with the window");
         assert!(after_session, "the helper outlived the session");
+    }
+
+    /// The session's pid alone is not trusted: if the pid no longer names the process that
+    /// reported it (it was reused), the helper does not tie itself to a stranger and
+    /// outlive nothing; it stops at once. Red against a helper that only checks the pid.
+    #[test]
+    fn a_helper_told_the_session_start_time_exits_when_the_pid_names_something_else() {
+        let (_session, pid, _guard) = start_helper("1");
+        assert!(wait_until(10, || !prim_sys::proc::pid_alive(pid)), "the helper kept running tied to a process that is not the session");
     }
 
     /// The window asks about the daemon every second or so: asking must never wait on the

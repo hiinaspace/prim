@@ -261,9 +261,15 @@ pub(crate) mod acl {
     pub fn process_user_sid(pid: u32) -> io::Result<String> {
         // SAFETY: open, query, close.
         unsafe {
-            let p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            // SYNCHRONIZE (0x100000) so a process that has already exited can be told apart.
+            let p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | 0x0010_0000, 0, pid);
             if p.is_null() {
                 return Err(last());
+            }
+            // An exited process's number may name something else by now; its token is no evidence.
+            if windows_sys::Win32::System::Threading::WaitForSingleObject(p, 0) != windows_sys::Win32::Foundation::WAIT_TIMEOUT {
+                CloseHandle(p);
+                return Err(io::Error::new(io::ErrorKind::NotFound, format!("process {pid} has exited")));
             }
             let mut tok: HANDLE = std::ptr::null_mut();
             let r = if OpenProcessToken(p, TOKEN_QUERY, &mut tok) == 0 {

@@ -30,13 +30,23 @@ $out = Join-Path ([IO.Path]::GetTempPath()) ("prim-play-" + [guid]::NewGuid().To
 $s = Start-Process -FilePath $prim -ArgumentList ($sargv | ForEach-Object { Quote $_ }) -PassThru -WindowStyle Hidden -RedirectStandardOutput $out -RedirectStandardError "$out.err"
 $null = $s.Handle
 $rc = 1
-$owned = $false   # true once our own session has answered
+# We own a session only if the process answering is the child we just started: its pid in the
+# status must equal our child's pid. A run that lost a start race (another session answers, ours
+# exited) owns nothing and sends nothing.
+$owned = $false
+function SessionPid { if ((Ctl @('session', 'status')) -eq 0) { try { return [int](($script:ctlOut | ConvertFrom-Json).pid) } catch { return $null } }; $null }
 try {
     $ok = $false
     for ($i = 0; $i -lt ($ReadyTimeoutSec * 1000 / 300) -and -not $ok; $i++) {
-        if ((Ctl @('session', 'status')) -eq 0) { $ok = $true } elseif ($s.HasExited) { break } else { Start-Sleep -Milliseconds 300 }
+        # Our own child first: if it already exited, whatever answers now is not ours.
+        if ($s.HasExited) { break }
+        $sp = SessionPid
+        if ($sp -eq $s.Id) { $ok = $true } elseif ($sp) { Start-Sleep -Milliseconds 300 } else { Start-Sleep -Milliseconds 300 }
     }
-    if (-not $ok) { Write-Error ("the session did not answer: " + ((Get-Content $out, "$out.err" -ErrorAction SilentlyContinue) -join ' | ')); exit 1 }
+    if (-not $ok) {
+        $why = if ($s.HasExited) { "our session exited (code $($s.ExitCode)); another session may have started first" } else { 'our session did not answer in time' }
+        Write-Error ("$why : " + ((Get-Content $out, "$out.err" -ErrorAction SilentlyContinue) -join ' | ')); exit 1
+    }
     $owned = $true
     $req = if ($Join) { @('session', 'join', $Join) } else { @('session', 'create', 'Prim room') }
     if ($RoomArgs) { $req += $RoomArgs }
@@ -50,12 +60,13 @@ try {
     $rc = $e.ExitCode
 } finally {
     if ($owned) {
-        [void](Ctl @('session', 'quit'))   # ends the daemon and voice with it
+        # Still our child that answers? (Re-check: only then is quit meant for ours.)
+        if (-not $s.HasExited -and (SessionPid) -eq $s.Id) { [void](Ctl @('session', 'quit')) }   # ends the daemon and voice with it
         if (-not $s.WaitForExit(15000)) { $s.Kill() }   # our own child
         # Nothing may still answer: the room daemon went with the session.
         if ((Ctl @('status')) -eq 0) { Write-Host 'the room daemon still answers after the session ended'; $rc = 1 }
     } elseif (-not $s.HasExited) {
-        $s.Kill()   # never answered: no protocol message, only our own child
+        $s.Kill()   # never confirmed as ours answering: no protocol message, only our own child
     }
     Remove-Item $out, "$out.err" -ErrorAction SilentlyContinue
 }

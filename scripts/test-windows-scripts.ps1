@@ -9,6 +9,8 @@
 # B: normal run: it starts the session, asks it for the room (`session create`), runs the client, then
 #    `session quit`; nothing it started is left, and nothing still answers.
 # C: a session was already running before this run: it is refused and left alone.
+# D: lost the start race: our child exited and a different session answers (another pid): this run
+#    owns nothing, sends no `session quit`, asks for no room, and leaves the other session alone.
 param([string]$Play = (Join-Path $PSScriptRoot 'windows-play.ps1'))
 $ErrorActionPreference = 'Stop'
 $root = Join-Path ([IO.Path]::GetTempPath()) ("prim-stub-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
@@ -24,12 +26,15 @@ class P { static int Main(string[] a) {
   if (a.Length > 0 && a[0] == "session") {
     // The supervisor: answers (the file) until told to quit.
     if (Environment.GetEnvironmentVariable("STUB_NOREADY") == "1") { Thread.Sleep(600000); return 0; }
-    File.WriteAllText(sess, "1");
+    if (Environment.GetEnvironmentVariable("STUB_LOSE") == "1") { File.WriteAllText(sess, "99999"); return 3; }   // another session won the start race
+    File.WriteAllText(sess, System.Diagnostics.Process.GetCurrentProcess().Id.ToString());
     for (int i = 0; i < 600 && !File.Exists(down); i++) Thread.Sleep(100);
     File.Delete(sess);
     return 0; }
   string j = string.Join(" ", a);
-  if (j.Contains("session status")) return File.Exists(sess) ? 0 : 1;
+  if (j.Contains("session status")) {
+    if (!File.Exists(sess)) return 1;
+    Console.WriteLine("{\"pid\":" + File.ReadAllText(sess).Trim() + "}"); return 0; }
   if (j.Contains("session quit")) { File.WriteAllText(down, "1"); return 0; }
   if (j.EndsWith(" status")) return File.Exists(sess) ? 0 : 1;   // the room: only while its session lives
   return 0; } }
@@ -42,7 +47,7 @@ function Case($name, [scriptblock]$setup, [hashtable]$envv, [scriptblock]$check)
     $bin = Join-Path $dir 'bin'; New-Item -ItemType Directory -Force $bin | Out-Null
     Copy-Item $stub (Join-Path $bin 'prim.exe'); Copy-Item $stub (Join-Path $bin 'prim-client.exe')
     Set-Content (Join-Path $bin 'prim-client.pck') ''; Set-Content (Join-Path $bin 'prim_native.dll') ''
-    $env:STUB_DIR = $dir; Remove-Item Env:STUB_NOREADY -ErrorAction SilentlyContinue
+    $env:STUB_DIR = $dir; Remove-Item Env:STUB_NOREADY, Env:STUB_LOSE -ErrorAction SilentlyContinue
     foreach ($k in $envv.Keys) { Set-Item "Env:$k" $envv[$k] }
     & $setup $dir
     $p = Start-Process powershell -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$Play`"", '-Dir', "`"$bin`"", '-Name', 'x', '-Socket', "`"$dir\room.sock`"", '-ReadyTimeoutSec', '2') -PassThru -Wait -WindowStyle Hidden
@@ -73,6 +78,12 @@ Case 'C-session-already-running' { param($d) Set-Content "$d\session" '1' } @{} 
     if ($calls -match 'session quit') { return 'stopped a session it did not start' }
     if ($calls -match 'session create|session join|prim-client') { return 'started work over a session it did not start' }
     if (-not (Test-Path "$dir\session")) { return 'the pre-existing session is gone' } }
+Case 'D-lost-the-race' {} @{ STUB_LOSE = '1' } {
+    param($rc, $calls, $dir, $left)
+    if ($rc -eq 0) { return 'exit code 0 after losing the race' }
+    if ($calls -match 'session quit') { return 'quit a session it did not start' }
+    if ($calls -match 'session create|session join|prim-client') { return 'used a session it did not start' }
+    if (-not (Test-Path "$dir\session")) { return 'the other session is gone' } }
 Remove-Item -Recurse -Force $root -ErrorAction SilentlyContinue
 Write-Host ("TEST " + $(if ($fails) { "FAIL ($fails)" } else { 'OK' }))
 exit ([int]($fails -gt 0))

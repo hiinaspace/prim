@@ -11,6 +11,7 @@ description = "Platform seams for Prim's Rust side: local IPC endpoints, per-use
 # shown red. Never enabled in a build that ships.
 mutant-no-job = []
 mutant-no-pdeathsig = []
+mutant-ignore-pdeathsig-error = []
 mutant-no-first-instance = []
 mutant-skip-owner-check = []
 mutant-no-shutdown-wake = []

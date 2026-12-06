@@ -13,7 +13,7 @@
 use std::io;
 use std::path::Path;
 
-pub use imp::{bind, connect, Listener, Stream};
+pub use imp::{bind, connect, connect_expecting, Listener, Stream};
 
 /// Tokio flavour of the same endpoints.
 pub mod aio {
@@ -37,6 +37,27 @@ mod imp {
 
     pub fn alive(path: &Path) -> bool {
         connect(path).is_ok()
+    }
+
+    /// Connect only if the process serving the socket is `pid` (kernel-reported peer
+    /// credentials), so a command meant for a process we started never reaches another.
+    pub fn connect_expecting(path: &Path, pid: u32) -> io::Result<Stream> {
+        use std::os::fd::AsRawFd;
+        let s = connect(path)?;
+        let mut cred = libc::ucred { pid: 0, uid: 0, gid: 0 };
+        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        // SAFETY: a valid socket and a correctly sized out buffer.
+        let r = unsafe { libc::getsockopt(s.as_raw_fd(), libc::SOL_SOCKET, libc::SO_PEERCRED, &mut cred as *mut _ as *mut libc::c_void, &mut len) };
+        if r != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if cred.pid as u32 != pid {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("the socket is served by pid {}, not by the process this program started (pid {pid})", cred.pid),
+            ));
+        }
+        Ok(s)
     }
 
     pub fn unlink(path: &Path) -> io::Result<()> {
@@ -64,7 +85,7 @@ mod imp {
 #[cfg(windows)]
 mod imp {
     use super::*;
-    pub use crate::pipe::{bind, connect, Listener, Stream};
+    pub use crate::pipe::{bind, connect, connect_expecting, Listener, Stream};
 
     pub fn alive(path: &Path) -> bool {
         crate::pipe::alive(path)
@@ -100,6 +121,33 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d.join("e.sock")
+    }
+
+    #[test]
+    fn a_connection_bound_to_a_pid_is_refused_when_another_process_serves() {
+        let p = endpoint("expect");
+        let l = bind(&p).unwrap();
+        let server = std::thread::spawn(move || {
+            // Two clients: the first (wrong pid) must never have sent anything; the second
+            // (this process's pid, which serves) is let through and writes.
+            let mut got = Vec::new();
+            for _ in 0..2 {
+                let (mut s, _) = l.accept().unwrap();
+                let mut b = Vec::new();
+                let _ = s.read_to_end(&mut b);
+                got.push(b);
+            }
+            got
+        });
+        let wrong = std::process::id().wrapping_add(1);
+        let e = connect_expecting(&p, wrong).err().expect("a server with another pid must be refused");
+        assert_ne!(e.kind(), std::io::ErrorKind::NotFound, "{e}");
+        let mut c = connect_expecting(&p, std::process::id()).unwrap();
+        c.write_all(b"ok").unwrap();
+        drop(c);
+        let got = server.join().unwrap();
+        assert!(got[0].is_empty(), "bytes reached a server that was not the expected process: {:?}", got[0]);
+        assert_eq!(got[1], b"ok");
     }
 
     #[test]

@@ -21,6 +21,27 @@ use prim_client::session::{SessionClient, SessionRequest};
 use prim_client::transport::LocalTransport;
 use room_core::api::Timing;
 
+/// A helper process that ends when the test does, however it ends (an assertion unwinding
+/// included): killed and waited for the moment it exists.
+pub struct Reaped(pub std::process::Child);
+impl std::ops::Deref for Reaped {
+    type Target = std::process::Child;
+    fn deref(&self) -> &std::process::Child {
+        &self.0
+    }
+}
+impl std::ops::DerefMut for Reaped {
+    fn deref_mut(&mut self) -> &mut std::process::Child {
+        &mut self.0
+    }
+}
+impl Drop for Reaped {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 /// The blocking waits of `Handle`, usable from async tests without stalling the runtime.
 trait WaitAsync {
     async fn wait_for_a(&self, secs: u64, what: &str, f: impl FnMut(&Model) -> bool) -> Result<(), String>;
@@ -257,6 +278,7 @@ async fn roster_chat_voice_and_non_members() {
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
+        .map(Reaped)
         .unwrap();
     let sc = SessionClient::new(&dana_sock);
     let mut tries = 0;

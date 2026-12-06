@@ -159,13 +159,18 @@ impl Room {
             self.phase = Phase::None;
             return;
         };
-        if alive(sock) {
-            let client = Client::start(LocalTransport::new(sock));
+        // The command goes only to the process we started: the connection is refused unless
+        // the kernel says that exact process serves the endpoint. A daemon that took the
+        // name after ours exited is never sent anything.
+        if c.try_wait().ok().flatten().is_none() && alive(sock) {
+            let client = Client::start(LocalTransport::new(sock).expecting(c.id()));
             let deadline = Instant::now() + Duration::from_secs(2);
             while !client.is_connected() && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(10));
             }
-            let _ = client.call(|req| Request::Shutdown { req }, Duration::from_secs(3));
+            if client.is_connected() {
+                let _ = client.call(|req| Request::Shutdown { req }, Duration::from_secs(3));
+            }
             drop(client);
             let deadline = Instant::now() + Duration::from_secs(5);
             while c.try_wait().ok().flatten().is_none() && Instant::now() < deadline {
@@ -183,17 +188,133 @@ impl Room {
 
     /// Tell the room we are leaving (so others see it), then stop the daemon.
     pub fn leave_and_stop(&mut self, sock: &Path) {
-        if self.child.is_some() && alive(sock) {
-            let c = Client::start(LocalTransport::new(sock));
-            let deadline = Instant::now() + Duration::from_secs(2);
-            while !c.is_connected() && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            if let Ok(ReplyJson::Ok) = c.call(|req| Request::Leave { req }, Duration::from_secs(3)) {
-                // Give the goodbye a moment to go out before the daemon stops.
-                std::thread::sleep(Duration::from_millis(200));
+        if let Some(child) = self.child.as_mut() {
+            if child.try_wait().ok().flatten().is_none() && alive(sock) {
+                let c = Client::start(LocalTransport::new(sock).expecting(child.id()));
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while !c.is_connected() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                if c.is_connected() {
+                    if let Ok(ReplyJson::Ok) = c.call(|req| Request::Leave { req }, Duration::from_secs(3)) {
+                        // Give the goodbye a moment to go out before the daemon stops.
+                        std::thread::sleep(Duration::from_millis(200));
+                    }
+                }
             }
         }
         self.stop(sock);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    /// A same-user process that is not our child owns the room endpoint. Quitting the session
+    /// (stop) or leaving (leave_and_stop) must not send it a single byte, and the child we did
+    /// start is still ended.
+    fn foreign_server(name: &str) -> (std::path::PathBuf, Arc<AtomicUsize>) {
+        let d = std::env::temp_dir().join(format!("prim-daemon-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let sock = d.join("room.sock");
+        let l = prim_sys::ipc::bind(&sock).unwrap();
+        let bytes = Arc::new(AtomicUsize::new(0));
+        let n = bytes.clone();
+        std::thread::spawn(move || {
+            while let Ok((mut s, _)) = l.accept() {
+                let n = n.clone();
+                std::thread::spawn(move || {
+                    let mut b = [0u8; 256];
+                    while let Ok(k) = s.read(&mut b) {
+                        if k == 0 {
+                            break;
+                        }
+                        n.fetch_add(k, Ordering::SeqCst);
+                    }
+                });
+            }
+        });
+        (sock, bytes)
+    }
+
+    fn sleeper() -> Child {
+        let s = prim_sys::proc::Spawn::new(std::env::current_exe().unwrap())
+            .args(["--exact", "daemon::tests::sleep_role", "--nocapture"])
+            .env("PRIM_DAEMON_TEST_SLEEP", "1");
+        prim_sys::proc::spawn_tied(s).unwrap()
+    }
+
+    #[test]
+    fn sleep_role() {
+        if std::env::var_os("PRIM_DAEMON_TEST_SLEEP").is_some() {
+            std::thread::sleep(Duration::from_secs(120));
+        }
+    }
+
+    /// Ends the helper when the test ends, however it ends (it is also tied to this process).
+    struct Pid(u32);
+    impl Drop for Pid {
+        fn drop(&mut self) {
+            prim_sys::proc::kill(self.0);
+        }
+    }
+
+    fn gone(pid: u32) -> bool {
+        let end = Instant::now() + Duration::from_secs(8);
+        while Instant::now() < end {
+            if prim_sys::proc::start_token(pid).is_none() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        false
+    }
+
+    fn room_with(child: Child) -> (Room, u32) {
+        let id = child.id();
+        let mut r = Room::new();
+        r.child = Some(child);
+        (r, id)
+    }
+
+    #[test]
+    fn stop_sends_nothing_to_a_daemon_it_did_not_start() {
+        let (sock, bytes) = foreign_server("stop");
+        let c = sleeper();
+        let (mut room, pid) = room_with(c);
+        let _g = Pid(pid);
+        room.stop(&sock);
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(bytes.load(Ordering::SeqCst), 0, "the shutdown went to a process that is not our child");
+        assert!(gone(pid), "the child we started was not ended");
+    }
+
+    #[test]
+    fn leave_and_stop_sends_nothing_to_a_daemon_it_did_not_start() {
+        let (sock, bytes) = foreign_server("leave");
+        let c = sleeper();
+        let (mut room, pid) = room_with(c);
+        let _g = Pid(pid);
+        room.leave_and_stop(&sock);
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(bytes.load(Ordering::SeqCst), 0, "leave/shutdown went to a process that is not our child");
+        assert!(gone(pid), "the child we started was not ended");
+    }
+
+    #[test]
+    fn stop_does_not_message_the_endpoint_when_the_child_is_already_gone() {
+        let (sock, bytes) = foreign_server("gone");
+        let mut c = sleeper();
+        c.kill().unwrap();
+        let _ = c.wait();
+        let (mut room, _) = room_with(c);
+        room.stop(&sock);
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(bytes.load(Ordering::SeqCst), 0);
     }
 }

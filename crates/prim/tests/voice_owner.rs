@@ -417,6 +417,27 @@ fn the_room_daemon_does_not_outlive_its_session() {
 /// A daemon the session did not start (run by hand, or left by an older build) is nobody's
 /// to adopt or stop: the session reports no room, refuses to start one over it, and a quit
 /// leaves the daemon running.
+/// A helper process that ends when the test does, however it ends (an assertion unwinding
+/// included): killed and waited for the moment it exists.
+pub struct Reaped(pub std::process::Child);
+impl std::ops::Deref for Reaped {
+    type Target = std::process::Child;
+    fn deref(&self) -> &std::process::Child {
+        &self.0
+    }
+}
+impl std::ops::DerefMut for Reaped {
+    fn deref_mut(&mut self) -> &mut std::process::Child {
+        &mut self.0
+    }
+}
+impl Drop for Reaped {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 #[test]
 fn a_session_does_not_adopt_or_stop_a_daemon_it_did_not_start() {
     let dir = tempfile::tempdir().unwrap();
@@ -432,6 +453,7 @@ fn a_session_does_not_adopt_or_stop_a_daemon_it_did_not_start() {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
+        .map(Reaped)
         .unwrap();
     wait_for(15, "the by-hand daemon answers", || prim_sys::ipc::alive(&sock).then_some(()));
     let mut session = Command::new(PRIM)
@@ -442,6 +464,7 @@ fn a_session_does_not_adopt_or_stop_a_daemon_it_did_not_start() {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
+        .map(Reaped)
         .unwrap();
     let mut sc = SessionClient::new(&sock);
     sc.timeout = Duration::from_secs(8);

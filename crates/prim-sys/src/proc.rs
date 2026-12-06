@@ -136,23 +136,60 @@ pub fn spawn_tied(s: Spawn) -> io::Result<Child> {
     imp::spawn_tied(s)
 }
 
+/// Test hook: when `PRIM_SYS_TEST_ABORT_AFTER_CREATE` is set, the process reports the new
+/// child's pid and dies on the spot, between "the child exists" and "spawn returns". A
+/// child that is only assigned to its job (or armed) afterwards would survive this.
+#[cfg(test)]
+fn test_abort_after_create(pid: u32) {
+    if std::env::var_os("PRIM_SYS_TEST_ABORT_AFTER_CREATE").is_some() {
+        println!("\nCHILD {pid}");
+        let _ = std::io::Write::flush(&mut std::io::stdout());
+        std::process::abort();
+    }
+}
+
 /// Run `on_gone` on a helper thread once the process `pid` has ended (or at once if it
 /// already has). Ties a process to one that is not its parent: `prim watch` is started by
 /// the window but lives exactly as long as the session. The identity of the process is
 /// pinned when this is called, so a reused pid is not mistaken for it.
 pub fn die_with(pid: u32, on_gone: impl FnOnce() + Send + 'static) {
-    imp::die_with(pid, Box::new(on_gone))
+    imp::die_with(pid, None, Box::new(on_gone))
+}
+
+/// Like [`die_with`], but the process must also be the one with start token `expect` (see
+/// [`start_token`]), checked against the very handle or `/proc` entry that is then watched.
+/// A pid that names some other process, or none, fires `on_gone` at once.
+pub fn die_with_exact(pid: u32, expect: &str, on_gone: impl FnOnce() + Send + 'static) {
+    imp::die_with(pid, Some(expect.to_string()), Box::new(on_gone))
+}
+
+/// A string that, together with the pid, names one process for its whole life: its start
+/// time. `None` if there is no such process (or it is already a zombie).
+pub fn start_token(pid: u32) -> Option<String> {
+    imp::start_token(pid)
+}
+
+/// [`start_token`] of this process.
+pub fn own_start_token() -> String {
+    imp::start_token(std::process::id()).unwrap_or_default()
 }
 
 /// The environment variable that carries the session's pid to a helper the window starts.
 pub const DIE_WITH_ENV: &str = "PRIM_DIE_WITH_PID";
+
+/// Carries the session's [`start_token`], taken from the session itself, so the helper can
+/// tell that the pid still names the same process.
+pub const DIE_WITH_START_ENV: &str = "PRIM_DIE_WITH_START";
 
 /// If [`DIE_WITH_ENV`] names a process, run `on_gone` once it has ended. Returns whether
 /// this process is tied to one. A helper calls this at start; the window sets the variable.
 pub fn die_with_session(on_gone: impl FnOnce() + Send + 'static) -> bool {
     match std::env::var(DIE_WITH_ENV).ok().and_then(|v| v.trim().parse::<u32>().ok()) {
         Some(pid) => {
-            die_with(pid, on_gone);
+            match std::env::var(DIE_WITH_START_ENV) {
+                Ok(start) if !start.is_empty() => die_with_exact(pid, &start, on_gone),
+                _ => die_with(pid, on_gone),
+            }
             true
         }
         None => false,
@@ -251,10 +288,17 @@ mod imp {
         let parent = unsafe { libc::getpid() };
         let sig = if s.soft { libc::SIGTERM } else { libc::SIGKILL };
         // SAFETY: only async-signal-safe calls (prctl, getppid, _exit) between fork and exec.
+        // A test can make the arming fail (a policy that refuses the call) with this variable.
+        let force_fail = cfg!(test) && s.env.iter().any(|(k, _)| k == "PRIM_SYS_TEST_FAIL_PDEATHSIG");
         unsafe {
             c.pre_exec(move || {
                 if !cfg!(feature = "mutant-no-pdeathsig") {
-                    libc::prctl(libc::PR_SET_PDEATHSIG, sig as libc::c_ulong);
+                    // If the signal cannot be armed the child must not run at all: it would
+                    // outlive the session. A failed `pre_exec` makes the spawn fail before exec.
+                    let r = if force_fail { -1 } else { libc::prctl(libc::PR_SET_PDEATHSIG, sig as libc::c_ulong) };
+                    if r != 0 && !cfg!(feature = "mutant-ignore-pdeathsig-error") {
+                        return Err(io::Error::from_raw_os_error(libc::EPERM));
+                    }
                 }
                 // The parent may have died before the signal was armed.
                 if !cfg!(feature = "mutant-no-pdeathsig") && libc::getppid() != parent {
@@ -264,6 +308,8 @@ mod imp {
             });
         }
         let mut inner = c.spawn()?;
+        #[cfg(test)]
+        super::test_abort_after_create(inner.id());
         let stdout = if want_pipe { inner.stdout.take().map(|o| File::from(OwnedFd::from(o))) } else { None };
         Ok(Child { inner, stdout })
     }
@@ -279,8 +325,18 @@ mod imp {
         Some((state, start))
     }
 
-    pub fn die_with(pid: u32, on_gone: Box<dyn FnOnce() + Send>) {
-        let pinned = identity(pid).filter(|(st, _)| *st != 'Z' && *st != 'X').map(|(_, t)| t);
+    pub fn start_token(pid: u32) -> Option<String> {
+        identity(pid).filter(|(st, _)| *st != 'Z' && *st != 'X').map(|(_, t)| t)
+    }
+
+    pub fn die_with(pid: u32, expect: Option<String>, on_gone: Box<dyn FnOnce() + Send>) {
+        let pinned = start_token(pid);
+        // Not the process the caller meant (or none): it is gone as far as we are concerned.
+        let pinned = match (&expect, pinned) {
+            (Some(want), Some(got)) if *want == got => Some(got),
+            (Some(_), _) => None,
+            (None, p) => p,
+        };
         std::thread::Builder::new()
             .name("die-with".into())
             .spawn(move || {
@@ -327,7 +383,7 @@ mod imp {
     use std::sync::OnceLock;
     use windows_sys::Win32::Foundation::{
         CloseHandle, DuplicateHandle, SetHandleInformation, DUPLICATE_SAME_ACCESS, HANDLE, HANDLE_FLAG_INHERIT,
-        INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+        FILETIME, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
     };
     use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
     use windows_sys::Win32::Storage::FileSystem::{CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING};
@@ -339,7 +395,7 @@ mod imp {
     use windows_sys::Win32::System::Pipes::CreatePipe;
     use windows_sys::Win32::System::Threading::{
         CreateProcessW, DeleteProcThreadAttributeList, GetCurrentProcess, GetExitCodeProcess,
-        InitializeProcThreadAttributeList, OpenProcess, TerminateProcess, UpdateProcThreadAttribute,
+        GetProcessTimes, InitializeProcThreadAttributeList, OpenProcess, TerminateProcess, UpdateProcThreadAttribute,
         WaitForSingleObject, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT,
         EXTENDED_STARTUPINFO_PRESENT, INFINITE, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
         PROCESS_TERMINATE, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST, STARTF_USESTDHANDLES,
@@ -740,15 +796,52 @@ mod imp {
             return Err(io::Error::new(e.kind(), format!("could not start {}: {e}", s.program.to_string_lossy())));
         }
         drop(Owned(pi.hThread));
+        #[cfg(test)]
+        super::test_abort_after_create(pi.dwProcessId);
         Ok(Child { process: Owned(pi.hProcess), pid: pi.dwProcessId, stdout: read_end })
     }
 
     // ---- die_with --------------------------------------------------------------------------
 
-    pub fn die_with(pid: u32, on_gone: Box<dyn FnOnce() + Send>) {
+    fn creation_token(h: HANDLE) -> Option<String> {
+        let mut c: FILETIME = unsafe { std::mem::zeroed() };
+        let (mut e, mut k, mut u): (FILETIME, FILETIME, FILETIME) = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid process handle and valid out pointers.
+        if unsafe { GetProcessTimes(h, &mut c, &mut e, &mut k, &mut u) } == 0 {
+            return None;
+        }
+        Some(format!("{}", ((c.dwHighDateTime as u64) << 32) | c.dwLowDateTime as u64))
+    }
+
+    pub fn start_token(pid: u32) -> Option<String> {
+        // SAFETY: open, read, close.
+        unsafe {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, 0, pid);
+            if h.is_null() {
+                return None;
+            }
+            let h = Owned(h);
+            if WaitForSingleObject(h.0, 0) != WAIT_TIMEOUT {
+                return None;
+            }
+            creation_token(h.0)
+        }
+    }
+
+    pub fn die_with(pid: u32, expect: Option<String>, on_gone: Box<dyn FnOnce() + Send>) {
         // Opening the process pins its identity: a reused pid is a different object.
         // SAFETY: plain open.
-        let h = unsafe { OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        let mut h = unsafe { OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        // The expected start time is checked on the handle we then wait on.
+        if let Some(want) = &expect {
+            if h.is_null() || creation_token(h).as_deref() != Some(want.as_str()) {
+                if !h.is_null() {
+                    // SAFETY: our own handle.
+                    unsafe { CloseHandle(h) };
+                }
+                h = std::ptr::null_mut();
+            }
+        }
         let owned = Owned(h);
         std::thread::Builder::new()
             .name("die-with".into())
@@ -842,6 +935,34 @@ mod tests {
                 say(&format!("CHILD {}", child.id()));
                 std::thread::sleep(Duration::from_secs(120));
             }
+            Ok("between") => {
+                // Dies inside spawn_tied, after the child exists and before spawn returns.
+                std::env::set_var("PRIM_SYS_TEST_ABORT_AFTER_CREATE", "1");
+                let _ = spawn_tied(tied("sleeper"));
+            }
+            #[cfg(windows)]
+            Ok("jobprobe") => {
+                // The first thing this process does: ask for the limits of the job it is
+                // directly in (a null job means "my own"). Only the job `spawn_tied` makes
+                // has the kill-on-close limit.
+                use windows_sys::Win32::System::JobObjects::{
+                    JobObjectExtendedLimitInformation, QueryInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+                    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+                };
+                // SAFETY: zeroed POD out buffer of the declared size.
+                let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+                let ok = unsafe {
+                    QueryInformationJobObject(
+                        std::ptr::null_mut(),
+                        JobObjectExtendedLimitInformation,
+                        &mut info as *mut _ as *mut _,
+                        std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                        std::ptr::null_mut(),
+                    )
+                };
+                let kill = ok != 0 && info.BasicLimitInformation.LimitFlags & JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE != 0;
+                say(&format!("KILLONCLOSE {kill}"));
+            }
             Ok("burst") => {
                 // Spawn and die in the same breath: the window in which an untied child
                 // would be left behind.
@@ -864,26 +985,63 @@ mod tests {
         f()
     }
 
+    /// A process a test started: killed and reaped when the guard goes, even if an
+    /// assertion unwinds first. Created at the moment the process starts.
+    struct Reap(Option<std::process::Child>);
+    impl Reap {
+        fn new(c: std::process::Child) -> Self {
+            Reap(Some(c))
+        }
+        fn id(&self) -> u32 {
+            self.0.as_ref().unwrap().id()
+        }
+        fn kill(&mut self) {
+            let _ = self.0.as_mut().unwrap().kill();
+        }
+        fn wait(&mut self) {
+            let _ = self.0.as_mut().unwrap().wait();
+        }
+    }
+    impl Drop for Reap {
+        fn drop(&mut self) {
+            if let Some(c) = &mut self.0 {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        }
+    }
+
+    /// Kills a process this test knows only by pid (a grandchild it asked for) at the end.
+    struct PidReap(u32);
+    impl Drop for PidReap {
+        fn drop(&mut self) {
+            if pid_alive(self.0) {
+                kill(self.0);
+            }
+        }
+    }
+
     /// Run `role` as a plain child with piped stdout and return it with the pid on its
-    /// `CHILD` line.
-    fn run_reporting(role: &str) -> (std::process::Child, u32) {
+    /// `CHILD` line. Both are guarded from the moment they exist.
+    fn run_reporting(role: &str) -> (Reap, u32, PidReap) {
         let mut c = me(role);
         c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
         detach(&mut c);
-        let mut p = c.spawn().unwrap();
-        let mut lines = BufReader::new(p.stdout.take().unwrap()).lines();
+        let mut p = Reap::new(c.spawn().unwrap());
+        let mut lines = BufReader::new(p.0.as_mut().unwrap().stdout.take().unwrap()).lines();
         let pid: u32 = loop {
             let l = lines.next().expect("helper exited before reporting").unwrap();
             if let Some(v) = l.trim().strip_prefix("CHILD ") {
                 break v.trim().parse().unwrap();
             }
         };
-        (p, pid)
+        (p, pid, PidReap(pid))
     }
 
     #[test]
     fn terminate_stops_a_child_and_pid_alive_notices() {
         let mut child = spawn_tied(tied("sleeper")).unwrap();
+        let _g = PidReap(child.id());
         let pid = child.id();
         assert!(pid_alive(pid));
         terminate(pid);
@@ -894,6 +1052,7 @@ mod tests {
     #[test]
     fn try_wait_and_kill_report_a_running_then_a_dead_child() {
         let mut child = spawn_tied(tied("sleeper")).unwrap();
+        let _g = PidReap(child.id());
         assert!(child.try_wait().unwrap().is_none());
         child.kill().unwrap();
         let st = child.wait().unwrap();
@@ -903,10 +1062,10 @@ mod tests {
 
     #[test]
     fn a_tied_child_dies_when_its_parent_is_killed_hard() {
-        let (mut middle, pid) = run_reporting("middle");
+        let (mut middle, pid, _g) = run_reporting("middle");
         assert!(pid_alive(pid), "the tied child must be running while its parent lives");
-        kill(middle.id());
-        middle.wait().unwrap();
+        middle.kill();
+        middle.wait();
         assert!(wait_until(10, || !pid_alive(pid)), "tied child {pid} outlived its parent");
     }
 
@@ -916,17 +1075,49 @@ mod tests {
     #[test]
     fn a_child_never_outlives_a_parent_that_dies_right_after_spawning_it() {
         let mut survivors = vec![];
+        let mut guards = vec![]; // every pid this test started is killed at the end, pass or fail
         for _ in 0..25 {
-            let (mut p, pid) = run_reporting("burst");
-            let _ = p.wait();
+            let (mut p, pid, g) = run_reporting("burst");
+            guards.push(g);
+            p.wait();
             if !wait_until(10, || !pid_alive(pid)) {
                 survivors.push(pid);
             }
         }
-        for pid in &survivors {
-            kill(*pid); // only the pids this test started
-        }
         assert!(survivors.is_empty(), "children outlived a parent that died right after spawning: {survivors:?}");
+    }
+
+    /// If the death signal cannot be armed the child must never run: the spawn fails.
+    #[cfg(unix)]
+    #[test]
+    fn a_spawn_fails_closed_when_the_death_signal_cannot_be_armed() {
+        let s = Spawn::new("sleep").args(["30"]).env("PRIM_SYS_TEST_FAIL_PDEATHSIG", "1");
+        match spawn_tied(s) {
+            Err(_) => {}
+            Ok(mut c) => {
+                let _ = c.kill();
+                let _ = c.wait();
+                panic!("a child was started although PR_SET_PDEATHSIG could not be armed");
+            }
+        }
+    }
+
+    /// The parent is gone in the instant between "the child exists" and "spawn returns"
+    /// (the abort is inside `spawn_tied`). The child must still die: it is already inside
+    /// the job / armed when it exists, with nothing left to do afterwards.
+    #[test]
+    fn a_child_does_not_survive_a_parent_that_dies_inside_spawn() {
+        let mut guards = vec![];
+        let mut survivors = vec![];
+        for _ in 0..15 {
+            let (mut p, pid, g) = run_reporting("between");
+            guards.push(g);
+            p.wait();
+            if !wait_until(10, || !pid_alive(pid)) {
+                survivors.push(pid);
+            }
+        }
+        assert!(survivors.is_empty(), "children outlived a parent that died inside spawn: {survivors:?}");
     }
 
     #[test]
@@ -967,23 +1158,23 @@ mod tests {
 
     #[test]
     fn die_with_runs_when_the_process_is_gone_and_not_before() {
-        let mut p = me("sleeper").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        let mut p = Reap::new(me("sleeper").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap());
         let gone = Arc::new(AtomicBool::new(false));
         let g = gone.clone();
         die_with(p.id(), move || g.store(true, Ordering::SeqCst));
         std::thread::sleep(Duration::from_millis(500));
         assert!(!gone.load(Ordering::SeqCst), "fired while the process was still running");
-        p.kill().unwrap();
-        p.wait().unwrap();
+        p.kill();
+        p.wait();
         assert!(wait_until(5, || gone.load(Ordering::SeqCst)), "did not fire after the process ended");
     }
 
     #[test]
     fn die_with_fires_at_once_for_a_process_that_is_already_gone() {
-        let mut p = me("sleeper").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        let mut p = Reap::new(me("sleeper").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap());
         let pid = p.id();
-        p.kill().unwrap();
-        p.wait().unwrap();
+        p.kill();
+        p.wait();
         let gone = Arc::new(AtomicBool::new(false));
         let g = gone.clone();
         die_with(pid, move || g.store(true, Ordering::SeqCst));
@@ -1022,9 +1213,28 @@ mod tests {
         fn a_child_is_in_the_job_the_moment_spawn_returns() {
             let job = imp::Job::new().unwrap();
             let mut c = imp::spawn_in(&job, tied("sleeper")).unwrap();
+            let _g = PidReap(c.id());
             assert!(in_job(c.id(), &job), "the child is not in the job it was created in");
             c.kill().unwrap();
             c.wait().unwrap();
+        }
+
+        /// The child itself asks, as its first action, whether it is in a job. A child that is
+        /// created first and put in the job afterwards would sometimes answer no.
+        #[test]
+        fn a_child_is_in_a_job_as_its_first_action() {
+            let mut no = 0;
+            for _ in 0..40 {
+                let mut c = spawn_tied(tied("jobprobe").stdout(Io::Pipe)).unwrap();
+                let _g = PidReap(c.id());
+                let mut text = String::new();
+                c.stdout.take().unwrap().read_to_string(&mut text).unwrap();
+                c.wait().unwrap();
+                if !text.contains("KILLONCLOSE true") {
+                    no += 1;
+                }
+            }
+            assert_eq!(no, 0, "{no} of 40 children were not in a job when they first ran");
         }
 
         #[test]
@@ -1032,6 +1242,7 @@ mod tests {
             let job = imp::Job::new().unwrap();
             let c = imp::spawn_in(&job, tied("sleeper")).unwrap();
             let pid = c.id();
+            let _g = PidReap(pid);
             assert!(pid_alive(pid));
             drop(job);
             assert!(wait_until(10, || !pid_alive(pid)), "child outlived the closed job");
@@ -1042,8 +1253,8 @@ mod tests {
         fn spawn_tied_uses_the_process_wide_job() {
             let c = spawn_tied(tied("sleeper")).unwrap();
             let pid = c.id();
+            let _g = PidReap(pid);
             assert!(in_job(pid, imp::app_job().unwrap()), "spawn_tied created a child outside the job");
-            kill(pid);
         }
 
         #[test]

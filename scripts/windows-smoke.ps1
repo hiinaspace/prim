@@ -53,7 +53,7 @@ function Members($d) {
     try { ($r.Out | ConvertFrom-Json) } catch { $null }
 }
 
-$daemons = @()
+$daemons = @(); $botp = $null; $e = $null
 try {
     if ($Remote) {
         # Remote mode: this machine's daemon joins a room hosted elsewhere (a Linux machine; its
@@ -105,7 +105,6 @@ try {
         Remove-Item Env:PRIM_SOFT_RENDER -ErrorAction SilentlyContinue
         if ($soft) { $env:PRIM_SOFT_RENDER = '1' }
         if ($Windowed) { Write-Host ('[INFO] display adapters: ' + ($gpus -join ', ') + '; soft render thresholds: ' + $soft) }
-        $sessBefore = ((Ctl $A @('session', 'status')).Rc -eq 0)
         if ($Windowed) { $shots = Join-Path $td 'shots'; New-Item -ItemType Directory -Force $shots | Out-Null; $env:POSE_TEST_SHOTS = $shots }
         $eargs = $(if ($Windowed) { $(if ($Driver -like 'opengl3*') { @('--rendering-method', 'gl_compatibility', '--rendering-driver', $Driver) } elseif ($Driver) { @('--rendering-driver', $Driver) } else { @() }) } else { @('--headless') }) + $(if ($ClientDir) { @('--path', $ClientDir) } else { @() }) + @('--xr-mode', 'off', '--', '--desktop', '--pose-test', 'main', '--test-dir', $td, '--socket', $A.Sock, '--name', 'godot-me')
         $e = Start-Process -FilePath $Engine -ArgumentList ($eargs | ForEach-Object { Quote $_ }) -PassThru -WindowStyle $(if ($Windowed) { 'Normal' } else { 'Hidden' }) -RedirectStandardOutput (Join-Path $td 'godot.out') -RedirectStandardError (Join-Path $td 'godot.err')
@@ -121,10 +120,12 @@ try {
                 $need = 'an avatar appears', 'tracks the bot', 'trails the newest', 'moves smoothly', 'name label', 'no malformed', 'published'
                 $missing = @($need | Where-Object { $n = $_; -not ($checks | Where-Object { $_.name -like "*$n*" }) })
                 $th = $json.thresholds
+                # Every limit the check is judged by must be reported, not just some object.
+                $thOk = $th -and (@('tracking_m', 'max_speed_mps', 'publish_min') | Where-Object { $th.$_ -isnot [double] -and $th.$_ -isnot [int] -and $th.$_ -isnot [long] }).Count -eq 0 -and ($th.soft_render -is [bool])
                 $thText = if ($th) { "tracking <$($th.tracking_m) m, speed <$($th.max_speed_mps) m/s, publishes >=$($th.publish_min) in 9 s, soft=$($th.soft_render)" } else { 'not reported' }
                 Write-Host "[INFO] pose thresholds applied: $thText"
                 $fr = ($checks | Where-Object { $_.name -like '*moves smoothly*' } | Select-Object -First 1).detail.frames
-                if ($failed.Count -eq 0 -and $missing.Count -eq 0 -and $th -and $e.ExitCode -eq 0) { Stage 'pose' 'PASS' "$($checks.Count) checks, $fr frames in 9 s; $thText" }
+                if ($failed.Count -eq 0 -and $missing.Count -eq 0 -and $thOk -and $e.ExitCode -eq 0) { Stage 'pose' 'PASS' "$($checks.Count) checks, $fr frames in 9 s; $thText" }
                 else { Stage 'pose' 'FAIL' ("engine exit $($e.ExitCode); $($checks.Count) checks; missing: $($missing -join ', '); failed: " + (($failed | ForEach-Object { $_.name + ' ' + ($_.detail | ConvertTo-Json -Compress) }) -join '; ')) }
             } else { Stage 'pose' 'FAIL' ("engine exit $($e.ExitCode), no report; " + ((Get-Content (Join-Path $td 'godot.out') -Tail 8 -ErrorAction SilentlyContinue) -join ' | ')) }
         }
@@ -147,24 +148,33 @@ try {
                 Copy-Item $png.FullName (Join-Path ([IO.Path]::GetTempPath()) 'prim-smoke-last-frame.png') -Force
             }
         }
-        # The client asks the session service to start a supervisor; one this run started must be gone
-        # before we finish (one that was already running is left alone).
-        if (-not $sessBefore -and ((Ctl $A @('session', 'status')).Rc -eq 0)) {
+        # The client asks the session service to start a supervisor. It is ours only if the process
+        # answering is a child of the engine this run started (its recorded parent is our engine's
+        # pid); anything else, including a session that was already running, is left alone.
+        $sess = Ctl $A @('session', 'status')
+        $sessPid = $null
+        if ($sess.Rc -eq 0) { try { $sessPid = [int](($sess.Out | ConvertFrom-Json).pid) } catch { } }
+        $mine = $null
+        if ($sessPid) {
+            $cim = Get-CimInstance Win32_Process -Filter "ProcessId=$sessPid" -ErrorAction SilentlyContinue
+            if ($cim -and $cim.ParentProcessId -eq $e.Id -and $cim.Name -eq 'prim.exe') { $mine = @{ Id = $sessPid; Start = $cim.CreationDate } }
+        }
+        if ($mine) {
             [void](Ctl $A @('session', 'quit'))
-            for ($i = 0; $i -lt 50 -and ((Ctl $A @('session', 'status')).Rc -eq 0); $i++) { Start-Sleep -Milliseconds 200 }
-            $left = @()
-            for ($i = 0; $i -lt 25; $i++) {
-                $left = @(Get-CimInstance Win32_Process -Filter "Name='prim.exe'" | Where-Object { $_.CommandLine -like "*session*$root*" })
-                if (-not $left.Count) { break }; Start-Sleep -Milliseconds 200
-            }
-            foreach ($l in $left) { Stop-Process -Id $l.ProcessId -Force -ErrorAction SilentlyContinue }   # under our private temp root, so ours
-            Stage 'session' $(if ($left.Count) { 'FAIL' } else { 'PASS' }) $(if ($left.Count) { "the session supervisor did not stop on quit (killed pid $($left.ProcessId -join ','))" } else { 'the client started a session supervisor; stopped it' })
-        } else { Stage 'session' 'PASS' $(if ($sessBefore) { 'a session was already running; left alone' } else { 'no session supervisor left' }) }
+            $stillThere = { $c = Get-CimInstance Win32_Process -Filter "ProcessId=$($mine.Id)" -ErrorAction SilentlyContinue; [bool]($c -and $c.CreationDate -eq $mine.Start) }
+            for ($i = 0; $i -lt 50 -and (& $stillThere); $i++) { Start-Sleep -Milliseconds 200 }
+            $left = (& $stillThere)
+            if ($left) { Stop-Process -Id $mine.Id -Force -ErrorAction SilentlyContinue }   # the very process (pid and start time) identified as ours
+            Stage 'session' $(if ($left) { 'FAIL' } else { 'PASS' }) $(if ($left) { "the session supervisor did not stop on quit (killed pid $($mine.Id))" } else { 'the client started a session supervisor; it stopped on quit' })
+        } elseif ($sessPid) { Stage 'session' 'PASS' 'a session this run did not start was answering; left alone' }
+        else { Stage 'session' 'PASS' 'no session supervisor left' }
         if ($results | Where-Object { $_[1] -eq 'FAIL' }) { foreach ($f in 'godot.out', 'godot.err', 'bot.err') { Write-Host "--- pose/$f"; Get-Content (Join-Path $td $f) -Tail 25 -ErrorAction SilentlyContinue | Write-Host } }
-        if ($botp -and -not $botp.HasExited) { Stop-Process -Id $botp.Id -Force -ErrorAction SilentlyContinue }   # our own child
     } else { Stage 'pose' 'SKIP' 'no -Engine given (no Windows engine build exists yet)' }
 } catch { if ($_.Exception.Message -ne 'stop') { Stage 'scenario' 'FAIL' $_.Exception.Message } }
 finally {
+    # Our own children that may still be running, whatever happened above.
+    if ($botp -and -not $botp.HasExited) { Stop-Process -Id $botp.Id -Force -ErrorAction SilentlyContinue }
+    if ($e -and -not $e.HasExited) { Stop-Process -Id $e.Id -Force -ErrorAction SilentlyContinue }
     # Graceful stop through the protocol (Windows has no SIGTERM): ctl shutdown; then verify.
     $shutRc = @()
     foreach ($d in $daemons) { if (-not $d.Proc.HasExited) { $shutRc += (Ctl $d @('shutdown')).Rc } }
