@@ -80,6 +80,11 @@ fn rotated_lower(f: &Feed) -> Feed {
     g.keys.timestamp = Key::new();
     g.keys.snapshot = Key::new();
     g.publish(2); // lower than what was seen under the old keys: the new keys start afresh
+    // The targets and channel keys did not rotate, so their versions still only go up.
+    g.targets_version = 6;
+    for v in g.channel_versions.values_mut() {
+        *v = 6;
+    }
     g
 }
 
@@ -102,6 +107,7 @@ fn after_timestamp_and_snapshot_keys_rotate_lower_versions_are_accepted() {
     assert_eq!(s.saved("root.json"), Some(2));
     assert_eq!(s.saved("timestamp.json"), Some(2));
     assert_eq!(s.saved("snapshot.json"), Some(2));
+    assert_eq!(s.saved("targets.json"), Some(6));
 }
 
 fn long_chain(f: &mut Feed, to: u64) {

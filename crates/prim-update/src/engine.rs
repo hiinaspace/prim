@@ -98,8 +98,9 @@ fn lock_for(install: &Install, wait: Duration) -> Result<Option<Lock>> {
 ///
 /// `lock_wait` is how long to wait for another updater's local step: zero for the background check.
 pub async fn check_and_stage(cfg: &Config, install: &Install, check_only: bool, lock_wait: Duration) -> Result<Outcome> {
-    // Only one check or download per install at a time; the loser just skips its turn.
-    let Some(_dl) = Lock::try_exclusive(&install.state, "download.lock")? else { return Ok(Outcome::Busy) };
+    // Only one check or download per install at a time. The background check (`lock_wait` zero) just
+    // skips its turn; an explicit `prim update` waits for the other one for a while.
+    let Some(_dl) = Lock::wait_exclusive(&install.state, "download.lock", lock_wait)? else { return Ok(Outcome::Busy) };
     let Some(l) = lock_for(install, lock_wait)? else { return Ok(Outcome::Busy) };
     install.state.sweep_scratch();
     let tuf = install.state.private_sub("tuf")?;
