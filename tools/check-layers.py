@@ -16,6 +16,7 @@ nothing is built. Run from a checkout with the submodules initialised and the tr
   tools/package-prim.py         binaries, package
   tools/package-finish.py       package
   README.md                     nothing
+  release { shipPkgs = other }  binaries, package (content and the dev-toolchain pieces unchanged)
 """
 import json, subprocess, sys
 from pathlib import Path
@@ -69,6 +70,16 @@ def main() -> int:
             print(f"       {k:12} {base[k].split('/')[-1]} -> {now[k].split('/')[-1]}")
         if not good and not keep_going:
             break
+    # The toolchain swap point: shipping binaries built with another package set must change
+    # `binaries` and `package` and leave `content` alone.
+    expr = ('let f = builtins.getFlake (toString ./.); '
+            'alt = import f.inputs.nixpkgs { system = "x86_64-linux"; overlays = [ (fin: prev: { alsa-lib = prev.alsa-lib.overrideAttrs (o: { pname = o.pname + "-alt"; }); }) ]; }; '
+            'r = f.lib.x86_64-linux.release { sourceRev = "check"; shipPkgs = alt; }; d = f.lib.x86_64-linux.release { sourceRev = "check"; }; '
+            'in builtins.mapAttrs (n: _: d.${n}.drvPath == r.${n}.drvPath) { content = 1; binaries = 1; package = 1; prim = 1; }')
+    same = json.loads(nix_eval("--impure", "--json", "--expr", expr))
+    good = same == {"content": True, "binaries": False, "package": False, "prim": True}
+    ok = ok and good
+    print(f"{'ok  ' if good else 'FAIL'} shipPkgs swap: unchanged outputs {sorted(k for k, v in same.items() if v)} (want content, prim)")
     print("PASS" if ok else "FAIL")
     return 0 if ok else 1
 
