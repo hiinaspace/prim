@@ -68,9 +68,10 @@ def main() -> None:
     ap.add_argument("--native-so", required=True, type=Path, help="libprim_native.so")
     ap.add_argument("--out", required=True, type=Path, help="the .pck to write")
     ap.add_argument("--sample-avatar", action="store_true")
+    ap.add_argument("--source-client-out", type=Path, help="also leave the imported client source tree here (for tools/test-package.py --src-client)")
     a = ap.parse_args()
     export_pack(client=a.client, godot=a.godot, mpv=a.mpv, video_ext=a.video_ext, native_so=a.native_so, out_pck=a.out,
-                sample_avatar=a.sample_avatar)
+                sample_avatar=a.sample_avatar, source_client_out=a.source_client_out)
     print(f"wrote {a.out} ({a.out.stat().st_size} bytes)")
 
 
