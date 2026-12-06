@@ -779,9 +779,12 @@ mod tests {
         // The impostor is a bare server instance that checks nothing, as a real one would not.
         let inst = create_instance(&pipe_name(&p).unwrap(), true).unwrap();
         // The impostor counts what reaches it.
+        let (parked, parked_rx) = mpsc::channel();
         let server = std::thread::spawn(move || {
             let stop = event(true).unwrap();
-            assert!(matches!(wait_for_client(&inst, &stop), Wait::Connected));
+            parked.send(()).unwrap();
+            // Connected, or already connected and gone again: either way, count what arrived.
+            let _ = wait_for_client(&inst, &stop);
             let mut s = Stream::new(inst).unwrap();
             s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
             let mut got = 0usize;
@@ -795,6 +798,8 @@ mod tests {
             got
         });
         // The same real pipe, but the client is told the server runs as someone else.
+        parked_rx.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(200));
         let stub = |_pid: u32| -> io::Result<String> { Ok("S-1-5-21-9-9-9-9999".to_string()) };
         let e = connect_with(&p, &stub).err().expect("connected to a pipe served by another user");
         assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "{e}");

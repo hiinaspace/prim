@@ -631,9 +631,6 @@ mod imp {
     }
 
     pub fn spawn_tied(s: Spawn) -> io::Result<Child> {
-        if cfg!(feature = "mutant-no-job") {
-            return spawn_with(None, s);
-        }
         spawn_with(Some(app_job()?), s)
     }
 
@@ -647,6 +644,8 @@ mod imp {
     /// `job: None` exists only for the `mutant-no-job` test build, which proves the tests
     /// notice a child that is not in the job.
     fn spawn_with(job: Option<&Job>, s: Spawn) -> io::Result<Child> {
+        // The mutant creates every child outside the job: no JOB_LIST attribute at all.
+        let job = if cfg!(feature = "mutant-no-job") { None } else { job };
         let mut nul_h = None;
         let mut read_end = None;
         let sin = stream(s.stdin, STD_INPUT_HANDLE, &mut nul_h, &mut read_end)?;
