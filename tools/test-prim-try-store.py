@@ -9,7 +9,10 @@ import hashlib
 import http.server
 import importlib.machinery
 import importlib.util
+import io
+import json
 import os
+import tarfile
 import tempfile
 import threading
 import unittest
@@ -58,7 +61,19 @@ class FakeStore:
         self.server.server_close()
 
 
-def good_files(data=b"bundle bytes" * 1000, sha=SHA):
+def bundle_bytes(built_sha):
+    """A minimal real bundle: a tar.gz whose prim-try.json says which commit it was built from."""
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as t:
+        body = json.dumps({"sha": built_sha}).encode()
+        info = tarfile.TarInfo("./prim-try.json")
+        info.size = len(body)
+        t.addfile(info, io.BytesIO(body))
+    return buf.getvalue()
+
+
+def good_files(data=None, sha=SHA, built_sha=None):
+    data = bundle_bytes(built_sha or sha) if data is None else data
     digest = hashlib.sha256(data).hexdigest()
     return {
         f"/try/{sha}/bundle.tar.gz": data,
@@ -139,6 +154,20 @@ class StoreTests(unittest.TestCase):
         self.store(files)
         self.assertIsNone(self.pt.store_fetch(SHA, self.dest()))
         self.assertFalse(self.dest().exists())
+
+    def test_another_commits_bundle_under_this_sha_is_rejected(self):
+        # An intact bundle of commit B with a matching marker, filed under commit A's URL.
+        files, _ = good_files(built_sha="cd" * 20)
+        self.store(files)
+        self.assertIsNone(self.pt.store_fetch(SHA, self.dest()))
+        self.assertFalse(self.dest().exists())
+        self.assertEqual(list(self.dest().parent.glob("*")), [])
+
+    def test_a_bundle_that_is_not_a_tar_is_rejected(self):
+        files, _ = good_files(data=b"not a tarball" * 100)
+        self.store(files)
+        self.assertIsNone(self.pt.store_fetch(SHA, self.dest()))
+        self.assertEqual(list(self.dest().parent.glob("*")), [])
 
     def test_malformed_marker_is_rejected(self):
         files, _ = good_files()
