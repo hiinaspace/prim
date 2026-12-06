@@ -27,7 +27,7 @@ while [ $# -gt 0 ]; do
   case "$1" in --package) pkg="$2"; shift ;; esac
   shift
 done
-ver=$(head -n 1 "$pkg")
+ver=$(grep -a -o '<version>[^<]*' "$pkg" | head -n 1 | sed 's/<version>//')
 echo "begin $$ $ver $(date +%s%N)" >> "$FAKE_LOG"
 if [ -n "$FAKE_HANG" ]; then sleep 600 & sleep 600; fi
 if [ -n "$FAKE_FAIL" ]; then echo "fail $$ $ver" >> "$FAKE_LOG"; exit 3; fi

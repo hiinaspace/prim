@@ -182,6 +182,63 @@ impl Dir {
     pub fn remove_tree(&self, name: &str) {
         let _ = fs::remove_dir_all(self.path(name));
     }
+
+    pub fn remove_file(&self, name: &str) {
+        let _ = fs::remove_file(self.path(name));
+    }
+
+    /// A scratch directory for one run. It carries a lock that its owner holds for as long as it lives
+    /// (the kernel drops it if the owner dies), so `sweep_scratch` can tell a dead run's leftovers
+    /// from a live run's work without a lock on the whole install.
+    pub fn scratch(&self) -> Result<Scratch> {
+        let name = format!("work.{}", unique_suffix());
+        let dir = self.private_sub(&name)?;
+        let alive = Lock::try_exclusive(&dir, ".alive")?.context("a new scratch directory was already locked")?;
+        Ok(Scratch { name, dir, parent: self.here(), _alive: alive })
+    }
+
+    /// Remove scratch directories whose owner is gone. A directory that is very new is left alone
+    /// (its owner may not have taken its lock yet).
+    pub fn sweep_scratch(&self) {
+        let Ok(names) = self.list() else { return };
+        for n in names {
+            if !n.starts_with("work.") {
+                continue;
+            }
+            let p = self.path(&n);
+            let Ok(m) = fs::symlink_metadata(&p) else { continue };
+            if !m.file_type().is_dir() || m.uid() != euid() {
+                continue;
+            }
+            let old = m.modified().ok().and_then(|t| t.elapsed().ok()).is_some_and(|e| e > Duration::from_secs(30));
+            if !old {
+                continue;
+            }
+            let held = match OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC).open(p.join(".alive")) {
+                // SAFETY: flock on an fd we own.
+                Ok(f) => unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0,
+                Err(_) => false,
+            };
+            if !held {
+                let _ = fs::remove_dir_all(&p);
+            }
+        }
+    }
+}
+
+/// One run's scratch directory (see `Dir::scratch`); removed when dropped.
+#[derive(Debug)]
+pub struct Scratch {
+    pub name: String,
+    pub dir: Dir,
+    parent: PathBuf,
+    _alive: Lock,
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(self.parent.join(&self.name));
+    }
 }
 
 /// An advisory lock held by an open file, released when dropped (or when the process dies).

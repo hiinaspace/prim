@@ -83,12 +83,18 @@ fn malformed(name: &str, why: &str) -> UpdateError {
 }
 
 fn choose(cfg: &Config, repo: &Repository) -> Result<Option<Candidate>> {
-    let mut channels = BTreeSet::new();
+    // Channel evidence comes from signed delegation names, never from target names: a feed with no
+    // role for our channel is not our feed, whatever it lists, and is refused before anything is saved.
+    let roles: BTreeSet<String> = repo.targets().signed.delegations.as_ref().map(|d| d.roles.iter().map(|r| r.name.clone()).collect()).unwrap_or_default();
+    if !roles.contains(&cfg.channel) {
+        let list: Vec<_> = roles.into_iter().collect();
+        let have = if list.is_empty() { "no channels".to_string() } else { format!("the channel(s) {}", list.join(", ")) };
+        return Err(UpdateError::new(Kind::WrongChannel, format!("this update feed carries {have}, not {}; ignoring it (is the feed address right?)", cfg.channel)));
+    }
     let mut best: Option<Candidate> = None;
     for (name, t) in repo.all_targets() {
         let raw = name.raw();
         let Some((ch, file)) = raw.split_once('@') else { continue };
-        channels.insert(ch.to_string());
         if ch != cfg.channel {
             continue;
         }
@@ -112,13 +118,6 @@ fn choose(cfg: &Config, repo: &Repository) -> Result<Option<Candidate>> {
         if best.as_ref().is_none_or(|b| prec(&c.version) > prec(&b.version)) {
             best = Some(c);
         }
-    }
-    if best.is_none() && !channels.is_empty() && !channels.contains(&cfg.channel) {
-        let list: Vec<_> = channels.into_iter().collect();
-        return Err(UpdateError::new(
-            Kind::WrongChannel,
-            format!("this update feed carries the channel(s) {}, not {}; ignoring it (is the feed address right?)", list.join(", "), cfg.channel),
-        ));
     }
     Ok(best)
 }

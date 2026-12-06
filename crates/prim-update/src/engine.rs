@@ -23,6 +23,7 @@ use crate::error::{classify, Kind, Result, UpdateError};
 use crate::feed::{self, hex};
 use crate::fsx::{unique_suffix, Dir, Lock};
 use crate::identity::Install;
+use crate::package;
 use crate::state::{self, Staged};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -49,7 +50,7 @@ fn floor(cfg: &Config, install: &Install) -> Result<Version> {
     Ok(f)
 }
 
-fn sha256_hex(p: &std::path::Path) -> Result<(String, u64)> {
+fn sha256_hex(p: &std::path::Path, end: Instant) -> Result<(String, u64)> {
     use std::io::Read;
     let mut f = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(p).map_err(|e| UpdateError::new(Kind::Package, format!("the staged package cannot be read: {e}")))?;
     let mut ctx = digest::Context::new(&digest::SHA256);
@@ -60,64 +61,99 @@ fn sha256_hex(p: &std::path::Path) -> Result<(String, u64)> {
         if k == 0 {
             break;
         }
+        if Instant::now() >= end {
+            return Err(UpdateError::new(Kind::Timeout, "checking the staged package took too long; starting without installing it"));
+        }
         n += k as u64;
         ctx.update(&buf[..k]);
     }
     Ok((hex(ctx.finish().as_ref()), n))
 }
 
-/// Remove what a run that died left behind. Only called while holding the lock.
+/// Remove half-written files a run that died left behind. Only called while holding the lock.
 fn clean_stale(install: &Install) {
+    install.state.sweep_scratch();
     if let Ok(names) = install.state.list() {
         for n in names {
-            if n.starts_with("work.") {
-                install.state.remove_tree(&n);
-            } else if n.starts_with(".tmp.") {
+            if n.starts_with(".tmp.") {
                 let _ = fs::remove_file(install.state.path(&n));
             }
         }
     }
 }
 
+fn same_committed(a: &state::Committed, b: &state::Committed) -> bool {
+    a.files == b.files && a.time == b.time
+}
+
+fn lock_for(install: &Install, wait: Duration) -> Result<Option<Lock>> {
+    Lock::wait_exclusive(&install.state, "lock", wait)
+}
+
 /// Look at the feed and, unless `check_only`, stage what it offers.
 ///
-/// `lock_wait` is how long to wait for another updater of this install: zero for the background
-/// check, which just skips its turn.
+/// The install lock is held only for the short local steps: reading what was saved, writing what
+/// was verified, and moving a finished package into place. The network phase and the download hold
+/// no lock the app's start could wait on; a second checker finds `download.lock` taken and skips.
+///
+/// `lock_wait` is how long to wait for another updater's local step: zero for the background check.
 pub async fn check_and_stage(cfg: &Config, install: &Install, check_only: bool, lock_wait: Duration) -> Result<Outcome> {
-    let Some(_lock) = Lock::wait_exclusive(&install.state, "lock", lock_wait)? else {
-        return Ok(Outcome::Busy);
-    };
-    clean_stale(install);
+    // Only one check or download per install at a time; the loser just skips its turn.
+    let Some(_dl) = Lock::try_exclusive(&install.state, "download.lock")? else { return Ok(Outcome::Busy) };
+    let Some(l) = lock_for(install, lock_wait)? else { return Ok(Outcome::Busy) };
+    install.state.sweep_scratch();
     let tuf = install.state.private_sub("tuf")?;
     let committed = state::load_committed(&tuf)?;
     let root = state::trusted_root(&cfg.root_json, &committed)?;
     let floor = floor(cfg, install)?;
-    let work_name = format!("work.{}", unique_suffix());
-    let work = install.state.private_sub(&work_name)?;
-    let r = run_locked(cfg, install, check_only, &tuf, &committed, &root, &floor, &work).await;
-    install.state.remove_tree(&work_name);
-    r
-}
+    drop(l);
 
-#[allow(clippy::too_many_arguments)]
-async fn run_locked(cfg: &Config, install: &Install, check_only: bool, tuf: &Dir, committed: &state::Committed, root: &[u8], floor: &Version, work: &Dir) -> Result<Outcome> {
-    // The feed is read against a scratch copy of what was saved; the saved copy changes only after
-    // every check below has passed.
-    let ds = work.private_sub("ds")?;
-    for (n, b) in &committed.files {
-        ds.write_atomic(n, b)?;
+    let scratch = install.state.scratch()?;
+    let ds = scratch.dir.private_sub("ds")?;
+    state::seed(&ds, &committed, &root, cfg.built_at.as_deref())?;
+    let loaded = match feed::load(cfg, &root, &ds.here()).await {
+        Ok(l) => l,
+        Err(e) => {
+            // The roots `tough` verified along the way are worth keeping whatever failed after them.
+            if let Some(_l) = lock_for(install, lock_wait)? {
+                state::keep_verified_root(&tuf, &ds, &committed, &cfg.root_json);
+            }
+            return Err(e);
+        }
+    };
+
+    // Save what was verified, whole and in order, unless something else changed the saved state
+    // while we were reading the network.
+    let Some(l) = lock_for(install, lock_wait)? else { return Ok(Outcome::Busy) };
+    let now = state::load_committed(&tuf)?;
+    if !same_committed(&committed, &now) {
+        return Ok(Outcome::Busy);
     }
-    let loaded = feed::load(cfg, root, &ds.here()).await?;
-    state::commit(tuf, &ds, committed)?;
+    let plan = state::plan(&ds, &committed)?;
+    state::apply_plan(&tuf, &plan)?;
+    let stage = install.state.private_sub("stage")?;
+    let staged = state::read_staged(&stage);
+    if let (Some(s), false) = (&staged, check_only) {
+        // A feed that has now withdrawn the staged package clears it.
+        if let Ok(state::Listing::Withdrawn(why)) = state::staged_listing(&tuf, &cfg.channel, &cfg.pack_id, s, cfg.timeouts.offline_grace) {
+            eprintln!("prim: discarding the waiting update: {why}");
+            state::clear_stage(&stage);
+        }
+    }
+    let staged = if check_only { staged } else { state::read_staged(&stage) };
+    drop(l);
+
     let Some(c) = loaded.candidate.clone() else { return Ok(Outcome::UpToDate) };
-    if prec(&c.version) <= *floor {
+    if prec(&c.version) <= floor {
         return Ok(Outcome::UpToDate);
     }
     if check_only {
         return Ok(Outcome::Available(c.version));
     }
-    let stage = install.state.private_sub("stage")?;
-    if let Some(s) = state::read_staged(&stage)? {
+    if state::read_failed(install).is_some_and(|f| f.version == c.version.to_string() && f.sha256 == c.sha256) {
+        return Ok(Outcome::UpToDate);
+    }
+    if let Some(s) = &staged {
         if Version::parse(&s.version).is_ok_and(|v| prec(&v) >= prec(&c.version)) && s.channel == cfg.channel && s.pack_id == cfg.pack_id && stage.exists(&s.file) {
             return Ok(Outcome::AlreadyStaged(c.version));
         }
@@ -126,7 +162,7 @@ async fn run_locked(cfg: &Config, install: &Install, check_only: bool, tuf: &Dir
     // byte arrives and again here, before anything is moved to its final name.
     let stream = loaded.repo.read_target(&c.name).await.map_err(|e| classify(&e))?.ok_or_else(|| UpdateError::new(Kind::Malformed, "the feed lists a package it cannot supply"))?;
     let mut stream = Box::pin(stream);
-    let part = work.path("pkg.part");
+    let part = scratch.dir.path("pkg.part");
     let mut f = OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(&part).map_err(|e| UpdateError::new(Kind::Other, format!("cannot stage the package: {e}")))?;
     let mut ctx = digest::Context::new(&digest::SHA256);
     let mut n = 0u64;
@@ -140,15 +176,19 @@ async fn run_locked(cfg: &Config, install: &Install, check_only: bool, tuf: &Dir
         f.write_all(&b).map_err(|e| UpdateError::new(Kind::Other, format!("cannot stage the package: {e}")))?;
     }
     f.sync_all().map_err(|e| UpdateError::new(Kind::Other, format!("cannot stage the package: {e}")))?;
+    drop(f);
     if n != c.length || hex(ctx.finish().as_ref()) != c.sha256 {
         return Err(UpdateError::new(Kind::Package, "the package does not match the feed's signed hash and length; discarded"));
     }
+    // What the package says it is must be what was signed for this install; the version recorded is
+    // the one inside it.
+    let emb = package::read_embedded(&part)?;
+    package::check(&emb, &cfg.pack_id, &cfg.channel, &c.version)?;
     // Final names are written here, under the lock.
-    for old in stage.list()? {
-        let _ = fs::remove_file(stage.path(&old));
-    }
+    let Some(_l) = lock_for(install, lock_wait)? else { return Ok(Outcome::Busy) };
+    state::clear_stage(&stage);
     fs::rename(&part, stage.path(&c.file)).map_err(|e| UpdateError::new(Kind::Other, format!("cannot stage the package: {e}")))?;
-    let s = Staged { version: c.version.to_string(), file: c.file.clone(), sha256: c.sha256.clone(), length: c.length, channel: cfg.channel.clone(), pack_id: cfg.pack_id.clone() };
+    let s = Staged { version: emb.version.clone(), file: c.file.clone(), sha256: c.sha256.clone(), length: c.length, channel: cfg.channel.clone(), pack_id: cfg.pack_id.clone(), attempts: 0 };
     stage.write_atomic("staged.json", &serde_json::to_vec(&s).expect("serializes"))?;
     Ok(Outcome::Staged(c.version))
 }
@@ -157,21 +197,34 @@ fn safe_file_name(n: &str) -> bool {
     !n.is_empty() && n.len() < 200 && !n.starts_with('.') && n.chars().all(|c| c.is_ascii_alphanumeric() || "._-+".contains(c))
 }
 
+/// How many times applying a package may be started before it is given up on.
+const MAX_ATTEMPTS: u32 = 3;
+
 /// Replace the AppImage with the staged package, if there is one that is still newer than what is
-/// installed. Returns the version now installed.
+/// installed. Returns the version now installed. Everything here, from waiting for the lock to the
+/// helper's exit, ends within `start_apply`.
 pub fn apply_staged(cfg: &Config, install: &Install, lock_wait: Duration) -> Result<Option<Version>> {
-    let Some(_lock) = Lock::wait_exclusive(&install.state, "lock", lock_wait)? else {
+    let end = Instant::now() + cfg.timeouts.start_apply;
+    let Some(_lock) = Lock::wait_exclusive(&install.state, "lock", lock_wait.min(cfg.timeouts.start_apply))? else {
         return Err(UpdateError::new(Kind::Other, "another update of this install is running and did not finish in time"));
     };
     clean_stale(install);
     let stage = install.state.private_sub("stage")?;
-    let Some(s) = state::read_staged(&stage)? else { return Ok(None) };
-    let clear = || {
-        for n in stage.list().unwrap_or_default() {
-            let _ = fs::remove_file(stage.path(&n));
+    let Some(mut s) = state::read_staged(&stage) else {
+        // A package with no usable record cannot be trusted to be anything.
+        if !stage.list().unwrap_or_default().is_empty() {
+            state::clear_stage(&stage);
+        }
+        return Ok(None);
+    };
+    let clear = || state::clear_stage(&stage);
+    let version = match Version::parse(&s.version) {
+        Ok(v) => v,
+        Err(e) => {
+            clear();
+            return Err(UpdateError::new(Kind::State, format!("the staged update has no usable version ({e}); discarded")));
         }
     };
-    let version = Version::parse(&s.version).map_err(|e| UpdateError::new(Kind::State, format!("the staged update has no usable version ({e}); discarded")))?;
     if s.channel != cfg.channel || s.pack_id != cfg.pack_id || !safe_file_name(&s.file) {
         clear();
         return Err(UpdateError::new(Kind::State, format!("the staged update is for {}/{}, not {}/{}; discarded", s.pack_id, s.channel, cfg.pack_id, cfg.channel)));
@@ -181,6 +234,25 @@ pub fn apply_staged(cfg: &Config, install: &Install, lock_wait: Duration) -> Res
         clear();
         return Ok(None);
     }
+    // Still on offer, by what this install has already verified? A feed that has since withdrawn it
+    // wins; one that has gone quiet for longer than the offline grace is not trusted to install it.
+    let tuf = install.state.private_sub("tuf")?;
+    match state::staged_listing(&tuf, &cfg.channel, &cfg.pack_id, &s, cfg.timeouts.offline_grace) {
+        Ok(state::Listing::Listed) => {}
+        Ok(state::Listing::Withdrawn(why)) => {
+            clear();
+            return Err(UpdateError::new(Kind::State, format!("the waiting update is no longer offered ({why}); discarded")));
+        }
+        Ok(state::Listing::TooOld(why)) => {
+            return Err(UpdateError::new(Kind::Expired, format!("not installing the waiting update until the feed has been checked again ({why}, more than {} days ago)", cfg.timeouts.offline_grace.as_secs() / 86400)));
+        }
+        Err(e) => return Err(e),
+    }
+    if s.attempts >= MAX_ATTEMPTS {
+        state::write_failed(install, &state::Failed { version: s.version.clone(), sha256: s.sha256.clone() });
+        clear();
+        return Err(UpdateError::new(Kind::Apply, format!("installing version {} failed {MAX_ATTEMPTS} times; giving up on it (a newer release will be tried)", s.version)));
+    }
     if !install.image_unchanged() {
         return Err(UpdateError::new(Kind::Identity, "the AppImage changed since this program started; not replacing it"));
     }
@@ -188,11 +260,14 @@ pub fn apply_staged(cfg: &Config, install: &Install, lock_wait: Duration) -> Res
         return Err(UpdateError::new(Kind::Apply, "no UpdateNix next to prim"));
     }
     // The exact file that is handed over, hashed right now.
-    let (h, n) = sha256_hex(&stage.path(&s.file))?;
+    let (h, n) = sha256_hex(&stage.path(&s.file), end)?;
     if h != s.sha256 || n != s.length {
         clear();
         return Err(UpdateError::new(Kind::Package, "the staged package changed after it was verified; discarded"));
     }
+    // Count the attempt before making it, so a helper that hangs or kills us still counts.
+    s.attempts += 1;
+    stage.write_atomic("staged.json", &serde_json::to_vec(&s).expect("serializes"))?;
     install.state.private_sub("velopack")?;
     let log = install.state_path.join("apply.log");
     let mut cmd = Command::new(&install.updater);
@@ -213,9 +288,10 @@ pub fn apply_staged(cfg: &Config, install: &Install, lock_wait: Duration) -> Res
             Ok(())
         });
     }
+    let limit = cfg.timeouts.apply.min(end.saturating_duration_since(Instant::now()));
     let mut child = cmd.spawn().map_err(|e| UpdateError::new(Kind::Apply, format!("could not run UpdateNix: {e}")))?;
     let pgid = child.id() as i32;
-    let end = Instant::now() + cfg.timeouts.apply;
+    let end = Instant::now() + limit;
     let status = loop {
         match child.try_wait() {
             Ok(Some(st)) => break Some(st),
@@ -234,7 +310,7 @@ pub fn apply_staged(cfg: &Config, install: &Install, lock_wait: Duration) -> Res
     kill_group(pgid); // whatever the helper left running dies with it
     let Some(status) = status else {
         let _ = child.wait();
-        return Err(UpdateError::new(Kind::Timeout, format!("UpdateNix did not finish within {} s and was stopped; still running the old version", cfg.timeouts.apply.as_secs())));
+        return Err(UpdateError::new(Kind::Timeout, format!("UpdateNix did not finish within {} s and was stopped; still running the old version", limit.as_secs())));
     };
     if !status.success() {
         return Err(UpdateError::new(Kind::Apply, format!("UpdateNix apply failed ({status}); log in {}", log.display())));

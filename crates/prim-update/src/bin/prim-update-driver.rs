@@ -47,7 +47,10 @@ fn main() {
         overall: ms(opt("--overall-ms"), d.overall.as_millis() as u64),
         apply: ms(opt("--apply-ms"), d.apply.as_millis() as u64),
         lock_wait: ms(opt("--lock-ms"), d.lock_wait.as_millis() as u64),
+        start_apply: ms(opt("--start-apply-ms"), d.start_apply.as_millis() as u64),
+        offline_grace: ms(opt("--grace-ms"), d.offline_grace.as_millis() as u64),
     };
+    let built_at = opt("--built-at");
     let wait_bg = opt("--wait-bg").and_then(|v| v.parse::<u64>().ok());
     let check_only = flag(&mut a, "--check");
     let cfg = Config {
@@ -61,6 +64,7 @@ fn main() {
         appdir: std::env::var_os("APPDIR").map(Into::into),
         fuse_dev: fuse.into(),
         timeouts,
+        built_at,
     };
     let code = match mode.as_str() {
         "start" => {

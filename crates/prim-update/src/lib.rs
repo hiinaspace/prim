@@ -9,6 +9,7 @@ pub mod error;
 pub mod feed;
 pub mod fsx;
 pub mod identity;
+pub mod package;
 pub mod state;
 
 pub use config::{Config, Timeouts};

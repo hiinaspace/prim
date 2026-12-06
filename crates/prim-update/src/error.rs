@@ -81,7 +81,7 @@ pub fn classify(e: &tough::error::Error) -> UpdateError {
         E::VerifyRoleMetadata { role, .. } => UpdateError::new(Kind::Signature, format!("the update feed's {role} metadata is not signed by the keys this install trusts; refusing it")),
         E::VerifyTrustedMetadata { .. } => UpdateError::new(Kind::Signature, "the root metadata this install trusts does not verify; refusing to update"),
         E::HashMismatch { .. } | E::MaxSizeExceeded { .. } => UpdateError::new(Kind::Package, "a file from the update feed does not match its signed hash or size; discarded"),
-        E::SystemTimeSteppedBackward { .. } => UpdateError::new(Kind::Clock, "this computer's clock is earlier than the last time it was used; not checking for updates"),
+        E::SystemTimeSteppedBackward { .. } => UpdateError::new(Kind::Clock, "this computer's clock reads earlier than the last time this install checked for updates (saved in the update state's tuf/latest_known_time.json); not checking until the clock catches up. If the clock was wrong then, delete that file"),
         E::Transport { url, .. } => UpdateError::new(Kind::Unreachable, format!("the update feed could not be read ({url}); it may be down or part-way through publishing, will retry next start")),
         other => UpdateError::new(Kind::Other, format!("the update feed was refused: {other}")),
     }

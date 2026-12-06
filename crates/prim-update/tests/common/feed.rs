@@ -96,7 +96,12 @@ pub struct Pkg {
     pub role: String,
     pub pack: String,
     pub version: String,
+    /// The package file. Built from the embedded fields by `Pkg::new`; replace it to serve other bytes.
     pub bytes: Vec<u8>,
+    /// What the manifest inside the package says (`Pkg::rebuild` regenerates `bytes` from these).
+    pub embed_pack: String,
+    pub embed_version: String,
+    pub embed_channel: Option<String>,
     /// What the feed claims in `custom`, when it should disagree with the above.
     pub custom_channel: Option<String>,
     pub custom_pack: Option<String>,
@@ -106,11 +111,25 @@ pub struct Pkg {
 }
 
 impl Pkg {
-    /// The first line of the package is its version: the stand-in updater reads it.
+    /// A real zip archive with a Velopack-style manifest and some payload. The manifest's text is
+    /// stored uncompressed so the stand-in updater can read the version with `grep`.
     pub fn new(channel: &str, pack: &str, version: &str) -> Pkg {
-        let mut bytes = format!("{version}\n").into_bytes();
-        bytes.extend((0..4096u32).map(|i| (i % 251) as u8));
-        Pkg { channel: channel.into(), role: channel.into(), pack: pack.into(), version: version.into(), bytes, custom_channel: None, custom_pack: None, custom_version: None, custom_kind: None, file: None }
+        let mut p = Pkg { channel: channel.into(), role: channel.into(), pack: pack.into(), version: version.into(), bytes: vec![], embed_pack: pack.into(), embed_version: version.into(), embed_channel: Some(channel.into()), custom_channel: None, custom_pack: None, custom_version: None, custom_kind: None, file: None };
+        p.rebuild();
+        p
+    }
+
+    pub fn rebuild(&mut self) {
+        use std::io::Write;
+        let mut z = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let stored = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        let ch = self.embed_channel.as_ref().map(|c| format!("<channel>{c}</channel>")).unwrap_or_default();
+        let nuspec = format!("<?xml version=\"1.0\"?><package><metadata><id>{}</id><version>{}</version>{ch}</metadata></package>", self.embed_pack, self.embed_version);
+        z.start_file(format!("{}.nuspec", self.embed_pack), stored).unwrap();
+        z.write_all(nuspec.as_bytes()).unwrap();
+        z.start_file("lib/app/payload.bin", stored).unwrap();
+        z.write_all(&(0..4096u32).map(|i| (i % 251) as u8).collect::<Vec<_>>()).unwrap();
+        self.bytes = z.finish().unwrap().into_inner();
     }
 
     fn file_name(&self) -> String {

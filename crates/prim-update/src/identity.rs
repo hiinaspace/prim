@@ -7,7 +7,8 @@
 //!   1. this executable lies inside `$APPDIR` (we run from that mount), and
 //!   2. a process of ours whose executable is the very file `$APPIMAGE` names (same device and
 //!      inode) is an ancestor of this process (extract-and-run mode, where the runtime waits for
-//!      us) or holds the FUSE device open (the daemon that serves the mount).
+//!      us) or holds the FUSE device open and was started by one of our ancestors (the daemon that
+//!      serves our mount, not another launch's daemon for the same or another copy).
 //!
 //! Limit, stated plainly: the kernel does not say which file a FUSE mount was made from (its
 //! source is the literal `squashfuse`). So when two copies of the same file are running and the
@@ -29,6 +30,9 @@ pub struct Holder {
     pub uid: u32,
     pub is_ancestor: bool,
     pub has_fuse_open: bool,
+    /// Its parent is this process or one of its ancestors: it was started by the chain that started
+    /// us (the runtime forks the mount daemon), not by an unrelated launch of another copy.
+    pub parent_is_ours: bool,
 }
 
 /// What the kernel and the environment say. `decide` is a pure function of this.
@@ -52,7 +56,7 @@ pub fn decide(e: &Evidence) -> std::result::Result<(), String> {
     if !e.exe.starts_with(appdir) {
         return Err(format!("this program ({}) is not running from $APPDIR ({}), so it is not that AppImage", e.exe.display(), appdir.display()));
     }
-    let owned = e.holders.iter().any(|h| h.uid == e.me && (h.is_ancestor || h.has_fuse_open));
+    let owned = e.holders.iter().any(|h| h.uid == e.me && (h.is_ancestor || (h.has_fuse_open && h.parent_is_ours)));
     if !owned {
         return Err(format!(
             "no process of yours is serving {} as this program's AppImage, so $APPIMAGE is not trusted (it is not replaced)",
@@ -101,6 +105,7 @@ pub fn gather(cfg: &Config) -> Result<(Evidence, FileId)> {
     let appdir = cfg.appdir.as_ref().and_then(|d| fs::canonicalize(d).ok());
     let exe = fs::canonicalize(&cfg.exe).unwrap_or_else(|_| cfg.exe.clone());
     let anc = ancestors();
+    let me_pid = std::process::id();
     let mut holders = Vec::new();
     if let Ok(rd) = fs::read_dir("/proc") {
         for e in rd.flatten() {
@@ -110,7 +115,7 @@ pub fn gather(cfg: &Config) -> Result<(Evidence, FileId)> {
                 continue;
             }
             let Some(uid) = pid_uid(pid) else { continue };
-            holders.push(Holder { pid, uid, is_ancestor: anc.contains(&pid), has_fuse_open: holds_open(pid, &cfg.fuse_dev) });
+            holders.push(Holder { pid, uid, is_ancestor: anc.contains(&pid), has_fuse_open: holds_open(pid, &cfg.fuse_dev), parent_is_ours: ppid(pid).is_some_and(|pp| pp == me_pid || anc.contains(&pp)) });
         }
     }
     let ev = Evidence { me: fsx::euid(), appimage, appdir, exe, image_is_file: md.is_file(), holders };
@@ -178,7 +183,7 @@ mod tests {
             appdir: Some("/tmp/.mount_PrimBe1".into()),
             exe: "/tmp/.mount_PrimBe1/usr/bin/prim".into(),
             image_is_file: true,
-            holders: vec![Holder { pid: 50, uid: 1000, is_ancestor: false, has_fuse_open: true }],
+            holders: vec![Holder { pid: 50, uid: 1000, is_ancestor: false, has_fuse_open: true, parent_is_ours: true }],
         }
     }
 
@@ -190,7 +195,7 @@ mod tests {
     #[test]
     fn an_ancestor_is_enough() {
         let mut e = ev();
-        e.holders = vec![Holder { pid: 50, uid: 1000, is_ancestor: true, has_fuse_open: false }];
+        e.holders = vec![Holder { pid: 50, uid: 1000, is_ancestor: true, has_fuse_open: false, parent_is_ours: false }];
         assert!(decide(&e).is_ok());
     }
 
@@ -200,14 +205,22 @@ mod tests {
         e.holders.clear();
         assert!(decide(&e).unwrap_err().contains("not trusted"));
         // A process with that executable that is neither our ancestor nor the mount daemon.
-        e.holders = vec![Holder { pid: 50, uid: 1000, is_ancestor: false, has_fuse_open: false }];
+        e.holders = vec![Holder { pid: 50, uid: 1000, is_ancestor: false, has_fuse_open: false, parent_is_ours: false }];
+        assert!(decide(&e).is_err());
+    }
+
+    #[test]
+    fn an_unrelated_launchs_fuse_daemon_does_not_count() {
+        // B's mount daemon holds the device but was not started by our chain.
+        let mut e = ev();
+        e.holders = vec![Holder { pid: 50, uid: 1000, is_ancestor: false, has_fuse_open: true, parent_is_ours: false }];
         assert!(decide(&e).is_err());
     }
 
     #[test]
     fn another_users_process_does_not_count() {
         let mut e = ev();
-        e.holders = vec![Holder { pid: 50, uid: 0, is_ancestor: true, has_fuse_open: true }];
+        e.holders = vec![Holder { pid: 50, uid: 0, is_ancestor: true, has_fuse_open: true, parent_is_ours: true }];
         assert!(decide(&e).is_err());
     }
 

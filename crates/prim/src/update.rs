@@ -39,6 +39,7 @@ fn config() -> Option<Config> {
         appdir: std::env::var_os("APPDIR").map(PathBuf::from),
         fuse_dev: PathBuf::from("/dev/fuse"),
         timeouts: Timeouts::default(),
+        built_at: Some(env!("PRIM_UPDATE_BUILT_AT").into()),
     })
 }
 
