@@ -205,8 +205,32 @@ def store_fetch(sha: str, dest: Path) -> Path | None:
         say(f"local store bundle for {sha[:12]} does not match its checksum; using GitHub")
         part.unlink(missing_ok=True)
         return None
+    built = bundle_sha(part)
+    if built != sha:
+        what = f"was built from {built[:12]}" if built else "has no readable prim-try.json"
+        say(f"local store bundle for {sha[:12]} {what}; using GitHub")
+        part.unlink(missing_ok=True)
+        return None
     part.rename(dest)
     return dest
+
+
+def bundle_sha(tarball: Path) -> str | None:
+    """The commit a bundle says it was built from (its prim-try.json), or None if it cannot be read.
+    The checksum only shows the download matches the store's marker; this ties it to the commit asked for."""
+    try:
+        with tarfile.open(tarball) as t:
+            for name in ("./prim-try.json", "prim-try.json"):
+                try:
+                    f = t.extractfile(name)
+                except KeyError:
+                    continue
+                if f is not None:
+                    v = json.loads(f.read(1 << 16)).get("sha")
+                    return v if isinstance(v, str) else None
+    except (OSError, tarfile.TarError, ValueError, AttributeError):
+        pass
+    return None
 
 
 def github_download(sha: str, rid: int, dl: Path) -> Path:
