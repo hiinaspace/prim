@@ -33,8 +33,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_BROKEN_PIPE, ERROR_FILE_NOT_FOUND, ERROR_IO_PENDING, ERROR_NO_DATA,
-    ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+    CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_BROKEN_PIPE, ERROR_FILE_NOT_FOUND, ERROR_IO_PENDING,
+    ERROR_NO_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, ReadFile, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
@@ -444,7 +444,17 @@ fn accept_loop(name: String, first: Handle, stop: Arc<Handle>, tx: mpsc::Sender<
         match wait_for_client(&cur, &stop) {
             Wait::Stop => return,
             Wait::Retry => {
-                std::thread::sleep(Duration::from_millis(50));
+                // A client that opened and left before we looked leaves the instance in the
+                // "disconnected" state, where every connect fails at once. Reset it and
+                // try again; this must never spin past a stop request.
+                if !cfg!(feature = "mutant-no-reset-on-vanish") {
+                    // SAFETY: a server instance we own.
+                    unsafe { DisconnectNamedPipe(cur.0) };
+                }
+                // SAFETY: a valid event handle.
+                if unsafe { WaitForSingleObject(stop.0, 20) } == WAIT_OBJECT_0 {
+                    return;
+                }
                 continue;
             }
             Wait::Connected => {}
@@ -627,7 +637,15 @@ pub mod aio {
         pub async fn accept(&self) -> io::Result<(Stream, PeerAddr)> {
             let mut g = self.next.lock().await;
             loop {
-                g.connect().await?;
+                match g.connect().await {
+                    Ok(()) => {}
+                    // The client opened and left before we looked: reset the instance and wait again.
+                    Err(e) if e.raw_os_error() == Some(ERROR_NO_DATA as i32) => {
+                        let _ = g.disconnect();
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                }
                 // The next instance exists before this one is handed out.
                 let next = create_server(&self.name, false)?;
                 let ready = std::mem::replace(&mut *g, next);
@@ -769,6 +787,49 @@ mod tests {
         for t in probers {
             t.join().unwrap();
         }
+    }
+
+    /// A client that opens the pipe and goes away at once (a probe, a crashed program)
+    /// must not wedge the listener: the next real client is still served, and dropping the
+    /// listener still returns.
+    #[test]
+    fn a_client_that_connects_and_vanishes_does_not_wedge_the_listener() {
+        let p = endpoint("vanish");
+        let l = bind(&p).unwrap();
+        let name = wide(&pipe_name(&p).unwrap());
+        for _ in 0..50 {
+            // SAFETY: valid name; the handle is closed at once. READ_CONTROL only: a bare open.
+            let h = unsafe { CreateFileW(name.as_ptr(), 0x2_0000, 0, std::ptr::null(), OPEN_EXISTING, 0, std::ptr::null_mut()) };
+            if h != INVALID_HANDLE_VALUE {
+                drop(Handle(h));
+            }
+        }
+        let c = within(10, "connecting after clients that vanished", {
+            let p = p.clone();
+            move || connect(&p)
+        })
+        .expect("a real client was not served after clients that vanished");
+        drop(c);
+        within(10, "dropping a listener that had clients vanish", move || drop(l));
+    }
+
+    #[tokio::test]
+    async fn an_async_listener_survives_clients_that_connect_and_vanish() {
+        let p = endpoint("vanishaio");
+        let l = aio::bind(&p).unwrap();
+        let name = wide(&pipe_name(&p).unwrap());
+        for _ in 0..50 {
+            // SAFETY: valid name; the handle is closed at once. READ_CONTROL only.
+            let h = unsafe { CreateFileW(name.as_ptr(), 0x2_0000, 0, std::ptr::null(), OPEN_EXISTING, 0, std::ptr::null_mut()) };
+            if h != INVALID_HANDLE_VALUE {
+                drop(Handle(h));
+            }
+        }
+        let accept = tokio::spawn(async move { l.accept().await.map(|_| ()) });
+        let c = aio::connect(&p).await.expect("a real client was not served after clients that vanished");
+        let r = tokio::time::timeout(Duration::from_secs(10), accept).await.expect("accept never returned").unwrap();
+        assert!(r.is_ok(), "accept failed: {:?}", r.err());
+        drop(c);
     }
 
     // ---- who may talk ----
