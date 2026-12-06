@@ -641,7 +641,8 @@ pub mod aio {
                     Ok(()) => {}
                     // The client opened and left before we looked: reset the instance and wait again.
                     Err(e)
-                        if matches!(
+                        if !cfg!(feature = "mutant-no-reset-on-vanish")
+                            && matches!(
                             e.raw_os_error().map(|c| c as u32),
                             Some(ERROR_NO_DATA) | Some(ERROR_PIPE_NOT_CONNECTED) | Some(ERROR_BROKEN_PIPE)
                         ) =>
@@ -809,11 +810,21 @@ mod tests {
                 drop(Handle(h));
             }
         }
-        let c = within(10, "connecting after clients that vanished", {
+        let mut c = within(10, "connecting after clients that vanished", {
             let p = p.clone();
             move || connect(&p)
         })
-        .expect("a real client was not served after clients that vanished");
+        .expect("a real client was not connected after clients that vanished");
+        c.write_all(b"ping").unwrap();
+        // The vanished ones may be handed out first (they read as end of stream); the real one follows.
+        let l = within(10, "serving the real client after clients that vanished", move || loop {
+            let (mut s, _) = l.accept().unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut b = [0u8; 4];
+            if s.read_exact(&mut b).is_ok() && &b == b"ping" {
+                return l;
+            }
+        });
         drop(c);
         within(10, "dropping a listener that had clients vanish", move || drop(l));
     }
@@ -822,7 +833,19 @@ mod tests {
     async fn an_async_listener_survives_clients_that_connect_and_vanish() {
         let p = endpoint("vanishaio");
         let l = aio::bind(&p).unwrap();
-        let accept = tokio::spawn(async move { l.accept().await.map(|_| ()) });
+        let (got_tx, mut got_rx) = tokio::sync::mpsc::unbounded_channel();
+        let _accepting = tokio::spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                let tx = got_tx.clone();
+                tokio::spawn(async move {
+                    use tokio::io::AsyncReadExt;
+                    let mut b = [0u8; 4];
+                    if s.read_exact(&mut b).await.is_ok() {
+                        let _ = tx.send(b);
+                    }
+                });
+            }
+        });
         let name = wide(&pipe_name(&p).unwrap());
         for _ in 0..50 {
             // SAFETY: valid name; the handle is closed at once. READ_CONTROL only.
@@ -831,16 +854,11 @@ mod tests {
                 drop(Handle(h));
             }
         }
-        let c = match aio::connect(&p).await {
-            Ok(c) => c,
-            Err(e) => {
-                let acc = if accept.is_finished() { format!("{:?}", accept.await) } else { "still running".to_string() };
-                panic!("a real client was not served after clients that vanished: {e}; accept task: {acc}");
-            }
-        };
-        let r = tokio::time::timeout(Duration::from_secs(10), accept).await.expect("accept never returned").unwrap();
-        assert!(r.is_ok(), "accept failed: {:?}", r.err());
-        drop(c);
+        use tokio::io::AsyncWriteExt;
+        let mut c = aio::connect(&p).await.expect("a real client was not connected after clients that vanished");
+        c.write_all(b"ping").await.unwrap();
+        let got = tokio::time::timeout(Duration::from_secs(10), got_rx.recv()).await.expect("the real client was never served");
+        assert_eq!(got, Some(*b"ping"));
     }
 
     // ---- who may talk ----
