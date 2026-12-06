@@ -174,9 +174,17 @@ def run_case(a, case: str, install: Path, rootfs: Path) -> bool:
         for l in lines[:5]:
             r.check(False, f"{log.name}: {l.strip()[:200]}")
     if a.out and out.exists():
-        dest = Path(a.out) / case
-        shutil.rmtree(dest, ignore_errors=True)
-        shutil.copytree(out, dest)
+        import owned_dir
+        try:
+            dest = owned_dir.claim(Path(a.out) / case)  # clears only what an earlier finished run of this tool left
+        except owned_dir.Refuse as e:
+            print(f"  FAIL cannot keep the reports in {Path(a.out) / case}: {e}")
+            r.check(False, "report directory is ours to write")
+        else:
+            try:
+                shutil.copytree(out, dest, dirs_exist_ok=True)
+            finally:
+                owned_dir.seal(dest)
     shutil.rmtree(work, ignore_errors=True)
     return r.ok
 

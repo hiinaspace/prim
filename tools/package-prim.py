@@ -186,32 +186,15 @@ def glibc_floor(files: list[Path]) -> str:
     return f"{best[0]}.{best[1]}"
 
 
-MARKER_SUFFIX = ".package-prim-out"  # a sibling file, so the marker is not part of the package
-# Where the friends launcher packer writes (tools/pack-launcher.py): never ours to clear.
-FRIENDS_DIRS = (".local/launcher-releases", ".local/launcher-tools", "launcher/releases")
-
-
-def marker_of(dest: Path) -> Path:
-    return dest.parent / (dest.name + MARKER_SUFFIX)
-
-
 def safe_out(out: Path) -> Path:
-    """The output directory is cleared only when it is empty or a previous run of this tool made it."""
-    dest = out.resolve()
-    for bad in FRIENDS_DIRS:
-        b = (ROOT / bad).resolve()
-        if dest == b or b in dest.parents or dest in b.parents:
-            sys.exit(f"refusing --out {dest}: it is, or holds, the friends packer's directory {b}")
-    if dest == Path(dest.anchor) or dest == Path.home().resolve() or dest == ROOT or dest in ROOT.parents or (dest / ".git").exists():
-        sys.exit(f"refusing --out {dest}: not a package output directory")
-    if dest.exists():
-        if not dest.is_dir():
-            sys.exit(f"--out {dest} is a file")
-        if any(dest.iterdir()) and not marker_of(dest).is_file():
-            sys.exit(f"refusing to clear {dest}: it is not empty and was not made by this tool (no {marker_of(dest).name} beside it); use a new or empty directory")
-        shutil.rmtree(dest)
-    dest.mkdir(parents=True)
-    marker_of(dest).write_text("made by tools/package-prim.py; the directory beside it may be cleared by it\n")
+    """The output directory is cleared only of exactly what an earlier finished run of this tool put in it
+    (tools/owned_dir.py); anything else in it, or an unfinished earlier run, makes this refuse."""
+    import atexit, owned_dir
+    try:
+        dest = owned_dir.claim(out, keep_away=[ROOT / d for d in FRIENDS_DIRS], not_holding=[ROOT])
+    except owned_dir.Refuse as e:
+        sys.exit(f"refusing --out {out}: {e}")
+    atexit.register(owned_dir.seal, dest)  # also after a failed run, so the next one can clear it
     return dest
 
 

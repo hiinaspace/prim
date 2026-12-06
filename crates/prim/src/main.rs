@@ -13,6 +13,7 @@ mod room;
 mod session;
 mod voice;
 mod watch;
+mod windows;
 
 use std::process::ExitCode;
 

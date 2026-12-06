@@ -1,0 +1,123 @@
+"""Output directories that a tool may clear again, and only the files it made itself.
+
+The older guard was "a marker file beside the directory says a previous run made it". A directory that
+had been marked could later gain unrelated files (somebody copied something in, or the path was reused)
+and the next run would delete all of it. This helper records the exact set of paths a run produced
+(`seal`), and a later `claim` removes exactly those paths and refuses, naming what it found, if
+anything else is in the directory. It never follows symlinks and never deletes outside the directory.
+
+    out = owned_dir.claim(Path(args.out), keep_away=[...])   # a fresh, empty directory that is ours
+    ... fill it ...
+    owned_dir.seal(out)                                       # in a `finally:`, so a failed run is sealed too
+
+A run killed before `seal` leaves an unsealed directory; the next run refuses to clear it (it cannot know
+what is in there) and says to remove it by hand.
+"""
+import json
+import os
+import stat
+from pathlib import Path
+
+SUFFIX = ".owned.json"
+VERSION = 1
+
+
+class Refuse(Exception):
+    """The directory is not one this tool may clear."""
+
+
+def manifest_of(d: Path) -> Path:
+    return d.parent / (d.name + SUFFIX)  # beside the directory, so it is not part of what is shipped
+
+
+def _walk(d: Path):
+    """Every path under d as (relative posix path, kind), never following symlinks."""
+    out = {}
+    stack = [d]
+    while stack:
+        cur = stack.pop()
+        with os.scandir(cur) as it:
+            for e in it:
+                rel = Path(e.path).relative_to(d).as_posix()
+                mode = e.stat(follow_symlinks=False).st_mode
+                if stat.S_ISDIR(mode):
+                    out[rel] = "d"
+                    stack.append(Path(e.path))
+                elif stat.S_ISLNK(mode):
+                    out[rel] = "l"
+                else:
+                    out[rel] = "f"
+    return out
+
+
+def _identity(d: Path):
+    st = d.lstat()
+    return [st.st_dev, st.st_ino]
+
+
+def _check_place(d: Path, keep_away, not_holding):
+    if d.is_symlink():
+        raise Refuse(f"{d} is a symlink")
+    real = d.resolve()
+    if real == Path(real.anchor) or real == Path.home().resolve() or (real / ".git").exists():
+        raise Refuse(f"{real} is not a package output directory")
+    for k in keep_away:
+        k = Path(k).resolve()
+        if real == k or k in real.parents or real in k.parents:
+            raise Refuse(f"{real} is, or holds, {k}, which another tool owns")
+    for k in not_holding:
+        k = Path(k).resolve()
+        if real == k or real in k.parents:
+            raise Refuse(f"{real} is, or holds, {k}")
+    return real
+
+
+def claim(d: Path, keep_away=(), not_holding=()) -> Path:
+    """Return an existing-and-empty directory at d: new, empty, or cleared of exactly what this tool
+    made in it. Raises Refuse for anything else."""
+    d = Path(d).absolute()
+    real = _check_place(d, keep_away, not_holding)
+    m = manifest_of(real)
+    if real.exists():
+        if not real.is_dir():
+            raise Refuse(f"{real} is a file")
+        have = _walk(real)
+        if have:
+            if not m.is_file():
+                raise Refuse(f"{real} is not empty and this tool did not make it; use a new or empty directory")
+            try:
+                rec = json.loads(m.read_text())
+                if rec.get("version") != VERSION or not isinstance(rec.get("paths"), dict):
+                    raise ValueError("unknown format")
+            except (OSError, ValueError) as e:
+                raise Refuse(f"{real}: its record {m.name} cannot be read ({e}); remove the directory by hand") from e
+            if not rec.get("sealed"):
+                raise Refuse(f"{real} was not finished by the run that made it (no complete record), so what is in it is not known; remove it by hand")
+            if rec.get("identity") != _identity(real):
+                raise Refuse(f"{real} is not the directory the record {m.name} was made for; remove it by hand")
+            unknown = sorted(set(have) - set(rec["paths"]))
+            changed = sorted(p for p, k in have.items() if p in rec["paths"] and rec["paths"][p] != k)
+            if unknown or changed:
+                shown = ", ".join((unknown + changed)[:3])
+                raise Refuse(f"{real} holds files this tool did not make ({shown}{', ...' if len(unknown) + len(changed) > 3 else ''}); nothing was deleted")
+            # Exactly what we made: remove it, deepest first.
+            for rel in sorted(have, key=lambda r: r.count("/"), reverse=True):
+                p = real / rel
+                if have[rel] == "d":
+                    os.rmdir(p)
+                else:
+                    os.unlink(p)
+    else:
+        real.mkdir(parents=True)
+    # Claimed but not yet sealed: a crash leaves a record that says so.
+    m.write_text(json.dumps({"version": VERSION, "sealed": False, "identity": _identity(real), "paths": {}}))
+    return real
+
+
+def seal(d: Path) -> None:
+    """Record everything now in d as made by this run."""
+    d = Path(d)
+    m = manifest_of(d)
+    tmp = m.with_name(m.name + ".tmp")
+    tmp.write_text(json.dumps({"version": VERSION, "sealed": True, "identity": _identity(d), "paths": _walk(d)}))
+    os.replace(tmp, m)

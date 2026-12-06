@@ -1,0 +1,127 @@
+#!/usr/bin/env python3
+"""Tests for tools/owned_dir.py: the output-directory guard shared by the packers and test harness.
+Each case is a way an earlier guard deleted something it did not make. Run: python3 tools/test-owned-dir.py"""
+import os, sys, tempfile, unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import owned_dir as od
+
+
+def fill(d: Path):
+    (d / "engine").mkdir()
+    (d / "engine/prim-engine").write_text("x")
+    (d / "prim").write_text("y")
+    (d / "link").symlink_to("/etc")
+
+
+class T(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self.tmp.name)
+        self.out = self.base / "out"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def made(self):
+        d = od.claim(self.out)
+        fill(d)
+        od.seal(d)
+        return d
+
+    def test_a_fresh_directory_is_claimed_and_a_finished_one_is_cleared_again(self):
+        d = self.made()
+        d2 = od.claim(self.out)
+        self.assertEqual(list(d2.iterdir()), [])
+        self.assertTrue(Path("/etc").exists())  # the symlink was removed, not followed
+
+    def test_a_sealed_directory_that_gained_an_unrelated_file_is_refused_and_untouched(self):
+        d = self.made()
+        (d / "mine.txt").write_text("not yours")
+        with self.assertRaises(od.Refuse) as e:
+            od.claim(self.out)
+        self.assertIn("mine.txt", str(e.exception))
+        self.assertTrue((d / "mine.txt").exists() and (d / "prim").exists(), "nothing may be deleted on refusal")
+
+    def test_an_unrelated_file_inside_a_directory_the_tool_made_is_refused(self):
+        d = self.made()
+        (d / "engine/photos.zip").write_text("precious")
+        with self.assertRaises(od.Refuse):
+            od.claim(self.out)
+        self.assertTrue((d / "engine/photos.zip").exists())
+
+    def test_a_directory_swapped_for_a_symlink_is_not_followed(self):
+        d = self.made()
+        victim = self.base / "victim"
+        victim.mkdir()
+        (victim / "keep").write_text("1")
+        import shutil
+        shutil.rmtree(d / "engine")
+        (d / "engine").symlink_to(victim)
+        with self.assertRaises(od.Refuse):
+            od.claim(self.out)
+        self.assertTrue((victim / "keep").exists())
+
+    def test_a_non_empty_directory_nobody_made_is_refused(self):
+        self.out.mkdir()
+        (self.out / "notes").write_text("1")
+        with self.assertRaises(od.Refuse):
+            od.claim(self.out)
+        self.assertTrue((self.out / "notes").exists())
+
+    def test_a_record_copied_to_another_directory_does_not_authorise_it(self):
+        self.made()
+        other = self.base / "other"
+        other.mkdir()
+        (other / "precious").write_text("1")
+        od.manifest_of(other).write_text(od.manifest_of(self.out).read_text())
+        with self.assertRaises(od.Refuse):
+            od.claim(other)
+        self.assertTrue((other / "precious").exists())
+
+    def test_a_run_that_never_finished_is_not_cleared(self):
+        d = od.claim(self.out)  # claimed, never sealed
+        fill(d)
+        with self.assertRaises(od.Refuse):
+            od.claim(self.out)
+        self.assertTrue((d / "prim").exists())
+
+    def test_an_unreadable_record_fails_closed(self):
+        d = self.made()
+        od.manifest_of(d).write_text("{not json")
+        with self.assertRaises(od.Refuse):
+            od.claim(self.out)
+        self.assertTrue((d / "prim").exists())
+
+    def test_places_that_are_never_output_directories(self):
+        for bad in (Path("/"), Path.home()):
+            with self.assertRaises(od.Refuse):
+                od.claim(bad)
+        repo = self.base / "repo"
+        (repo / ".git").mkdir(parents=True)
+        with self.assertRaises(od.Refuse):
+            od.claim(repo)
+        link = self.base / "ln"
+        link.symlink_to(self.base)
+        with self.assertRaises(od.Refuse):
+            od.claim(link)
+
+    def test_keep_away_covers_the_directory_its_parents_and_its_children(self):
+        friends = self.base / "friends/releases"
+        friends.mkdir(parents=True)
+        for p in (friends, friends.parent, friends / "x"):
+            with self.assertRaises(od.Refuse):
+                od.claim(p, keep_away=[friends])
+
+    def test_not_holding_allows_a_directory_inside_but_not_the_tree_itself(self):
+        tree = self.base / "tree"
+        (tree / "dist").mkdir(parents=True)
+        od.claim(tree / "dist", not_holding=[tree])
+        for p in (tree, self.base):
+            with self.assertRaises(od.Refuse):
+                od.claim(p, not_holding=[tree])
+
+
+if __name__ == "__main__":
+    unittest.main()
