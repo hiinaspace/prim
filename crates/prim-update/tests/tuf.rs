@@ -18,7 +18,7 @@ fn good() -> Feed {
 /// A feed that also carries another channel, at a higher version, is still ours to read: only our
 /// channel's entries are offered.
 #[test]
-fn another_channels_higher_version_in_the_same_feed_is_not_offered() {
+fn a_wrong_channel_entry_with_a_higher_version_in_the_same_feed_is_not_offered() {
     let s = site();
     let mut f = good();
     f.packages.push(Pkg::new("try", "PrimBeta", "99.0.0"));
