@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-pub use feed::{Feed, Pkg};
+pub use feed::{Feed, Key, Pkg};
 pub use server::{Behavior, Server};
 
 pub fn driver() -> PathBuf {
