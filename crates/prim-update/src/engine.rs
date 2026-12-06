@@ -1,9 +1,13 @@
 //! The steps, and who may run them when.
 //!
 //! * check and download: a background thread with a hard overall deadline. Nothing waits for it.
-//!   It holds the install's lock while it writes anything, and stages at most one verified package.
-//! * apply: only from a package staged earlier, at the start of the next run, under the same lock,
-//!   with a time limit on `UpdateNix` and its whole process group killed when it ends or is late.
+//!   The install lock is held only for short local steps (read the saved state, save what was
+//!   verified, move a finished package into the stage); the network phase holds only
+//!   `download.lock`, which a second checker finds taken and skips. Stages at most one package.
+//! * apply: only from a package staged earlier, at the start of the next run, under the install
+//!   lock, re-checked against the saved metadata, with one deadline over the whole step, a time
+//!   limit on `UpdateNix` and its whole process group killed when it ends or is late. Each attempt
+//!   is counted before it is made; after three the package is given up on.
 //! * the explicit `prim update` does both in the foreground, still with deadlines.
 
 use std::fs::{self, OpenOptions};

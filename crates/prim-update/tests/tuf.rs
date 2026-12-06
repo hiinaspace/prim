@@ -15,6 +15,20 @@ fn good() -> Feed {
     f
 }
 
+/// A feed that also carries another channel, at a higher version, is still ours to read: only our
+/// channel's entries are offered.
+#[test]
+fn another_channels_higher_version_in_the_same_feed_is_not_offered() {
+    let s = site();
+    let mut f = good();
+    f.packages.push(Pkg::new("try", "PrimBeta", "99.0.0"));
+    let root = f.root_bytes();
+    let (srv, _d) = serve(&mut f);
+    let r = s.check(&srv, &root);
+    assert!(r.has("OUTCOME Staged(Version { major: 2"), "{}", r.out);
+    assert_eq!(s.staged(), vec!["PrimBeta-2.0.0-full.nupkg".to_string(), "staged.json".to_string()]);
+}
+
 #[test]
 fn a_good_feed_is_staged_and_remembered() {
     let s = site();
@@ -374,7 +388,7 @@ fn a_package_that_differs_from_its_signed_hash_is_discarded() {
 
 #[test]
 fn saved_state_that_cannot_be_read_stops_the_update_and_is_never_reset() {
-    for how in ["garbage", "empty", "unreadable", "wrong-shape"] {
+    for how in ["garbage", "empty", "unreadable", "wrong-shape", "wrong-shape-root"] {
         let s = site();
         let mut f = good();
         let root = f.root_bytes();
@@ -382,11 +396,11 @@ fn saved_state_that_cannot_be_read_stops_the_update_and_is_never_reset() {
         published(&mut f, d.path(), &[5]);
         let srv = Server::start(d.path().to_path_buf());
         assert!(s.check(&srv, &root).has("OUTCOME Staged"));
-        let p = s.state_dir().join("tuf/timestamp.json");
+        let p = s.state_dir().join(if how == "wrong-shape-root" { "tuf/root.json" } else { "tuf/timestamp.json" });
         match how {
             "garbage" => std::fs::write(&p, b"{not json").unwrap(),
             "empty" => std::fs::write(&p, b"").unwrap(),
-            "wrong-shape" => std::fs::write(&p, br#"{"signed":{"version":1},"signatures":[]}"#).unwrap(),
+            "wrong-shape" | "wrong-shape-root" => std::fs::write(&p, br#"{"signed":{"version":1},"signatures":[]}"#).unwrap(),
             _ => {
                 use std::os::unix::fs::PermissionsExt;
                 std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0)).unwrap();
