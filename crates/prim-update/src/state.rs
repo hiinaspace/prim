@@ -407,3 +407,60 @@ pub fn installed_floor(install: &Install) -> Result<Option<Version>> {
         _ => None,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dir() -> (tempfile::TempDir, Dir) {
+        let t = tempfile::tempdir().expect("tempdir");
+        let d = Dir::open_private(t.path()).expect("private dir");
+        (t, d)
+    }
+
+    /// Not a real signature; only the shape the commit rules read.
+    fn meta(version: u64, key: &str) -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({"signed": {"version": version}, "signatures": [{"keyid": key, "sig": "00"}]})).expect("json")
+    }
+
+    fn root(ts_key: &str, snap_key: &str) -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({
+            "signed": {"version": 1, "roles": {"timestamp": {"keyids": [ts_key]}, "snapshot": {"keyids": [snap_key]}}},
+            "signatures": []
+        }))
+        .expect("json")
+    }
+
+    fn committed(files: &[(&str, Vec<u8>)]) -> Committed {
+        Committed { files: files.iter().map(|(n, b)| (n.to_string(), b.clone())).collect(), ..Committed::default() }
+    }
+
+    #[test]
+    fn a_plan_never_lowers_a_floor_signed_by_the_same_keys() {
+        let (_t, scratch) = dir();
+        scratch.write_atomic("root.json", &root("k1", "k1")).unwrap();
+        scratch.write_atomic("timestamp.json", &meta(2, "k1")).unwrap();
+        let old = committed(&[("root.json", root("k1", "k1")), ("timestamp.json", meta(5, "k1"))]);
+        let e = plan(&scratch, &old).expect_err("a lower timestamp must be refused");
+        assert_eq!(e.kind, Kind::Behind, "{e}");
+    }
+
+    #[test]
+    fn a_plan_accepts_lower_versions_from_keys_a_root_rotated_in() {
+        let (_t, scratch) = dir();
+        scratch.write_atomic("root.json", &root("k2", "k2")).unwrap();
+        scratch.write_atomic("timestamp.json", &meta(2, "k2")).unwrap();
+        let old = committed(&[("root.json", root("k1", "k1")), ("timestamp.json", meta(5, "k1"))]);
+        let p = plan(&scratch, &old).expect("the old floor belongs to retired keys");
+        assert!(p.writes.iter().any(|(n, _)| n == "timestamp.json"));
+    }
+
+    #[test]
+    fn a_damaged_staged_record_is_removed_with_what_it_described() {
+        let (_t, stage) = dir();
+        stage.write_atomic("staged.json", b"{not json").unwrap();
+        stage.write_atomic("Pkg-1.0.0-full.nupkg", b"x").unwrap();
+        assert!(read_staged(&stage).is_none());
+        assert!(stage.list().unwrap().is_empty(), "the stage was left behind: {:?}", stage.list().unwrap());
+    }
+}
