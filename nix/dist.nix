@@ -97,7 +97,18 @@ let
       LIBCLANG_PATH = "${p.libclang.lib}/lib";
       cargoExtraArgs = "--locked";
     };
+    # audiopus (a registry crate) compiles against the patched-in opus-sys: it must be real, not a
+    # dummy, in the dependency-only build.
+    dummySrc = craneLib.mkDummySrc {
+      src = rustSrc;
+      extraDummyScript = ''
+        rm -rf $out/dependencies/godot-network-audio/opus-sys
+        cp -r ${rustSrc}/dependencies/godot-network-audio/opus-sys $out/dependencies/godot-network-audio/opus-sys
+        chmod -R u+w $out/dependencies/godot-network-audio/opus-sys
+      '';
+    };
     cargoArtifacts = craneLib.buildDepsOnly (rustCommon // {
+      inherit dummySrc;
       pname = "prim-deps";
       version = "0";
       cargoExtraArgs = "--locked -p prim -p prim_native";
