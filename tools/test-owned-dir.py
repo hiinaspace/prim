@@ -71,14 +71,14 @@ class T(unittest.TestCase):
         self.assertTrue((self.out / "notes").exists())
 
     def test_a_record_copied_to_another_directory_does_not_authorise_it(self):
-        self.made()
+        import shutil
+        d = self.made()
         other = self.base / "other"
-        other.mkdir()
-        (other / "precious").write_text("1")
+        shutil.copytree(d, other, symlinks=True)  # same names, so only the directory's identity differs
         od.manifest_of(other).write_text(od.manifest_of(self.out).read_text())
         with self.assertRaises(od.Refuse):
             od.claim(other)
-        self.assertTrue((other / "precious").exists())
+        self.assertTrue((other / "prim").exists())
 
     def test_a_run_that_never_finished_is_not_cleared(self):
         d = od.claim(self.out)  # claimed, never sealed
