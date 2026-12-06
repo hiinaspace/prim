@@ -34,7 +34,7 @@ class FakeStore:
     """files: {"/try/<sha>/bundle.tar.gz": bytes, ...}; hits records every GET path."""
 
     def __init__(self, files):
-        self.files, self.hits = files, []
+        self.files, self.hits, self.truncate = files, [], set()
         outer = self
 
         class H(http.server.BaseHTTPRequestHandler):
@@ -47,7 +47,7 @@ class FakeStore:
                 self.send_response(200)
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
-                self.wfile.write(body)
+                self.wfile.write(body[: len(body) // 2] if self.path in outer.truncate else body)
 
             def log_message(self, *a):
                 pass
@@ -61,14 +61,15 @@ class FakeStore:
         self.server.server_close()
 
 
-def bundle_bytes(built_sha):
-    """A minimal real bundle: a tar.gz whose prim-try.json says which commit it was built from."""
+def bundle_bytes(built_sha, extra=()):
+    """A minimal real bundle: a tar.gz whose prim-try.json says which commit it was built from.
+    extra: more (name, bytes) members, added after the manifest."""
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:gz") as t:
-        body = json.dumps({"sha": built_sha}).encode()
-        info = tarfile.TarInfo("./prim-try.json")
-        info.size = len(body)
-        t.addfile(info, io.BytesIO(body))
+        for name, body in (("./prim-try.json", json.dumps({"sha": built_sha}).encode()), *extra):
+            info = tarfile.TarInfo(name)
+            info.size = len(body)
+            t.addfile(info, io.BytesIO(body))
     return buf.getvalue()
 
 
@@ -169,6 +170,34 @@ class StoreTests(unittest.TestCase):
         self.assertIsNone(self.pt.store_fetch(SHA, self.dest()))
         self.assertEqual(list(self.dest().parent.glob("*")), [])
 
+    def test_a_wrong_digest_on_a_valid_bundle_of_this_commit_is_rejected(self):
+        files, _ = good_files()
+        files[f"/try/{SHA}/bundle.sha256"] = ("0" * 64 + "  bundle.tar.gz\n").encode()
+        self.store(files)
+        self.assertIsNone(self.pt.store_fetch(SHA, self.dest()))
+        self.assertEqual(list(self.dest().parent.glob("*")), [])
+
+    def test_two_manifests_in_one_bundle_are_rejected(self):
+        other = json.dumps({"sha": "cd" * 20}).encode()
+        for second in ("prim-try.json", "./prim-try.json", "x/../prim-try.json"):
+            files, _ = good_files(data=bundle_bytes(SHA, extra=[(second, other)]))
+            self.store(files)
+            self.assertIsNone(self.pt.store_fetch(SHA, self.dest()), second)
+            self.assertEqual(list(self.dest().parent.glob("*")), [], second)
+
+    def test_a_download_cut_short_is_a_miss_and_leaves_no_file(self):
+        files, _ = good_files()
+        s = self.store(files)
+        s.truncate.add(f"/try/{SHA}/bundle.tar.gz")
+        self.assertIsNone(self.pt.store_fetch(SHA, self.dest()))
+        self.assertEqual(list(self.dest().parent.glob("*")), [])
+
+    def test_a_config_file_that_is_not_text_means_no_store(self):
+        cfg = self.tmp / "config" / "prim-try" / "store"
+        cfg.parent.mkdir(parents=True)
+        cfg.write_bytes(b"\xff\xfe\x00bad")
+        self.assertIsNone(self.pt.store_url())
+
     def test_malformed_marker_is_rejected(self):
         files, _ = good_files()
         files[f"/try/{SHA}/bundle.sha256"] = b"not a hash\n"
@@ -238,6 +267,47 @@ class StoreTests(unittest.TestCase):
         got = self.pt.obtain_tarball(SHA, "prim", self.tmp / "dl")
         self.assertEqual(got.read_bytes(), data)
         self.assertEqual(calls, ["find", "build"])  # no download from GitHub
+
+
+class FetchTests(StoreTests):
+    """fetch() end to end: the path prim-try really takes."""
+
+    def setUp(self):
+        super().setUp()
+        self.pt.BUILDS = self.tmp / "builds"
+        self.pt.CACHE = self.tmp
+
+    def github_bundle(self):
+        good = bundle_bytes(SHA, extra=[("./from", b"github")])
+        calls = self.stub_github(find=7)
+
+        def download(sha, rid, dl):
+            calls.append(f"download:{rid}")
+            Path(dl).mkdir(parents=True, exist_ok=True)
+            (Path(dl) / "bundle.tar.gz").write_bytes(good)
+            return Path(dl) / "bundle.tar.gz"
+
+        self.pt.github_download = download
+        return calls
+
+    def test_fetch_uses_the_store(self):
+        files, _ = good_files(data=bundle_bytes(SHA, extra=[("./from", b"store")]))
+        self.store(files)
+        calls = self.github_bundle()
+        build = self.pt.fetch(SHA, "prim", "main")
+        self.assertEqual((build / "from").read_bytes(), b"store")
+        self.assertEqual(calls, [])
+
+    def test_a_store_bundle_that_will_not_extract_falls_back_to_github(self):
+        # Right checksum, right manifest, but a later member needs a directory where a file already is.
+        bad = bundle_bytes(SHA, extra=[("./a", b"file"), ("./a/b", b"under a file")])
+        files, _ = good_files(data=bad)
+        self.store(files)
+        calls = self.github_bundle()
+        build = self.pt.fetch(SHA, "prim", "main")
+        self.assertEqual((build / "from").read_bytes(), b"github")
+        self.assertEqual(calls, ["find", "download:7"])
+        self.assertEqual([p.name for p in (self.tmp / "builds").iterdir()], [SHA[:12]])
 
 
 if __name__ == "__main__":
