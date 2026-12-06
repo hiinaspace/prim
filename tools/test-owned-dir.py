@@ -116,10 +116,14 @@ class T(unittest.TestCase):
         self.assertTrue((self.out / "notes").exists())
 
     def test_a_record_copied_to_another_directory_does_not_authorise_it(self):
-        import shutil
-        d = self.made()
+        # One plain file, hard-linked into the other directory: same name, same inode, same size and
+        # time, so only the directory's own identity can tell the two apart.
+        d = od.claim(self.out)
+        (d / "prim").write_text("y")
+        od.seal(d)
         other = self.base / "other"
-        shutil.copytree(d, other, symlinks=True)  # same names, so only the directory's identity differs
+        other.mkdir()
+        os.link(d / "prim", other / "prim")
         od.manifest_of(other).write_text(od.manifest_of(self.out).read_text())
         with self.assertRaises(od.Refuse):
             od.claim(other)
