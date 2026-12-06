@@ -831,7 +831,13 @@ mod tests {
                 drop(Handle(h));
             }
         }
-        let c = aio::connect(&p).await.unwrap_or_else(|e| panic!("a real client was not served after clients that vanished: {e}; accept task: {:?}", accept.is_finished()));
+        let c = match aio::connect(&p).await {
+            Ok(c) => c,
+            Err(e) => {
+                let acc = if accept.is_finished() { format!("{:?}", accept.await) } else { "still running".to_string() };
+                panic!("a real client was not served after clients that vanished: {e}; accept task: {acc}");
+            }
+        };
         let r = tokio::time::timeout(Duration::from_secs(10), accept).await.expect("accept never returned").unwrap();
         assert!(r.is_ok(), "accept failed: {:?}", r.err());
         drop(c);
