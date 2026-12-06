@@ -1,7 +1,8 @@
 extends RefCounted
 ## Procedural high-frequency rock fracture ShaderMaterial for PRIM_world (`"shader": "rock_fracture"` in PRIM_world.materials).
-## Combines UV1 high-to-low baked analytical SDF maps (albedo, tangent-space normal, and packed R=AO / G=Roughness / B=Curvature)
-## with seam-free world-space procedural micro-cleavage facets and directional hackle ridges.
+## Supports both tangent-space (`normal_space: "tangent"`, default) and seam-free object-space (`normal_space: "object"`)
+## UV1 high-to-low baked SDF normal maps, layered with infinite-resolution world-space 3D Voronoi micro-cleavage facets
+## and dry matte mineral roughness (eliminating close-up bilinear stairstepping and UV-seam ridge zippers).
 
 static var _cached_shader: Shader
 
@@ -15,22 +16,22 @@ uniform sampler2D tex_normal : hint_normal, filter_linear_mipmap_anisotropic, re
 uniform sampler2D tex_orm : hint_default_white, filter_linear_mipmap_anisotropic, repeat_enable;
 
 uniform vec4 albedo_tint : source_color = vec4(1.0, 1.0, 1.0, 1.0);
+uniform bool use_object_space_normal = false;
 uniform float macro_normal_scale : hint_range(0.0, 2.5) = 1.0;
 uniform float micro_normal_strength : hint_range(0.0, 1.5) = 0.42;
 uniform float micro_scale : hint_range(2.0, 60.0) = 18.0;
 uniform float ao_strength : hint_range(0.0, 1.0) = 0.92;
 uniform float ao_light_affect : hint_range(0.0, 1.0) = 0.82;
-uniform float edge_sheen : hint_range(0.0, 0.5) = 0.16;
+uniform float edge_sheen : hint_range(0.0, 0.5) = 0.12;
 uniform int debug_view = 0; // 0=Full Hybrid, 1=Macro Bake Only, 2=Raw Low-Poly Clay, 3=AO+Curvature, 4=World Normals
 
 varying vec3 v_world_pos;
 varying vec3 v_world_nrm;
 
-// Fast deterministic 3D value-hash and analytical-gradient noise (zero texture fetches, VR-friendly)
-vec4 hash43(vec3 p) {
-	vec4 p4 = fract(vec4(p.xyzx) * vec4(0.1031, 0.1030, 0.0973, 0.1099));
-	p4 += dot(p4, p4.wzxy + 33.33);
-	return fract((p4.xxyz + p4.yzzw) * p4.zywx);
+vec3 hash33(vec3 p3) {
+	p3 = fract(p3 * vec3(0.1031, 0.1030, 0.0973));
+	p3 += dot(p3, p3.yxz + 33.33);
+	return fract((p3.xxy + p3.yxx) * p3.zyx);
 }
 
 float hash13(vec3 p) {
@@ -39,7 +40,6 @@ float hash13(vec3 p) {
 	return fract((p.x + p.y) * p.z);
 }
 
-// Returns vec4(value, d/dx, d/dy, d/dz) for 3D smooth value noise
 vec4 noised3(vec3 x) {
 	vec3 i = floor(x);
 	vec3 w = fract(x);
@@ -73,51 +73,74 @@ vec4 noised3(vec3 x) {
 	return vec4(val, drv);
 }
 
-// Analytical world-space micro-fractography: multi-octave rotated ridged fracture facets & mineral grain (zero periodic corduroy stripes!)
-void eval_micro_fracture(vec3 wp, vec3 wn, float curv, out vec3 grad_w, out float glint, out float micro_step) {
-	float px_size = length(fwidth(wp));
-	float fade_lo = 1.0 - smoothstep(0.012, 0.045, px_size);
-	float fade_md = 1.0 - smoothstep(0.005, 0.020, px_size);
-	float fade_hi = 1.0 - smoothstep(0.002, 0.008, px_size);
+// 3D Voronoi cellular micro-cleavage: returns per-cell planar tilt vector (flat fractured rock facets, not wavy blobs!)
+// and distance to nearest cell border (micro-fracture seam darkening).
+void voronoi_cleavage(vec3 x, out vec3 cell_tilt, out float border_dist, out float cell_id) {
+	vec3 n = floor(x);
+	vec3 f = fract(x);
+	float d1 = 8.0;
+	float d2 = 8.0;
+	vec3 best_id = vec3(0.0);
+	for (int k = -1; k <= 1; k++) {
+		for (int j = -1; j <= 1; j++) {
+			for (int i = -1; i <= 1; i++) {
+				vec3 g = vec3(float(i), float(j), float(k));
+				vec3 o = hash33(n + g);
+				vec3 r = g + (0.15 + 0.70 * o) - f;
+				float d = dot(r, r);
+				if (d < d1) {
+					d2 = d1;
+					d1 = d;
+					best_id = n + g;
+				} else if (d < d2) {
+					d2 = d;
+				}
+			}
+		}
+	}
+	vec3 h = hash33(best_id + vec3(19.1, 7.3, 41.7));
+	cell_tilt = normalize(h * 2.0 - 1.0);
+	border_dist = sqrt(d2) - sqrt(d1);
+	cell_id = h.x;
+}
 
-	// Rotated orthonormal frames so octaves never align with world axes or form parallel stripes
+// Infinite-resolution world-space micro-fractography: piecewise-planar Voronoi cleavage facets + fine dry mineral grain
+// (zero bilinear stairstepping at 15 cm in VR, zero wavy/crumpled-leather sheen).
+void eval_micro_fracture(vec3 wp, vec3 wn, float curv, out vec3 delta_n_w, out float glint, out float seam_ao, out float grain_tint) {
+	float px_size = length(fwidth(wp));
+	float fade_med = 1.0 - smoothstep(0.008, 0.032, px_size);
+	float fade_hi  = 1.0 - smoothstep(0.002, 0.009, px_size);
+
 	const mat3 R1 = mat3(
 		vec3( 0.80,  0.36, -0.48),
 		vec3(-0.48,  0.86, -0.17),
 		vec3( 0.36,  0.36,  0.86)
 	);
-	const mat3 R2 = mat3(
-		vec3( 0.52, -0.44,  0.73),
-		vec3( 0.68,  0.71, -0.18),
-		vec3(-0.52,  0.55,  0.66)
-	);
 
-	// Octave 1 (~11 cm meso-micro fracture facets, domain-warped)
-	vec3 q1 = (R1 * wp) * (micro_scale * 0.48) * vec3(1.0, 1.65, 1.0);
-	vec4 n1 = noised3(q1);
-	float c1 = n1.x * 2.0 - 1.0;
-	// Soft-ridged facet derivative (crisp ridges without periodic waves)
-	float s1 = c1 / sqrt(c1 * c1 + 0.06);
-	vec3 g1 = (transpose(R1) * (n1.yzw * vec3(1.0, 1.65, 1.0))) * (-s1 * micro_scale * 0.48 * 0.0042 * fade_lo);
+	// 1. Medium planar cleavage facets (~5..7 cm fractured rock chips, stretched slightly along bedding)
+	vec3 tilt1;
+	float b1, id1;
+	vec3 p1 = (R1 * wp) * (micro_scale * 0.75) * vec3(0.85, 1.45, 0.85);
+	voronoi_cleavage(p1, tilt1, b1, id1);
+	float chip_seam = 1.0 - smoothstep(0.0, 0.09, b1);
 
-	// Octave 2 (~3.5 cm irregular cleavage flakes, warped by n1)
-	vec3 q2 = (R2 * wp) * (micro_scale * 1.45) * vec3(1.35, 0.85, 1.15) + 0.85 * n1.xyz;
-	vec4 n2 = noised3(q2);
-	float c2 = n2.x * 2.0 - 1.0;
-	float s2 = c2 / sqrt(c2 * c2 + 0.05);
-	float edge_gate = mix(0.65, 1.30, clamp((curv - 0.44) * 2.2, 0.0, 1.0));
-	vec3 g2 = (transpose(R2) * (n2.yzw * vec3(1.35, 0.85, 1.15))) * (-s2 * micro_scale * 1.45 * 0.0022 * edge_gate * fade_md);
+	// 2. Fine crystalline cleavage facets (~1.6 cm interlocking mineral planes)
+	vec3 tilt2;
+	float b2, id2;
+	vec3 p2 = wp * (micro_scale * 2.4);
+	voronoi_cleavage(p2, tilt2, b2, id2);
 
-	// Octave 3 (~1.0 cm fine stone grain & hackle grit at close VR inspection)
-	vec3 q3 = wp * (micro_scale * 4.6) + 0.6 * n2.xyz;
-	vec4 n3 = noised3(q3);
-	vec3 g3 = n3.yzw * (micro_scale * 4.6 * 0.00075 * fade_hi);
+	// 3. Dry micro-mineral grit (~4 mm high-frequency matte stone tooth)
+	vec4 n3 = noised3(wp * (micro_scale * 6.5));
+	float edge_gate = mix(0.70, 1.25, clamp((curv - 0.45) * 2.2, 0.0, 1.0));
 
-	micro_step = (0.5 - abs(c1)) * fade_lo + 0.4 * (0.5 - abs(c2)) * fade_md;
-	glint = smoothstep(0.68, 0.92, n2.x * 0.65 + n3.x * 0.35) * fade_md;
+	delta_n_w = tilt1 * (0.20 * fade_med) + tilt2 * (0.14 * edge_gate * fade_hi) + n3.yzw * (0.045 * fade_hi);
+	// Keep perturbation tangent to the macro rock face so planar faces get crisp micro-facet tilts without warping silhouette
+	delta_n_w -= wn * dot(delta_n_w, wn);
 
-	grad_w = g1 + g2 + g3;
-	grad_w -= wn * dot(grad_w, wn);
+	seam_ao = 1.0 - 0.22 * chip_seam * fade_med;
+	grain_tint = 1.0 + (id1 - 0.5) * 0.14 * fade_med + (id2 - 0.5) * 0.10 * fade_hi + (n3.x - 0.5) * 0.08 * fade_hi;
+	glint = smoothstep(0.76, 0.96, id2) * fade_hi;
 }
 
 void vertex() {
@@ -132,55 +155,79 @@ void fragment() {
 	float rough_base = orm.g;
 	float curv = orm.b; // 0.5 = flat, >0.5 = convex arête, <0.5 = concave fissure
 
-	vec3 n_ts = texture(tex_normal, UV).rgb * 2.0 - 1.0;
-	n_ts.xy *= macro_normal_scale;
-
-	vec3 grad_w = vec3(0.0);
+	vec3 wn_geo = normalize(v_world_nrm);
+	vec3 delta_n_w = vec3(0.0);
 	float glint = 0.0;
-	float m_step = 0.0;
-	if (debug_view == 0 && micro_normal_strength > 0.001) {
-		eval_micro_fracture(v_world_pos, normalize(v_world_nrm), curv, grad_w, glint, m_step);
-		// Transform world-space surface gradient into View Space and project onto (TANGENT, BINORMAL):
-		// mathematically invariant across UV chart rotations, so zero xatlas seam breaks!
-		vec3 grad_view = (VIEW_MATRIX * vec4(grad_w, 0.0)).xyz;
-		n_ts.x -= dot(grad_view, TANGENT) * micro_normal_strength;
-		n_ts.y -= dot(grad_view, BINORMAL) * micro_normal_strength;
-	}
-	n_ts = normalize(n_ts);
-
-	float edge_hi = clamp((curv - 0.53) * 2.4, 0.0, 1.0);
-	float cleft_lo = clamp((0.46 - curv) * 2.4, 0.0, 1.0);
+	float seam_ao = 1.0;
+	float grain_tint = 1.0;
 
 	if (debug_view == 2) {
-		// Raw low-poly clay (flat normal map, neutral studio albedo, no baked AO)
 		ALBEDO = vec3(0.11, 0.105, 0.10);
-		ROUGHNESS = 0.72;
-		SPECULAR = 0.45;
+		ROUGHNESS = 0.84;
+		SPECULAR = 0.30;
 		AO = 1.0;
 	} else if (debug_view == 3) {
-		// Visualize baked Volumetric AO (R) and Implicit Curvature (B)
 		ALBEDO = vec3(orm.r, orm.r * 0.7 + curv * 0.3, curv);
-		ROUGHNESS = 0.85;
-		SPECULAR = 0.2;
+		ROUGHNESS = 0.88;
+		SPECULAR = 0.15;
 		AO = 1.0;
-	} else if (debug_view == 4) {
-		vec3 n_view = normalize(TANGENT * n_ts.x + BINORMAL * n_ts.y + NORMAL * n_ts.z);
-		vec3 n_world = normalize((INV_VIEW_MATRIX * vec4(n_view, 0.0)).xyz);
-		ALBEDO = n_world * 0.5 + 0.5;
-		ROUGHNESS = 0.9;
-		SPECULAR = 0.1;
-		AO = 1.0;
+	} else if (use_object_space_normal) {
+		// Seam-free Object/World-Space Normal Map path: immune to xatlas UV chart rotations and tangent splits!
+		vec3 n_obj = normalize(texture(tex_normal, UV).rgb * 2.0 - 1.0);
+		// Transform object-space normal to world space (static world node: MODEL_NORMAL_MATRIX is identity/rigid)
+		vec3 n_w = normalize(MODEL_NORMAL_MATRIX * n_obj);
+		// Blend strength relative to smooth geometric normal if macro_normal_scale != 1
+		n_w = normalize(mix(wn_geo, n_w, clamp(macro_normal_scale, 0.0, 1.5)));
+		if (debug_view == 0 && micro_normal_strength > 0.001) {
+			eval_micro_fracture(v_world_pos, n_w, curv, delta_n_w, glint, seam_ao, grain_tint);
+			n_w = normalize(n_w + delta_n_w * micro_normal_strength);
+		}
+		if (debug_view == 4) {
+			ALBEDO = n_w * 0.5 + 0.5;
+			ROUGHNESS = 0.9;
+			SPECULAR = 0.1;
+			AO = 1.0;
+		} else {
+			float edge_hi = clamp((curv - 0.53) * 2.4, 0.0, 1.0);
+			float cleft_lo = clamp((0.46 - curv) * 2.4, 0.0, 1.0);
+			ALBEDO = alb * ((debug_view == 0) ? grain_tint : 1.0);
+			ROUGHNESS = clamp(rough_base - edge_sheen * 0.45 * edge_hi - ((debug_view == 0) ? 0.14 * glint : 0.0) + 0.08 * cleft_lo, 0.62, 0.98);
+			SPECULAR = clamp(0.24 + 0.12 * edge_hi + 0.10 * glint, 0.14, 0.46);
+			METALLIC = 0.0;
+			AO = ao * ((debug_view == 0) ? seam_ao : 1.0);
+			AO_LIGHT_AFFECT = ao_light_affect;
+			NORMAL = normalize((VIEW_MATRIX * vec4(n_w, 0.0)).xyz);
+		}
 	} else {
-		// Mode 0 (Full Hybrid) or Mode 1 (Macro Bake Only)
-		float step_tint = (debug_view == 0) ? (1.0 + 0.09 * m_step + 0.05 * glint) : 1.0;
-		ALBEDO = alb * step_tint;
-		ROUGHNESS = clamp(rough_base - edge_sheen * 0.55 * edge_hi - ((debug_view == 0) ? 0.08 * glint : 0.0) + 0.08 * cleft_lo, 0.54, 0.97);
-		SPECULAR = clamp(0.32 + 0.14 * edge_hi, 0.18, 0.55);
-		METALLIC = 0.0;
-		AO = ao;
-		AO_LIGHT_AFFECT = ao_light_affect;
-		NORMAL_MAP = n_ts * 0.5 + 0.5;
-		NORMAL_MAP_DEPTH = 1.0;
+		// Backwards-compatible Tangent-Space Normal Map path
+		vec3 n_ts = texture(tex_normal, UV).rgb * 2.0 - 1.0;
+		n_ts.xy *= macro_normal_scale;
+		if (debug_view == 0 && micro_normal_strength > 0.001) {
+			eval_micro_fracture(v_world_pos, wn_geo, curv, delta_n_w, glint, seam_ao, grain_tint);
+			vec3 dn_view = (VIEW_MATRIX * vec4(delta_n_w, 0.0)).xyz;
+			n_ts.x += dot(dn_view, TANGENT) * micro_normal_strength;
+			n_ts.y += dot(dn_view, BINORMAL) * micro_normal_strength;
+		}
+		n_ts = normalize(n_ts);
+		if (debug_view == 4) {
+			vec3 n_view = normalize(TANGENT * n_ts.x + BINORMAL * n_ts.y + NORMAL * n_ts.z);
+			vec3 n_world = normalize((INV_VIEW_MATRIX * vec4(n_view, 0.0)).xyz);
+			ALBEDO = n_world * 0.5 + 0.5;
+			ROUGHNESS = 0.9;
+			SPECULAR = 0.1;
+			AO = 1.0;
+		} else {
+			float edge_hi = clamp((curv - 0.53) * 2.4, 0.0, 1.0);
+			float cleft_lo = clamp((0.46 - curv) * 2.4, 0.0, 1.0);
+			ALBEDO = alb * ((debug_view == 0) ? grain_tint : 1.0);
+			ROUGHNESS = clamp(rough_base - edge_sheen * 0.45 * edge_hi - ((debug_view == 0) ? 0.14 * glint : 0.0) + 0.08 * cleft_lo, 0.62, 0.98);
+			SPECULAR = clamp(0.24 + 0.12 * edge_hi + 0.10 * glint, 0.14, 0.46);
+			METALLIC = 0.0;
+			AO = ao * ((debug_view == 0) ? seam_ao : 1.0);
+			AO_LIGHT_AFFECT = ao_light_affect;
+			NORMAL_MAP = n_ts * 0.5 + 0.5;
+			NORMAL_MAP_DEPTH = 1.0;
+		}
 	}
 }
 """
@@ -198,9 +245,10 @@ static func from_standard_material(std: BaseMaterial3D, cfg: Dictionary, mipped_
 	sm.resource_name = std.resource_name
 	sm.shader = get_shader()
 
+	var is_obj_space := str(cfg.get("normal_space", "tangent")) == "object"
 	var t_alb := mipped_cb.call(std.albedo_texture, false) as Texture2D
-	var t_nrm := mipped_cb.call(std.normal_texture, true) as Texture2D
-	# GLTFDocument imports metallicRoughnessTexture or occlusionTexture onto orm/roughness/ao slots
+	# Note: for object-space normals, generate ordinary linear RGB mipmaps (not tangent-space normal_map renormalization!)
+	var t_nrm := mipped_cb.call(std.normal_texture, not is_obj_space) as Texture2D
 	var raw_orm: Texture2D = std.ao_texture if std.ao_texture != null else std.roughness_texture
 	var t_orm := mipped_cb.call(raw_orm, false) as Texture2D
 
@@ -212,10 +260,11 @@ static func from_standard_material(std: BaseMaterial3D, cfg: Dictionary, mipped_
 		sm.set_shader_parameter("tex_orm", t_orm)
 
 	sm.set_shader_parameter("albedo_tint", std.albedo_color)
+	sm.set_shader_parameter("use_object_space_normal", is_obj_space)
 	sm.set_shader_parameter("macro_normal_scale", float(cfg.get("macro_normal_scale", std.normal_scale if std.normal_enabled else 1.0)))
 	sm.set_shader_parameter("micro_normal_strength", float(cfg.get("micro_normal_strength", 0.42)))
 	sm.set_shader_parameter("micro_scale", float(cfg.get("micro_scale", 18.0)))
 	sm.set_shader_parameter("ao_strength", float(cfg.get("ao_strength", 0.92)))
 	sm.set_shader_parameter("ao_light_affect", float(cfg.get("ao_light_affect", 0.82)))
-	sm.set_shader_parameter("edge_sheen", float(cfg.get("edge_sheen", 0.16)))
+	sm.set_shader_parameter("edge_sheen", float(cfg.get("edge_sheen", 0.12)))
 	return sm

@@ -3,14 +3,14 @@ extends Node3D
 ## Runs directly via `worlds/grown-theater/view-swatches.sh` with NO daemon/session/mpv requirement.
 ##
 ## Interactive keys:
-##   1..5 : Switch rock archetype (1=Rhombohedral, 2=Tabular, 3=Polyhedral, 4=Equidimensional, 5=Stratified)
-##   M    : Cycle shader inspection mode (Full Hybrid -> Macro Bake Only -> Low-Poly Clay -> Baked AO+Curvature -> World Normals)
-##   L    : Cycle lighting (Film Warm -> Film Cool -> Grazing Raking -> Work Light)
-##   V    : Cycle camera preset (2.1m Graze -> 0.55m Close-Up -> Seat to Screen+Wall -> Vault Overhang)
-##   W    : Toggle wireframe
-##   H    : Toggle HUD text
-##   RMB + WASD/QE : Free-fly camera (Shift = faster)
-##   Esc  : Quit
+##   Click window / Tab : Toggle FPS mouse-capture mouselook (Esc releases mouse; Esc again quits)
+##   WASD / QE          : Move / fly (Shift = faster)
+##   1..5               : Switch rock archetype (when viewing multi-swatch pack)
+##   M                  : Cycle shader inspection mode (Full Hybrid -> Macro Bake -> Low-Poly Clay -> AO+Curvature -> World Normals)
+##   L                  : Cycle lighting (Film Warm -> Film Cool -> Grazing Raking -> Work Light)
+##   V                  : Cycle camera preset
+##   F                  : Toggle wireframe
+##   H                  : Toggle HUD text
 ##
 ## Headless / batch capture:
 ##   ... -- --world /abs/rock_swatches.glb --stills /abs/out_dir
@@ -33,6 +33,15 @@ const VIEWS := [
 	["screen", Vector3(0.0, 1.70, 0.80), Vector3(-1.45, 1.72, -5.80), 72.0],
 ]
 
+const FULL_THEATER_VIEWS := [
+	["screen", Vector3(0.0, 1.70, 0.50), Vector3(0.0, 1.80, -5.95), 72.0],
+	["graze_left", Vector3(-1.30, 1.68, -2.20), Vector3(-3.95, 1.90, 2.20), 68.0],
+	["closeup_wall", Vector3(-2.65, 1.65, 0.55), Vector3(-4.10, 1.65, 0.80), 60.0],
+	["back_vault", Vector3(0.0, 1.70, -0.50), Vector3(0.40, 2.45, 6.00), 75.0],
+	["floor_reflect", Vector3(0.80, 1.70, 1.50), Vector3(0.80, 0.0, -0.30), 70.0],
+]
+
+var active_views: Array = VIEWS
 var world_root: Node3D
 var swatch_nodes: Dictionary = {}
 var rock_materials: Array[ShaderMaterial] = []
@@ -118,8 +127,13 @@ func _ready() -> void:
 	add_child(cam)
 	cam.current = true
 
+	if swatch_nodes.is_empty():
+		active_views = FULL_THEATER_VIEWS
+	else:
+		active_views = VIEWS
 	_build_hud()
-	_set_archetype(0)
+	if not swatch_nodes.is_empty():
+		_set_archetype(0)
 	_set_debug(0)
 	_set_lighting(0)
 	_apply_view(0)
@@ -127,6 +141,8 @@ func _ready() -> void:
 	if stills_dir != "":
 		hud_label.visible = false
 		_run_stills.call_deferred(stills_dir)
+	else:
+		_set_mouse_capture(true)
 
 
 func _build_hud() -> void:
@@ -216,8 +232,8 @@ func _set_lighting(mode: int) -> void:
 
 
 func _apply_view(idx: int) -> void:
-	cur_view = posmod(idx, VIEWS.size())
-	var v: Array = VIEWS[cur_view]
+	cur_view = posmod(idx, active_views.size())
+	var v: Array = active_views[cur_view]
 	cam.position = v[1]
 	cam.fov = v[3]
 	cam.look_at(v[2], Vector3.UP)
@@ -227,49 +243,65 @@ func _apply_view(idx: int) -> void:
 	_update_hud()
 
 
+func _set_mouse_capture(captured: bool) -> void:
+	mouse_look = captured
+	Input.mouse_mode = Input.MOUSE_MODE_CAPTURED if captured else Input.MOUSE_MODE_VISIBLE
+	_update_hud()
+
+
 func _update_hud() -> void:
 	if hud_label == null:
 		return
-	var arch_name: String = ARCHETYPES[cur_arch]
+	var arch_line := ""
+	if not swatch_nodes.is_empty():
+		var arch_name: String = ARCHETYPES[cur_arch]
+		arch_line = "  [1-5] Archetype: %d=%s" % [cur_arch + 1, arch_name.to_upper()]
 	hud_label.text = (
-		"Prim Fractured Rock Swatch Viewer  [1-5] Archetype: %d=%s\n" % [cur_arch + 1, arch_name.to_upper()] +
+		"Prim Theater Rock Viewer%s\n" % arch_line +
 		"[M] Material: %s\n" % DEBUG_NAMES[cur_debug] +
-		"[L] Lighting: %s   |   [V] Camera: %s   |   [W] Wireframe: %s\n" % [LIGHT_NAMES[cur_light], VIEWS[cur_view][0], "ON" if wireframe else "off"] +
-		"Fly: Hold Right-Mouse + WASD/QE (Shift fast)   |   [H] Hide HUD   |   [Esc] Quit"
+		"[L] Lighting: %s   |   [V] Camera: %s   |   [F] Wireframe: %s\n" % [LIGHT_NAMES[cur_light], active_views[cur_view][0], "ON" if wireframe else "off"] +
+		"Move: WASD/QE (Shift fast)   |   Mouse: %s (Click/Tab toggle, Esc release/quit)   |   [H] HUD" % ("CAPTURED" if mouse_look else "FREE")
 	)
 
 
 func _unhandled_input(event: InputEvent) -> void:
-	if event is InputEventMouseButton and event.button_index == MOUSE_BUTTON_RIGHT:
-		mouse_look = event.pressed
-		Input.mouse_mode = Input.MOUSE_MODE_CAPTURED if mouse_look else Input.MOUSE_MODE_VISIBLE
+	if event is InputEventMouseButton and event.pressed and event.button_index == MOUSE_BUTTON_LEFT and not mouse_look:
+		_set_mouse_capture(true)
 	elif event is InputEventMouseMotion and mouse_look:
-		yaw -= event.relative.x * 0.0028
-		pitch = clampf(pitch - event.relative.y * 0.0028, -1.48, 1.48)
+		yaw -= event.relative.x * 0.0026
+		pitch = clampf(pitch - event.relative.y * 0.0026, -1.48, 1.48)
 		cam.rotation = Vector3(pitch, yaw, 0.0)
 	elif event is InputEventKey and event.pressed and not event.echo:
 		match event.keycode:
-			KEY_1: _set_archetype(0)
-			KEY_2: _set_archetype(1)
-			KEY_3: _set_archetype(2)
-			KEY_4: _set_archetype(3)
-			KEY_5: _set_archetype(4)
+			KEY_1:
+				if not swatch_nodes.is_empty(): _set_archetype(0)
+			KEY_2:
+				if not swatch_nodes.is_empty(): _set_archetype(1)
+			KEY_3:
+				if not swatch_nodes.is_empty(): _set_archetype(2)
+			KEY_4:
+				if not swatch_nodes.is_empty(): _set_archetype(3)
+			KEY_5:
+				if not swatch_nodes.is_empty(): _set_archetype(4)
 			KEY_M: _set_debug(cur_debug + 1)
 			KEY_L: _set_lighting(cur_light + 1)
 			KEY_V: _apply_view(cur_view + 1)
-			KEY_W:
+			KEY_F:
 				wireframe = not wireframe
 				get_viewport().debug_draw = Viewport.DEBUG_DRAW_WIREFRAME if wireframe else Viewport.DEBUG_DRAW_DISABLED
 				_update_hud()
 			KEY_H:
 				hud_label.get_parent().visible = not hud_label.get_parent().visible
+			KEY_TAB:
+				_set_mouse_capture(not mouse_look)
 			KEY_ESCAPE:
-				get_tree().quit(0)
+				if mouse_look:
+					_set_mouse_capture(false)
+				else:
+					get_tree().quit(0)
 
 
 func _process(delta: float) -> void:
-	if not mouse_look:
-		return
 	var dir := Vector3.ZERO
 	if Input.is_key_pressed(KEY_W): dir.z -= 1.0
 	if Input.is_key_pressed(KEY_S): dir.z += 1.0
@@ -298,19 +330,14 @@ func _run_stills(out_dir: String) -> void:
 	RenderingServer.viewport_set_measure_render_time(vp, true)
 	var stats := {}
 
-	# 1. Capture all 5 archetypes in Film-Warm & Grazing-Probe across Graze (2.1m), Close-Up (0.55m), and Screen views
-	for ai in ARCHETYPES.size():
-		var arch: String = ARCHETYPES[ai]
-		if not swatch_nodes.has(arch):
-			continue
-		_set_archetype(ai)
+	if swatch_nodes.is_empty():
+		# Full theater stills capture + ablation breakdown on closeup_wall
 		_set_debug(0)
-		_set_lighting(0) # Film Warm
-		for vi in [0, 1, 2, 3]:
+		_set_lighting(0)
+		for vi in active_views.size():
 			_apply_view(vi)
-			await _snap(out_dir, "%s_film_%s" % [arch, VIEWS[vi][0]])
-		# Measure GPU frame time on 2.1m graze view
-		_apply_view(0)
+			await _snap(out_dir, "theater_film_%s" % active_views[vi][0])
+		_apply_view(1)
 		for _w in 20:
 			await get_tree().process_frame
 		var gpu_sum := 0.0
@@ -319,20 +346,51 @@ func _run_stills(out_dir: String) -> void:
 			await get_tree().process_frame
 			gpu_sum += RenderingServer.viewport_get_measured_render_time_gpu(vp)
 			cpu_sum += RenderingServer.viewport_get_measured_render_time_cpu(vp)
-		stats[arch] = {"gpu_ms": gpu_sum / 60.0, "cpu_ms": cpu_sum / 60.0}
-
-		# Raking grazing probe at 0.55m close-up
+		stats["theater_r2"] = {"gpu_ms": gpu_sum / 60.0, "cpu_ms": cpu_sum / 60.0}
 		_set_lighting(2)
-		_apply_view(1)
-		await _snap(out_dir, "%s_raking_closeup" % arch)
+		_apply_view(2)
+		await _snap(out_dir, "theater_raking_closeup")
+		_set_lighting(0)
+		_apply_view(2)
+		for dm in [2, 1, 0, 3]:
+			_set_debug(dm)
+			await _snap(out_dir, "theater_ablation_mode%d" % dm)
+	else:
+		# 1. Capture all 5 archetypes in Film-Warm & Grazing-Probe across Graze (2.1m), Close-Up (0.55m), and Screen views
+		for ai in ARCHETYPES.size():
+			var arch: String = ARCHETYPES[ai]
+			if not swatch_nodes.has(arch):
+				continue
+			_set_archetype(ai)
+			_set_debug(0)
+			_set_lighting(0) # Film Warm
+			for vi in [0, 1, 2, 3]:
+				_apply_view(vi)
+				await _snap(out_dir, "%s_film_%s" % [arch, active_views[vi][0]])
+			# Measure GPU frame time on 2.1m graze view
+			_apply_view(0)
+			for _w in 20:
+				await get_tree().process_frame
+			var gpu_sum := 0.0
+			var cpu_sum := 0.0
+			for _f in 60:
+				await get_tree().process_frame
+				gpu_sum += RenderingServer.viewport_get_measured_render_time_gpu(vp)
+				cpu_sum += RenderingServer.viewport_get_measured_render_time_cpu(vp)
+			stats[arch] = {"gpu_ms": gpu_sum / 60.0, "cpu_ms": cpu_sum / 60.0}
 
-	# 2. Ablation / Pipeline Breakdown on Rhombohedral (showing Raw Low-Poly Clay -> Macro Bake -> Full Hybrid -> AO/Curvature)
-	_set_archetype(0)
-	_set_lighting(0)
-	_apply_view(1) # 0.55m close-up
-	for dm in [2, 1, 0, 3]:
-		_set_debug(dm)
-		await _snap(out_dir, "ablation_rhombohedral_mode%d" % dm)
+			# Raking grazing probe at 0.55m close-up
+			_set_lighting(2)
+			_apply_view(1)
+			await _snap(out_dir, "%s_raking_closeup" % arch)
+
+		# 2. Ablation / Pipeline Breakdown on Rhombohedral (showing Raw Low-Poly Clay -> Macro Bake -> Full Hybrid -> AO/Curvature)
+		_set_archetype(0)
+		_set_lighting(0)
+		_apply_view(1) # 0.55m close-up
+		for dm in [2, 1, 0, 3]:
+			_set_debug(dm)
+			await _snap(out_dir, "ablation_rhombohedral_mode%d" % dm)
 
 	var sf := FileAccess.open(out_dir.path_join("frametime.json"), FileAccess.WRITE)
 	sf.store_string(JSON.stringify(stats, "  "))
