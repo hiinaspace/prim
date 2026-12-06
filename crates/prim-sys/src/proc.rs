@@ -548,7 +548,7 @@ mod imp {
 
     /// The handle for one standard stream. A pipe's read end we keep goes to `read_end`.
     fn stream(io: Io, std_id: u32, nul_h: &mut Option<Owned>, read_end: &mut Option<File>) -> io::Result<Owned> {
-        let mut null = |nul_h: &mut Option<Owned>| -> io::Result<Owned> {
+        let null = |nul_h: &mut Option<Owned>| -> io::Result<Owned> {
             if nul_h.is_none() {
                 *nul_h = Some(nul()?);
             }

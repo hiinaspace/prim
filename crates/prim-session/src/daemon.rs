@@ -111,7 +111,7 @@ impl Room {
                 break;
             }
         }
-        let child = procs::spawn(&args, "room.log").map_err(|e| format!("spawn prim room: {e}"))?;
+        let child = procs::spawn_tied(&args, "room.log").map_err(|e| format!("spawn prim room: {e}"))?;
         self.child = Some(child);
         self.phase = Phase::Starting;
         self.started = Instant::now();

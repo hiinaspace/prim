@@ -283,9 +283,9 @@ impl Inner {
         // completed or been cancelled and reaped below.
         let ok = unsafe {
             if write {
-                WriteFile(self.h.0, buf as *const c_void, len, std::ptr::null_mut(), &mut ov)
+                WriteFile(self.h.0, buf as *const u8, len, std::ptr::null_mut(), &mut ov)
             } else {
-                ReadFile(self.h.0, buf as *mut c_void, len, std::ptr::null_mut(), &mut ov)
+                ReadFile(self.h.0, buf as *mut u8, len, std::ptr::null_mut(), &mut ov)
             }
         };
         if ok == 0 {
