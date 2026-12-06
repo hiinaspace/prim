@@ -33,14 +33,17 @@ CASES = [
 
 
 def nix_eval(*args: str) -> str:
-    return subprocess.run(["nix", "eval", *args], cwd=ROOT, check=True, text=True, capture_output=True).stdout
+    p = subprocess.run(["nix", "eval", *args], cwd=ROOT, text=True, capture_output=True)
+    if p.returncode:
+        sys.exit(f"nix eval {' '.join(args)} failed:\n{p.stderr[-3000:]}")
+    return p.stdout
 
 
 def drvs() -> dict[str, str]:
     # The revision recorded in `package` differs between a clean and an edited tree by design;
     # fix it so the comparison sees only the inputs under test.
     d = json.loads(nix_eval("--json", f".#lib.x86_64-linux.release", "--apply",
-                            'r: builtins.mapAttrs (n: v: v.drvPath) (r { sourceRev = "check"; })'))
+                            'r: builtins.mapAttrs (n: v: v.drvPath) (removeAttrs (r { sourceRev = "check"; }) [ "dev" "ship" ])'))
     for name in ("godot-prim", "video"):
         d[name] = nix_eval("--raw", f".#{ATTR}.{name}.drvPath")
     d["devShell"] = nix_eval("--raw", ".#devShells.x86_64-linux.default.drvPath")
