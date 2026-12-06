@@ -5,9 +5,11 @@
 # Stages: found, ctl (open room, 1 member), join (second daemon joins by invite; both see 2
 # members), pose (only with -Engine: the desktop client's --pose-test; else SKIP), exit
 # (both daemons stop through the protocol, endpoint files are gone, no process we started
-# is left). Exit code 0 unless a stage FAILed. Runs in a private temp directory and
+# is left, including a session supervisor the client started). -Windowed uses the hardware pose
+# thresholds unless -SoftRender is given or the machine has no GPU adapter (then the relaxed
+# software-renderer ones apply); the pose stage prints the thresholds it applied. Exit code 0 unless a stage FAILed. Runs in a private temp directory and
 # redirects the per-user directories into it. Signals only PIDs this script started.
-param([Parameter(Mandatory = $true)][string]$Prim, [string]$Engine, [string]$Bot, [string]$ClientDir, [string]$Remote, [string]$RemotePeer, [switch]$Windowed, [string]$Driver)
+param([Parameter(Mandatory = $true)][string]$Prim, [string]$Engine, [string]$Bot, [string]$ClientDir, [string]$Remote, [string]$RemotePeer, [switch]$Windowed, [string]$Driver, [switch]$SoftRender)
 $ErrorActionPreference = 'Stop'
 $Prim = (Resolve-Path $Prim).Path
 $root = Join-Path ([IO.Path]::GetTempPath()) ("prim-smoke-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
@@ -41,6 +43,7 @@ function Wait-Ready($d, $secs) {
     $false
 }
 function Ctl($d, [string[]]$a) {
+    $ErrorActionPreference = 'Continue'   # a refused request writes to stderr; that is a result here, not an error
     $o = & $Prim ctl --socket $d.Sock @a 2>&1 | Out-String
     [pscustomobject]@{ Rc = $LASTEXITCODE; Out = $o.Trim() }
 }
@@ -96,7 +99,14 @@ try {
         $env:XDG_RUNTIME_DIR = Join-Path (Join-Path $root 'a') 'xdg_runtime_dir'
         $env:XDG_DATA_HOME = Join-Path $td 'data'
         $env:PRIM_BIN = $Prim
-        if ($Windowed) { $env:PRIM_SOFT_RENDER = '1'; $shots = Join-Path $td 'shots'; New-Item -ItemType Directory -Force $shots | Out-Null; $env:POSE_TEST_SHOTS = $shots }
+        $gpus = @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | ForEach-Object { $_.Name })
+        $hw = @($gpus | Where-Object { $_ -notmatch 'Basic|Hyper-V|Remote|Standard VGA|QEMU|Red Hat|VirtIO|Parallels|VMware SVGA|Microsoft' })
+        $soft = $Windowed -and ($SoftRender -or $hw.Count -eq 0)
+        Remove-Item Env:PRIM_SOFT_RENDER -ErrorAction SilentlyContinue
+        if ($soft) { $env:PRIM_SOFT_RENDER = '1' }
+        if ($Windowed) { Write-Host ('[INFO] display adapters: ' + ($gpus -join ', ') + '; soft render thresholds: ' + $soft) }
+        $sessBefore = ((Ctl $A @('session', 'status')).Rc -eq 0)
+        if ($Windowed) { $shots = Join-Path $td 'shots'; New-Item -ItemType Directory -Force $shots | Out-Null; $env:POSE_TEST_SHOTS = $shots }
         $eargs = $(if ($Windowed) { $(if ($Driver -like 'opengl3*') { @('--rendering-method', 'gl_compatibility', '--rendering-driver', $Driver) } elseif ($Driver) { @('--rendering-driver', $Driver) } else { @() }) } else { @('--headless') }) + $(if ($ClientDir) { @('--path', $ClientDir) } else { @() }) + @('--xr-mode', 'off', '--', '--desktop', '--pose-test', 'main', '--test-dir', $td, '--socket', $A.Sock, '--name', 'godot-me')
         $e = Start-Process -FilePath $Engine -ArgumentList ($eargs | ForEach-Object { Quote $_ }) -PassThru -WindowStyle $(if ($Windowed) { 'Normal' } else { 'Hidden' }) -RedirectStandardOutput (Join-Path $td 'godot.out') -RedirectStandardError (Join-Path $td 'godot.err')
         $null = $e.Handle
@@ -104,11 +114,18 @@ try {
         else {
             $rep = Join-Path $td 'main.report.json'
             if (Test-Path $rep) {
-                $checks = (Get-Content $rep -Raw | ConvertFrom-Json).checks
+                $json = Get-Content $rep -Raw | ConvertFrom-Json
+                $checks = @($json.checks)
                 $failed = @($checks | Where-Object { -not $_.pass })
+                # An engine that exits 0 with an empty or short report did not run the test.
+                $need = 'an avatar appears', 'tracks the bot', 'trails the newest', 'moves smoothly', 'name label', 'no malformed', 'published'
+                $missing = @($need | Where-Object { $n = $_; -not ($checks | Where-Object { $_.name -like "*$n*" }) })
+                $th = $json.thresholds
+                $thText = if ($th) { "tracking <$($th.tracking_m) m, speed <$($th.max_speed_mps) m/s, publishes >=$($th.publish_min) in 9 s, soft=$($th.soft_render)" } else { 'not reported' }
+                Write-Host "[INFO] pose thresholds applied: $thText"
                 $fr = ($checks | Where-Object { $_.name -like '*moves smoothly*' } | Select-Object -First 1).detail.frames
-                if ($failed.Count -eq 0 -and $e.ExitCode -eq 0) { Stage 'pose' 'PASS' "$(@($checks).Count) checks, $fr frames in 9 s" }
-                else { Stage 'pose' 'FAIL' ("engine exit $($e.ExitCode); failed: " + (($failed | ForEach-Object { $_.name + ' ' + ($_.detail | ConvertTo-Json -Compress) }) -join '; ')) }
+                if ($failed.Count -eq 0 -and $missing.Count -eq 0 -and $th -and $e.ExitCode -eq 0) { Stage 'pose' 'PASS' "$($checks.Count) checks, $fr frames in 9 s; $thText" }
+                else { Stage 'pose' 'FAIL' ("engine exit $($e.ExitCode); $($checks.Count) checks; missing: $($missing -join ', '); failed: " + (($failed | ForEach-Object { $_.name + ' ' + ($_.detail | ConvertTo-Json -Compress) }) -join '; ')) }
             } else { Stage 'pose' 'FAIL' ("engine exit $($e.ExitCode), no report; " + ((Get-Content (Join-Path $td 'godot.out') -Tail 8 -ErrorAction SilentlyContinue) -join ' | ')) }
         }
         if ($Windowed) {
@@ -130,7 +147,20 @@ try {
                 Copy-Item $png.FullName (Join-Path ([IO.Path]::GetTempPath()) 'prim-smoke-last-frame.png') -Force
             }
         }
-        if ($results[-1][1] -eq 'FAIL') { foreach ($f in 'godot.out', 'godot.err', 'bot.err') { Write-Host "--- pose/$f"; Get-Content (Join-Path $td $f) -Tail 25 -ErrorAction SilentlyContinue | Write-Host } }
+        # The client asks the session service to start a supervisor; one this run started must be gone
+        # before we finish (one that was already running is left alone).
+        if (-not $sessBefore -and ((Ctl $A @('session', 'status')).Rc -eq 0)) {
+            [void](Ctl $A @('session', 'quit'))
+            for ($i = 0; $i -lt 50 -and ((Ctl $A @('session', 'status')).Rc -eq 0); $i++) { Start-Sleep -Milliseconds 200 }
+            $left = @()
+            for ($i = 0; $i -lt 25; $i++) {
+                $left = @(Get-CimInstance Win32_Process -Filter "Name='prim.exe'" | Where-Object { $_.CommandLine -like "*session*$root*" })
+                if (-not $left.Count) { break }; Start-Sleep -Milliseconds 200
+            }
+            foreach ($l in $left) { Stop-Process -Id $l.ProcessId -Force -ErrorAction SilentlyContinue }   # under our private temp root, so ours
+            Stage 'session' $(if ($left.Count) { 'FAIL' } else { 'PASS' }) $(if ($left.Count) { "the session supervisor did not stop on quit (killed pid $($left.ProcessId -join ','))" } else { 'the client started a session supervisor; stopped it' })
+        } else { Stage 'session' 'PASS' $(if ($sessBefore) { 'a session was already running; left alone' } else { 'no session supervisor left' }) }
+        if ($results | Where-Object { $_[1] -eq 'FAIL' }) { foreach ($f in 'godot.out', 'godot.err', 'bot.err') { Write-Host "--- pose/$f"; Get-Content (Join-Path $td $f) -Tail 25 -ErrorAction SilentlyContinue | Write-Host } }
         if ($botp -and -not $botp.HasExited) { Stop-Process -Id $botp.Id -Force -ErrorAction SilentlyContinue }   # our own child
     } else { Stage 'pose' 'SKIP' 'no -Engine given (no Windows engine build exists yet)' }
 } catch { if ($_.Exception.Message -ne 'stop') { Stage 'scenario' 'FAIL' $_.Exception.Message } }
