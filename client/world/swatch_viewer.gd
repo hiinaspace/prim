@@ -16,6 +16,7 @@ extends Node3D
 ##   ... -- --world /abs/rock_swatches.glb --stills /abs/out_dir
 
 const PrimWorld := preload("res://world/prim_world.gd")
+const RockShader := preload("res://world/rock_shader.gd")
 
 const ARCHETYPES := ["rhombohedral", "tabular", "polyhedral", "equidimensional", "stratified"]
 const DEBUG_NAMES := [
@@ -25,7 +26,9 @@ const DEBUG_NAMES := [
 	"3: Baked Volumetric SDF AO (R) + 3D Curvature (B)",
 	"4: Final World-Space Normals",
 ]
-const LIGHT_NAMES := ["Film Warm (Cinema Screen)", "Film Cool (Cinema Screen)", "Grazing Raking Probe", "Bright Work Light"]
+const LIGHT_NAMES := ["Film Animated (Simplex Video Proxy)", "Film Warm (Static)", "Film Cool (Static)", "Grazing Raking Probe", "Bright Work Light"]
+const ORNAMENT_GROUPS := ["none", "girih_filigree", "muqarnas_ca"]
+const ORNAMENT_LABELS := ["0: Pure Cave Rock Only", "1: Girih Vault Ribs + SDF Filigree Webs", "2: Recursive Muqarnas / CA Acoustic Baffles"]
 const VIEWS := [
 	["graze", Vector3(-1.35, 1.65, -2.05), Vector3(-3.35, 1.72, 0.85), 65.0],
 	["closeup", Vector3(-2.32, 1.68, -0.55), Vector3(-3.32, 1.62, 0.22), 60.0],
@@ -44,6 +47,7 @@ const FULL_THEATER_VIEWS := [
 var active_views: Array = VIEWS
 var world_root: Node3D
 var swatch_nodes: Dictionary = {}
+var ornament_nodes: Dictionary = {}
 var rock_materials: Array[ShaderMaterial] = []
 var screen_mat: StandardMaterial3D
 var screen_light: AreaLight3D
@@ -52,8 +56,10 @@ var env: Environment
 var sun_lights: Array = []
 
 var cam: Camera3D
+var hud_panel: PanelContainer
 var hud_label: Label
 var cur_arch := 0
+var cur_orn := 1
 var cur_debug := 0
 var cur_light := 0
 var cur_view := 0
@@ -61,6 +67,13 @@ var wireframe := false
 var mouse_look := false
 var yaw := 0.0
 var pitch := 0.0
+
+# Slowly evolving simplex-noise video proxy for realistic dynamic film bounce on rock + floor
+var film_noise: FastNoiseLite
+var film_img: Image
+var film_tex: ImageTexture
+var film_time := 0.0
+var film_accum := 0.0
 
 
 func _ready() -> void:
@@ -86,14 +99,29 @@ func _ready() -> void:
 		var n := world_root.find_child("Swatch_" + arch, true, false) as Node3D
 		if n != null:
 			swatch_nodes[arch] = n
+	for og in ORNAMENT_GROUPS:
+		if og == "none":
+			continue
+		var onode := world_root.find_child("Ornament_" + og, true, false) as Node3D
+		if onode != null:
+			ornament_nodes[og] = onode
 	for mi in world_root.find_children("*", "MeshInstance3D", true, false):
 		var msh: Mesh = (mi as MeshInstance3D).mesh
 		if msh == null:
 			continue
 		for s in msh.get_surface_count():
 			var mat := msh.surface_get_material(s)
-			if mat is ShaderMaterial and not rock_materials.has(mat):
+			if mat is ShaderMaterial and mat.shader == RockShader.get_shader() and not rock_materials.has(mat):
 				rock_materials.append(mat)
+
+	film_noise = FastNoiseLite.new()
+	film_noise.noise_type = FastNoiseLite.TYPE_SIMPLEX_SMOOTH
+	film_noise.fractal_type = FastNoiseLite.FRACTAL_FBM
+	film_noise.fractal_octaves = 3
+	film_noise.frequency = 0.065
+	film_img = Image.create(96, 54, false, Image.FORMAT_RGB8)
+	film_tex = ImageTexture.create_from_image(film_img)
+	_update_animated_film(0.0)
 
 	var screen_node := get_tree().get_first_node_in_group("prim_screen") as MeshInstance3D
 	screen_mat = StandardMaterial3D.new()
@@ -134,12 +162,14 @@ func _ready() -> void:
 	_build_hud()
 	if not swatch_nodes.is_empty():
 		_set_archetype(0)
+	if not ornament_nodes.is_empty():
+		_set_ornament(1)
 	_set_debug(0)
 	_set_lighting(0)
 	_apply_view(0)
 
 	if stills_dir != "":
-		hud_label.visible = false
+		hud_panel.visible = false
 		_run_stills.call_deferred(stills_dir)
 	else:
 		_set_mouse_capture(true)
@@ -148,8 +178,8 @@ func _ready() -> void:
 func _build_hud() -> void:
 	var cl := CanvasLayer.new()
 	add_child(cl)
-	var panel := PanelContainer.new()
-	panel.position = Vector2(14, 14)
+	hud_panel = PanelContainer.new()
+	hud_panel.position = Vector2(14, 14)
 	var sb := StyleBoxFlat.new()
 	sb.bg_color = Color(0.04, 0.05, 0.07, 0.78)
 	sb.set_corner_radius_all(6)
@@ -157,12 +187,41 @@ func _build_hud() -> void:
 	sb.content_margin_right = 12
 	sb.content_margin_top = 8
 	sb.content_margin_bottom = 8
-	panel.add_theme_stylebox_override("panel", sb)
+	hud_panel.add_theme_stylebox_override("panel", sb)
 	hud_label = Label.new()
 	hud_label.add_theme_font_size_override("font_size", 14)
 	hud_label.add_theme_color_override("font_color", Color(0.92, 0.93, 0.96))
-	panel.add_child(hud_label)
-	cl.add_child(panel)
+	hud_panel.add_child(hud_label)
+	cl.add_child(hud_panel)
+
+
+func _update_animated_film(t: float) -> void:
+	# Slowly evolving multi-scale simplex-noise cinema proxy (rich color gradients + moving highlights)
+	var base_hue := fposmod(0.06 + 0.22 * sin(t * 0.14) + 0.45 * (0.5 + 0.5 * sin(t * 0.065)), 1.0)
+	var sat_base := 0.52 + 0.34 * (0.5 + 0.5 * sin(t * 0.19 + 1.2))
+	var val_scene := 0.62 + 0.36 * (0.5 + 0.5 * sin(t * 0.11 + 0.4))
+	var z_off := t * 6.0
+	for y in 54:
+		for x in 96:
+			var n_h := film_noise.get_noise_3d(float(x) * 0.55, float(y) * 0.55, z_off)
+			var n_v := film_noise.get_noise_3d(float(x) * 1.15 + 140.0, float(y) * 1.15, z_off * 1.3)
+			var h := fposmod(base_hue + n_h * 0.42 + float(x) * 0.0018, 1.0)
+			var s := clampf(sat_base + n_h * 0.30, 0.18, 0.96)
+			var v := clampf(val_scene * (0.35 + 0.85 * clampf(n_v * 0.95 + 0.52, 0.0, 1.0)), 0.08, 1.0)
+			film_img.set_pixel(x, y, Color.from_hsv(h, s, v))
+	film_tex.update(film_img)
+
+
+func _set_ornament(idx: int) -> void:
+	cur_orn = posmod(idx, ORNAMENT_GROUPS.size())
+	var active_og: String = ORNAMENT_GROUPS[cur_orn]
+	for og in ornament_nodes:
+		(ornament_nodes[og] as Node3D).visible = (og == active_og)
+	# Also scale baked ornament bounce light on rock when pure rock (0) is selected
+	var bounce_k := 0.0 if cur_orn == 0 else 1.0
+	for sm in rock_materials:
+		sm.set_shader_parameter("baked_light_strength", bounce_k)
+	_update_hud()
 
 
 func _screen_frame(kind: String) -> ImageTexture:
@@ -193,23 +252,25 @@ func _set_debug(mode: int) -> void:
 
 func _set_lighting(mode: int) -> void:
 	cur_light = posmod(mode, LIGHT_NAMES.size())
-	var tex := _screen_frame("cool" if cur_light == 1 else "warm")
+	var tex: ImageTexture
+	if cur_light == 0:
+		tex = film_tex
+	else:
+		tex = _screen_frame("cool" if cur_light == 2 else "warm")
 	screen_mat.albedo_texture = tex
 	screen_mat.albedo_color = Color.WHITE
 	if screen_light != null:
 		screen_light.area_texture = tex
-	if cur_light == 0 or cur_light == 1:
-		# Real theater film-lit room (plus tiny bounce floor fill so steep cracks keep visible dynamic range)
+	if cur_light <= 2:
 		if env != null:
-			env.ambient_light_color = Color(0.26, 0.24, 0.28) if cur_light == 0 else Color(0.20, 0.26, 0.34)
-			env.ambient_light_energy = 0.18
+			env.ambient_light_color = Color(0.20, 0.26, 0.34) if cur_light == 2 else Color(0.25, 0.24, 0.27)
+			env.ambient_light_energy = 0.16
 		for l in sun_lights:
 			(l as DirectionalLight3D).light_energy = 0.0
 		if screen_light != null:
-			screen_light.light_energy = 6.5
+			screen_light.light_energy = 6.8
 		raking_light.light_energy = 0.0
-	elif cur_light == 2:
-		# Strong oblique grazing probe along the wall to inspect fracture edges, steps, and normal map
+	elif cur_light == 3:
 		if env != null:
 			env.ambient_light_color = Color(0.22, 0.24, 0.28)
 			env.ambient_light_energy = 0.20
@@ -219,7 +280,6 @@ func _set_lighting(mode: int) -> void:
 			screen_light.light_energy = 2.5
 		raking_light.light_energy = 2.8
 	else:
-		# Bright neutral work light
 		if env != null:
 			env.ambient_light_color = Color(0.65, 0.67, 0.72)
 			env.ambient_light_energy = 1.4
@@ -252,12 +312,14 @@ func _set_mouse_capture(captured: bool) -> void:
 func _update_hud() -> void:
 	if hud_label == null:
 		return
-	var arch_line := ""
+	var top_extra := ""
 	if not swatch_nodes.is_empty():
 		var arch_name: String = ARCHETYPES[cur_arch]
-		arch_line = "  [1-5] Archetype: %d=%s" % [cur_arch + 1, arch_name.to_upper()]
+		top_extra = "  [1-5] Archetype: %d=%s" % [cur_arch + 1, arch_name.to_upper()]
+	elif not ornament_nodes.is_empty():
+		top_extra = "  [0/1/2] Ornament: %s" % ORNAMENT_LABELS[cur_orn]
 	hud_label.text = (
-		"Prim Theater Rock Viewer%s\n" % arch_line +
+		"Prim Theater Rock Viewer%s\n" % top_extra +
 		"[M] Material: %s\n" % DEBUG_NAMES[cur_debug] +
 		"[L] Lighting: %s   |   [V] Camera: %s   |   [F] Wireframe: %s\n" % [LIGHT_NAMES[cur_light], active_views[cur_view][0], "ON" if wireframe else "off"] +
 		"Move: WASD/QE (Shift fast)   |   Mouse: %s (Click/Tab toggle, Esc release/quit)   |   [H] HUD" % ("CAPTURED" if mouse_look else "FREE")
@@ -273,10 +335,14 @@ func _unhandled_input(event: InputEvent) -> void:
 		cam.rotation = Vector3(pitch, yaw, 0.0)
 	elif event is InputEventKey and event.pressed and not event.echo:
 		match event.keycode:
+			KEY_0:
+				if not ornament_nodes.is_empty(): _set_ornament(0)
 			KEY_1:
 				if not swatch_nodes.is_empty(): _set_archetype(0)
+				elif not ornament_nodes.is_empty(): _set_ornament(1)
 			KEY_2:
 				if not swatch_nodes.is_empty(): _set_archetype(1)
+				elif not ornament_nodes.is_empty(): _set_ornament(2)
 			KEY_3:
 				if not swatch_nodes.is_empty(): _set_archetype(2)
 			KEY_4:
@@ -291,7 +357,7 @@ func _unhandled_input(event: InputEvent) -> void:
 				get_viewport().debug_draw = Viewport.DEBUG_DRAW_WIREFRAME if wireframe else Viewport.DEBUG_DRAW_DISABLED
 				_update_hud()
 			KEY_H:
-				hud_label.get_parent().visible = not hud_label.get_parent().visible
+				hud_panel.visible = not hud_panel.visible
 			KEY_TAB:
 				_set_mouse_capture(not mouse_look)
 			KEY_ESCAPE:
@@ -302,6 +368,12 @@ func _unhandled_input(event: InputEvent) -> void:
 
 
 func _process(delta: float) -> void:
+	if cur_light == 0:
+		film_time += delta
+		film_accum += delta
+		if film_accum >= 0.05:
+			film_accum = 0.0
+			_update_animated_film(film_time)
 	var dir := Vector3.ZERO
 	if Input.is_key_pressed(KEY_W): dir.z -= 1.0
 	if Input.is_key_pressed(KEY_S): dir.z += 1.0
@@ -331,12 +403,29 @@ func _run_stills(out_dir: String) -> void:
 	var stats := {}
 
 	if swatch_nodes.is_empty():
-		# Full theater stills capture + ablation breakdown on closeup_wall
+		# Full theater stills capture across ornament auditions (if present) + lighting modes
 		_set_debug(0)
-		_set_lighting(0)
-		for vi in active_views.size():
-			_apply_view(vi)
-			await _snap(out_dir, "theater_film_%s" % active_views[vi][0])
+		_set_lighting(1) # Film Warm for consistent stills
+		if ornament_nodes.is_empty():
+			for vi in active_views.size():
+				_apply_view(vi)
+				await _snap(out_dir, "theater_film_%s" % active_views[vi][0])
+		else:
+			for oi in ORNAMENT_GROUPS.size():
+				var og: String = ORNAMENT_GROUPS[oi]
+				_set_ornament(oi)
+				for vi in [0, 1, 2, 3]:
+					_apply_view(vi)
+					await _snap(out_dir, "orn_%s_%s" % [og, active_views[vi][0]])
+			_set_ornament(1)
+			_set_lighting(0) # Animated simplex noise snapshot
+			_update_animated_film(4.2)
+			_apply_view(0)
+			await _snap(out_dir, "orn_girih_filigree_simplex_screen")
+			_set_lighting(2) # Film Cool
+			_apply_view(3)
+			await _snap(out_dir, "orn_girih_filigree_cool_back")
+		_set_lighting(1)
 		_apply_view(1)
 		for _w in 20:
 			await get_tree().process_frame
@@ -346,11 +435,11 @@ func _run_stills(out_dir: String) -> void:
 			await get_tree().process_frame
 			gpu_sum += RenderingServer.viewport_get_measured_render_time_gpu(vp)
 			cpu_sum += RenderingServer.viewport_get_measured_render_time_cpu(vp)
-		stats["theater_r2"] = {"gpu_ms": gpu_sum / 60.0, "cpu_ms": cpu_sum / 60.0}
-		_set_lighting(2)
+		stats["theater_r3"] = {"gpu_ms": gpu_sum / 60.0, "cpu_ms": cpu_sum / 60.0}
+		_set_lighting(3) # Raking probe
 		_apply_view(2)
 		await _snap(out_dir, "theater_raking_closeup")
-		_set_lighting(0)
+		_set_lighting(1)
 		_apply_view(2)
 		for dm in [2, 1, 0, 3]:
 			_set_debug(dm)

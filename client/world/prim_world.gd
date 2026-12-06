@@ -185,7 +185,7 @@ static func apply_material_markup(root: Node, markup: Dictionary, textures: Arra
 				continue
 			seen[m] = true
 			var cfg = markup[m.resource_name]
-			if cfg is Dictionary and str(cfg.get("shader", "")) == "rock_fracture":
+			if cfg is Dictionary and str(cfg.get("shader", "")) in ["rock_fracture", "filigree_sdf"]:
 				var sm := RockShader.from_standard_material(m, cfg, func(t, nm): return _mipped(t, mip_done, nm))
 				shader_replacements[m] = sm
 				mesh.surface_set_material(i, sm)
