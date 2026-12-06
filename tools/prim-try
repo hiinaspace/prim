@@ -47,6 +47,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import http.client
 import json
 import os
 import shutil
@@ -157,7 +158,7 @@ def store_url() -> str | None:
         cfg = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "prim-try" / "store"
         try:
             lines = [l.strip() for l in cfg.read_text().splitlines()]
-        except OSError:
+        except (OSError, ValueError):  # missing, unreadable or not text
             return None
         url = next((l for l in lines if l and not l.startswith("#")), "")
     return url.rstrip("/") or None
@@ -197,7 +198,7 @@ def store_fetch(sha: str, dest: Path) -> Path | None:
             while chunk := r.read(1 << 20):
                 h.update(chunk)
                 f.write(chunk)
-    except (OSError, ValueError) as e:
+    except (OSError, ValueError, http.client.HTTPException) as e:
         say(f"local store download failed ({e}); using GitHub")
         part.unlink(missing_ok=True)
         return None
@@ -220,17 +221,15 @@ def bundle_sha(tarball: Path) -> str | None:
     The checksum only shows the download matches the store's marker; this ties it to the commit asked for."""
     try:
         with tarfile.open(tarball) as t:
-            for name in ("./prim-try.json", "prim-try.json"):
-                try:
-                    f = t.extractfile(name)
-                except KeyError:
-                    continue
-                if f is not None:
-                    v = json.loads(f.read(1 << 16)).get("sha")
-                    return v if isinstance(v, str) else None
+            # Exactly one member may land on prim-try.json, however its path is spelled: a second
+            # one would overwrite the first on extraction.
+            hits = [m for m in t if os.path.normpath(m.name) == "prim-try.json"]
+            if len(hits) != 1 or not hits[0].isfile():
+                return None
+            v = json.loads(t.extractfile(hits[0]).read(1 << 16)).get("sha")
+            return v if isinstance(v, str) else None
     except (OSError, tarfile.TarError, ValueError, AttributeError):
-        pass
-    return None
+        return None
 
 
 def github_download(sha: str, rid: int, dl: Path) -> Path:
@@ -238,21 +237,27 @@ def github_download(sha: str, rid: int, dl: Path) -> Path:
     return dl / "bundle.tar.gz"
 
 
-def obtain_tarball(sha: str, repo: str, dl: Path) -> Path:
+FROM_STORE = False  # whether the last obtain_tarball answer came from the local store
+
+
+def obtain_tarball(sha: str, repo: str, dl: Path, use_store: bool = True) -> Path:
     """The bundle tarball for sha: the local store, else the GitHub artifact, else a CI build
     (whose result is looked for in the store again, then on GitHub)."""
+    global FROM_STORE
     dest = dl / "bundle.tar.gz"
-    got = store_fetch(sha, dest)
+    FROM_STORE = True
+    got = store_fetch(sha, dest) if use_store else None
     if got:
         say(f"bundle for {sha[:12]} from the local store (checksum verified)")
         return got
     rid = find_artifact(sha)
     if rid is None:
         rid = build_on_ci(sha, repo)
-        got = store_fetch(sha, dest)
+        got = store_fetch(sha, dest) if use_store else None
         if got:
             say(f"bundle for {sha[:12]} from the local store (checksum verified)")
             return got
+    FROM_STORE = False
     say(f"downloading the bundle for {sha[:12]} from GitHub")
     dl.mkdir(parents=True, exist_ok=True)
     return github_download(sha, rid, dl)
@@ -271,8 +276,23 @@ def fetch(sha: str, repo: str, ref: str) -> Path:
     shutil.rmtree(tmp, ignore_errors=True)
     (tmp / "dl").mkdir(parents=True)
     tarball = obtain_tarball(sha, repo, tmp / "dl")
-    with tarfile.open(tarball) as t:
-        t.extractall(tmp / "tree", filter="tar")
+    try:
+        with tarfile.open(tarball) as t:
+            t.extractall(tmp / "tree", filter="tar")
+    except (OSError, tarfile.TarError) as e:
+        if not FROM_STORE:
+            shutil.rmtree(tmp, ignore_errors=True)
+            raise
+        say(f"local store bundle for {sha[:12]} does not unpack ({e}); using GitHub")
+        shutil.rmtree(tmp / "tree", ignore_errors=True)
+        tarball.unlink(missing_ok=True)
+        try:
+            tarball = obtain_tarball(sha, repo, tmp / "dl", use_store=False)
+            with tarfile.open(tarball) as t:
+                t.extractall(tmp / "tree", filter="tar")
+        except BaseException:
+            shutil.rmtree(tmp, ignore_errors=True)
+            raise
     shutil.rmtree(dest, ignore_errors=True)
     (tmp / "tree").rename(dest)
     shutil.rmtree(tmp, ignore_errors=True)
