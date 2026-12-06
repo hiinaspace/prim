@@ -24,7 +24,7 @@ fn a_good_feed_is_staged_and_remembered() {
     let r = s.check(&srv, &root);
     assert!(r.has("OUTCOME Staged(Version { major: 2"), "{}", r.out);
     assert_eq!(s.staged(), vec!["PrimBeta-2.0.0-full.nupkg".to_string(), "staged.json".to_string()]);
-    for n in ["root.json", "timestamp.json", "snapshot.json", "targets.json", "2.beta-linux.json"] {
+    for n in ["root.json", "timestamp.json", "snapshot.json", "targets.json", "1.beta-linux.json"] {
         assert!(s.saved(n).is_some(), "{n} not saved");
     }
     // Run again: nothing to do, nothing downloaded twice.
@@ -147,7 +147,7 @@ fn a_wrong_channel_feed_with_high_versions_is_refused_and_poisons_nothing() {
     let srv2 = Server::start(d2.path().to_path_buf());
     let r = s.check(&srv2, &root);
     assert!(r.has("ERROR WrongChannel"), "{}", r.out);
-    assert!(r.has("try") && r.has("beta-linux"), "{}", r.out);
+    assert!(r.has("beta-linux") && r.has("ignoring"), "{}", r.out);
     assert!(!srv2.requests().iter().any(|p| p.starts_with("targets/")), "a package was fetched from a wrong-channel feed");
     assert_eq!(s.saved("timestamp.json"), Some(2), "the wrong-channel feed's versions were saved");
 
