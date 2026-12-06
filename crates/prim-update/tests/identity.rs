@@ -123,3 +123,41 @@ fn state_is_private_all_the_way_down() {
     // The cache root the process was given is not used for anything.
     assert!(std::fs::read_dir(&s.base).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().starts_with("cache-")));
 }
+
+/// The hole the outside check found: A's program is inside A's mount, and $APPIMAGE names B, whose
+/// own mount daemon is alive. A's program must not be accepted as B's.
+#[test]
+fn another_installs_live_mount_daemon_does_not_vouch_for_a_wrong_claim() {
+    let a = site();
+    let b = site();
+    let (srv, _d, root) = feed_for(&a);
+    let r = a.write_root("root.json", &root);
+    let marker = b.base.join("fuse");
+    std::fs::write(&marker, b"").unwrap();
+    let m = marker.to_string_lossy().to_string();
+    let _daemon_b = b.fake_unrelated_daemon(&marker);
+    // A's program, A's mount, but the claim names B's image.
+    let env = [("APPIMAGE", b.image.to_str().unwrap()), ("APPDIR", a.appdir.to_str().unwrap())];
+    let c = a.spawn_plain(&srv, &r, "detect", &["--fuse", &m], &env);
+    let out = a.wait(c, Duration::from_secs(30));
+    assert!(out.has("REFUSED Identity"), "{}", out.out);
+    let c = a.spawn_plain(&srv, &r, "update", &["--fuse", &m], &env);
+    let out = a.wait(c, Duration::from_secs(30));
+    assert!(out.has("ERROR Identity"), "{}", out.out);
+    assert!(!b.state_dir().exists() && b.log().is_empty(), "B was touched");
+}
+
+/// Its own daemon (started by the chain that started the program) still works.
+#[test]
+fn its_own_mount_daemon_vouches_for_the_right_claim() {
+    let a = site();
+    let (srv, _d, root) = feed_for(&a);
+    let r = a.write_root("root.json", &root);
+    let marker = a.base.join("fuse");
+    std::fs::write(&marker, b"").unwrap();
+    let m = marker.to_string_lossy().to_string();
+    let _daemon = a.fake_daemon(&marker);
+    let env = [("APPIMAGE", a.image.to_str().unwrap()), ("APPDIR", a.appdir.to_str().unwrap())];
+    let c = a.spawn_plain(&srv, &r, "detect", &["--fuse", &m], &env);
+    assert!(a.wait(c, Duration::from_secs(30)).has("OK "));
+}

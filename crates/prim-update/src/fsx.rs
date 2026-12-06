@@ -216,7 +216,7 @@ impl Dir {
             }
             let held = match OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC).open(p.join(".alive")) {
                 // SAFETY: flock on an fd we own.
-                Ok(f) => unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0,
+                Ok(f) => (unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }) != 0,
                 Err(_) => false,
             };
             if !held {

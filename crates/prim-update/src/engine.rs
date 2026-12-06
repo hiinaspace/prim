@@ -21,7 +21,7 @@ use semver::Version;
 use crate::config::{prec, Config};
 use crate::error::{classify, Kind, Result, UpdateError};
 use crate::feed::{self, hex};
-use crate::fsx::{unique_suffix, Dir, Lock};
+use crate::fsx::Lock;
 use crate::identity::Install;
 use crate::package;
 use crate::state::{self, Staged};
@@ -87,7 +87,7 @@ fn same_committed(a: &state::Committed, b: &state::Committed) -> bool {
 }
 
 fn lock_for(install: &Install, wait: Duration) -> Result<Option<Lock>> {
-    Lock::wait_exclusive(&install.state, "lock", wait)
+    Ok(Lock::wait_exclusive(&install.state, "lock", wait)?)
 }
 
 /// Look at the feed and, unless `check_only`, stage what it offers.

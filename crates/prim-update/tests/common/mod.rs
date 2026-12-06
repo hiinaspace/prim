@@ -59,6 +59,8 @@ pub struct Site {
     pub channel: String,
     pub pack: String,
     pub current: String,
+    /// Processes found still holding a finished child's pipes (and killed): counted as leftovers.
+    pub leaked: std::sync::Mutex<Vec<u32>>,
 }
 
 impl Site {
@@ -78,7 +80,7 @@ impl Site {
         std::fs::write(bin.join("UpdateNix"), FAKE_UPDATER).unwrap();
         std::fs::set_permissions(bin.join("UpdateNix"), std::fs::Permissions::from_mode(0o755)).unwrap();
         let token = format!("{}-{}", std::process::id(), feed::now() * 1000 + (apps.as_os_str().len() as i64));
-        Site { dir, base, image, appdir, token: format!("{token}-{:x}", rand_u32()), channel: channel.into(), pack: pack.into(), current: current.into() }
+        Site { dir, base, image, appdir, token: format!("{token}-{:x}", rand_u32()), channel: channel.into(), pack: pack.into(), current: current.into(), leaked: Default::default() }
     }
 
     pub fn log_path(&self) -> PathBuf {
@@ -135,36 +137,68 @@ impl Site {
             cmd.env(k, v);
         }
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).stdin(Stdio::null());
+        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
         cmd.spawn().unwrap()
     }
 
+    /// Wait for the child, with a limit. On the limit the child's whole process group is killed, and
+    /// the output is drained by threads that are given a bounded time, so descendants that inherited
+    /// the pipes cannot hang the test.
     pub fn wait(&self, mut child: std::process::Child, limit: Duration) -> Run {
+        use std::io::Read;
         let t0 = Instant::now();
         let end = t0 + limit;
+        let pgid = child.id() as i32;
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        for pipe in [child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>), child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>)].into_iter().flatten() {
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                let mut s = String::new();
+                let mut p = pipe;
+                let mut buf = Vec::new();
+                let _ = p.read_to_end(&mut buf);
+                s.push_str(&String::from_utf8_lossy(&buf));
+                let _ = tx.send(s);
+            });
+        }
+        drop(tx);
         let mut out = String::new();
         let code = loop {
             if let Some(st) = child.try_wait().unwrap() {
                 break st.code().unwrap_or(-1);
             }
             if Instant::now() > end {
-                let _ = child.kill();
+                // SAFETY: signalling the process group this test created for the child.
+                unsafe { libc::kill(-pgid, libc::SIGKILL) };
                 let _ = child.wait();
                 out.push_str("TEST-TIMEOUT\n");
                 break -2;
             }
             std::thread::sleep(Duration::from_millis(10));
         };
-        use std::io::Read;
-        let mut s = String::new();
-        if let Some(mut o) = child.stdout.take() {
-            let _ = o.read_to_string(&mut s);
+        // Output of a finished child arrives at once; a descendant that still holds the pipe does not
+        // get to hold the test: it is recorded as a leak and its group killed.
+        let mut got = 0;
+        let until = Instant::now() + Duration::from_secs(3);
+        while got < 2 {
+            match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
+                Ok(s) => {
+                    out.push_str(&s);
+                    got += 1;
+                }
+                Err(_) => break,
+            }
         }
-        let mut e = String::new();
-        if let Some(mut o) = child.stderr.take() {
-            let _ = o.read_to_string(&mut e);
+        if got < 2 && !out.contains("TEST-TIMEOUT") {
+            let held = self.leftover();
+            self.leaked.lock().unwrap().extend(held);
+            out.push_str("TEST-PIPES-HELD\n");
         }
-        out.push_str(&s);
-        out.push_str(&e);
+        // SAFETY: as above; a stale group id is harmless.
+        unsafe { libc::kill(-pgid, libc::SIGKILL) };
+        while let Ok(s) = rx.recv_timeout(Duration::from_millis(500)) {
+            out.push_str(&s);
+        }
         Run { out, code, elapsed: t0.elapsed() }
     }
 
@@ -189,6 +223,9 @@ impl Site {
                 v.push(pid);
             }
         }
+        v.extend(self.leaked.lock().unwrap().iter().copied());
+        v.sort();
+        v.dedup();
         v
     }
 
@@ -267,6 +304,7 @@ impl Site {
             cmd.env(k, v);
         }
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).stdin(Stdio::null());
+        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
         cmd.spawn().unwrap()
     }
 
@@ -281,17 +319,40 @@ impl Site {
         let mut line = String::new();
         std::io::BufReader::new(child.stdout.as_mut().unwrap()).read_line(&mut line).unwrap();
         assert_eq!(line.trim(), "up");
-        Daemon { child: Some(child) }
+        Daemon { child: Some(child), group: false }
+    }
+}
+
+impl Site {
+    /// Like `fake_daemon`, but the process holding the marker is a grandchild of the test: its parent
+    /// is a shell that no program started by the test is a descendant of. This is the shape of
+    /// another launch's mount daemon.
+    pub fn fake_unrelated_daemon(&self, marker: &Path) -> Daemon {
+        let mut c = Command::new("/bin/sh");
+        c.args(["-c", "\"$0\" -c 'exec 3<\"$1\"; echo up; read x' sh \"$1\" & wait"]).arg(&self.image).arg(marker);
+        c.env("PRIM_TEST_TOKEN", &self.token).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+        std::os::unix::process::CommandExt::process_group(&mut c, 0);
+        let mut child = c.spawn().unwrap();
+        use std::io::BufRead;
+        let mut line = String::new();
+        std::io::BufReader::new(child.stdout.as_mut().unwrap()).read_line(&mut line).unwrap();
+        assert_eq!(line.trim(), "up");
+        Daemon { child: Some(child), group: true }
     }
 }
 
 pub struct Daemon {
     child: Option<std::process::Child>,
+    group: bool,
 }
 
 impl Drop for Daemon {
     fn drop(&mut self) {
         if let Some(mut c) = self.child.take() {
+            if self.group {
+                // SAFETY: the group this guard's child leads.
+                unsafe { libc::kill(-(c.id() as i32), libc::SIGKILL) };
+            }
             let _ = c.kill();
             let _ = c.wait();
         }

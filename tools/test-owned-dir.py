@@ -63,6 +63,51 @@ class T(unittest.TestCase):
             od.claim(self.out)
         self.assertTrue((victim / "keep").exists())
 
+    def test_a_file_replaced_by_another_file_under_the_same_name_is_not_deleted(self):
+        d = self.made()
+        (d / "prim").unlink()
+        (d / "prim").write_text("somebody else's, with different content and size")
+        with self.assertRaises(od.Refuse):
+            od.claim(self.out)
+        self.assertEqual((d / "prim").read_text(), "somebody else's, with different content and size")
+        self.assertTrue((d / "engine/prim-engine").exists(), "nothing at all may be deleted on refusal")
+
+    def test_a_same_size_replacement_is_still_a_different_file(self):
+        d = self.made()
+        (d / "prim").unlink()
+        (d / "prim").write_text("z")  # same size as the original "y", different inode
+        with self.assertRaises(od.Refuse):
+            od.claim(self.out)
+        self.assertEqual((d / "prim").read_text(), "z")
+
+    def test_a_manifest_symlink_is_replaced_not_written_through(self):
+        victim = self.base / "victim.txt"
+        victim.write_text("precious")
+        self.out.mkdir()
+        od.manifest_of(self.out).symlink_to(victim)
+        d = od.claim(self.out)
+        self.assertEqual(victim.read_text(), "precious")
+        od.seal(d)
+        self.assertEqual(victim.read_text(), "precious")
+        self.assertFalse(od.manifest_of(self.out).is_symlink())
+
+    def test_the_directory_is_private_while_a_run_fills_it(self):
+        d = od.claim(self.out)
+        self.assertEqual(d.stat().st_mode & 0o777, 0o700)
+
+    def test_files_of_another_user_are_not_adopted_when_sealing(self):
+        d = od.claim(self.out)
+        fill(d)
+        real = os.getuid
+        os.getuid = lambda: real() + 1  # every entry now looks foreign
+        try:
+            with self.assertRaises(od.Refuse):
+                od.seal(d)
+        finally:
+            os.getuid = real
+        with self.assertRaises(od.Refuse):  # still unsealed, so never cleared
+            od.claim(self.out)
+
     def test_a_non_empty_directory_nobody_made_is_refused(self):
         self.out.mkdir()
         (self.out / "notes").write_text("1")

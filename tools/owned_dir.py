@@ -19,7 +19,7 @@ import stat
 from pathlib import Path
 
 SUFFIX = ".owned.json"
-VERSION = 1
+VERSION = 2
 
 
 class Refuse(Exception):
@@ -31,7 +31,9 @@ def manifest_of(d: Path) -> Path:
 
 
 def _walk(d: Path):
-    """Every path under d as (relative posix path, kind), never following symlinks."""
+    """Every path under d as {relative posix path: identity}, never following symlinks. The identity of
+    a file is (kind, inode, size, mtime); of a directory or link, (kind, inode). A name that now holds
+    a different file is a different identity, so it is not ours."""
     out = {}
     stack = [d]
     while stack:
@@ -39,15 +41,33 @@ def _walk(d: Path):
         with os.scandir(cur) as it:
             for e in it:
                 rel = Path(e.path).relative_to(d).as_posix()
-                mode = e.stat(follow_symlinks=False).st_mode
+                st = e.stat(follow_symlinks=False)
+                mode = st.st_mode
                 if stat.S_ISDIR(mode):
-                    out[rel] = "d"
+                    out[rel] = ["d", st.st_ino, st.st_uid]
                     stack.append(Path(e.path))
                 elif stat.S_ISLNK(mode):
-                    out[rel] = "l"
+                    out[rel] = ["l", st.st_ino, st.st_uid]
                 else:
-                    out[rel] = "f"
+                    out[rel] = ["f", st.st_ino, st.st_uid, st.st_size, st.st_mtime_ns]
     return out
+
+
+def _write_record(m: Path, rec: dict) -> None:
+    """Write the record without following anything at its name: a new file made exclusively, then
+    renamed over whatever is there (a symlink at the name is replaced, not written through)."""
+    tmp = m.with_name(f"{m.name}.{os.getpid()}.{os.urandom(6).hex()}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(json.dumps(rec))
+        os.replace(tmp, m)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def _identity(d: Path):
@@ -83,7 +103,7 @@ def claim(d: Path, keep_away=(), not_holding=()) -> Path:
             raise Refuse(f"{real} is a file")
         have = _walk(real)
         if have:
-            if not m.is_file():
+            if m.is_symlink() or not m.is_file():
                 raise Refuse(f"{real} is not empty and this tool did not make it; use a new or empty directory")
             try:
                 rec = json.loads(m.read_text())
@@ -103,21 +123,25 @@ def claim(d: Path, keep_away=(), not_holding=()) -> Path:
             # Exactly what we made: remove it, deepest first.
             for rel in sorted(have, key=lambda r: r.count("/"), reverse=True):
                 p = real / rel
-                if have[rel] == "d":
+                if have[rel][0] == "d":
                     os.rmdir(p)
                 else:
                     os.unlink(p)
     else:
         real.mkdir(parents=True)
     # Claimed but not yet sealed: a crash leaves a record that says so.
-    m.write_text(json.dumps({"version": VERSION, "sealed": False, "identity": _identity(real), "paths": {}}))
+    os.chmod(real, 0o700)  # nobody else can add files while the run is going
+    _write_record(m, {"version": VERSION, "sealed": False, "identity": _identity(real), "paths": {}})
     return real
 
 
 def seal(d: Path) -> None:
-    """Record everything now in d as made by this run."""
+    """Record everything now in d as made by this run. Refuses if something in it belongs to another
+    user: the record must not adopt files this run did not create."""
     d = Path(d)
-    m = manifest_of(d)
-    tmp = m.with_name(m.name + ".tmp")
-    tmp.write_text(json.dumps({"version": VERSION, "sealed": True, "identity": _identity(d), "paths": _walk(d)}))
-    os.replace(tmp, m)
+    paths = _walk(d)
+    me = os.getuid()
+    foreign = sorted(p for p, k in paths.items() if k[2] != me)
+    if foreign:
+        raise Refuse(f"{d} holds files owned by another user ({', '.join(foreign[:3])}); not recording them as made by this run")
+    _write_record(manifest_of(d), {"version": VERSION, "sealed": True, "identity": _identity(d), "paths": paths})

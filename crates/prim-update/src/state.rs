@@ -133,7 +133,10 @@ pub fn load_committed(tuf: &Dir) -> Result<Committed> {
     // A missing file must not quietly remove the floor it carried: what was saved together has to
     // still be there together.
     let live = |n: &str| c.files.contains_key(n) && !c.stale.contains(n);
-    if live("timestamp.json") && !live("snapshot.json") && !c.stale.contains("snapshot.json") {
+    if c.files.len() > 1 && !c.files.contains_key("timestamp.json") {
+        return Err(damaged("timestamp.json", "it is missing although other metadata is saved"));
+    }
+    if live("timestamp.json") && !c.files.contains_key("snapshot.json") {
         return Err(damaged("snapshot.json", "it is missing although timestamp.json is saved"));
     }
     if live("snapshot.json") {
@@ -218,12 +221,12 @@ pub fn plan(scratch: &Dir, committed: &Committed) -> Result<Plan> {
         }
     }
     // Old consistent-snapshot role files the new snapshot no longer lists, and floors a rotation retired.
-    let listed: BTreeSet<String> = match scratch.read_opt("snapshot.json", META_LIMIT)? {
-        Some(s) => listed_role_files(&s).map_err(|e| UpdateError::new(Kind::Other, format!("snapshot.json from the feed: {e}")))?.into_iter().collect(),
-        None => BTreeSet::new(),
+    let listed: Option<BTreeSet<String>> = match scratch.read_opt("snapshot.json", META_LIMIT)? {
+        Some(s) => Some(listed_role_files(&s).map_err(|e| UpdateError::new(Kind::Other, format!("snapshot.json from the feed: {e}")))?.into_iter().collect()),
+        None => None,
     };
     for n in committed.files.keys() {
-        if is_role_file(n) && !listed.contains(n) {
+        if is_role_file(n) && listed.as_ref().is_some_and(|l| !l.contains(n)) {
             p.deletes.push(n.clone());
         }
         if (n == "timestamp.json" || n == "snapshot.json") && !keep.contains(n) {

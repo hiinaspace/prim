@@ -121,6 +121,9 @@ fn two_updaters_of_one_install_never_overlap_and_never_go_backwards() {
         assert!(!versions.is_empty(), "round {round}: nothing was installed\nA: {}\nB: {}", out_a.out, out_b.out);
         assert!(versions.windows(2).all(|w| w[0] < w[1]), "round {round}: went backwards: {log:?}");
         let last = log.iter().rev().find(|e| e.0 == "end").unwrap().2.clone();
+        // Whatever the order, both programs finish cleanly and the newer one is what ends up installed.
+        assert_eq!(last, "10.0.0", "round {round}: {log:?}");
+        assert_eq!((out_a.code, out_b.code), (0, 0), "round {round}\nA: {}\nB: {}", out_a.out, out_b.out);
         assert_eq!(s.image_version(), last, "round {round}");
         assert!(s.leftover_after_grace().is_empty(), "round {round}: {:?}", s.leftover());
     }

@@ -28,6 +28,8 @@ pub struct Windows {
     dir: PathBuf,
     name: String,
     held: Option<File>,
+    /// The process name an older build's window has in `/proc/<pid>/comm`.
+    legacy_comm: String,
 }
 
 /// What closing a window found.
@@ -79,7 +81,7 @@ impl Windows {
         let name = format!("{PREFIX}{}.{}", std::process::id(), nonce());
         let f = open_file(&dir.join(&name), true).context("cannot register this window")?;
         flock(&f, libc::LOCK_SH).context("cannot register this window")?;
-        Ok(Windows { dir: dir.to_path_buf(), name, held: Some(f) })
+        Ok(Windows { dir: dir.to_path_buf(), name, held: Some(f), legacy_comm: "prim".into() })
     }
 
     /// Deregister this window; when no other window is alive, run `stop` while the mutex is held,
@@ -102,6 +104,16 @@ impl Windows {
                 Err(err) => return Left::Unknown(format!("cannot list the windows: {err}")),
             };
             let n = e.file_name().to_string_lossy().to_string();
+            if n.parse::<u32>().is_ok() {
+                // A window of an older build, which registered `<pid>` holding its start time. It
+                // counts while that process is the same one; it is never deleted from here.
+                match legacy_alive(&e.path(), &n, &self.legacy_comm) {
+                    Ok(true) => others = true,
+                    Ok(false) => {}
+                    Err(why) => return Left::Unknown(format!("cannot tell whether the older window {n} is alive: {why}")),
+                }
+                continue;
+            }
             if !n.starts_with(PREFIX) {
                 continue;
             }
@@ -140,6 +152,27 @@ fn probe(path: &Path) -> Probe {
         Err(e) if e.raw_os_error() == Some(libc::EWOULDBLOCK) => Probe::Alive,
         Err(e) => Probe::Unclear(e.to_string()),
     }
+}
+
+fn start_time(pid: u32) -> Option<String> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let rest = &stat[stat.rfind(')')? + 1..];
+    rest.split_whitespace().nth(19).map(str::to_string) // field 22
+}
+
+/// Is the process an older window entry names still that window? `Err`: the entry cannot be read.
+fn legacy_alive(path: &Path, pid: &str, comm: &str) -> std::result::Result<bool, String> {
+    let meta = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    if !meta.file_type().is_file() {
+        return Err("it is not a plain file".into());
+    }
+    let recorded = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+    let pid: u32 = pid.parse().map_err(|_| "bad pid".to_string())?;
+    if recorded.trim().is_empty() || !recorded.trim().chars().all(|c| c.is_ascii_digit()) {
+        return Err("it does not hold a start time".into());
+    }
+    let name = std::fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default();
+    Ok(name.trim() == comm && start_time(pid).is_some_and(|t| t == recorded.trim()))
 }
 
 fn nonce() -> String {
@@ -211,6 +244,43 @@ mod tests {
         }
     }
 
+    /// An older build's window (a `<pid>` entry with its start time) is a live window: closing the
+    /// last new-format window must not stop the session under it.
+    #[test]
+    fn a_live_window_of_an_older_build_keeps_the_session() {
+        let d = dir();
+        let mut a = Windows::join(d.path()).unwrap();
+        // This test process stands in for the older window; its name is whatever it is.
+        a.legacy_comm = std::fs::read_to_string("/proc/self/comm").unwrap().trim().to_string();
+        let pid = std::process::id();
+        std::fs::write(d.path().join(pid.to_string()), start_time(pid).unwrap()).unwrap();
+        let (r, stopped) = leave(a);
+        assert_eq!((r, stopped), (Left::Others, false));
+        assert!(d.path().join(pid.to_string()).exists(), "an older entry is not deleted from here");
+    }
+
+    #[test]
+    fn a_dead_or_reused_older_entry_does_not_keep_the_session() {
+        let d = dir();
+        let mut a = Windows::join(d.path()).unwrap();
+        a.legacy_comm = std::fs::read_to_string("/proc/self/comm").unwrap().trim().to_string();
+        // Same pid, wrong start time: the pid was reused by something else.
+        std::fs::write(d.path().join(std::process::id().to_string()), "1").unwrap();
+        // A pid nothing has.
+        std::fs::write(d.path().join("4194300"), "1").unwrap();
+        assert_eq!(leave(a), (Left::Last, true));
+    }
+
+    #[test]
+    fn an_unreadable_older_entry_keeps_the_session() {
+        let d = dir();
+        let a = Windows::join(d.path()).unwrap();
+        std::fs::write(d.path().join("4194301"), "not a start time").unwrap();
+        let (r, stopped) = leave(a);
+        assert!(matches!(r, Left::Unknown(_)), "{r:?}");
+        assert!(!stopped);
+    }
+
     #[test]
     fn a_symlink_in_the_registry_is_not_followed_or_trusted() {
         let d = dir();
@@ -227,12 +297,19 @@ mod tests {
         let d = dir();
         let a = Windows::join(d.path()).unwrap();
         let exe = std::env::current_exe().unwrap();
-        let mut child = std::process::Command::new(exe)
+        struct Reap(std::process::Child);
+        impl Drop for Reap {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let mut child = Reap(std::process::Command::new(exe)
             .args(["--exact", "windows::tests::child_holds_a_window", "--nocapture", "--test-threads=1"])
             .env("PRIM_WINDOWS_TEST_DIR", d.path())
             .stdout(std::process::Stdio::piped())
             .spawn()
-            .unwrap();
+            .unwrap());
         // Wait until the child has registered.
         let end = Instant::now() + Duration::from_secs(20);
         let count = |p: &Path| std::fs::read_dir(p).unwrap().filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().starts_with(PREFIX)).count();
@@ -243,8 +320,8 @@ mod tests {
         // While it lives, it counts.
         let b = Windows::join(d.path()).unwrap();
         assert_eq!(leave(b), (Left::Others, false));
-        child.kill().unwrap();
-        child.wait().unwrap();
+        child.0.kill().unwrap();
+        child.0.wait().unwrap();
         assert_eq!(leave(a), (Left::Last, true));
         assert_eq!(count(d.path()), 0, "the dead window's file is cleaned up");
     }
