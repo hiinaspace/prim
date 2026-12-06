@@ -941,7 +941,7 @@ fn print_status(s: &local::StatusJson) {
 /// message format Godot uses (docs/room/WINDOW.md); the code is `prim_client::room`.
 fn chat(socket: &std::path::Path, args: &Args) -> Result<ExitCode> {
     use prim_client::room::{send_chat_once, Handle, RoomOpts};
-    use prim_client::transport::UnixTransport;
+    use prim_client::transport::LocalTransport;
     let p = &args.positional;
     match p.get(1).map(String::as_str) {
         Some("send") => {
@@ -950,7 +950,7 @@ fn chat(socket: &std::path::Path, args: &Args) -> Result<ExitCode> {
                 bail!("chat send needs some text");
             }
             let (ok, total, failed) =
-                send_chat_once(UnixTransport::new(socket), &text, Duration::from_secs(5))
+                send_chat_once(LocalTransport::new(socket), &text, Duration::from_secs(5))
                     .with_context(|| format!("sending via {}", socket.display()))?;
             for (who, status) in &failed {
                 eprintln!("not delivered to {} ({status})", &who[..8.min(who.len())]);
@@ -964,7 +964,7 @@ fn chat(socket: &std::path::Path, args: &Args) -> Result<ExitCode> {
         }
         Some("tail") => {
             let h = Handle::attach(
-                UnixTransport::new(socket),
+                LocalTransport::new(socket),
                 RoomOpts {
                     chat: true,
                     ..Default::default()

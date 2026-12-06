@@ -461,12 +461,7 @@ fn hostname() -> String {
     if let Ok(n) = std::env::var("PRIM_UI_NAME") {
         return n;
     }
-    std::fs::read_to_string("/proc/sys/kernel/hostname")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .or_else(|| std::env::var("HOSTNAME").ok())
-        .unwrap_or_else(|| "me".into())
+    prim_sys::paths::hostname().unwrap_or_else(|| "me".into())
 }
 
 fn ago(t: SystemTime) -> String {

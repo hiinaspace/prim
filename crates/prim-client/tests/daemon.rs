@@ -5,7 +5,7 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use prim_client::transport::UnixTransport;
+use prim_client::transport::LocalTransport;
 use prim_client::wire::{unb64, Event, ReplyJson, Request, UpdateJson};
 use prim_client::{Client, ClientEvent};
 use prim_room::daemon::{Daemon, DaemonOpts, Start};
@@ -90,7 +90,7 @@ impl World {
 }
 
 fn client(n: &Node) -> Client {
-    Client::start(UnixTransport::new(&n.socket))
+    Client::start(LocalTransport::new(&n.socket))
 }
 
 /// Pump events until `pred` returns Some, or fail after `secs`.

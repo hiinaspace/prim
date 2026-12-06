@@ -3,13 +3,7 @@
 //! the daemon's `received_at_mono_us` and a tracker's `source_mono_us`.
 
 pub fn mono_us() -> u64 {
-    let mut ts = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // SAFETY: `ts` is a valid out-pointer; CLOCK_MONOTONIC always exists on Linux.
-    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
-    ts.tv_sec as u64 * 1_000_000 + ts.tv_nsec as u64 / 1000
+    prim_sys::clock::mono_us()
 }
 
 /// Sleep until `target_us` on the mono clock (coarse sleeps, then a short spin-free tail).
