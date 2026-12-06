@@ -57,6 +57,19 @@
       NIX_DONT_SET_RPATH_aarch64_unknown_linux_gnu = "1";
       NIX_NO_SELF_RPATH = "1";
     };
+    # Portable Linux shell (spike): cargo-zigbuild links against a pinned old glibc, so the binary runs on
+    # hosts back to that glibc. Build with
+    #   nix develop .#portable -c cargo zigbuild --release --locked -p prim --target x86_64-unknown-linux-gnu.2.31
+    # and check the result with tools/check-glibc-floor.py. Host GPU/audio/display libraries stay the host's:
+    # only link-time stubs come from here.
+    devShells.x86_64-linux.portable = pkgs.mkShell {
+      packages = with pkgs; [ cargo rustc zig cargo-zigbuild cmake ninja pkg-config python3 alsa-lib alsa-lib.dev binutils ];
+      CMAKE_POLICY_VERSION_MINIMUM = "3.5";
+      LIBOPUS_STATIC = "1";
+      # libasound is linked at build time only to be loaded from the host at run time; the store copy was
+      # built against a newer glibc than the target, so the linker's shared-library undefined check must be off.
+      RUSTFLAGS = "-C link-arg=-Wl,--allow-shlib-undefined";
+    };
     # WebAssembly shell for tools/ui-mockup: nixpkgs' rustc whose sysroot holds the wasm32-wasip1
     # std, run by the host cargo (RUSTC below), plus lld to link it. Build with
     # `nix develop .#wasm -c cargo build --release --target wasm32-wasip1 -p prim-view`.
