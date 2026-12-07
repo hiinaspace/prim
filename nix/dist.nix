@@ -86,6 +86,10 @@ let
       src = videoSrc;
       nativeBuildInputs = with p; [ cmake ninja python3 git pkg-config ];
       buildInputs = [ p.vulkan-headers ];
+      # The build directory differs per builder (/build, /nix/var/nix/builds/...): keep it out of the binary.
+      preConfigure = ''
+        export NIX_CFLAGS_COMPILE="$NIX_CFLAGS_COMPILE -ffile-prefix-map=$NIX_BUILD_TOP=/build"
+      '';
       cmakeFlags = [
         "-DMPV_DIR=${mpv.mpv.dev}"
         "-DCMAKE_BUILD_TYPE=Release"
@@ -118,6 +122,9 @@ let
       buildInputs = with p; [ opus openssl alsa-lib ];
       LIBCLANG_PATH = "${p.libclang.lib}/lib";
       cargoExtraArgs = "--locked";
+      preBuild = ''
+        export RUSTFLAGS="$RUSTFLAGS --remap-path-prefix=$NIX_BUILD_TOP=/build"
+      '';
     };
     # audiopus (a registry crate) compiles against the patched-in opus-sys: it must be real, not a
     # dummy, in the dependency-only build.

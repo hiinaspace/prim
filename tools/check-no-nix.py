@@ -29,6 +29,7 @@ from pathlib import Path
 
 PAT = re.compile(rb"/nix(/|\b)")
 HOME = re.compile(rb"/(?:home|Users)/[A-Za-z0-9_.-]+/")
+HOME_BENIGN = {b"/home/dos-drive/"}  # a comment in mpv's bundled Lua ("fs-root/home/dos-drive/builtin"), not a path
 KEY_NAMES = (".pem", ".key", ".p12", ".pfx")
 KEY_BODY = re.compile(rb"-----BEGIN [A-Z ]*PRIVATE KEY-----\s*[A-Za-z0-9+/=\r\n]{40,}")  # the header alone appears in TLS libraries
 
@@ -135,7 +136,7 @@ def main() -> int:
                 bad.append(f"{rel}: {len(hits)} /nix string(s) in {kind}, e.g. {hits[0][:70]!r}")
         if KEY_BODY.search(data) and not Path(rel.split("!")[0]).name.startswith(TEST_KEY_LIBS):
             bad.append(f"{rel}: contains key material ({kind})")
-        h = len(HOME.findall(data))
+        h = len([m for m in HOME.findall(data) if m not in HOME_BENIGN])
         if h:
             if strict_home:
                 bad.append(f"{rel}: {h} builder home path(s) in {kind}")
