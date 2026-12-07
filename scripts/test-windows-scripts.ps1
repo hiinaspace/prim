@@ -9,7 +9,7 @@
 # B: normal run: it starts the session, asks it for the room (`session create`), runs the client, then
 #    `session quit`; nothing it started is left, and nothing still answers.
 # C: a session was already running before this run: it is refused and left alone.
-# E: the endpoint is taken over by another session after the readiness check, before the next command:
+# E: the endpoint is taken over by another session just after the script's last status check:
 #    the commands are bound to our child's pid, so the replacement is not quit and no room is made in it.
 # D: lost the start race: our child exited and a different session answers (another pid): this run
 #    owns nothing, sends no `session quit`, asks for no room, and leaves the other session alone.
@@ -34,8 +34,15 @@ class P { static int Main(string[] a) {
     File.Delete(sess);
     return 0; }
   string j = string.Join(" ", a);
-  // Another process takes the endpoint between the script's check and its next command.
-  if (j.Contains("session create") && Environment.GetEnvironmentVariable("STUB_TAKEOVER") == "1" && File.Exists(sess)) File.WriteAllText(sess, "99999");
+  // Another process takes the endpoint right after the script's last status check, before its
+  // next command: the status call answers with our pid, then the endpoint changes hands.
+  string created = Path.Combine(dir, "created");
+  if (j.Contains("session create")) File.WriteAllText(created, "1");
+  if (j.Contains("session status") && Environment.GetEnvironmentVariable("STUB_TAKEOVER") == "1" && File.Exists(created) && File.Exists(sess) && File.ReadAllText(sess).Trim() != "99999") {
+    string ours = File.ReadAllText(sess).Trim();
+    Console.WriteLine("{\"pid\":" + ours + "}");
+    File.WriteAllText(sess, "99999");
+    return 0; }
   // --expect-pid N: only if the server is that process; otherwise refused before anything happens.
   for (int i = 0; i + 1 < a.Length; i++) if (a[i] == "--expect-pid") {
     if (!File.Exists(sess) || File.ReadAllText(sess).Trim() != a[i + 1]) { Console.Error.WriteLine("refused: another process serves the endpoint"); return 1; } }
