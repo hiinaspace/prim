@@ -71,3 +71,54 @@ fn a_quit_bound_to_another_pid_is_refused_and_the_session_stays_up() {
         std::thread::sleep(Duration::from_millis(100));
     }
 }
+
+/// Every `ctl` subcommand binds its connection, not only `session`: chat and voice used to
+/// return before `--expect-pid` was read.
+#[test]
+fn chat_and_voice_bound_to_another_pid_are_refused_and_deliver_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("run/room.sock");
+    std::fs::create_dir_all(sock.parent().unwrap()).unwrap();
+    let state = dir.path().join("state");
+    let session = Command::new(PRIM)
+        .args(["session", "--socket"])
+        .arg(&sock)
+        .env("XDG_STATE_HOME", &state)
+        .env("LOCALAPPDATA", &state)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let pid = session.id();
+    let _session = Reaped(session);
+    let sc = SessionClient::new(&sock);
+    let end = Instant::now() + Duration::from_secs(20);
+    while sc.status().is_err() {
+        assert!(Instant::now() < end, "the session did not come up");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let before = sc.status().unwrap().voice;
+    let wrong = (pid + 1).to_string();
+    for cmd in [
+        &["chat", "send", "hi"][..],
+        &["chat", "tail", "--timeout", "1"][..],
+        &["voice", "deafen"][..],
+        &["voice", "mute"][..],
+    ] {
+        let mut args = vec!["--expect-pid", wrong.as_str()];
+        args.extend_from_slice(cmd);
+        let out = ctl(&sock, &state, &args);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{cmd:?} for another pid was accepted");
+        assert!(
+            err.contains("started"),
+            "{cmd:?} was not refused for the pid: stderr {err:?}"
+        );
+        assert!(
+            !String::from_utf8_lossy(&out.stdout).contains("delivered"),
+            "{cmd:?} reported a delivery"
+        );
+    }
+    assert_eq!(sc.status().unwrap().voice, before, "a voice control reached the session");
+}
