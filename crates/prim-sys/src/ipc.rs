@@ -1,25 +1,19 @@
 //! The local control transport between Prim processes on one machine: the room daemon's
 //! API (`room.sock`) and the session supervisor's (`session.sock`).
 //!
-//! A path names an *endpoint*. On Linux it is a Unix domain socket, exactly as before.
-//! On Windows the path is an ordinary file that holds `prim-ipc1 <127.0.0.1:port> <secret>`:
-//! the server binds a loopback TCP port, writes the file (atomically) under the user's
-//! profile, and every client reads it, connects, and sends the secret before anything
-//! else; a connection that does not start with the secret is dropped. Reading the file
-//! needs the user's own profile permissions, which is the same access check the 0600
-//! socket gave. The stream types are the platform's own (`UnixStream` or `TcpStream`), so
-//! duplicating a handle, shutting down to unblock a reader, timeouts and `TCP_NODELAY`
-//! all keep their usual meaning. (Named pipes were the alternative; see
-//! `windows-w1.md` for why not: a synchronous duplex named pipe serialises a blocked read
-//! against writes on the same handle, which the blocking `Conn` contract forbids.)
+//! A path names an *endpoint*. On Linux it is a Unix domain socket (mode 0600), as always.
+//! On Windows it is only a name: the endpoint is an owner-only named pipe (see `pipe.rs`
+//! for the details), so no file exists at the path, no secret is exchanged, nothing is
+//! left behind when the server dies, and the first pipe instance is both the
+//! single-instance lock and the liveness answer. The client checks who runs the server
+//! before it sends anything.
 //!
-//! [`aio`] is the same thing for tokio. A *stale* endpoint (its owner died) is detected
-//! by a failed connect; callers replace it, as they did with stale socket files.
+//! [`aio`] is the same thing for tokio.
 
 use std::io;
 use std::path::Path;
 
-pub use imp::{bind, connect, Listener, Stream};
+pub use imp::{bind, connect, connect_expecting, Listener, Stream};
 
 /// Tokio flavour of the same endpoints.
 pub mod aio {
@@ -36,7 +30,34 @@ mod imp {
     }
 
     pub fn bind(path: &Path) -> io::Result<Listener> {
-        Listener::bind(path)
+        let l = Listener::bind(path)?;
+        crate::fs::restrict_file(path)?;
+        Ok(l)
+    }
+
+    pub fn alive(path: &Path) -> bool {
+        connect(path).is_ok()
+    }
+
+    /// Connect only if the process serving the socket is `pid` (kernel-reported peer
+    /// credentials), so a command meant for a process we started never reaches another.
+    pub fn connect_expecting(path: &Path, pid: u32) -> io::Result<Stream> {
+        use std::os::fd::AsRawFd;
+        let s = connect(path)?;
+        let mut cred = libc::ucred { pid: 0, uid: 0, gid: 0 };
+        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        // SAFETY: a valid socket and a correctly sized out buffer.
+        let r = unsafe { libc::getsockopt(s.as_raw_fd(), libc::SOL_SOCKET, libc::SO_PEERCRED, &mut cred as *mut _ as *mut libc::c_void, &mut len) };
+        if r != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if cred.pid as u32 != pid {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("the socket is served by pid {}, not by the process this program started (pid {pid})", cred.pid),
+            ));
+        }
+        Ok(s)
     }
 
     pub fn unlink(path: &Path) -> io::Result<()> {
@@ -52,9 +73,25 @@ mod imp {
             Stream::connect(path).await
         }
 
+        /// Connect only if the process serving the socket is `pid` (kernel-reported peer
+        /// credentials), checked on the connection that is then used.
+        pub async fn connect_expecting(path: &Path, pid: u32) -> io::Result<Stream> {
+            let s = Stream::connect(path).await?;
+            let got = s.peer_cred()?.pid();
+            if got != Some(pid as i32) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("the socket is served by pid {got:?}, not by the process this program started (pid {pid})"),
+                ));
+            }
+            Ok(s)
+        }
+
         /// Must be called inside a tokio runtime.
         pub fn bind(path: &Path) -> io::Result<Listener> {
-            Listener::bind(path)
+            let l = Listener::bind(path)?;
+            crate::fs::restrict_file(path)?;
+            Ok(l)
         }
     }
 }
@@ -62,472 +99,30 @@ mod imp {
 #[cfg(windows)]
 mod imp {
     use super::*;
-    use std::io::{Read, Write};
-    use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
-    use std::sync::{Arc, Mutex};
-    use std::time::{Duration, Instant};
+    pub use crate::pipe::{bind, connect, connect_expecting, Listener, Stream};
 
-    pub type Stream = TcpStream;
-
-    const MAGIC: &str = "prim-ipc1";
-    const SECRET_HEX: usize = 64;
-    const NONCE: usize = 16;
-    const MAC: usize = 32;
-    /// The whole handshake, both directions, must finish inside this.
-    const HANDSHAKE_TOTAL: Duration = Duration::from_secs(3);
-    /// Connections still being authenticated; more are dropped unanswered.
-    const MAX_PENDING: usize = 32;
-
-    // ---- the handshake ------------------------------------------------------------------
-    //
-    // client -> server: cn                    (16 random bytes)
-    // server -> client: sn || H(server, cn, sn)   (16 random bytes, 32-byte keyed hash)
-    // client -> server: H(client, cn, sn)
-    //
-    // H is keyed BLAKE3 under the endpoint secret. The secret itself never goes on the wire,
-    // each side proves it holds it over a challenge the other chose, and the two roles hash
-    // different messages so a reply cannot be reflected. The client therefore learns that
-    // the thing on the port is the daemon that wrote the endpoint file before it sends a
-    // single command byte; a stranger that picked up a dead daemon's port learns nothing.
-
-    fn new_secret() -> io::Result<String> {
-        let mut b = [0u8; SECRET_HEX / 2];
-        random(&mut b)?;
-        Ok(b.iter().map(|x| format!("{x:02x}")).collect())
+    pub fn alive(path: &Path) -> bool {
+        crate::pipe::alive(path)
     }
 
-    pub(crate) fn random(b: &mut [u8]) -> io::Result<()> {
-        getrandom::fill(b).map_err(|e| io::Error::other(format!("entropy: {e}")))
-    }
-
-    fn key_of(secret: &str) -> io::Result<[u8; 32]> {
-        let mut k = [0u8; 32];
-        if secret.len() != SECRET_HEX {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "bad endpoint secret"));
-        }
-        for (i, b) in k.iter_mut().enumerate() {
-            *b = u8::from_str_radix(&secret[2 * i..2 * i + 2], 16)
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad endpoint secret"))?;
-        }
-        Ok(k)
-    }
-
-    fn mac(key: &[u8; 32], role: &str, cn: &[u8], sn: &[u8]) -> blake3::Hash {
-        let mut h = blake3::Hasher::new_keyed(key);
-        h.update(MAGIC.as_bytes()).update(role.as_bytes()).update(&[0]).update(cn).update(sn);
-        h.finalize()
-    }
-
-    fn denied(why: &str) -> io::Error {
-        io::Error::new(io::ErrorKind::PermissionDenied, why.to_string())
-    }
-
-    fn read_by(s: &mut TcpStream, buf: &mut [u8], deadline: Instant) -> io::Result<()> {
-        let mut off = 0;
-        while off < buf.len() {
-            let left = deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero());
-            let Some(left) = left else { return Err(io::ErrorKind::TimedOut.into()) };
-            s.set_read_timeout(Some(left))?;
-            match s.read(&mut buf[off..]) {
-                Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
-                Ok(n) => off += n,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
-                    return Err(io::ErrorKind::TimedOut.into())
-                }
-                Err(e) => return Err(e),
-            }
-        }
-        Ok(())
-    }
-
-    fn write_by(s: &mut TcpStream, buf: &[u8], deadline: Instant) -> io::Result<()> {
-        let left = deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero());
-        let Some(left) = left else { return Err(io::ErrorKind::TimedOut.into()) };
-        s.set_write_timeout(Some(left))?;
-        s.write_all(buf)
-    }
-
-    fn client_handshake(s: &mut TcpStream, key: &[u8; 32], deadline: Instant) -> io::Result<()> {
-        let mut cn = [0u8; NONCE];
-        random(&mut cn)?;
-        write_by(s, &cn, deadline)?;
-        let mut reply = [0u8; NONCE + MAC];
-        read_by(s, &mut reply, deadline)?;
-        let (sn, theirs) = reply.split_at(NONCE);
-        let theirs: [u8; MAC] = theirs.try_into().unwrap();
-        // blake3::Hash compares in constant time.
-        if blake3::Hash::from(theirs) != mac(key, "server", &cn, sn) {
-            return Err(denied("the endpoint's owner did not prove it holds the secret"));
-        }
-        write_by(s, mac(key, "client", &cn, sn).as_bytes(), deadline)?;
-        s.set_read_timeout(None)?;
-        s.set_write_timeout(None)
-    }
-
-    fn server_handshake(s: &mut TcpStream, key: &[u8; 32], deadline: Instant) -> io::Result<()> {
-        let mut cn = [0u8; NONCE];
-        read_by(s, &mut cn, deadline)?;
-        let mut sn = [0u8; NONCE];
-        random(&mut sn)?;
-        let mut reply = Vec::with_capacity(NONCE + MAC);
-        reply.extend_from_slice(&sn);
-        reply.extend_from_slice(mac(key, "server", &cn, &sn).as_bytes());
-        write_by(s, &reply, deadline)?;
-        let mut theirs = [0u8; MAC];
-        read_by(s, &mut theirs, deadline)?;
-        if blake3::Hash::from(theirs) != mac(key, "client", &cn, &sn) {
-            return Err(denied("client does not hold the secret"));
-        }
-        s.set_read_timeout(None)?;
-        s.set_write_timeout(None)
-    }
-
-    // ---- the endpoint file ---------------------------------------------------------------
-
-    /// Publish `addr`+`secret` at `path`, replacing any older file in one step. The
-    /// temporary file is created exclusively (unique name) and owner-only from its first
-    /// byte, so the secret is never readable by another account, not even briefly.
-    fn write_endpoint(path: &Path, addr: SocketAddr, secret: &str) -> io::Result<()> {
-        let dir = path.parent().unwrap_or(Path::new("."));
-        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let mut tag = [0u8; 8];
-        random(&mut tag)?;
-        let tmp = dir.join(format!(".{name}.{}.tmp", tag.iter().map(|b| format!("{b:02x}")).collect::<String>()));
-        let mut f = crate::fs::create_private_new(&tmp)?;
-        let r = f.write_all(format!("{MAGIC} {addr} {secret}\n").as_bytes()).and_then(|_| f.flush());
-        drop(f);
-        let r = r.and_then(|_| {
-            // A client reading the old file at this instant can make the rename fail briefly.
-            let mut last = None;
-            for _ in 0..50 {
-                match std::fs::rename(&tmp, path) {
-                    Ok(()) => return Ok(()),
-                    Err(e) => {
-                        last = Some(e);
-                        std::thread::sleep(Duration::from_millis(10));
-                    }
-                }
-            }
-            Err(last.unwrap())
-        });
-        if r.is_err() {
-            let _ = std::fs::remove_file(&tmp);
-        }
-        r
-    }
-
-    fn read_endpoint(path: &Path) -> io::Result<(SocketAddr, String)> {
-        let text = std::fs::read_to_string(path)?;
-        let bad = |why: &str| io::Error::new(io::ErrorKind::InvalidData, format!("{} is not a prim endpoint ({why})", path.display()));
-        let mut it = text.split_whitespace();
-        if it.next() != Some(MAGIC) {
-            return Err(bad("magic"));
-        }
-        let addr: SocketAddr = it.next().and_then(|a| a.parse().ok()).ok_or_else(|| bad("address"))?;
-        // A daemon only ever listens on loopback; anything else in this file is not ours.
-        if !addr.ip().is_loopback() || addr.port() == 0 {
-            return Err(bad("not a loopback address"));
-        }
-        let secret = it.next().filter(|s| s.len() == SECRET_HEX).ok_or_else(|| bad("secret"))?.to_string();
-        key_of(&secret)?;
-        Ok((addr, secret))
-    }
-
-    pub fn connect(path: &Path) -> io::Result<Stream> {
-        let (addr, secret) = read_endpoint(path)?;
-        let key = key_of(&secret)?;
-        let deadline = Instant::now() + HANDSHAKE_TOTAL;
-        let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(2))?;
-        s.set_nodelay(true)?;
-        client_handshake(&mut s, &key, deadline)?;
-        Ok(s)
-    }
-
-    // ---- ownership -----------------------------------------------------------------------
-
-    /// Remove our endpoint file on drop, unless it is no longer ours. Held under the
-    /// listener's lifetime lock, so nobody else can have published in between.
-    struct Owned {
-        path: std::path::PathBuf,
-        secret: String,
-    }
-
-    impl Drop for Owned {
-        fn drop(&mut self) {
-            if read_endpoint(&self.path).is_ok_and(|(_, s)| s == self.secret) {
-                let _ = std::fs::remove_file(&self.path);
-            }
-        }
-    }
-
-    fn lock_path(path: &Path) -> std::path::PathBuf {
-        let mut n = path.file_name().map(|n| n.to_os_string()).unwrap_or_default();
-        n.push(".bind");
-        path.with_file_name(n)
-    }
-
-    /// Everything `bind` does before the first byte is published, in the one order that is
-    /// safe: take the lifetime lock for this endpoint name (a second daemon fails here, it
-    /// never probes, replaces or deletes anything), then open the port.
-    fn prepare(path: &Path) -> io::Result<(std::fs::File, TcpListener, String)> {
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        let lock = crate::fs::lock_exclusive(&lock_path(path)).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::AddrInUse, format!("another process owns the endpoint {}", path.display()))
-        })?;
-        let tcp = TcpListener::bind(("127.0.0.1", 0))?;
-        Ok((lock, tcp, new_secret()?))
-    }
-
-    // ---- blocking listener ---------------------------------------------------------------
-
-    pub struct Listener {
-        rx: Mutex<Receiver<(Stream, SocketAddr)>>,
-        nonblocking: AtomicBool,
-        stop: Arc<AtomicBool>,
-        addr: SocketAddr,
-        acceptor: Option<std::thread::JoinHandle<()>>,
-        // Dropped in this order: the endpoint file goes before the lock that guards it.
-        _owned: Owned,
-        _lock: std::fs::File,
-    }
-
-    pub fn bind(path: &Path) -> io::Result<Listener> {
-        let (lock, tcp, secret) = prepare(path)?;
-        let key = key_of(&secret)?;
-        let addr = tcp.local_addr()?;
-        let (tx, rx) = channel();
-        let stop = Arc::new(AtomicBool::new(false));
-        let pending = Arc::new(AtomicUsize::new(0));
-        let acceptor = {
-            let stop = stop.clone();
-            std::thread::Builder::new().name("ipc-accept".into()).spawn(move || accept_loop(tcp, key, tx, stop, pending))?
-        };
-        if let Err(e) = write_endpoint(path, addr, &secret) {
-            stop.store(true, Ordering::SeqCst);
-            let _ = TcpStream::connect(addr);
-            let _ = acceptor.join();
-            return Err(e);
-        }
-        Ok(Listener {
-            rx: Mutex::new(rx),
-            nonblocking: AtomicBool::new(false),
-            stop,
-            addr,
-            acceptor: Some(acceptor),
-            _owned: Owned { path: path.to_path_buf(), secret },
-            _lock: lock,
-        })
-    }
-
-    /// Accept raw connections and authenticate each on its own thread under a total
-    /// deadline, so a client that connects and stalls costs nobody else anything.
-    fn accept_loop(tcp: TcpListener, key: [u8; 32], tx: Sender<(Stream, SocketAddr)>, stop: Arc<AtomicBool>, pending: Arc<AtomicUsize>) {
-        for conn in tcp.incoming() {
-            if stop.load(Ordering::SeqCst) {
-                return;
-            }
-            let Ok(mut s) = conn else {
-                std::thread::sleep(Duration::from_millis(20));
-                continue;
-            };
-            if pending.fetch_add(1, Ordering::SeqCst) >= MAX_PENDING {
-                pending.fetch_sub(1, Ordering::SeqCst);
-                continue; // dropped unanswered
-            }
-            let (tx, pending2) = (tx.clone(), pending.clone());
-            let spawned = std::thread::Builder::new().name("ipc-auth".into()).spawn(move || {
-                let peer = s.peer_addr();
-                let ok = s.set_nonblocking(false).is_ok()
-                    && server_handshake(&mut s, &key, Instant::now() + HANDSHAKE_TOTAL).is_ok()
-                    && s.set_nodelay(true).is_ok();
-                if let (true, Ok(peer)) = (ok, peer) {
-                    let _ = tx.send((s, peer));
-                }
-                pending2.fetch_sub(1, Ordering::SeqCst);
-            });
-            if spawned.is_err() {
-                pending.fetch_sub(1, Ordering::SeqCst);
-            }
-        }
-    }
-
-    impl Listener {
-        pub fn set_nonblocking(&self, nb: bool) -> io::Result<()> {
-            self.nonblocking.store(nb, Ordering::SeqCst);
-            Ok(())
-        }
-
-        /// The next client that proved it holds the secret (others never appear here).
-        /// Non-blocking mode returns `WouldBlock` at once when there is none.
-        pub fn accept(&self) -> io::Result<(Stream, SocketAddr)> {
-            let rx = self.rx.lock().unwrap();
-            if self.nonblocking.load(Ordering::SeqCst) {
-                return match rx.try_recv() {
-                    Ok(x) => Ok(x),
-                    Err(TryRecvError::Empty) => Err(io::ErrorKind::WouldBlock.into()),
-                    Err(TryRecvError::Disconnected) => Err(io::ErrorKind::BrokenPipe.into()),
-                };
-            }
-            rx.recv().map_err(|_| io::ErrorKind::BrokenPipe.into())
-        }
-    }
-
-    impl Drop for Listener {
-        fn drop(&mut self) {
-            self.stop.store(true, Ordering::SeqCst);
-            // Wake the blocked accept so the port is really closed when drop returns.
-            let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(500)).map(|s| s.shutdown(Shutdown::Both));
-            if let Some(t) = self.acceptor.take() {
-                let _ = t.join();
-            }
-        }
-    }
-
-    #[cfg(test)]
-    pub fn __read_endpoint_for_tests(p: &Path) -> io::Result<(SocketAddr, String)> {
-        read_endpoint(p)
-    }
-
-    #[cfg(test)]
-    pub fn __mac_for_tests(secret: &str, role: &str, cn: &[u8], sn: &[u8]) -> [u8; 32] {
-        *mac(&key_of(secret).unwrap(), role, cn, sn).as_bytes()
-    }
-
+    /// Nothing to remove: a pipe name exists exactly as long as its server does.
     pub fn unlink(_: &Path) -> io::Result<()> {
         Ok(())
     }
 
-    // ---- tokio flavour -------------------------------------------------------------------
-
-    pub mod aio {
-        use super::*;
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        pub use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
-        pub use tokio::net::TcpStream as Stream;
-
-        async fn client_hs(s: &mut Stream, key: &[u8; 32]) -> io::Result<()> {
-            let mut cn = [0u8; NONCE];
-            random(&mut cn)?;
-            s.write_all(&cn).await?;
-            let mut reply = [0u8; NONCE + MAC];
-            s.read_exact(&mut reply).await?;
-            let (sn, theirs) = reply.split_at(NONCE);
-            let theirs: [u8; MAC] = theirs.try_into().unwrap();
-            if blake3::Hash::from(theirs) != mac(key, "server", &cn, sn) {
-                return Err(denied("the endpoint's owner did not prove it holds the secret"));
-            }
-            s.write_all(mac(key, "client", &cn, sn).as_bytes()).await
-        }
-
-        async fn server_hs(s: &mut Stream, key: &[u8; 32]) -> io::Result<()> {
-            let mut cn = [0u8; NONCE];
-            s.read_exact(&mut cn).await?;
-            let mut sn = [0u8; NONCE];
-            random(&mut sn)?;
-            let mut reply = Vec::with_capacity(NONCE + MAC);
-            reply.extend_from_slice(&sn);
-            reply.extend_from_slice(mac(key, "server", &cn, &sn).as_bytes());
-            s.write_all(&reply).await?;
-            let mut theirs = [0u8; MAC];
-            s.read_exact(&mut theirs).await?;
-            if blake3::Hash::from(theirs) != mac(key, "client", &cn, &sn) {
-                return Err(denied("client does not hold the secret"));
-            }
-            Ok(())
-        }
-
-        pub async fn connect(path: &Path) -> io::Result<Stream> {
-            let (addr, secret) = read_endpoint(path)?;
-            let key = key_of(&secret)?;
-            let timed = |_| io::Error::new(io::ErrorKind::TimedOut, "endpoint did not answer in time");
-            tokio::time::timeout(HANDSHAKE_TOTAL, async {
-                let mut s = Stream::connect(addr).await?;
-                s.set_nodelay(true)?;
-                client_hs(&mut s, &key).await?;
-                Ok(s)
-            })
-            .await
-            .map_err(timed)?
-        }
-
-        pub struct Listener {
-            rx: tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<(Stream, SocketAddr)>>,
-            acceptor: tokio::task::JoinHandle<()>,
-            _owned: Owned,
-            _lock: std::fs::File,
-        }
-
-        /// Must be called inside a tokio runtime.
-        pub fn bind(path: &Path) -> io::Result<Listener> {
-            let (lock, std_l, secret) = prepare(path)?;
-            std_l.set_nonblocking(true)?;
-            let key = key_of(&secret)?;
-            let addr = std_l.local_addr()?;
-            let tcp = tokio::net::TcpListener::from_std(std_l)?;
-            write_endpoint(path, addr, &secret)?;
-            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-            let pending = Arc::new(AtomicUsize::new(0));
-            let acceptor = tokio::spawn(async move {
-                loop {
-                    let Ok((mut s, peer)) = tcp.accept().await else {
-                        tokio::time::sleep(Duration::from_millis(20)).await;
-                        continue;
-                    };
-                    if pending.fetch_add(1, Ordering::SeqCst) >= MAX_PENDING {
-                        pending.fetch_sub(1, Ordering::SeqCst);
-                        continue;
-                    }
-                    let (tx, pending2) = (tx.clone(), pending.clone());
-                    tokio::spawn(async move {
-                        let ok = matches!(tokio::time::timeout(HANDSHAKE_TOTAL, server_hs(&mut s, &key)).await, Ok(Ok(())))
-                            && s.set_nodelay(true).is_ok();
-                        if ok {
-                            let _ = tx.send((s, peer));
-                        }
-                        pending2.fetch_sub(1, Ordering::SeqCst);
-                    });
-                }
-            });
-            Ok(Listener {
-                rx: tokio::sync::Mutex::new(rx),
-                acceptor,
-                _owned: Owned { path: path.to_path_buf(), secret },
-                _lock: lock,
-            })
-        }
-
-        impl Listener {
-            /// The next client that proved it holds the secret; others never appear.
-            pub async fn accept(&self) -> io::Result<(Stream, SocketAddr)> {
-                self.rx.lock().await.recv().await.ok_or_else(|| io::ErrorKind::BrokenPipe.into())
-            }
-        }
-
-        impl Drop for Listener {
-            fn drop(&mut self) {
-                // Closes the port (the task owns it) before the endpoint file goes.
-                self.acceptor.abort();
-            }
-        }
-    }
+    pub use crate::pipe::aio;
 }
 
 /// Forget the endpoint at `path` as its owner is gone (Linux: the stale socket file is
-/// removed). On Windows this does nothing: a listener removes its own endpoint if it is
-/// still the owner when it closes, and a new one replaces a stale file under its lock, so
-/// no caller ever deletes a file another daemon may have just published.
+/// removed). On Windows this does nothing: the pipe name goes with its last handle.
 pub fn unlink(path: &Path) -> io::Result<()> {
     imp::unlink(path)
 }
 
-/// Does something answer at `path` right now?
+/// Does something answer at `path` right now? On Windows this never connects, so asking
+/// cannot disturb the server or make a start fail.
 pub fn alive(path: &Path) -> bool {
-    connect(path).is_ok()
+    imp::alive(path)
 }
 
 #[cfg(test)]
@@ -540,6 +135,38 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d.join("e.sock")
+    }
+
+    #[test]
+    fn a_connection_bound_to_a_pid_is_refused_when_another_process_serves() {
+        let p = endpoint("expect");
+        let l = bind(&p).unwrap();
+        let server = std::thread::spawn(move || {
+            // Everything any client sent, until the one that is allowed through has written.
+            // (A refused client may or may not be seen here at all: one that left before it
+            // was served is dropped. Either way it must have sent nothing.)
+            let mut got = Vec::new();
+            loop {
+                let (mut s, _) = l.accept().unwrap();
+                let mut b = Vec::new();
+                let _ = s.read_to_end(&mut b);
+                let done = !b.is_empty();
+                got.push(b);
+                if done {
+                    return got;
+                }
+            }
+        });
+        let wrong = std::process::id().wrapping_add(1);
+        let e = connect_expecting(&p, wrong).err().expect("a server with another pid must be refused");
+        assert_ne!(e.kind(), std::io::ErrorKind::NotFound, "{e}");
+        let mut c = connect_expecting(&p, std::process::id()).unwrap();
+        c.write_all(b"ok").unwrap();
+        drop(c);
+        let got = server.join().unwrap();
+        let (last, before) = got.split_last().unwrap();
+        assert_eq!(last, b"ok");
+        assert!(before.iter().all(|b| b.is_empty()), "bytes reached a server that was not the expected process: {before:?}");
     }
 
     #[test]
@@ -562,15 +189,18 @@ mod tests {
         r.read_exact(&mut got).unwrap();
         assert_eq!(&got, b"hello");
         // A reader blocked on one handle returns when another handle shuts the stream down.
-        let reader = std::thread::spawn(move || {
+        let (done, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
             let mut b = [0u8; 1];
-            r.read(&mut b).unwrap_or(0)
+            let _ = done.send(r.read(&mut b).unwrap_or(0));
         });
         std::thread::sleep(std::time::Duration::from_millis(100));
         c.shutdown(std::net::Shutdown::Both).unwrap();
-        assert_eq!(reader.join().unwrap(), 0);
+        let n = done_rx.recv_timeout(std::time::Duration::from_secs(5)).expect("a reader stayed blocked after shutdown");
+        assert_eq!(n, 0);
+        drop(c);
         server.join().unwrap();
-        std::fs::remove_dir_all(p.parent().unwrap()).unwrap();
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
     }
 
     #[test]
@@ -578,7 +208,7 @@ mod tests {
         let p = endpoint("none");
         assert!(connect(&p).is_err());
         assert!(!alive(&p));
-        std::fs::remove_dir_all(p.parent().unwrap()).unwrap();
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
     }
 
     #[test]
@@ -586,11 +216,9 @@ mod tests {
         let p = endpoint("stale");
         let l = bind(&p).unwrap();
         assert!(alive(&p));
-        // Drain the probe's connection so the drop below is the only thing that changes.
-        l.set_nonblocking(true).unwrap();
         drop(l);
         assert!(!alive(&p), "after the listener is gone the endpoint must not answer");
-        std::fs::remove_dir_all(p.parent().unwrap()).unwrap();
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
     }
 
     #[tokio::test]
@@ -604,216 +232,26 @@ mod tests {
             let mut b = [0u8; 3];
             rd.read_exact(&mut b).await.unwrap();
             wr.write_all(&[b[2], b[1], b[0]]).await.unwrap();
+            let mut rest = Vec::new();
+            let _ = rd.read_to_end(&mut rest).await;
         });
         let mut c = aio::connect(&p).await.unwrap();
         c.write_all(&[1, 2, 3]).await.unwrap();
         let mut got = [0u8; 3];
         c.read_exact(&mut got).await.unwrap();
         assert_eq!(got, [3, 2, 1]);
+        drop(c);
         server.await.unwrap();
-        std::fs::remove_dir_all(p.parent().unwrap()).unwrap();
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
     }
 
-    /// The Windows endpoint is a TCP port: a client that does not know the secret must
-    /// not get a session, and must not stop real clients from connecting afterwards.
-    #[cfg(windows)]
+    #[cfg(unix)]
     #[test]
-    fn a_client_without_the_secret_never_reaches_accept_and_does_not_block_the_next() {
-        let p = endpoint("secret");
-        let l = bind(&p).unwrap();
-        let (addr, _) = super::imp::__read_endpoint_for_tests(&p).unwrap();
-        let server = std::thread::spawn(move || {
-            let (mut s, _) = l.accept().unwrap();
-            let mut b = [0u8; 2];
-            s.read_exact(&mut b).unwrap();
-            assert_eq!(&b, b"ok");
-        });
-        let mut bad = std::net::TcpStream::connect(addr).unwrap();
-        bad.write_all(&[b'x'; 80]).unwrap();
-        let mut good = connect(&p).unwrap();
-        good.write_all(b"ok").unwrap();
-        server.join().unwrap();
-        std::fs::remove_dir_all(p.parent().unwrap()).unwrap();
-    }
-
-    /// The raw secret is never sent: a server that logs everything it receives sees
-    /// nonces and a keyed hash only.
-    #[cfg(windows)]
-    #[test]
-    fn the_secret_itself_never_crosses_the_wire() {
-        let p = endpoint("nowire");
-        let l = bind(&p).unwrap();
-        let (_, secret) = super::imp::__read_endpoint_for_tests(&p).unwrap();
-        let (addr, _) = super::imp::__read_endpoint_for_tests(&p).unwrap();
-        // A man in the middle on the port: speak the protocol as a client with a wrong
-        // secret, record what the real server answers.
-        let mut c = std::net::TcpStream::connect(addr).unwrap();
-        let cn = [7u8; 16];
-        c.write_all(&cn).unwrap();
-        let mut reply = [0u8; 48];
-        c.read_exact(&mut reply).unwrap();
-        let text = String::from_utf8_lossy(&reply).into_owned();
-        assert!(!text.contains(&secret));
-        // And the server's proof is exactly the keyed hash for its role.
-        let want = super::imp::__mac_for_tests(&secret, "server", &cn, &reply[..16]);
-        assert_eq!(&reply[16..], &want);
-        drop(l);
-        std::fs::remove_dir_all(p.parent().unwrap()).unwrap();
-    }
-}
-
-#[cfg(all(test, windows))]
-mod hardening_tests {
-    use super::*;
-    use std::io::{Read, Write};
-    use std::net::{TcpListener, TcpStream};
-    use std::sync::{Arc, Barrier, Mutex};
-    use std::time::{Duration, Instant};
-
-    fn endpoint(name: &str) -> std::path::PathBuf {
-        let d = std::env::temp_dir().join(format!("prim-sys-ipcH-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        d.join("e.sock")
-    }
-
-    /// A crash leaves the endpoint file behind; later something else owns the port. The
-    /// client must neither call that "alive" nor hand it any secret.
-    #[test]
-    fn a_stale_endpoint_whose_port_was_reused_is_not_alive_and_gets_no_secret() {
-        let p = endpoint("reuse");
-        let l = bind(&p).unwrap();
-        let text = std::fs::read_to_string(&p).unwrap();
-        let (addr, secret) = super::imp::__read_endpoint_for_tests(&p).unwrap();
-        drop(l);
-        std::fs::write(&p, &text).unwrap(); // what a crash leaves
-        let dummy = TcpListener::bind(addr).unwrap();
-        dummy.set_nonblocking(true).unwrap();
-        let got = Arc::new(Mutex::new(Vec::new()));
-        let t = {
-            let got = got.clone();
-            std::thread::spawn(move || {
-                let end = Instant::now() + Duration::from_secs(4);
-                while Instant::now() < end {
-                    if let Ok((mut s, _)) = dummy.accept() {
-                        s.set_nonblocking(false).unwrap();
-                        s.set_read_timeout(Some(Duration::from_millis(800))).unwrap();
-                        let mut b = [0u8; 256];
-                        while let Ok(n) = s.read(&mut b) {
-                            if n == 0 {
-                                break;
-                            }
-                            got.lock().unwrap().extend_from_slice(&b[..n]);
-                        }
-                        return;
-                    }
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-            })
-        };
-        assert!(!alive(&p), "an impostor on the old port must not count as the daemon");
-        t.join().unwrap();
-        let seen = String::from_utf8_lossy(&got.lock().unwrap()).into_owned();
-        assert!(!seen.contains(&secret), "the endpoint secret was sent to a stranger: {seen:?}");
-        std::fs::remove_dir_all(p.parent().unwrap()).unwrap();
-    }
-
-    #[test]
-    fn an_endpoint_that_names_a_non_loopback_address_is_rejected() {
-        let p = endpoint("remote");
-        std::fs::write(&p, format!("prim-ipc1 192.0.2.7:9 {}\n", "ab".repeat(32))).unwrap();
-        let t = Instant::now();
-        let e = connect(&p).unwrap_err();
-        assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{e}");
-        assert!(t.elapsed() < Duration::from_millis(500), "must not even dial it");
-        std::fs::remove_dir_all(p.parent().unwrap()).unwrap();
-    }
-
-    #[test]
-    fn two_concurrent_binds_one_wins_and_the_loser_leaves_the_winners_endpoint_alone() {
-        for round in 0..8 {
-            let p = endpoint(&format!("race{round}"));
-            let gate = Arc::new(Barrier::new(2));
-            let ts: Vec<_> = (0..2)
-                .map(|_| {
-                    let (p, gate) = (p.clone(), gate.clone());
-                    std::thread::spawn(move || {
-                        gate.wait();
-                        bind(&p)
-                    })
-                })
-                .collect();
-            let r: Vec<_> = ts.into_iter().map(|t| t.join().unwrap()).collect();
-            let wins: Vec<_> = r.into_iter().filter_map(Result::ok).collect();
-            assert_eq!(wins.len(), 1, "round {round}: exactly one daemon may own the endpoint");
-            let l = wins.into_iter().next().unwrap();
-            let server = std::thread::spawn(move || {
-                let _ = l.accept();
-                l
-            });
-            assert!(connect(&p).is_ok(), "round {round}: the loser's exit must not have removed the winner's endpoint");
-            drop(server.join().unwrap());
-            std::fs::remove_dir_all(p.parent().unwrap()).unwrap();
-        }
-    }
-
-    /// A client that connects and says nothing must not hold up the next client.
-    #[test]
-    fn a_stalled_hello_does_not_delay_a_real_client() {
-        let p = endpoint("stall");
-        let l = bind(&p).unwrap();
-        let (addr, _) = super::imp::__read_endpoint_for_tests(&p).unwrap();
-        let mut stalled = TcpStream::connect(addr).unwrap();
-        stalled.write_all(b"partial").unwrap();
-        let start = Instant::now();
-        let server = std::thread::spawn(move || loop {
-            if let Ok(x) = l.accept() {
-                return (x, start.elapsed());
-            }
-        });
-        let _c = connect(&p).unwrap();
-        let (_, took) = server.join().unwrap();
-        assert!(took < Duration::from_millis(1000), "the real client waited {took:?} behind a stalled one");
-        drop(stalled);
-        std::fs::remove_dir_all(p.parent().unwrap()).unwrap();
-    }
-
-    /// The session polls a non-blocking accept so it can see its quit flag.
-    #[test]
-    fn a_non_blocking_accept_returns_at_once_even_with_a_stalled_client_waiting() {
-        let p = endpoint("poll");
-        let l = bind(&p).unwrap();
-        let (addr, _) = super::imp::__read_endpoint_for_tests(&p).unwrap();
-        let mut stalled = TcpStream::connect(addr).unwrap();
-        stalled.write_all(b"x").unwrap();
-        l.set_nonblocking(true).unwrap();
-        let mut worst = Duration::ZERO;
-        for _ in 0..20 {
-            let t = Instant::now();
-            let r = l.accept();
-            worst = worst.max(t.elapsed());
-            assert!(r.is_err());
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        assert!(worst < Duration::from_millis(300), "one accept call took {worst:?}");
-        drop(stalled);
-        drop(l);
-        std::fs::remove_dir_all(p.parent().unwrap()).unwrap();
-    }
-
-    /// The endpoint holds the live secret: only its owner may read it, from the first byte.
-    #[test]
-    fn the_published_endpoint_file_is_readable_by_the_current_user_only() {
-        let p = endpoint("acl");
+    fn a_unix_endpoint_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let p = endpoint("mode");
         let _l = bind(&p).unwrap();
-        let r = crate::acl_test::report(&p);
-        let me = crate::acl_test::current_sid();
-        assert!(r.protected, "the DACL must not inherit from the directory");
-        assert_eq!(r.entries, vec![(me, "Allow".to_string())]);
-        // No leftovers from the temporary file used to publish it.
-        let names: Vec<_> = std::fs::read_dir(p.parent().unwrap()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
-        assert!(!names.iter().any(|n| n.ends_with(".tmp")), "{names:?}");
-        drop(_l);
-        std::fs::remove_dir_all(p.parent().unwrap()).unwrap();
+        assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
     }
 }

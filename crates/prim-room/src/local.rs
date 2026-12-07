@@ -742,6 +742,9 @@ pub async fn bind(path: &Path) -> std::io::Result<Listener> {
     if let Some(dir) = path.parent() {
         prim_sys::fs::private_dir(dir)?;
     }
+    // Windows: the endpoint is a pipe name, so there is nothing on disk to find stale and
+    // a second daemon is refused by `bind` itself (`AddrInUse`).
+    #[cfg(unix)]
     if path.exists() {
         if prim_sys::ipc::aio::connect(path).await.is_ok() {
             return Err(std::io::Error::new(
@@ -751,9 +754,7 @@ pub async fn bind(path: &Path) -> std::io::Result<Listener> {
         }
         prim_sys::ipc::unlink(path)?;
     }
-    let l = prim_sys::ipc::aio::bind(path)?;
-    prim_sys::fs::restrict_file(path)?;
-    Ok(l)
+    prim_sys::ipc::aio::bind(path)
 }
 
 /// Accept clients until the task is aborted.
@@ -1025,6 +1026,16 @@ impl Client {
     pub async fn connect(path: &Path) -> std::io::Result<Client> {
         Ok(Client {
             stream: prim_sys::ipc::aio::connect(path).await?,
+            next_req: 1,
+            backlog: Default::default(),
+        })
+    }
+
+    /// Like [`Client::connect`], but only to the process `pid`: any other server is refused
+    /// before a byte is sent.
+    pub async fn connect_expecting(path: &Path, pid: u32) -> std::io::Result<Client> {
+        Ok(Client {
+            stream: prim_sys::ipc::aio::connect_expecting(path, pid).await?,
             next_req: 1,
             backlog: Default::default(),
         })

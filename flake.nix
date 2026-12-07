@@ -19,6 +19,8 @@
     # the pinned aarch64 gcc as linker. Binaries get the system loader and no Nix rpath so they run on the Frame.
     arm = pkgs.pkgsCross.aarch64-multiplatform;
   in {
+    # The patched engine for Windows (`nix build .#godot-windows`).
+    packages.x86_64-linux.godot-windows = import ./build-support/godot/windows.nix { inherit pkgs; };
     devShells.x86_64-linux.windows = pkgs.mkShell {
       packages = with pkgs; [ cargo mingw.buildPackages.rustc pkg-config cmake ninja zstd
         (python3.withPackages (ps: [ ps.jinja2 ps.mako ])) mingw.stdenv.cc binutils ];

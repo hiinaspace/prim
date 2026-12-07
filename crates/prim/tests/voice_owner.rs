@@ -394,6 +394,99 @@ fn voice_does_not_outlive_its_session() {
     assert!(died, "the voice process {voice} outlived its session");
 }
 
+/// The session is the app root: the room daemon it started is its child and ends with it,
+/// even when the session is killed without a chance to clean up. (A daemon that outlived
+/// its session used to be adopted by the next one; that no longer exists.)
+#[test]
+fn the_room_daemon_does_not_outlive_its_session() {
+    let mut rig = Rig::start();
+    let daemon = rig.status().room_pid.expect("the session reports the daemon it started");
+    assert!(!pid_dead(daemon));
+    signal(rig.session.id(), libc::SIGKILL);
+    let _ = rig.session.wait();
+    let died = (0..100).any(|_| {
+        std::thread::sleep(Duration::from_millis(100));
+        pid_dead(daemon)
+    });
+    if !died {
+        signal(daemon, libc::SIGKILL); // this test started it
+    }
+    assert!(died, "the room daemon {daemon} outlived its session");
+}
+
+/// A daemon the session did not start (run by hand, or left by an older build) is nobody's
+/// to adopt or stop: the session reports no room, refuses to start one over it, and a quit
+/// leaves the daemon running.
+/// A helper process that ends when the test does, however it ends (an assertion unwinding
+/// included): killed and waited for the moment it exists.
+pub struct Reaped(pub std::process::Child);
+impl std::ops::Deref for Reaped {
+    type Target = std::process::Child;
+    fn deref(&self) -> &std::process::Child {
+        &self.0
+    }
+}
+impl std::ops::DerefMut for Reaped {
+    fn deref_mut(&mut self) -> &mut std::process::Child {
+        &mut self.0
+    }
+}
+impl Drop for Reaped {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+fn a_session_does_not_adopt_or_stop_a_daemon_it_did_not_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("run/room.sock");
+    std::fs::create_dir_all(sock.parent().unwrap()).unwrap();
+    let mut daemon = Command::new(PRIM)
+        .args(["room", "found", "--relay=none"])
+        .arg(format!("--bind=127.0.0.1:{}", free_port()))
+        .arg(format!("--socket={}", sock.display()))
+        .arg(format!("--state-dir={}", dir.path().join("room-state").display()))
+        .env("XDG_STATE_HOME", dir.path().join("state"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map(Reaped)
+        .unwrap();
+    wait_for(15, "the by-hand daemon answers", || prim_sys::ipc::alive(&sock).then_some(()));
+    let mut session = Command::new(PRIM)
+        .args(["session", "--socket"])
+        .arg(&sock)
+        .env("XDG_STATE_HOME", dir.path().join("state"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map(Reaped)
+        .unwrap();
+    let mut sc = SessionClient::new(&sock);
+    sc.timeout = Duration::from_secs(8);
+    let st = wait_for(15, "the session answers", || sc.status().ok());
+    assert_eq!(st.room, "none", "the session adopted a daemon it did not start");
+    assert_eq!(st.room_pid, None);
+    let e = sc
+        .call(&SessionRequest::Create { name: "x".into(), args: vec![] })
+        .expect_err("a room was started over a daemon the session does not own");
+    assert!(e.to_string().contains("did not start"), "{e}");
+    // Leave and cancel are about the session's own daemon: they must not touch this one.
+    let _ = sc.call(&SessionRequest::Leave);
+    let _ = sc.call(&SessionRequest::Cancel);
+    let _ = sc.call(&SessionRequest::Quit);
+    let _ = session.wait();
+    std::thread::sleep(Duration::from_millis(500));
+    let still = prim_sys::ipc::alive(&sock) && matches!(daemon.try_wait(), Ok(None));
+    let _ = daemon.kill();
+    let _ = daemon.wait();
+    assert!(still, "the session stopped a daemon it did not start");
+}
+
 // ---- round 4: what a click does when voice cannot answer ----------------------------------
 
 /// The microphone is live, then the voice process is frozen.

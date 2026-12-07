@@ -23,15 +23,24 @@ pub trait Transport: Send + Sync + 'static {
     fn describe(&self) -> String;
 }
 
-/// The daemon's local endpoint (a Unix socket, or on Windows the loopback endpoint file;
+/// The daemon's local endpoint (a Unix socket, or on Windows an owner-only named pipe;
 /// see `prim_sys::ipc`).
 pub struct LocalTransport {
     pub path: std::path::PathBuf,
+    /// When set, every connection is refused unless the process serving the endpoint is
+    /// exactly this one (for commands that must reach only a process we started).
+    pub expect_pid: Option<u32>,
 }
 
 impl LocalTransport {
     pub fn new(path: impl Into<std::path::PathBuf>) -> Self {
-        Self { path: path.into() }
+        Self { path: path.into(), expect_pid: None }
+    }
+
+    /// Only ever talk to the process `pid`; any other server is refused before a byte is sent.
+    pub fn expecting(mut self, pid: u32) -> Self {
+        self.expect_pid = Some(pid);
+        self
     }
 }
 
@@ -64,7 +73,11 @@ impl Conn for LocalConn {
 
 impl Transport for LocalTransport {
     fn connect(&self) -> std::io::Result<Box<dyn Conn>> {
-        Ok(Box::new(LocalConn(prim_sys::ipc::connect(&self.path)?)))
+        let s = match self.expect_pid {
+            Some(pid) => prim_sys::ipc::connect_expecting(&self.path, pid)?,
+            None => prim_sys::ipc::connect(&self.path)?,
+        };
+        Ok(Box::new(LocalConn(s)))
     }
     fn describe(&self) -> String {
         // Logs and tools grep for the old `unix:` prefix on Linux; keep it there.

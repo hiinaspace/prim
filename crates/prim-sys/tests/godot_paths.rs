@@ -46,3 +46,25 @@ fn on_windows_godot_falls_back_like_prim_sys_does() {
     // The runtime directory is %LOCALAPPDATA%\prim\run, as in prim-sys.
     assert!(client("main.gd").contains("path_join(\"prim/run/rt.sock\")"));
 }
+
+/// Rust's `temp_dir()` on Windows tries `TMP`, then `TEMP`, then `USERPROFILE`.
+#[test]
+fn godot_temp_fallback_follows_rusts_order() {
+    let main = client("main.gd");
+    let tmp = main.find("get_environment(\"TMP\")").expect("TMP is read first");
+    let temp = main.find("get_environment(\"TEMP\")").expect("TEMP second");
+    assert!(tmp < temp, "TMP before TEMP, as std::env::temp_dir");
+}
+
+/// prim-sys config_home on Windows ends in `.`, never in `HOME/.config`.
+#[test]
+fn the_home_fallback_is_not_used_on_windows() {
+    let vp = client("ui/voice_panel.gd");
+    for (i, l) in vp.lines().enumerate() {
+        if l.contains("get_environment(\"HOME\")") && !l.trim_start().starts_with('#') {
+            let lines: Vec<&str> = vp.lines().collect();
+            let ctx = lines[i.saturating_sub(2)..=i].join("\n");
+            assert!(ctx.contains("OS.get_name() != \"Windows\""), "voice_panel.gd:{}: HOME is read on Windows too: {l}", i + 1);
+        }
+    }
+}

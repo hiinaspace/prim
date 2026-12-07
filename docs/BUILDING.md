@@ -185,6 +185,18 @@ The layout expected by the packaging tool is explicit in its seed map. This is a
 working prototype recipe, not yet a single clean-room Windows CI derivation.
 The Windows launchers set the working directory and helper-tool PATH explicitly.
 
+### Windows engine as a flake output (W3)
+
+`nix build .#godot-windows` cross-builds the patched engine (the same seven patches) with
+nixpkgs' mingw-w64: `bin/prim-client.exe` (`template_debug`, about 82 MB) and
+`prim-client.console.exe` (a wrapper that waits for the real exe; use the plain exe for
+scripted runs). Cold build: about 16 minutes on the CI mirror (7 CPUs), 5.5 minutes with 12
+cores. It has no libmpv-zero or Steam Audio, so the client reports "no libmpv-zero video
+runtime" and has no video. Export the client PCK with any 4.7.2 editor and a Linux
+`libprim_native.so` present (`--export-pack Windows prim-client.pck` from `client/`), put
+`prim.exe`, `prim-client.exe`, `prim-client.pck` and `prim_native.dll` in one folder, and run
+`scripts/windows-play.ps1`. `scripts/windows-smoke.ps1 -Engine ... -Bot ...` is the check.
+
 ### Quick Windows test zip (reuse a built engine)
 
 `scripts/build-windows.sh --base DIR` produces an unpublished test zip when a full

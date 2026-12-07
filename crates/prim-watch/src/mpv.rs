@@ -5,7 +5,7 @@
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use prim_sys::proc::{Child, Io, Spawn};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
@@ -38,35 +38,31 @@ impl Mpv {
     /// Start mpv idle (window open, nothing loaded) with an IPC socket at `sock`.
     pub fn spawn(exe: &str, sock: &Path, extra: &[String]) -> Result<Mpv> {
         let _ = std::fs::remove_file(sock);
-        let mut c = Command::new(exe);
-        c.args([
-            "--idle=yes",
-            "--force-window=yes",
-            // Stay on the last frame at the end, so "finished" and "dropped early" are
-            // both visible as a loaded file at end of file.
-            "--keep-open=yes",
-            "--pause",
-            "--no-resume-playback",
-            "--save-position-on-quit=no",
-            "--loop-file=no",
-            "--loop-playlist=no",
-            "--title=Prim: watch together",
-            "--msg-level=all=warn",
-        ])
-        .arg(format!("--input-ipc-server={}", sock.display()))
-        .args(extra)
-        .stdin(Stdio::null());
-        // mpv must not outlive this process (Linux: parent-death SIGKILL; Windows: Job Object).
-        prim_sys::proc::tie_to_parent(&mut c, true).context("could not arrange for mpv to die with this process")?;
-        let mut me_child = c
-            .spawn()
-            .with_context(|| format!("could not start {exe}: is mpv installed? (or set PRIM_MPV)"))?;
-        if let Err(e) = prim_sys::proc::adopt(&me_child) {
-            // Never drop a live child we could not tie down.
-            let _ = me_child.kill();
-            let _ = me_child.wait();
-            return Err(e).context("could not tie mpv to this process");
-        }
+        // mpv must not outlive this process (Linux: parent-death SIGKILL; Windows: it is
+        // created inside the kill-on-close Job Object, so there is no moment it is outside).
+        let mut me_child = prim_sys::proc::spawn_tied(
+            Spawn::new(exe)
+                .args([
+                    "--idle=yes",
+                    "--force-window=yes",
+                    // Stay on the last frame at the end, so "finished" and "dropped early" are
+                    // both visible as a loaded file at end of file.
+                    "--keep-open=yes",
+                    "--pause",
+                    "--no-resume-playback",
+                    "--save-position-on-quit=no",
+                    "--loop-file=no",
+                    "--loop-playlist=no",
+                    "--title=Prim: watch together",
+                    "--msg-level=all=warn",
+                ])
+                .arg(format!("--input-ipc-server={}", sock.display()))
+                .args(extra)
+                .stdin(Io::Null)
+                .stdout(Io::Inherit)
+                .stderr(Io::Inherit),
+        )
+        .with_context(|| format!("could not start {exe}: is mpv installed? (or set PRIM_MPV)"))?;
         let child_pid = me_child.id();
         let deadline = Instant::now() + Duration::from_secs(15);
         let stream = loop {

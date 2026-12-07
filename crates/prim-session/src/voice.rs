@@ -16,7 +16,7 @@
 //! - The voice process dies with this session (parent-death signal, see `procs`).
 
 use std::path::{Path, PathBuf};
-use std::process::Child;
+use prim_sys::proc::Child;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 

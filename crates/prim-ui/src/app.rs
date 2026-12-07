@@ -119,6 +119,7 @@ pub struct App {
     handle: Option<Handle>,
     attaching: Option<Receiver<std::io::Result<Handle>>>,
     last_probe: Instant,
+    probe: supervise::AliveProbe,
     /// A background daemon start or stop in progress, with what the user sees.
     busy: Option<(String, Receiver<Result<(), String>>)>,
     voice: Voice,
@@ -164,6 +165,7 @@ impl App {
             handle: None,
             attaching: None,
             last_probe: Instant::now() - Duration::from_secs(10),
+            probe: supervise::AliveProbe::new(),
             busy: None,
             sent_clients: None,
             name_edit: default_name,
@@ -243,7 +245,12 @@ impl App {
         if !url.is_empty() {
             args.push(url.to_string());
         }
-        if let Err(e) = self.watch.start(&args) {
+        // The helper lives as long as the session (the app root), so it needs the session's pid.
+        let started = prim_client::session::SessionClient::new(&self.socket)
+            .status()
+            .map_err(|e| anyhow::anyhow!("Prim's session is not running ({e})"))
+            .and_then(|st| self.watch.start(&args, st.pid, st.start));
+        if let Err(e) = started {
             self.watch.state = ProcState::Failed(e.to_string());
         }
     }
@@ -337,13 +344,10 @@ impl App {
             }
         }
         // Attach to a running daemon, or notice that there is none.
-        if self.handle.is_none()
-            && self.attaching.is_none()
-            && self.busy.is_none()
-            && self.last_probe.elapsed() > Duration::from_millis(800)
-        {
-            self.last_probe = Instant::now();
-            if supervise::daemon_alive(&self.socket) {
+        if self.handle.is_none() && self.attaching.is_none() && self.busy.is_none() {
+            // The probe runs on a worker thread: a stale endpoint can make a connect take
+            // seconds, and the window must not freeze for it.
+            if self.probe.poll() == Some(true) {
                 let (tx, rx) = channel();
                 let socket = self.socket.clone();
                 let opts = self.opts();
@@ -351,6 +355,9 @@ impl App {
                     let _ = tx.send(client::attach(&socket, opts).await);
                 });
                 self.attaching = Some(rx);
+            } else if !self.probe.in_flight() && self.last_probe.elapsed() > Duration::from_millis(800) {
+                self.last_probe = Instant::now();
+                self.probe.begin(&self.socket);
             }
         }
         // Tell the room which of our programs are running.

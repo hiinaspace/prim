@@ -147,9 +147,16 @@ pub struct SessionStatus {
     pub pid: u32,
     /// "none" (no daemon), "starting", "up" or "failed" (see `error`).
     pub room: String,
-    /// What the pending start is doing: "found", "join", "resume", or "attached" when the
-    /// daemon was already running when the session came up.
+    /// What the pending start is doing: "found", "join" or "resume". (The session never
+    /// takes over a daemon it did not start.)
     pub kind: String,
+    /// Process id of the room daemon this session started; it dies with the session.
+    #[serde(default)]
+    pub room_pid: Option<u32>,
+    /// The session's own start token (`prim_sys::proc::start_token`), so a helper can tell
+    /// that this pid still names this session.
+    #[serde(default)]
+    pub start: Option<String>,
     #[serde(default)]
     pub error: String,
     pub room_socket: String,
@@ -177,6 +184,9 @@ fn io_err(m: impl ToString) -> std::io::Error {
 pub struct SessionClient {
     pub socket: PathBuf,
     pub timeout: Duration,
+    /// If set, only a session that is this process is talked to (the connection is refused
+    /// before a byte is sent otherwise): for commands meant for a session this program started.
+    pub expect_pid: Option<u32>,
 }
 
 impl SessionClient {
@@ -184,6 +194,7 @@ impl SessionClient {
         Self {
             socket: crate::paths::session_socket(room_socket),
             timeout: Duration::from_secs(40),
+            expect_pid: None,
         }
     }
 
@@ -193,7 +204,10 @@ impl SessionClient {
     }
 
     pub fn call(&self, req: &SessionRequest) -> std::io::Result<SessionStatus> {
-        let mut s = prim_sys::ipc::connect(&self.socket)?;
+        let mut s = match self.expect_pid {
+            Some(pid) => prim_sys::ipc::connect_expecting(&self.socket, pid)?,
+            None => prim_sys::ipc::connect(&self.socket)?,
+        };
         s.set_read_timeout(Some(self.timeout))?;
         s.set_write_timeout(Some(Duration::from_secs(5)))?;
         write_msg(&mut s, req)?;

@@ -182,6 +182,8 @@ fn status_of(s: &State) -> SessionStatus {
         pid: std::process::id(),
         room: s.room.phase().to_string(),
         kind: s.room.kind_name().to_string(),
+        room_pid: s.room.pid(),
+        start: prim_sys::proc::own_start_token(),
         error: s.room.error().to_string(),
         room_socket: s.room_socket.display().to_string(),
         voice: s.voice.view(),
@@ -205,27 +207,30 @@ pub fn run(opts: Options) -> Result<()> {
         println!("session already running (pid {}), room {}", st.pid, st.room);
         return Ok(());
     }
-    // One session per socket even when two start at once: whoever holds the lock binds.
-    let _lock = match lock_single(&ctl_path) {
-        Some(l) => l,
-        None => {
-            // Lost the race; the winner is binding. Report it if it answers.
-            for _ in 0..30 {
-                if let Ok(st) = SessionClient::new(&opts.room_socket).status() {
-                    println!("session already running (pid {}), room {}", st.pid, st.room);
-                    return Ok(());
-                }
-                std::thread::sleep(Duration::from_millis(100));
-            }
-            anyhow::bail!("another session holds {}.lock but does not answer", ctl_path.display());
+    // One session per socket even when two start at once. Linux: whoever holds the lock
+    // file binds. Windows: the first pipe instance is the lock, so `bind` itself refuses
+    // the second (`AddrInUse`) and no file is involved.
+    let Some(_lock) = lock_single(&ctl_path) else {
+        // Lost the race; the winner is binding. Report it if it answers.
+        if report_running(&opts, Duration::from_secs(3)) {
+            return Ok(());
         }
+        anyhow::bail!("another session holds {}.lock but does not answer", ctl_path.display());
     };
-    let listener = bind(&ctl_path)?;
+    let listener = match bind(&ctl_path) {
+        Ok(l) => l,
+        Err(e) if is_addr_in_use(&e) => {
+            if report_running(&opts, Duration::from_secs(3)) {
+                return Ok(());
+            }
+            anyhow::bail!("something already serves the session endpoint {} but does not answer as a session", ctl_path.display());
+        }
+        Err(e) => return Err(e),
+    };
     let mut room = Room::new();
     let voice = Voice::new(opts.voice);
-    // The room daemon outlives a session and is adopted. Voice does not: it dies with its
-    // session, and a voice an older build left is taken over by the next start.
-    room.adopt(&opts.room_socket);
+    // Nothing is adopted: the room daemon and voice are this session's children and die
+    // with it. A daemon or voice an older session left is not taken over.
     {
         let (owner, sock) = (voice.owner.clone(), opts.room_socket.clone());
         std::thread::Builder::new().name("voice-link".into()).spawn(move || owner.run_link(sock))?;
@@ -273,15 +278,42 @@ pub fn run(opts: Options) -> Result<()> {
     Ok(())
 }
 
-/// An exclusive lock on `<session.sock>.lock`, held for the life of the process.
+/// Print the session that answers on the socket, if one does within `wait`.
+fn report_running(opts: &Options, wait: Duration) -> bool {
+    let end = std::time::Instant::now() + wait;
+    loop {
+        if let Ok(st) = SessionClient::new(&opts.room_socket).status() {
+            println!("session already running (pid {}), room {}", st.pid, st.room);
+            return true;
+        }
+        if std::time::Instant::now() >= end {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn is_addr_in_use(e: &anyhow::Error) -> bool {
+    e.chain().filter_map(|c| c.downcast_ref::<std::io::Error>()).any(|e| e.kind() == std::io::ErrorKind::AddrInUse)
+}
+
+/// Linux: an exclusive lock on `<session.sock>.lock`, held for the life of the process.
+#[cfg(unix)]
 fn lock_single(ctl: &Path) -> Option<std::fs::File> {
     prim_sys::fs::lock_exclusive(&ctl.with_extension("sock.lock"))
+}
+
+/// Windows: the pipe's first instance is the lock; there is nothing to take here.
+#[cfg(windows)]
+fn lock_single(_: &Path) -> Option<()> {
+    Some(())
 }
 
 fn bind(path: &Path) -> Result<Listener> {
     if let Some(dir) = path.parent() {
         prim_sys::fs::private_dir(dir)?;
     }
+    #[cfg(unix)]
     if path.exists() {
         // Only here when nobody answered a status request: the file is stale.
         if prim_sys::ipc::connect(path).is_ok() {
@@ -289,9 +321,7 @@ fn bind(path: &Path) -> Result<Listener> {
         }
         prim_sys::ipc::unlink(path)?;
     }
-    let l = prim_sys::ipc::bind(path).with_context(|| path.display().to_string())?;
-    prim_sys::fs::restrict_file(path)?;
-    Ok(l)
+    Ok(prim_sys::ipc::bind(path).with_context(|| path.display().to_string())?)
 }
 
 fn serve_one(mut stream: Stream, c: &Control) -> std::io::Result<()> {

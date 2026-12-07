@@ -6,6 +6,18 @@ license = "Unlicense"
 publish = false
 description = "Platform seams for Prim's Rust side: local IPC endpoints, per-user directories, child-process lifetime, clocks, stop signals. One module per concern, so call sites carry no cfg."
 
+[features]
+# Test-only mutants: each switches one protection off so the tests that guard it can be
+# shown red. Never enabled in a build that ships.
+mutant-no-job = []
+mutant-no-pdeathsig = []
+mutant-ignore-pdeathsig-error = []
+mutant-no-first-instance = []
+mutant-skip-owner-check = []
+mutant-no-shutdown-wake = []
+mutant-no-reset-on-vanish = []
+mutant-sync-handle = []
+
 [dependencies]
 tokio = { version = "1", features = ["net", "io-util", "time", "signal", "macros", "rt", "sync"] }
 
@@ -22,6 +34,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_Storage_FileSystem",
     "Win32_System_Console",
     "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_IO",
     "Win32_System_JobObjects",
     "Win32_System_Performance",
     "Win32_System_Pipes",

@@ -91,6 +91,14 @@ pub fn run(args: &dyn Flags) -> Result<ExitCode> {
     let verbose = std::env::var_os("PRIM_WATCH_DEBUG").is_some();
 
     prim_sys::signals::install_stop(&STOP)?;
+    // A helper the window starts lives exactly as long as the session, not as long as the
+    // window: the session's pid arrives in the environment and its end ends this process.
+    prim_sys::proc::die_with_session(|| {
+        STOP.store(true, Ordering::SeqCst);
+        // The main loop notices `STOP` and closes mpv; if it is stuck, do not linger.
+        std::thread::sleep(Duration::from_secs(3));
+        std::process::exit(0);
+    });
 
     let client = Client::start(LocalTransport::new(&socket));
     let t0 = Instant::now();
