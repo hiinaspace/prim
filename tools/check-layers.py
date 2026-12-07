@@ -33,7 +33,9 @@ ROOT = Path(__file__).resolve().parents[1]
 ATTR = "packages.x86_64-linux"
 CASES = [
     ("client/main.gd", "# layer-check\n", {"content", "package"}),
-    ("crates/room-core/src/lib.rs", "// layer-check\n", {"prim", "prim-native", "content", "binaries", "package"}),
+    ("crates/room-core/src/lib.rs", "// layer-check\n", {"prim", "prim-native", "content", "binaries", "package", "portable-prim", "portable-prim-native", "portable-floor-check"}),
+    ("tools/check-glibc-floor.py", "# layer-check\n", {"portable-floor-check"}),
+    ("tools/test-check-glibc-floor.py", "# layer-check\n", set()),
     ("tools/package-prim.py", "# layer-check\n", {"binaries", "package"}),
     ("tools/package-finish.py", "# layer-check\n", {"package"}),
     ("tools/package-stamp.py", "# layer-check\n", set()),
