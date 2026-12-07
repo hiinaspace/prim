@@ -514,9 +514,13 @@ mod tests {
     /// No start time from the session: no helper (the pid alone cannot be trusted).
     #[test]
     fn no_helper_is_started_without_the_sessions_start_time() {
+        // If this ever started a helper, it must be a harmless one: these arguments run a test
+        // that returns at once (with no args the whole test binary would start, and with it
+        // this test again).
+        let harmless: Vec<String> = ["--exact", "supervise::tests::helper_role", "--nocapture"].map(String::from).to_vec();
         let mut s = Supervised::new("t");
-        assert!(s.start(&[], std::process::id(), None).is_err());
-        assert!(s.start(&[], std::process::id(), Some(String::new())).is_err());
+        assert!(s.start(&harmless, std::process::id(), None).is_err());
+        assert!(s.start(&harmless, std::process::id(), Some(String::new())).is_err());
         assert!(!s.running());
     }
 
