@@ -201,6 +201,7 @@ let
       version = "0";
       buildPhaseCargoCommand = zigBuild "-p prim_native";
       doInstallCargoArtifacts = false;
+      doNotPostBuildInstallCargoBinaries = true;
       installPhaseCommand = ''
         mkdir -p $out/lib
         cp target/x86_64-unknown-linux-gnu/release/libprim_native.so $out/lib/
@@ -212,6 +213,7 @@ let
       version = "0";
       buildPhaseCargoCommand = zigBuild "-p prim";
       doInstallCargoArtifacts = false;
+      doNotPostBuildInstallCargoBinaries = true;
       PRIM_PACKAGE_VERSION = version;
       installPhaseCommand = ''
         mkdir -p $out/bin
