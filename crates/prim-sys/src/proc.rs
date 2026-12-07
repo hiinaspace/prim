@@ -961,7 +961,25 @@ mod tests {
                     )
                 };
                 let kill = ok != 0 && info.BasicLimitInformation.LimitFlags & JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE != 0;
-                say(&format!("KILLONCLOSE {kill}"));
+                // Also: is the process that started us in that same job? A job the harness
+                // put both of us in (a shell session's, say) has the limit too, but it also
+                // holds the parent; the job `spawn_tied` makes holds only what it started.
+                use windows_sys::Win32::System::JobObjects::JobObjectBasicProcessIdList;
+                let parent: usize = std::env::var("PRIM_TEST_PARENT").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+                let mut buf = [0usize; 258];
+                let ok = unsafe {
+                    QueryInformationJobObject(
+                        std::ptr::null_mut(),
+                        JobObjectBasicProcessIdList,
+                        buf.as_mut_ptr() as *mut _,
+                        std::mem::size_of_val(&buf) as u32,
+                        std::ptr::null_mut(),
+                    )
+                };
+                // Header: two u32 counts (assigned, listed), then the ids as usize.
+                let listed = (buf[0] >> 32) as usize;
+                let parent_in = ok == 0 || buf[1..1 + listed.min(256)].contains(&parent);
+                say(&format!("KILLONCLOSE {kill} PARENTIN {parent_in}"));
             }
             Ok("burst") => {
                 // Spawn and die in the same breath: the window in which an untied child
@@ -1225,12 +1243,12 @@ mod tests {
         fn a_child_is_in_a_job_as_its_first_action() {
             let mut no = 0;
             for _ in 0..40 {
-                let mut c = spawn_tied(tied("jobprobe").stdout(Io::Pipe)).unwrap();
+                let mut c = spawn_tied(tied("jobprobe").env("PRIM_TEST_PARENT", std::process::id().to_string()).stdout(Io::Pipe)).unwrap();
                 let _g = PidReap(c.id());
                 let mut text = String::new();
                 c.stdout.take().unwrap().read_to_string(&mut text).unwrap();
                 c.wait().unwrap();
-                if !text.contains("KILLONCLOSE true") {
+                if !text.contains("KILLONCLOSE true PARENTIN false") {
                     no += 1;
                 }
             }
