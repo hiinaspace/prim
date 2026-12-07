@@ -71,3 +71,66 @@ fn a_quit_bound_to_another_pid_is_refused_and_the_session_stays_up() {
         std::thread::sleep(Duration::from_millis(100));
     }
 }
+
+/// Every `ctl` subcommand binds its connection, not only `session`: chat and voice used to
+/// return before `--expect-pid` was read. A listener in this test records every byte any
+/// connection sends it; this process is the pid that serves it.
+#[cfg(unix)]
+#[test]
+fn chat_and_voice_bound_to_another_pid_are_refused_and_deliver_nothing() {
+    use std::io::Read;
+    use std::os::unix::net::UnixListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("run/room.sock");
+    std::fs::create_dir_all(sock.parent().unwrap()).unwrap();
+    let state = dir.path().join("state");
+    let listener = UnixListener::bind(&sock).unwrap();
+    let received = Arc::new(AtomicUsize::new(0));
+    let r = received.clone();
+    std::thread::spawn(move || {
+        for conn in listener.incoming() {
+            let Ok(mut c) = conn else { break };
+            let r = r.clone();
+            std::thread::spawn(move || {
+                c.set_read_timeout(Some(Duration::from_secs(3))).ok();
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = c.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    r.fetch_add(n, Ordering::SeqCst);
+                }
+            });
+        }
+    });
+    let cmds: [&[&str]; 4] = [
+        &["chat", "send", "hi"],
+        &["chat", "tail", "--timeout", "1"],
+        &["voice", "deafen"],
+        &["voice", "mute"],
+    ];
+    // Control: bound to the right pid, the listener does see bytes, so a zero below means
+    // refused before a byte was sent, not "this command never writes".
+    let me = std::process::id().to_string();
+    let _ = ctl(&sock, &state, &["--expect-pid", &me, "chat", "send", "hi"]);
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(received.load(Ordering::SeqCst) > 0, "the listener saw nothing from a correctly bound chat send");
+    received.store(0, Ordering::SeqCst);
+
+    let wrong = (std::process::id() + 1).to_string();
+    for cmd in cmds {
+        let mut args = vec!["--expect-pid", wrong.as_str()];
+        args.extend_from_slice(cmd);
+        let out = ctl(&sock, &state, &args);
+        assert!(!out.status.success(), "{cmd:?} for another pid was accepted");
+        assert!(
+            !String::from_utf8_lossy(&out.stdout).contains("delivered"),
+            "{cmd:?} reported a delivery"
+        );
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(received.load(Ordering::SeqCst), 0, "bytes reached a server that was not the expected process");
+}

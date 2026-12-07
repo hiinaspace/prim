@@ -45,6 +45,38 @@ prim ctl [--socket PATH] [--expect-pid PID] <subcommand>
 
 /// `--expect-pid PID`: talk only to the process with that pid (the one the caller started and
 /// checked); a different server that took the endpoint since is refused before a byte is sent.
+static EXPECT: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+
+/// The `--expect-pid` given to this invocation, parsed once before dispatch; every connection
+/// any subcommand makes (room, session, chat, voice) is bound to it.
+fn expected() -> Option<u32> {
+    EXPECT.get().copied().flatten()
+}
+
+/// A session client bound to `--expect-pid` if one was given.
+fn session_client(socket: &std::path::Path) -> prim_client::session::SessionClient {
+    let mut sc = prim_client::session::SessionClient::new(socket);
+    sc.expect_pid = expected();
+    sc
+}
+
+/// A room-daemon connection bound to `--expect-pid` if one was given.
+async fn room_client(socket: &std::path::Path) -> std::io::Result<Client> {
+    match expected() {
+        Some(pid) => Client::connect_expecting(socket, pid).await,
+        None => Client::connect(socket).await,
+    }
+}
+
+/// A local transport bound to `--expect-pid` if one was given.
+fn transport(socket: &std::path::Path) -> prim_client::transport::LocalTransport {
+    let t = prim_client::transport::LocalTransport::new(socket);
+    match expected() {
+        Some(pid) => t.expecting(pid),
+        None => t,
+    }
+}
+
 fn expect_pid(args: &Args) -> Result<Option<u32>> {
     args.value("expect-pid")
         .map(|v| v.trim().parse::<u32>().with_context(|| format!("--expect-pid needs a process id, got {v:?}")))
@@ -77,22 +109,21 @@ pub async fn run(args: Vec<String>) -> Result<ExitCode> {
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("PRIM_SOCKET").map(PathBuf::from))
         .unwrap_or_else(local::default_socket_path);
+    let expect_pid = expect_pid(&args)?;
+    let _ = EXPECT.set(expect_pid);
     if args.positional[0] == "voice" {
         return voice(&socket, &args).await;
     }
     if args.positional[0] == "chat" {
         return chat(&socket, &args);
     }
-    let expect_pid = expect_pid(&args)?;
     if args.positional[0] == "session" {
         return session(&socket, &args, expect_pid);
     }
     check_delegation(&args)?;
-    let mut c = match expect_pid {
-        Some(pid) => Client::connect_expecting(&socket, pid).await,
-        None => Client::connect(&socket).await,
-    }
-    .with_context(|| format!("connecting to {}", socket.display()))?;
+    let mut c = room_client(&socket)
+        .await
+        .with_context(|| format!("connecting to {}", socket.display()))?;
     let p = &args.positional;
     let arg = |i: usize, what: &str| -> Result<String> {
         p.get(i).cloned().with_context(|| format!("missing {what}"))
@@ -452,7 +483,7 @@ async fn voice(socket: &std::path::Path, args: &Args) -> Result<ExitCode> {
     // the request goes straight to the voice client as before.
     let op = match op {
         VoiceOp::Control { mic, deaf, tray_live } if mic.is_some() || deaf.is_some() => {
-            let session = prim_client::session::SessionClient::new(socket);
+            let session = session_client(socket);
             if session.alive() {
                 use prim_client::session::SessionRequest;
                 for req in mic
@@ -473,7 +504,7 @@ async fn voice(socket: &std::path::Path, args: &Args) -> Result<ExitCode> {
         }
         other => other,
     };
-    let mut c = Client::connect(socket)
+    let mut c = room_client(socket)
         .await
         .with_context(|| format!("connecting to {}", socket.display()))?;
     let r = c
@@ -568,7 +599,7 @@ fn voice_audio(socket: &std::path::Path, args: &Args) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let session = SessionClient::new(socket);
+    let session = session_client(socket);
     if !session.alive() {
         eprintln!("prim ctl: no session on {} (start one: `prim session`)", socket.display());
         return ExitCode::FAILURE;
@@ -623,7 +654,7 @@ fn meter_line(rms_db: f32, peak_db: f32) -> String {
 async fn voice_level(socket: &std::path::Path, args: &Args) -> Result<ExitCode> {
     use prim_client::session::{SessionClient, SessionRequest};
     let (once, json) = (args.has("once"), args.has("json"));
-    let session = SessionClient::new(socket);
+    let session = session_client(socket);
     if !session.alive() {
         eprintln!("prim ctl: no session on {} (start one: `prim session`)", socket.display());
         return Ok(ExitCode::FAILURE);
@@ -740,7 +771,7 @@ pub fn test_step(state: &str, seen: bool, reason: &str) -> TestStep {
 /// its end. Exit 0 only when the playback finished; 1 when it was refused, cancelled or failed.
 fn voice_test(socket: &std::path::Path, args: &Args) -> Result<ExitCode> {
     use prim_client::session::{SessionClient, SessionRequest};
-    let session = SessionClient::new(socket);
+    let session = session_client(socket);
     if !session.alive() {
         eprintln!("prim ctl: no session on {} (start one: `prim session`)", socket.display());
         return Ok(ExitCode::FAILURE);
@@ -955,7 +986,6 @@ fn print_status(s: &local::StatusJson) {
 /// message format Godot uses (docs/room/WINDOW.md); the code is `prim_client::room`.
 fn chat(socket: &std::path::Path, args: &Args) -> Result<ExitCode> {
     use prim_client::room::{send_chat_once, Handle, RoomOpts};
-    use prim_client::transport::LocalTransport;
     let p = &args.positional;
     match p.get(1).map(String::as_str) {
         Some("send") => {
@@ -964,7 +994,7 @@ fn chat(socket: &std::path::Path, args: &Args) -> Result<ExitCode> {
                 bail!("chat send needs some text");
             }
             let (ok, total, failed) =
-                send_chat_once(LocalTransport::new(socket), &text, Duration::from_secs(5))
+                send_chat_once(transport(socket), &text, Duration::from_secs(5))
                     .with_context(|| format!("sending via {}", socket.display()))?;
             for (who, status) in &failed {
                 eprintln!("not delivered to {} ({status})", &who[..8.min(who.len())]);
@@ -978,7 +1008,7 @@ fn chat(socket: &std::path::Path, args: &Args) -> Result<ExitCode> {
         }
         Some("tail") => {
             let h = Handle::attach(
-                LocalTransport::new(socket),
+                transport(socket),
                 RoomOpts {
                     chat: true,
                     ..Default::default()
