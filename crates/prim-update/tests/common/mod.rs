@@ -111,7 +111,7 @@ impl Site {
         std::fs::copy(driver(), bin.join("prim-update-driver")).unwrap();
         std::fs::write(bin.join("UpdateNix"), FAKE_UPDATER).unwrap();
         std::fs::set_permissions(bin.join("UpdateNix"), std::fs::Permissions::from_mode(0o755)).unwrap();
-        let token = format!("{}-{:x}", std::process::id(), feed::now() as u64 ^ (apps.as_os_str().len() as u64) << 40);
+        let token = format!("{}-{:x}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
         let s = Site { dir, base, apps, image, bin, token, channel: channel.into(), pack: pack.into(), current: current.into() };
         // What the helper will install, for any version a test might offer.
         s
