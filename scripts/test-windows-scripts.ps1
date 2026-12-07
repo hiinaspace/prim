@@ -9,6 +9,8 @@
 # B: normal run: it starts the session, asks it for the room (`session create`), runs the client, then
 #    `session quit`; nothing it started is left, and nothing still answers.
 # C: a session was already running before this run: it is refused and left alone.
+# E: the endpoint is taken over by another session after the readiness check, before the next command:
+#    the commands are bound to our child's pid, so the replacement is not quit and no room is made in it.
 # D: lost the start race: our child exited and a different session answers (another pid): this run
 #    owns nothing, sends no `session quit`, asks for no room, and leaves the other session alone.
 param([string]$Play = (Join-Path $PSScriptRoot 'windows-play.ps1'))
@@ -32,6 +34,11 @@ class P { static int Main(string[] a) {
     File.Delete(sess);
     return 0; }
   string j = string.Join(" ", a);
+  // Another process takes the endpoint between the script's check and its next command.
+  if (j.Contains("session create") && Environment.GetEnvironmentVariable("STUB_TAKEOVER") == "1" && File.Exists(sess)) File.WriteAllText(sess, "99999");
+  // --expect-pid N: only if the server is that process; otherwise refused before anything happens.
+  for (int i = 0; i + 1 < a.Length; i++) if (a[i] == "--expect-pid") {
+    if (!File.Exists(sess) || File.ReadAllText(sess).Trim() != a[i + 1]) { Console.Error.WriteLine("refused: another process serves the endpoint"); return 1; } }
   if (j.Contains("session status")) {
     if (!File.Exists(sess)) return 1;
     Console.WriteLine("{\"pid\":" + File.ReadAllText(sess).Trim() + "}"); return 0; }
@@ -47,7 +54,7 @@ function Case($name, [scriptblock]$setup, [hashtable]$envv, [scriptblock]$check)
     $bin = Join-Path $dir 'bin'; New-Item -ItemType Directory -Force $bin | Out-Null
     Copy-Item $stub (Join-Path $bin 'prim.exe'); Copy-Item $stub (Join-Path $bin 'prim-client.exe')
     Set-Content (Join-Path $bin 'prim-client.pck') ''; Set-Content (Join-Path $bin 'prim_native.dll') ''
-    $env:STUB_DIR = $dir; Remove-Item Env:STUB_NOREADY, Env:STUB_LOSE -ErrorAction SilentlyContinue
+    $env:STUB_DIR = $dir; Remove-Item Env:STUB_NOREADY, Env:STUB_LOSE, Env:STUB_TAKEOVER -ErrorAction SilentlyContinue
     foreach ($k in $envv.Keys) { Set-Item "Env:$k" $envv[$k] }
     & $setup $dir
     $p = Start-Process powershell -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$Play`"", '-Dir', "`"$bin`"", '-Name', 'x', '-Socket', "`"$dir\room.sock`"", '-ReadyTimeoutSec', '2') -PassThru -Wait -WindowStyle Hidden
@@ -84,6 +91,13 @@ Case 'D-lost-the-race' {} @{ STUB_LOSE = '1' } {
     if ($calls -match 'session quit') { return 'quit a session it did not start' }
     if ($calls -match 'session create|session join|prim-client') { return 'used a session it did not start' }
     if (-not (Test-Path "$dir\session")) { return 'the other session is gone' } }
+Case 'E-endpoint-taken-over-after-the-check' {} @{ STUB_TAKEOVER = '1' } {
+    param($rc, $calls, $dir, $left)
+    if ($rc -eq 0) { return 'exit code 0 although the endpoint changed hands' }
+    if (Test-Path "$dir\down") { return 'quit the session that took the endpoint over' }
+    if (-not (Test-Path "$dir\session")) { return 'the replacement session is gone' }
+    if ((Get-Content "$dir\session" -Raw).Trim() -ne '99999') { return 'the replacement session was disturbed' }
+    if ($left.Count) { return 'left the child it started running' } }
 Remove-Item -Recurse -Force $root -ErrorAction SilentlyContinue
 Write-Host ("TEST " + $(if ($fails) { "FAIL ($fails)" } else { 'OK' }))
 exit ([int]($fails -gt 0))

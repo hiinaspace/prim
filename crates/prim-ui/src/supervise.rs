@@ -225,12 +225,14 @@ impl Supervised {
     pub fn start(&mut self, args: &[String], session_pid: u32, session_start: Option<String>) -> Result<()> {
         self.stop(); // never overwrite (and so orphan) a live child
         // The session reported its own pid and start time: the helper checks both, so a pid
-        // that was reused in the meantime cannot redirect it.
+        // that was reused in the meantime cannot redirect it. Without the start time there is
+        // nothing to pin the pid to, and no helper is started.
+        let Some(start) = session_start.filter(|s| !s.is_empty()) else {
+            anyhow::bail!("the session did not report its start time; not starting a helper it cannot be tied to");
+        };
         let mut cmd = command(args, &format!("{}.log", self.id))?;
         cmd.env(prim_sys::proc::DIE_WITH_ENV, session_pid.to_string());
-        if let Some(start) = session_start.filter(|s| !s.is_empty()) {
-            cmd.env(prim_sys::proc::DIE_WITH_START_ENV, start);
-        }
+        cmd.env(prim_sys::proc::DIE_WITH_START_ENV, start);
         let c = cmd.spawn()?;
         self.child = Some(c);
         self.state = ProcState::Running;
@@ -469,17 +471,18 @@ mod tests {
                 break p.trim().parse().unwrap();
             }
         };
-        let guard = HelperGuard(pid);
+        let guard = HelperGuard(prim_sys::proc::Hold::open(pid));
         window.0.as_mut().unwrap().wait().unwrap();
         (session, pid, guard)
     }
 
-    /// Kills the helper by pid at the end of the test (only the one this test started).
-    struct HelperGuard(u32);
+    /// Kills, at the end of the test, exactly the helper process it holds (a pidfd / process
+    /// handle taken when the pid was reported), never whatever may later have the same pid.
+    struct HelperGuard(Option<prim_sys::proc::Hold>);
     impl Drop for HelperGuard {
         fn drop(&mut self) {
-            if prim_sys::proc::pid_alive(self.0) {
-                prim_sys::proc::kill(self.0);
+            if let Some(h) = &self.0 {
+                h.kill();
             }
         }
     }
@@ -506,6 +509,41 @@ mod tests {
     fn a_helper_told_the_session_start_time_exits_when_the_pid_names_something_else() {
         let (_session, pid, _guard) = start_helper("1");
         assert!(wait_until(10, || !prim_sys::proc::pid_alive(pid)), "the helper kept running tied to a process that is not the session");
+    }
+
+    /// No start time from the session: no helper (the pid alone cannot be trusted).
+    #[test]
+    fn no_helper_is_started_without_the_sessions_start_time() {
+        let mut s = Supervised::new("t");
+        assert!(s.start(&[], std::process::id(), None).is_err());
+        assert!(s.start(&[], std::process::id(), Some(String::new())).is_err());
+        assert!(!s.running());
+    }
+
+    /// A helper that is given a session pid but no start time exits at once instead of
+    /// watching the pid alone. Red against a helper with a pid-only fallback.
+    #[test]
+    fn a_helper_with_a_pid_but_no_start_time_exits() {
+        let session = me("supervise::tests::helper_role").env(HELPER, "session").stdout(Stdio::null()).spawn().unwrap();
+        let session = Reap(Some(session));
+        let helper = me("supervise::tests::helper_role")
+            .env(HELPER, "helper")
+            .env(prim_sys::proc::DIE_WITH_ENV, session.0.as_ref().unwrap().id().to_string())
+            .env_remove(prim_sys::proc::DIE_WITH_START_ENV)
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut helper = Reap(Some(helper));
+        let end = Instant::now() + Duration::from_secs(10);
+        let mut exited = false;
+        while Instant::now() < end {
+            if matches!(helper.0.as_mut().unwrap().try_wait(), Ok(Some(_))) {
+                exited = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(exited, "the helper kept running with a session pid it could not pin");
     }
 
     /// The window asks about the daemon every second or so: asking must never wait on the

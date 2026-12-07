@@ -184,6 +184,9 @@ fn io_err(m: impl ToString) -> std::io::Error {
 pub struct SessionClient {
     pub socket: PathBuf,
     pub timeout: Duration,
+    /// If set, only a session that is this process is talked to (the connection is refused
+    /// before a byte is sent otherwise): for commands meant for a session this program started.
+    pub expect_pid: Option<u32>,
 }
 
 impl SessionClient {
@@ -191,6 +194,7 @@ impl SessionClient {
         Self {
             socket: crate::paths::session_socket(room_socket),
             timeout: Duration::from_secs(40),
+            expect_pid: None,
         }
     }
 
@@ -200,7 +204,10 @@ impl SessionClient {
     }
 
     pub fn call(&self, req: &SessionRequest) -> std::io::Result<SessionStatus> {
-        let mut s = prim_sys::ipc::connect(&self.socket)?;
+        let mut s = match self.expect_pid {
+            Some(pid) => prim_sys::ipc::connect_expecting(&self.socket, pid)?,
+            None => prim_sys::ipc::connect(&self.socket)?,
+        };
         s.set_read_timeout(Some(self.timeout))?;
         s.set_write_timeout(Some(Duration::from_secs(5)))?;
         write_msg(&mut s, req)?;

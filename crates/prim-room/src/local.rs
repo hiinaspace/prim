@@ -1031,6 +1031,16 @@ impl Client {
         })
     }
 
+    /// Like [`Client::connect`], but only to the process `pid`: any other server is refused
+    /// before a byte is sent.
+    pub async fn connect_expecting(path: &Path, pid: u32) -> std::io::Result<Client> {
+        Ok(Client {
+            stream: prim_sys::ipc::aio::connect_expecting(path, pid).await?,
+            next_req: 1,
+            backlog: Default::default(),
+        })
+    }
+
     pub fn next_req(&mut self) -> u64 {
         let r = self.next_req;
         self.next_req += 1;

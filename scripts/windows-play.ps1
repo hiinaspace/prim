@@ -34,6 +34,9 @@ $rc = 1
 # status must equal our child's pid. A run that lost a start race (another session answers, ours
 # exited) owns nothing and sends nothing.
 $owned = $false
+# A command that changes or stops something goes only to the process this run started: the
+# connection is refused, before a byte is sent, if another process serves the endpoint now.
+function CtlOwn([string[]]$a) { Ctl (@('--expect-pid', "$($s.Id)") + $a) }
 function SessionPid { if ((Ctl @('session', 'status')) -eq 0) { try { return [int](($script:ctlOut | ConvertFrom-Json).pid) } catch { return $null } }; $null }
 try {
     $ok = $false
@@ -50,7 +53,7 @@ try {
     $owned = $true
     $req = if ($Join) { @('session', 'join', $Join) } else { @('session', 'create', 'Prim room') }
     if ($RoomArgs) { $req += $RoomArgs }
-    if ((Ctl $req) -ne 0) { Write-Error ("the session could not start the room: " + $script:ctlOut); exit 1 }
+    if ((CtlOwn $req) -ne 0) { Write-Error ("the session could not start the room: " + $script:ctlOut); exit 1 }
     $cargs = @('--', '--desktop', '--name', $Name)
     if ($Socket) { $cargs += @('--socket', $Socket) }
     if ($Headless) { $cargs = @('--headless') + $cargs }
@@ -61,7 +64,7 @@ try {
 } finally {
     if ($owned) {
         # Still our child that answers? (Re-check: only then is quit meant for ours.)
-        if (-not $s.HasExited -and (SessionPid) -eq $s.Id) { [void](Ctl @('session', 'quit')) }   # ends the daemon and voice with it
+        if (-not $s.HasExited -and (SessionPid) -eq $s.Id) { [void](CtlOwn @('session', 'quit')) }   # ends the daemon and voice with it
         if (-not $s.WaitForExit(15000)) { $s.Kill() }   # our own child
         # Nothing may still answer: the room daemon went with the session.
         if ((Ctl @('status')) -eq 0) { Write-Host 'the room daemon still answers after the session ended'; $rc = 1 }

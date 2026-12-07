@@ -109,7 +109,7 @@ try {
         $eargs = $(if ($Windowed) { $(if ($Driver -like 'opengl3*') { @('--rendering-method', 'gl_compatibility', '--rendering-driver', $Driver) } elseif ($Driver) { @('--rendering-driver', $Driver) } else { @() }) } else { @('--headless') }) + $(if ($ClientDir) { @('--path', $ClientDir) } else { @() }) + @('--xr-mode', 'off', '--', '--desktop', '--pose-test', 'main', '--test-dir', $td, '--socket', $A.Sock, '--name', 'godot-me')
         $e = Start-Process -FilePath $Engine -ArgumentList ($eargs | ForEach-Object { Quote $_ }) -PassThru -WindowStyle $(if ($Windowed) { 'Normal' } else { 'Hidden' }) -RedirectStandardOutput (Join-Path $td 'godot.out') -RedirectStandardError (Join-Path $td 'godot.err')
         $null = $e.Handle
-        if (-not $e.WaitForExit(90000)) { Write-Host ("engine still running; threads=" + (Get-Process -Id $e.Id).Threads.Count + "; children: " + ((Get-CimInstance Win32_Process -Filter "ParentProcessId=$($e.Id)" | ForEach-Object { $_.Name + ' ' + $_.ProcessId }) -join ', ')); Stop-Process -Id $e.Id -Force -ErrorAction SilentlyContinue; Stage 'pose' 'FAIL' 'engine timed out (killed)' }
+        if (-not $e.WaitForExit(90000)) { Write-Host ("engine still running; threads=" + (Get-Process -Id $e.Id).Threads.Count + "; children: " + ((Get-CimInstance Win32_Process -Filter "ParentProcessId=$($e.Id)" | ForEach-Object { $_.Name + ' ' + $_.ProcessId }) -join ', ')); try { $e.Kill() } catch { }; Stage 'pose' 'FAIL' 'engine timed out (killed)' }
         else {
             $rep = Join-Path $td 'main.report.json'
             if (Test-Path $rep) {
@@ -156,15 +156,20 @@ try {
         if ($sess.Rc -eq 0) { try { $sessPid = [int](($sess.Out | ConvertFrom-Json).pid) } catch { } }
         $mine = $null
         if ($sessPid) {
-            $cim = Get-CimInstance Win32_Process -Filter "ProcessId=$sessPid" -ErrorAction SilentlyContinue
-            if ($cim -and $cim.ParentProcessId -eq $e.Id -and $cim.Name -eq 'prim.exe') { $mine = @{ Id = $sessPid; Start = $cim.CreationDate } }
+            # Open the process first (the handle pins it: its pid cannot be reused while we hold
+            # it), then check that this very process started when the CIM record says, and that
+            # its parent is the engine this run started.
+            $mp = $null
+            try { $mp = [System.Diagnostics.Process]::GetProcessById($sessPid); $null = $mp.Handle } catch { $mp = $null }
+            $cim = if ($mp) { Get-CimInstance Win32_Process -Filter "ProcessId=$sessPid" -ErrorAction SilentlyContinue } else { $null }
+            if ($mp -and $cim -and $cim.ParentProcessId -eq $e.Id -and $cim.Name -eq 'prim.exe' -and [math]::Abs(($mp.StartTime.ToUniversalTime() - $cim.CreationDate.ToUniversalTime()).TotalSeconds) -lt 2) { $mine = $mp }
         }
         if ($mine) {
-            [void](Ctl $A @('session', 'quit'))
-            $stillThere = { $c = Get-CimInstance Win32_Process -Filter "ProcessId=$($mine.Id)" -ErrorAction SilentlyContinue; [bool]($c -and $c.CreationDate -eq $mine.Start) }
-            for ($i = 0; $i -lt 50 -and (& $stillThere); $i++) { Start-Sleep -Milliseconds 200 }
-            $left = (& $stillThere)
-            if ($left) { Stop-Process -Id $mine.Id -Force -ErrorAction SilentlyContinue }   # the very process (pid and start time) identified as ours
+            # Quit goes only to that process: a replacement that took the endpoint is refused.
+            [void](Ctl $A @('--expect-pid', "$($mine.Id)", 'session', 'quit'))
+            [void]$mine.WaitForExit(10000)
+            $left = -not $mine.HasExited
+            if ($left) { $mine.Kill() }   # the process object obtained when its identity was verified, not a pid looked up now
             Stage 'session' $(if ($left) { 'FAIL' } else { 'PASS' }) $(if ($left) { "the session supervisor did not stop on quit (killed pid $($mine.Id))" } else { 'the client started a session supervisor; it stopped on quit' })
         } elseif ($sessPid) { Stage 'session' 'PASS' 'a session this run did not start was answering; left alone' }
         else { Stage 'session' 'PASS' 'no session supervisor left' }
@@ -173,16 +178,16 @@ try {
 } catch { if ($_.Exception.Message -ne 'stop') { Stage 'scenario' 'FAIL' $_.Exception.Message } }
 finally {
     # Our own children that may still be running, whatever happened above.
-    if ($botp -and -not $botp.HasExited) { Stop-Process -Id $botp.Id -Force -ErrorAction SilentlyContinue }
-    if ($e -and -not $e.HasExited) { Stop-Process -Id $e.Id -Force -ErrorAction SilentlyContinue }
+    if ($botp -and -not $botp.HasExited) { try { $botp.Kill() } catch { } }
+    if ($e -and -not $e.HasExited) { try { $e.Kill() } catch { } }
     # Graceful stop through the protocol (Windows has no SIGTERM): ctl shutdown; then verify.
     $shutRc = @()
-    foreach ($d in $daemons) { if (-not $d.Proc.HasExited) { $shutRc += (Ctl $d @('shutdown')).Rc } }
+    foreach ($d in $daemons) { if (-not $d.Proc.HasExited) { $shutRc += (Ctl $d @('--expect-pid', "$($d.Proc.Id)", 'shutdown')).Rc } }
     foreach ($d in $daemons) { [void]$d.Proc.WaitForExit(15000) }
     $alive = @($daemons | Where-Object { -not $_.Proc.HasExited } | ForEach-Object { $_.Proc.Id })
     $gone = -not ($daemons | Where-Object { (Ctl $_ @('status')).Rc -eq 0 })   # the control pipe exists only while its daemon does
     $codes = $daemons | ForEach-Object { if ($_.Proc.HasExited) { $_.Proc.ExitCode } else { 'running' } }
-    foreach ($id in $alive) { Stop-Process -Id $id -Force -ErrorAction SilentlyContinue }   # only our own children
+    foreach ($d in $daemons) { if (-not $d.Proc.HasExited) { $d.Proc.Kill() } }   # only our own children, by process object
     # Every exit code must be zero: a daemon that was killed or crashed is not a clean stop.
     $zero = -not ($codes | Where-Object { $_ -ne 0 }) -and -not ($shutRc | Where-Object { $_ -ne 0 })
     $clean = ($alive.Count -eq 0) -and $gone -and $zero

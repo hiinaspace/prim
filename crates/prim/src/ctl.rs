@@ -10,7 +10,10 @@ use prim_room::local::{self, b64, unb64, Client, Event, ReplyJson, Request, Upda
 use crate::Args;
 
 const HELP: &str = "\
-prim ctl [--socket PATH] <subcommand>
+prim ctl [--socket PATH] [--expect-pid PID] <subcommand>
+
+  --expect-pid PID: connect only if the server is that process (checked on the connection
+  used); for commands that stop something this program started and checked.
 
   status [--json]                      room, members, per-peer route (path, datagram size)
   invite [--expiry 1h]                 print an invite token
@@ -40,6 +43,14 @@ prim ctl [--socket PATH] <subcommand>
                                        with: voice not running, or: no ack, instead of remembering
 ";
 
+/// `--expect-pid PID`: talk only to the process with that pid (the one the caller started and
+/// checked); a different server that took the endpoint since is refused before a byte is sent.
+fn expect_pid(args: &Args) -> Result<Option<u32>> {
+    args.value("expect-pid")
+        .map(|v| v.trim().parse::<u32>().with_context(|| format!("--expect-pid needs a process id, got {v:?}")))
+        .transpose()
+}
+
 /// Delegated authority (keyholder and inviter grants) has known gaps, so the CLI refuses it
 /// unless asked explicitly. This gates the user-facing command only: the room rules and the
 /// local socket still interpret and accept such records exactly as before.
@@ -56,7 +67,7 @@ fn check_delegation(args: &Args) -> Result<()> {
 }
 
 pub async fn run(args: Vec<String>) -> Result<ExitCode> {
-    let args = Args::parse(args, &["socket", "expiry", "count", "timeout", "seconds"])?;
+    let args = Args::parse(args, &["socket", "expiry", "count", "timeout", "seconds", "expect-pid"])?;
     if args.has("help") || args.positional.is_empty() {
         eprint!("{HELP}");
         return Ok(ExitCode::from(2));
@@ -72,13 +83,16 @@ pub async fn run(args: Vec<String>) -> Result<ExitCode> {
     if args.positional[0] == "chat" {
         return chat(&socket, &args);
     }
+    let expect_pid = expect_pid(&args)?;
     if args.positional[0] == "session" {
-        return session(&socket, &args);
+        return session(&socket, &args, expect_pid);
     }
     check_delegation(&args)?;
-    let mut c = Client::connect(&socket)
-        .await
-        .with_context(|| format!("connecting to {}", socket.display()))?;
+    let mut c = match expect_pid {
+        Some(pid) => Client::connect_expecting(&socket, pid).await,
+        None => Client::connect(&socket).await,
+    }
+    .with_context(|| format!("connecting to {}", socket.display()))?;
     let p = &args.positional;
     let arg = |i: usize, what: &str| -> Result<String> {
         p.get(i).cloned().with_context(|| format!("missing {what}"))
@@ -1022,10 +1036,11 @@ fn chat(socket: &std::path::Path, args: &Args) -> Result<ExitCode> {
 
 /// `prim ctl session ...`: the supervisor's control socket (`prim_client::session`).
 /// Every action the Godot menu has is one of these.
-fn session(socket: &std::path::Path, args: &Args) -> Result<ExitCode> {
+fn session(socket: &std::path::Path, args: &Args, expect_pid: Option<u32>) -> Result<ExitCode> {
     use prim_client::session::{SessionClient, SessionRequest as R};
     let p = &args.positional;
-    let sc = SessionClient::new(socket);
+    let mut sc = SessionClient::new(socket);
+    sc.expect_pid = expect_pid;
     let onoff = |i: usize| -> Result<bool> {
         match p.get(i).map(String::as_str) {
             Some("on") => Ok(true),
@@ -1037,7 +1052,7 @@ fn session(socket: &std::path::Path, args: &Args) -> Result<ExitCode> {
     let flags = |_from: usize| -> Vec<String> {
         args.flags
             .iter()
-            .filter(|(n, _)| n != "socket")
+            .filter(|(n, _)| n != "socket" && n != "expect-pid")
             .map(|(n, v)| match v {
                 Some(v) => format!("--{n}={v}"),
                 None => format!("--{n}"),

@@ -713,6 +713,11 @@ pub mod aio {
         connect_with(path, &acl::process_user_sid).await
     }
 
+    /// Connect only if the server is the process `pid`.
+    pub async fn connect_expecting(path: &Path, pid: u32) -> io::Result<Stream> {
+        connect_checked(path, &acl::process_user_sid, Some(pid)).await
+    }
+
     pub(crate) async fn connect_with(path: &Path, owner_of: &dyn Fn(u32) -> io::Result<String>) -> io::Result<Stream> {
         connect_checked(path, owner_of, None).await
     }

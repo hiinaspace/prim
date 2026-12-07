@@ -242,6 +242,8 @@ mod tests {
         (sock, bytes)
     }
 
+    /// The helper is tied to this test process (it dies with it), and `stop` ends it; no guard
+    /// by pid is kept, because `Room` reaps the child and the pid could then be recycled.
     fn sleeper() -> Child {
         let s = prim_sys::proc::Spawn::new(std::env::current_exe().unwrap())
             .args(["--exact", "daemon::tests::sleep_role", "--nocapture"])
@@ -253,14 +255,6 @@ mod tests {
     fn sleep_role() {
         if std::env::var_os("PRIM_DAEMON_TEST_SLEEP").is_some() {
             std::thread::sleep(Duration::from_secs(120));
-        }
-    }
-
-    /// Ends the helper when the test ends, however it ends (it is also tied to this process).
-    struct Pid(u32);
-    impl Drop for Pid {
-        fn drop(&mut self) {
-            prim_sys::proc::kill(self.0);
         }
     }
 
@@ -287,7 +281,6 @@ mod tests {
         let (sock, bytes) = foreign_server("stop");
         let c = sleeper();
         let (mut room, pid) = room_with(c);
-        let _g = Pid(pid);
         room.stop(&sock);
         std::thread::sleep(Duration::from_millis(300));
         assert_eq!(bytes.load(Ordering::SeqCst), 0, "the shutdown went to a process that is not our child");
@@ -299,7 +292,6 @@ mod tests {
         let (sock, bytes) = foreign_server("leave");
         let c = sleeper();
         let (mut room, pid) = room_with(c);
-        let _g = Pid(pid);
         room.leave_and_stop(&sock);
         std::thread::sleep(Duration::from_millis(300));
         assert_eq!(bytes.load(Ordering::SeqCst), 0, "leave/shutdown went to a process that is not our child");

@@ -73,6 +73,20 @@ mod imp {
             Stream::connect(path).await
         }
 
+        /// Connect only if the process serving the socket is `pid` (kernel-reported peer
+        /// credentials), checked on the connection that is then used.
+        pub async fn connect_expecting(path: &Path, pid: u32) -> io::Result<Stream> {
+            let s = Stream::connect(path).await?;
+            let got = s.peer_cred()?.pid();
+            if got != Some(pid as i32) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("the socket is served by pid {got:?}, not by the process this program started (pid {pid})"),
+                ));
+            }
+            Ok(s)
+        }
+
         /// Must be called inside a tokio runtime.
         pub fn bind(path: &Path) -> io::Result<Listener> {
             let l = Listener::bind(path)?;

@@ -183,7 +183,7 @@ fn status_of(s: &State) -> SessionStatus {
         room: s.room.phase().to_string(),
         kind: s.room.kind_name().to_string(),
         room_pid: s.room.pid(),
-        start: Some(prim_sys::proc::own_start_token()),
+        start: prim_sys::proc::own_start_token(),
         error: s.room.error().to_string(),
         room_socket: s.room_socket.display().to_string(),
         voice: s.voice.view(),
