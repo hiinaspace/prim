@@ -63,6 +63,12 @@ enum Phase {
 
 async fn network_phase(cfg: &Config, keys: &[ssh_key::PublicKey], install: &Install, check_only: bool) -> Result<Phase> {
     let t = &cfg.timeouts;
+    // Partial files of a killed run go first, whatever this run's feed turns out to be.
+    if install.state.exists("cache") {
+        if let Ok(cache) = install.state.private_sub("cache") {
+            store::remove_partials(&cache);
+        }
+    }
     let small = feed::client(t.metadata_request)?;
     let bytes = feed::get(&small, cfg.feed_url(), feed::MAX_FEED, "the update feed").await?;
     let sigtext = feed::get(&small, cfg.signature_url(), sig::MAX_SIGNATURE, "the update feed signature").await?;
@@ -72,7 +78,6 @@ async fn network_phase(cfg: &Config, keys: &[ssh_key::PublicKey], install: &Inst
         return Ok(Phase::Done(Outcome::Available(c.version)));
     }
     let cache = install.state.private_sub("cache")?;
-    store::remove_partials(&cache);
     let name = fetch(cfg, &c, &cache).await?;
     let m = package::read_nupkg(&cache.path(&name));
     let m = m.and_then(|m| package::check(&m, &cfg.pack_id, &cfg.channel, &c.version));

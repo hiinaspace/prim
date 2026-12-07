@@ -14,6 +14,7 @@ PACK=$1 CHANNEL=$2 FEED=$3 KEY=${4:-}
 re='^[A-Za-z0-9._-]+$'
 [[ $PACK =~ $re && $CHANNEL =~ $re ]] || { echo "pack id and channel may only use letters, digits and ._-" >&2; exit 2; }
 [[ -f $FEED ]] || { echo "no such feed: $FEED" >&2; exit 2; }
+[[ $(basename -- "$FEED") == "releases.$CHANNEL.json" ]] || { echo "the feed file must be named releases.$CHANNEL.json for channel $CHANNEL (got $(basename -- "$FEED"))" >&2; exit 2; }
 NS="prim-release:$PACK:$CHANNEL"
 rm -f -- "$FEED.sig"
 if [[ -n $KEY ]]; then

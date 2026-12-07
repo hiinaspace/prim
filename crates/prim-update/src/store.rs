@@ -41,17 +41,32 @@ fn read_attempts(state: &Dir) -> Result<BTreeMap<String, u32>> {
     }
 }
 
+/// How many targets (version and hash) are remembered at once.
+const MAX_TARGETS: usize = 8;
+
+/// The version part of an attempt key `<version>-<sha256 hex>`.
+fn key_version(key: &str) -> Option<semver::Version> {
+    key.len().checked_sub(65).and_then(|n| key.get(..n)).and_then(|v| semver::Version::parse(v).ok())
+}
+
 /// Durably count one more handoff of `key` before it is made. `Ok(None)`: it has been tried
 /// `MAX_ATTEMPTS` times already. An error (unreadable or unwritable record) means do not hand off.
+/// Counts are kept per target, so two signed feeds served alternately do not reset each other.
 pub fn reserve_attempt(state: &Dir, key: &str) -> Result<Option<u32>> {
     let mut m = read_attempts(state)?;
     let n = m.get(key).copied().unwrap_or(0);
     if n >= MAX_ATTEMPTS {
         return Ok(None);
     }
-    // Only the target being tried is kept; an old target's count is of no use.
-    m.clear();
     m.insert(key.to_string(), n + 1);
+    // Bounded: drop the lowest version, preferring entries that are not at their limit.
+    while m.len() > MAX_TARGETS {
+        let pick = |only_open: bool| {
+            m.iter().filter(|(k, c)| k.as_str() != key && (!only_open || **c < MAX_ATTEMPTS)).min_by(|(a, _), (b, _)| (key_version(a), a.as_str()).cmp(&(key_version(b), b.as_str()))).map(|(k, _)| k.clone())
+        };
+        let Some(victim) = pick(true).or_else(|| pick(false)) else { break };
+        m.remove(&victim);
+    }
     state.write_atomic("attempts.json", &serde_json::to_vec(&m).expect("serializes")).map_err(|e| damaged("attempts.json", format!("cannot be written ({e:#})")))?;
     Ok(Some(n + 1))
 }
