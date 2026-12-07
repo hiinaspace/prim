@@ -31,7 +31,9 @@ fn bad(what: impl std::fmt::Display) -> UpdateError {
 pub fn parse(bytes: &[u8]) -> Result<Manifest> {
     let text = std::str::from_utf8(bytes).map_err(|_| bad("it is not text"))?;
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let opts = roxmltree::ParsingOptions { allow_dtd: false, nodes_limit: 10_000 };
+    let mut opts = roxmltree::ParsingOptions::default();
+    opts.allow_dtd = false;
+    opts.nodes_limit = 10_000;
     let doc = roxmltree::Document::parse_with_options(text, opts).map_err(bad)?;
     let root = doc.root_element();
     let ns = root.tag_name().namespace().unwrap_or("");
