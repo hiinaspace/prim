@@ -15,7 +15,7 @@ extends RefCounted
 ##    keeps colliders as data on the secondary node, not as scene nodes, so there is nothing to
 ##    reparent here; this note is where AV2 should look if it moves to SpringBoneSimulator3D.
 
-const MAX_BYTES := 32 * 1024 * 1024
+const MAX_BYTES := 100 * 1024 * 1024 # the design's hard cap for a received avatar (decision 5)
 const ALICIA := "res://avatar/models/alicia.vrm"
 const REQUIRED := ["Hips", "Spine", "Head", "LeftUpperArm", "LeftLowerArm", "LeftHand", "RightUpperArm",
 	"RightLowerArm", "RightHand", "LeftUpperLeg", "LeftLowerLeg", "LeftFoot", "RightUpperLeg", "RightLowerLeg", "RightFoot"]
@@ -38,18 +38,20 @@ static func find_skeleton(node: Node) -> Skeleton3D:
 static var last_error := ""
 
 
-static func instantiate(path: String = ALICIA) -> Node3D:
-	var key := "%s|%s" % [path, skip_rotate]
+## `opts` (AV2, see local_avatar.gd): skip_rotate (bool), sidecar (path of the lilToon sidecar, "" for none).
+static func instantiate(path: String = ALICIA, opts: Dictionary = {}) -> Node3D:
+	var key := "%s|%s|%s" % [path, opts.get("skip_rotate", skip_rotate), opts.get("sidecar", "")]
 	if not _cache.has(key):
-		var t := _load(path)
+		var t := _load(path, opts)
 		if t == null:
 			return null
 		_cache[key] = t
 	return (_cache[key] as Node3D).duplicate(Node.DUPLICATE_SCRIPTS) as Node3D
 
 
-static func _load(path: String) -> Node3D:
+static func _load(path: String, opts: Dictionary = {}) -> Node3D:
 	last_error = ""
+	var rotate_off: bool = opts.get("skip_rotate", skip_rotate)
 	var file := FileAccess.open(path, FileAccess.READ)
 	if file == null:
 		last_error = "cannot open %s" % path
@@ -77,7 +79,7 @@ static func _load(path: String) -> Node3D:
 	if document.get("nodes", []).size() > 4096 or document.get("images", []).size() > 64 or document.get("materials", []).size() > 128:
 		last_error = "avatar exceeds the local complexity limits"
 		return null
-	preload("res://addons/vrm/vrm_utils.gd").skip_rotate = skip_rotate
+	preload("res://addons/vrm/vrm_utils.gd").skip_rotate = rotate_off
 	var gltf := GLTFDocument.new()
 	var plugins: Array[GLTFDocumentExtension] = [
 		preload("res://addons/vrm/vrm_extension.gd").new(),
@@ -104,11 +106,34 @@ static func _load(path: String) -> Node3D:
 	var sk := find_skeleton(model)
 	if sk == null:
 		model.free()
-		last_error = "no humanoid skeleton"
+		last_error = "the avatar has no humanoid skeleton (it needs the VRM humanoid bones)"
 		return null
 	for bone in REQUIRED:
 		if sk.find_bone(bone) < 0:
 			model.free()
-			last_error = "missing humanoid bone " + bone
+			last_error = "the avatar is missing the humanoid bone %s" % bone
 			return null
+	if opts.has("scramble"): # test only: give the humanoid bones foreign orientations (rig_normalize.scramble)
+		preload("res://avatar/rig_normalize.gd").scramble(model, sk, int(opts["scramble"]), 60.0)
+	if (rotate_off or opts.get("normalize", false)) and OS.get_environment("PRIM_FAULT") != "no-normalize":
+		# An exporter-made rig keeps its own bone orientations; bring the humanoid ones to what the IK expects.
+		var rep: Dictionary = preload("res://avatar/rig_normalize.gd").normalize(model, sk)
+		model.set_meta("prim_normalize", rep)
+	var sidecar_path: String = opts.get("sidecar", "")
+	if sidecar_path != "":
+		var j: Variant = JSON.parse_string(FileAccess.get_file_as_string(sidecar_path))
+		if j is Dictionary and (j as Dictionary).get("materials") is Array:
+			var sm = preload("res://avatar/sidecar_materials.gd").new(j, sidecar_path.get_base_dir())
+			var n: int = sm.apply(model)
+			model.set_meta("prim_materials", {"replaced": n, "report": sm.report})
+			var av: Variant = (j as Dictionary).get("avatar")
+			if av is Dictionary and (av as Dictionary).has("view_position_root_local") and (av as Dictionary).has("head_bone_world"):
+				var v: Array = av["view_position_root_local"]
+				var h: Array = av["head_bone_world"]
+				model.set_meta("prim_view_offset", Vector3(v[0] - h[0], v[1] - h[1], v[2] - h[2]))
+				model.set_meta("prim_view_source", "sidecar")
+		else:
+			push_warning("avatar: the sidecar %s could not be read; using the VRM's own materials" % sidecar_path.get_file())
+	if OS.get_environment("PRIM_FAULT") == "bad-eye": # oracle fault: the eye point is 12 cm off
+		model.set_meta("prim_view_offset", (model.get_meta("prim_view_offset", Vector3(0, 0.023, -0.015)) as Vector3) + Vector3(0, 0.12, 0))
 	return model

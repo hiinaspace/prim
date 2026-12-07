@@ -19,6 +19,7 @@ extends Node
 const Wire := preload("res://avatar/body_wire.gd")
 const Body := preload("res://avatar/body.gd")
 const Motion := preload("res://avatar/motion.gd")
+const LocalAvatar := preload("res://avatar/local_avatar.gd")
 
 const SEND_HZ := 20.0
 const MAX_AGE_MS := 100 # the daemon drops a body datagram that has waited this long to leave
@@ -56,14 +57,15 @@ func setup(r, c: PrimClient, mgr, ready_callable: Callable) -> void:
 	ready_fn = ready_callable
 	name = "LocalBody"
 	process_priority = 1000
-	body = Body.new()
-	body.name = "Body"
-	if body.setup(true, 1.6):
+	body = LocalAvatar.body_for(true, 1.6, true)
+	if body != null:
+		body.name = "Body"
 		add_child(body)
 	else:
-		push_error("local body: Alicia did not load: %s" % preload("res://avatar/alicia_loader.gd").last_error)
-		body.free()
-		body = null
+		push_error("local body: no avatar loaded: %s" % preload("res://avatar/alicia_loader.gd").last_error)
+	if LocalAvatar.notice != "":
+		print("avatar: ", LocalAvatar.notice)
+		_show_notice(LocalAvatar.notice)
 	chase = Camera3D.new()
 	chase.name = "ChaseCamera"
 	chase.cull_mask = 0xFFFFF & ~Body.LOCAL_FIRST
@@ -74,6 +76,23 @@ func setup(r, c: PrimClient, mgr, ready_callable: Callable) -> void:
 		var who := OS.get_environment("PRIM_NAME")
 		if parts.size() == 1 or who.ends_with("-" + parts[1]):
 			start_drive(parts[0])
+
+
+## A few seconds of plain words in front of the owner (the avatar they asked for could not be worn).
+func _show_notice(text: String) -> void:
+	var l := Label3D.new()
+	l.name = "AvatarNotice"
+	l.text = text
+	l.width = 900
+	l.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	l.pixel_size = 0.0012
+	l.font_size = 40
+	l.outline_size = 12
+	l.no_depth_test = true
+	l.position = Vector3(0, -0.12, -1.0)
+	l.layers = 1 << 17 # visible to the owner's own camera only (LOCAL_FIRST)
+	rig.camera.add_child(l)
+	get_tree().create_timer(14.0).timeout.connect(l.queue_free)
 
 
 func start_drive(motion: String) -> void:

@@ -64,6 +64,7 @@ var skeleton: Skeleton3D
 var mode := Mode.IK
 var is_local := false
 var model_scale := 1.0
+var view_offset := VIEW_OFFSET # head bone to eye, in the model's own frame at scale 1 (per avatar; Alicia's by default)
 var eye_height := 1.6
 var bone_idx := PackedInt32Array() # per Wire.BONES; -1 when this model lacks it
 var head_target: Node3D
@@ -91,10 +92,10 @@ var rest_curls := PackedFloat32Array([0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
 
 ## Builds the avatar. `local`: first/third-person layer split for the owner; else complete on REMOTE.
 ## Returns false (and `Loader.last_error` says why) when the model will not load.
-func setup(local: bool, height: float, path: String = Loader.ALICIA) -> bool:
+func setup(local: bool, height: float, path: String = Loader.ALICIA, opts: Dictionary = {}) -> bool:
 	is_local = local
 	eye_height = height
-	model = Loader.instantiate(path)
+	model = Loader.instantiate(path, opts)
 	if model == null:
 		return false
 	skeleton = Loader.find_skeleton(model)
@@ -104,8 +105,17 @@ func setup(local: bool, height: float, path: String = Loader.ALICIA) -> bool:
 		return false
 	# The normalised VRM humanoid faces +Z; the room's forward is -Z.
 	model.rotation.y = PI
+	view_offset = model.get_meta("prim_view_offset", VIEW_OFFSET)
+	if path != Loader.ALICIA and not model.has_meta("prim_view_offset"):
+		# a local avatar without a sidecar: the midpoint of its own eye bones (Alicia's constant is hers alone)
+		var le := skeleton.find_bone("LeftEye")
+		var re := skeleton.find_bone("RightEye")
+		var hd := skeleton.find_bone("Head")
+		if le >= 0 and re >= 0:
+			var mid := (skeleton.get_bone_global_rest(le).origin + skeleton.get_bone_global_rest(re).origin) * 0.5
+			view_offset = mid - skeleton.get_bone_global_rest(hd).origin
 	var head_rest := skeleton.get_bone_global_rest(skeleton.find_bone("Head"))
-	model_scale = height / (head_rest.origin.y + VIEW_OFFSET.y)
+	model_scale = height / (head_rest.origin.y + view_offset.y)
 	model.scale = Vector3.ONE * model_scale
 	_prepare_meshes(model)
 	add_child(model)
@@ -265,7 +275,7 @@ func drive(head: Transform3D, left_grip: Transform3D, right_grip: Transform3D, t
 	last_head = head
 	global_position = Vector3(head.origin.x, 0.0, head.origin.z)
 	var head_basis := head.basis * Basis(Vector3.UP, PI)
-	head_target.global_transform = Transform3D(head_basis.scaled(Vector3.ONE * model_scale), head.origin - head_basis * (VIEW_OFFSET * model_scale))
+	head_target.global_transform = Transform3D(head_basis.scaled(Vector3.ONE * model_scale), head.origin - head_basis * (view_offset * model_scale))
 	var grips := [left_grip, right_grip]
 	for i in 2:
 		var target: Transform3D
@@ -379,6 +389,6 @@ func bone_global(bone: String) -> Transform3D:
 func refit(height: float) -> void:
 	var head_rest := skeleton.get_bone_global_rest(skeleton.find_bone("Head"))
 	eye_height = height
-	model_scale = height / (head_rest.origin.y + VIEW_OFFSET.y)
+	model_scale = height / (head_rest.origin.y + view_offset.y)
 	model.scale = Vector3.ONE * model_scale
 	reset_pending = true

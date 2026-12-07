@@ -1,0 +1,119 @@
+extends RefCounted
+## AV2: the avatar this person chose to wear, loaded from OUTSIDE the repo (a purchased or private avatar
+## never ships in a bundle). Where it comes from, first match wins:
+##   1. the environment variable PRIM_AVATAR
+##   2. `local_avatar.json` in this profile's user data dir: {"path": "..."}
+## The path is either a `.vrm` file or a folder holding one. Beside the VRM, optionally:
+##   <name>.prim.json (or prim.json)  the lilToon material sidecar written by the avatar exporter; with it the
+##                                    avatar gets liltoon-godot toon materials and its exact eye point
+##   tex/                              the textures that sidecar names (paths in it are relative to its folder)
+## Without a sidecar the VRM's own materials are used. Anything wrong (missing, not a VRM, too big, no humanoid)
+## is explained in plain words in `notice` and the sample avatar is worn instead; nothing here stops the client.
+##
+## Who sees it: only the owner, unless PRIM_AVATAR_REMOTE=same, which draws every OTHER member with the same
+## file too (two windows on one machine, one avatar; there is no avatar transfer until AV3, so a friend's client
+## without the file shows Alicia for you, and you show as Alicia on theirs).
+
+const Loader := preload("res://avatar/alicia_loader.gd")
+const BodyScript := preload("res://avatar/body.gd")
+
+static var _choice: Dictionary = {}
+static var _resolved := false
+static var notice := "" # plain-language message about the last resolve/load problem; "" when fine
+
+
+## {ok, path, sidecar, name, remote}. ok=false: wear Alicia (notice says why, unless nothing was asked for).
+static func choice() -> Dictionary:
+	if not _resolved:
+		_choice = resolve(OS.get_environment("PRIM_AVATAR"), _settings_path())
+		_resolved = true
+	return _choice
+
+
+static func reset() -> void: # tests
+	_resolved = false
+	notice = ""
+
+
+static func _settings_path() -> String:
+	var p := "user://local_avatar.json"
+	if FileAccess.file_exists(p):
+		var j: Variant = JSON.parse_string(FileAccess.get_file_as_string(p))
+		if j is Dictionary and str((j as Dictionary).get("path", "")) != "":
+			return str(j["path"])
+	return ""
+
+
+static func resolve(env_path: String, setting_path: String) -> Dictionary:
+	var asked := env_path if env_path != "" else setting_path
+	var out := {"ok": false, "path": "", "sidecar": "", "name": "", "remote": OS.get_environment("PRIM_AVATAR_REMOTE") == "same"}
+	notice = ""
+	if asked == "":
+		return out
+	if asked.begins_with("~/"):
+		asked = OS.get_environment("HOME").path_join(asked.substr(2))
+	var vrm := asked
+	if DirAccess.dir_exists_absolute(asked):
+		var found := PackedStringArray()
+		var others := PackedStringArray()
+		for f in DirAccess.get_files_at(asked):
+			if f.get_extension().to_lower() == "vrm":
+				found.append(f)
+			elif f.get_extension().to_lower() in ["glb", "gltf", "fbx", "unitypackage", "blend", "pmx"]:
+				others.append(f)
+		found.sort()
+		if found.is_empty():
+			notice = "No .vrm file in %s%s. Showing the sample avatar." % [asked,
+				(" (found %s: Prim needs a VRM export of the avatar)" % ", ".join(others)) if not others.is_empty() else ""]
+			return out
+		vrm = asked.path_join(found[0])
+	elif not FileAccess.file_exists(asked):
+		notice = "Your avatar was not found at %s. Check the path (PRIM_AVATAR or local_avatar.json). Showing the sample avatar." % asked
+		return out
+	if vrm.get_extension().to_lower() != "vrm":
+		notice = "%s is not a VRM file (.vrm), which is the only avatar format Prim loads for now. Showing the sample avatar." % vrm.get_file()
+		return out
+	out["path"] = vrm
+	out["name"] = vrm.get_file().get_basename()
+	out["sidecar"] = _find_sidecar(vrm)
+	out["ok"] = true
+	return out
+
+
+static func _find_sidecar(vrm: String) -> String:
+	var dir := vrm.get_base_dir()
+	var stem := vrm.get_file().get_basename()
+	for c in [stem + ".prim.json", "prim.json"]:
+		if FileAccess.file_exists(dir.path_join(c)):
+			return dir.path_join(c)
+	var files := Array(DirAccess.get_files_at(dir))
+	files.sort()
+	for f in files:
+		if (f as String).ends_with(".prim.json") or (f as String).ends_with("_prim.json"):
+			return dir.path_join(f)
+	return ""
+
+
+## The options the loader needs for a choice: a sidecar means an exporter-made rig (own bone orientations),
+## so godot-vrm's retarget is off and rig_normalize.gd does the humanoid orientation instead.
+static func load_options(c: Dictionary) -> Dictionary:
+	return {"skip_rotate": c["sidecar"] != "", "sidecar": c["sidecar"]}
+
+
+## A Body wearing the chosen avatar (when `chosen`), or Alicia: the chosen one failing to load falls back to
+## Alicia with `notice` set. Returns null only if Alicia fails too.
+static func body_for(local: bool, height: float, chosen: bool) -> Node3D:
+	var b: Node3D = BodyScript.new()
+	var c := choice()
+	if chosen and c["ok"]:
+		if b.setup(local, height, c["path"], load_options(c)):
+			return b
+		notice = "Could not wear %s: %s. Showing the sample avatar." % [c["name"], Loader.last_error]
+		push_warning("avatar: " + notice)
+		print("avatar: " + notice)
+		b.free()
+		b = BodyScript.new()
+	if b.setup(local, height):
+		return b
+	b.free()
+	return null
