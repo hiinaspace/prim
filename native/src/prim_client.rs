@@ -8,7 +8,7 @@
 //! Also here: `PrimEvents`, the JSONL event sink for GDScript (see `prim-events`).
 
 use godot::prelude::*;
-use prim_client::transport::UnixTransport;
+use prim_client::transport::LocalTransport;
 use prim_client::wire::{unb64, Event, ReplyJson, UpdateJson};
 use prim_client::chat::Clients;
 use prim_client::room::{Room, RoomOpts};
@@ -170,7 +170,7 @@ impl PrimClient {
         prim_client::paths::room_socket().to_string_lossy().as_ref().into()
     }
 
-    /// Start the worker against a Unix socket. It connects (and reconnects) in the
+    /// Start the worker against the local endpoint (a Unix socket; on Windows an endpoint file). It connects (and reconnects) in the
     /// background; watch `connected`. Empty `path` = the default socket.
     #[func]
     fn connect_to(&mut self, path: GString) -> bool {
@@ -180,24 +180,16 @@ impl PrimClient {
             path.to_string()
         };
         self.room_socket = Some(std::path::PathBuf::from(&p));
-        #[cfg(unix)]
-        {
-            let name = (!self.default_name.is_empty()).then(|| self.default_name.clone());
-            self.room = Some(Room::start(
-                UnixTransport::new(p),
-                RoomOpts {
-                    default_name: name,
-                    chat: true,
-                    repaint: None,
-                },
-            ));
-            true
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = p;
-            false
-        }
+        let name = (!self.default_name.is_empty()).then(|| self.default_name.clone());
+        self.room = Some(Room::start(
+            LocalTransport::new(p),
+            RoomOpts {
+                default_name: name,
+                chat: true,
+                repaint: None,
+            },
+        ));
+        true
     }
 
     #[func]

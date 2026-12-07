@@ -1,6 +1,9 @@
 //! prim-voice against a mock daemon. These run in real time (the playout receiver and the mixer are
 //! paced by the wall clock), so each takes a few seconds.
 
+// The realtime lane is `SOCK_SEQPACKET` on Linux; the Windows transport is round W2.
+#![cfg(unix)]
+
 mod common;
 
 use std::sync::{Arc, Mutex};

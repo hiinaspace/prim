@@ -8,10 +8,9 @@
 //! `audio.json` (the same file `prim voice` reads), never in room state.
 
 use std::io::BufRead;
-use std::os::unix::fs::FileExt;
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use prim_sys::proc::{Child, Io, Spawn};
+use std::process::{Command, Stdio};
 use std::sync::mpsc::{channel, Receiver};
 use std::time::{Duration, Instant};
 
@@ -59,11 +58,7 @@ pub fn settings_path() -> PathBuf {
     if let Some(p) = std::env::var_os("PRIM_AUDIO_SETTINGS").filter(|v| !v.is_empty()) {
         return PathBuf::from(p);
     }
-    let base = std::env::var_os("XDG_CONFIG_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
-        .unwrap_or_else(|| PathBuf::from("."));
+    let base = prim_sys::paths::config_home();
     base.join("prim").join("audio.json")
 }
 
@@ -152,7 +147,7 @@ pub struct Reading {
 pub fn read_levels(path: &Path) -> Option<Reading> {
     let f = std::fs::File::open(path).ok()?;
     let mut b = [0u8; 32];
-    f.read_exact_at(&mut b, 0).ok()?;
+    prim_sys::fs::read_exact_at(&f, &mut b, 0).ok()?;
     if &b[0..4] != b"LVL1" {
         return None;
     }
@@ -160,16 +155,18 @@ pub fn read_levels(path: &Path) -> Option<Reading> {
     Some(Reading { seq: u(4), peak: f32::from_bits(u(8)), rms: f32::from_bits(u(12)), clips: u(16), out_peak: f32::from_bits(u(20)) })
 }
 
-/// Helpers die with the window: unlike voice (which keeps you in the room), the meter and
-/// the test only make sense while the panel is on screen.
-fn die_with_parent(c: &mut Command) -> &mut Command {
-    unsafe {
-        c.pre_exec(|| {
-            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
-            Ok(())
-        });
-    }
-    c
+/// Start a helper that dies with the window: unlike voice (which keeps you in the room),
+/// the meter and the test only make sense while the panel is on screen. The child is born
+/// tied (parent-death signal; on Windows created inside the window's kill-on-close job),
+/// so a window that dies at any point leaves nothing behind.
+fn spawn_tied(args: &[String], pipe_stdout: bool) -> std::io::Result<Child> {
+    prim_sys::proc::spawn_tied(
+        Spawn::new(supervise::exe())
+            .args(args)
+            .stdin(Io::Null)
+            .stdout(if pipe_stdout { Io::Pipe } else { Io::Null })
+            .stderr(Io::Null),
+    )
 }
 
 /// Frequency of the private tone "microphone" in test mode (0: silence).
@@ -291,12 +288,7 @@ impl Panel {
             args.push(format!("--capture=tone:{}", test_tone()));
             args.push("--output=null".into());
         }
-        let spawned = die_with_parent(Command::new(supervise::exe()).args(&args))
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .process_group(0)
-            .spawn();
+        let spawned = spawn_tied(&args, true);
         match spawned {
             Ok(mut child) => {
                 let out = child.stdout.take().unwrap();
@@ -341,13 +333,7 @@ impl Panel {
         if self.test_mode {
             args.push(format!("--capture=tone:{}", test_tone()));
         }
-        self.meter = die_with_parent(Command::new(supervise::exe()).args(&args))
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .process_group(0)
-            .spawn()
-            .ok();
+        self.meter = spawn_tied(&args, false).ok();
     }
 
     /// The meter child must follow the settings that choose the device.

@@ -206,6 +206,18 @@ func _rt_socket_path(sock: String) -> String:
 	var xdg := OS.get_environment("XDG_RUNTIME_DIR")
 	if xdg != "":
 		return xdg.path_join("prim/rt.sock")
+	if OS.get_name() == "Windows":
+		# Windows, as prim-sys: %LOCALAPPDATA%\prim\run, else the temp directory.
+		var base := OS.get_environment("LOCALAPPDATA")
+		# std::env::temp_dir order: TMP, TEMP, USERPROFILE.
+		if base == "":
+			base = OS.get_environment("TMP")
+		if base == "":
+			base = OS.get_environment("TEMP")
+		if base == "":
+			base = OS.get_environment("USERPROFILE")
+		if base != "":
+			return base.path_join("prim/run/rt.sock")
 	return "/tmp/prim-%s/rt.sock" % _uid()
 
 

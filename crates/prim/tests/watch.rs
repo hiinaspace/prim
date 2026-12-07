@@ -5,6 +5,9 @@
 //! Needs `mpv` (or $PRIM_MPV) and `ffmpeg` (to make the test clips). Skips with a
 //! message when either is missing. Numbers are printed (run with `--nocapture`).
 
+// Linux-only for now: these drive unix sockets, signals and /proc (Windows round W2).
+#![cfg(unix)]
+
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::os::unix::net::UnixStream;

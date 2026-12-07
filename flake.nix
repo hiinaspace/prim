@@ -28,7 +28,12 @@
     arm = pkgs.pkgsCross.aarch64-multiplatform;
     dist = import ./nix/dist.nix { inherit self pkgs crane libmpv-zero; };
   in {
-    inherit (dist) packages lib;
+    # One package set: the distribution outputs (nix/dist.nix) plus the patched Windows engine
+    # (`nix build .#godot-windows`).
+    packages.x86_64-linux = dist.packages.x86_64-linux // {
+      godot-windows = import ./build-support/godot/windows.nix { inherit pkgs; };
+    };
+    inherit (dist) lib;
     devShells.x86_64-linux.windows = pkgs.mkShell {
       packages = with pkgs; [ cargo mingw.buildPackages.rustc pkg-config cmake ninja zstd
         (python3.withPackages (ps: [ ps.jinja2 ps.mako ])) mingw.stdenv.cc binutils ];
@@ -61,7 +66,7 @@
     };
     devShells.x86_64-linux.default = pkgs.mkShell {
       packages = with pkgs; [ cargo rustWithTools rustfmt clippy pkg-config cmake ninja
-        (python3.withPackages (ps: [ ps.jinja2 ps.mako ])) scons clang lld patchelf binutils ffmpeg mpv yt-dlp libpulseaudio meson zstd nasm vulkan-headers
+        (python3.withPackages (ps: [ ps.jinja2 ps.mako ])) scons clang lld patchelf binutils ffmpeg mpv yt-dlp libpulseaudio pulseaudio meson zstd nasm vulkan-headers
         # Test runner for CI: one process per test, binaries in parallel (.config/nextest.toml).
         cargo-nextest ];
       buildInputs = with pkgs; [ opus openssl alsa-lib ];

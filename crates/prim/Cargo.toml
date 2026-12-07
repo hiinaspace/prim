@@ -19,6 +19,7 @@ ui = ["prim-ui/gui"]
 [dependencies]
 anyhow = "1"
 prim-client = { path = "../prim-client" }
+prim-sys = { path = "../prim-sys" }
 prim-room = { path = "../prim-room" }
 prim-session = { path = "../prim-session" }
 prim-ui = { path = "../prim-ui", default-features = false }
