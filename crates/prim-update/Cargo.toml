@@ -1,0 +1,26 @@
+[package]
+name = "prim-update"
+version = "0.1.0"
+edition = "2021"
+license = "Unlicense"
+publish = false
+description = "In-app updater for an installed Prim AppImage: a Velopack feed under one pinned-key signature"
+
+[dependencies]
+anyhow = "1"
+backhand = { version = "=0.25.1", default-features = false, features = ["gzip", "zstd", "xz", "lz4"] }
+futures = "0.3"
+libc = "0.2"
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream"] }
+ring = "0.17"
+roxmltree = "=0.21.1"
+semver = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ssh-key = { version = "=0.6.7", default-features = false, features = ["alloc", "std", "ed25519"] }
+tokio = { version = "1", features = ["rt", "time"] }
+url = "2"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[dev-dependencies]
+tempfile = "3"

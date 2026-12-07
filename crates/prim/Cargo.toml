@@ -29,12 +29,17 @@ room-core = { path = "../room-core" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "time", "net", "io-util"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 serde_json = "1"
-base64 = "0.22"
 libc = "0.2"
-ring = "0.17"
+
+# The installed-copy launcher and updater are unix-only for now.
+[target.'cfg(unix)'.dependencies]
+prim-update = { path = "../prim-update" }
 semver = "1"
-flate2 = "1"
+url = "2"
 
 [dev-dependencies]
 tempfile = "3"
 hound = "3"
+
+[build-dependencies]
+serde_json = "1"

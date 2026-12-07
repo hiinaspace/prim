@@ -3,7 +3,10 @@
 //! `prim-room`, `prim-ctl` or `prim-voice` it dispatches on its own name.
 
 mod ctl;
+// The installed-copy pieces (the launcher, the self-updater, the window registry) are unix-only for now.
+#[cfg(unix)]
 mod play;
+#[cfg(unix)]
 mod update;
 
 /// The package version as an exact, NUL-terminated marker the packers look for in the binary.
@@ -13,6 +16,8 @@ mod room;
 mod session;
 mod voice;
 mod watch;
+#[cfg(unix)]
+mod windows;
 
 use std::process::ExitCode;
 
@@ -75,8 +80,15 @@ fn main() -> ExitCode {
         "voice" => voice::run(rest),
         "watch" => watch::run(rest),
         "session" => session::run(rest),
+        #[cfg(unix)]
         "play" => play::run(rest),
+        #[cfg(unix)]
         "update" => update::run(rest),
+        #[cfg(not(unix))]
+        "play" | "update" => {
+            eprintln!("prim {which}: not available on Windows yet");
+            return ExitCode::from(2);
+        }
         "ui" => run_ui(rest),
         _ => return usage(),
     };
