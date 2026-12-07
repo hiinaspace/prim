@@ -634,11 +634,49 @@ pub mod dev {
     /// pipewire plugin). Otherwise ALSA. `PRIM_AUDIO_HOST=alsa|pulse` forces one.
     /// A forced host is strict: if it cannot start, that is the error (no quiet fall back to
     /// the automatic choice), and an unknown name is an error too.
-    pub fn host() -> Result<cpal::Host> {
-        match host_choice(std::env::var("PRIM_AUDIO_HOST").ok().as_deref())? {
+    ///
+    /// There is one host for the whole process, made on first use and reused by every listing,
+    /// default lookup and pick. A PulseAudio host is one connection to the server, and cpal's
+    /// client never closes it when the host is dropped: its reader thread sleeps in `poll` and
+    /// only ends when a server reply happens to arrive after the last handle went away. A host per
+    /// call therefore leaked a connection now and then (the 2 s device relist: about one in a
+    /// hundred), until the server refused every client. The connection ends with the process.
+    pub fn host() -> Result<Arc<cpal::Host>> {
+        let want = std::env::var("PRIM_AUDIO_HOST").ok();
+        let mut g = HOST.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((key, h)) = g.as_ref() {
+            if *key == want {
+                return Ok(h.clone());
+            }
+        }
+        let h = Arc::new(match host_choice(want.as_deref())? {
             Some((name, id)) => cpal::host_from_id(id)
-                .map_err(|e| anyhow::anyhow!("PRIM_AUDIO_HOST={name}: that audio host cannot start: {e}")),
-            None => Ok(cpal::default_host()),
+                .map_err(|e| anyhow::anyhow!("PRIM_AUDIO_HOST={name}: that audio host cannot start: {e}"))?,
+            None => cpal::default_host(),
+        });
+        *g = Some((want, h.clone()));
+        Ok(h)
+    }
+
+    /// Drop the shared host so the next `host()` connects afresh (the sound server restarted and
+    /// the old connection is dead). Only done after a failed listing, never routinely: a host that
+    /// is still connected is not released by dropping it.
+    fn forget_host(dead: &Arc<cpal::Host>) {
+        let mut g = HOST.lock().unwrap_or_else(|e| e.into_inner());
+        if g.as_ref().is_some_and(|(_, h)| Arc::ptr_eq(h, dead)) {
+            *g = None;
+        }
+    }
+
+    type SharedHost = Option<(Option<String>, Arc<cpal::Host>)>;
+    static HOST: Mutex<SharedHost> = Mutex::new(None);
+
+    /// The devices of one direction, and whether the host failed to list them.
+    fn devices_of(host: &cpal::Host, input: bool) -> (Vec<cpal::Device>, bool) {
+        let r = if input { host.input_devices().map(|i| i.collect()) } else { host.output_devices().map(|i| i.collect()) };
+        match r {
+            Ok(v) => (v, false),
+            Err(_) => (Vec::new(), true),
         }
     }
 
@@ -671,43 +709,58 @@ pub mod dev {
         }
     }
 
+    /// Run `f` on the shared host. If the host could not list devices (its connection died with
+    /// the sound server), connect afresh and run it once more.
+    fn with_host<T>(f: impl Fn(&cpal::Host) -> (Result<T>, bool)) -> Result<T> {
+        let host = host()?;
+        let (v, failed) = f(&host);
+        if !failed {
+            return v;
+        }
+        forget_host(&host);
+        drop(host);
+        f(&*self::host()?).0
+    }
+
     /// Enumerates without opening any stream (no microphone is touched).
     pub fn list() -> Result<Listing> {
-        let host = host()?;
-        let inputs = host.input_devices().map(|i| i.filter_map(|d| info(&d)).collect()).unwrap_or_default();
-        let outputs = host.output_devices().map(|i| i.filter_map(|d| info(&d)).collect()).unwrap_or_default();
-        Ok(Listing {
-            inputs: super::selectable(tidy(inputs)),
-            outputs: super::selectable(tidy(outputs)),
-            default_input: host.default_input_device().and_then(|d| info(&d)),
-            default_output: host.default_output_device().and_then(|d| info(&d)),
+        with_host(|host| {
+            let (inputs, e1) = devices_of(host, true);
+            let (outputs, e2) = devices_of(host, false);
+            let l = Listing {
+                inputs: super::selectable(tidy(inputs.iter().filter_map(info).collect())),
+                outputs: super::selectable(tidy(outputs.iter().filter_map(info).collect())),
+                default_input: host.default_input_device().and_then(|d| info(&d)),
+                default_output: host.default_output_device().and_then(|d| info(&d)),
+            };
+            (Ok(l), e1 || e2)
         })
     }
 
     /// The device to open, and whether a saved choice was missing (so the default is used).
     pub fn pick(input: bool, want: &Option<DeviceRef>) -> Result<(cpal::Device, Option<String>)> {
-        let host = host()?;
-        let devices: Vec<cpal::Device> = if input {
-            host.input_devices().map(|i| i.collect()).unwrap_or_default()
-        } else {
-            host.output_devices().map(|i| i.collect()).unwrap_or_default()
-        };
-        let avail: Vec<DeviceRef> = devices.iter().filter_map(info).collect();
-        let default = || {
-            if input { host.default_input_device() } else { host.default_output_device() }
-                .context(if input { "no default input device" } else { "no default output device" })
-        };
-        Ok(match resolve(want, &avail) {
-            Resolved::Default => (default()?, None),
-            Resolved::Named(i) => {
-                let id = &avail[i].id;
-                let d = devices
-                    .into_iter()
-                    .find(|d| d.id().ok().map(|x| x.to_string()).as_ref() == Some(id))
-                    .context("device vanished")?;
-                (d, None)
-            }
-            Resolved::Missing(name) => (default()?, Some(name)),
+        with_host(|host| {
+            let (devices, failed) = devices_of(host, input);
+            let avail: Vec<DeviceRef> = devices.iter().filter_map(info).collect();
+            let default = || {
+                if input { host.default_input_device() } else { host.default_output_device() }
+                    .context(if input { "no default input device" } else { "no default output device" })
+            };
+            let picked = (|| {
+                Ok(match resolve(want, &avail) {
+                    Resolved::Default => (default()?, None),
+                    Resolved::Named(i) => {
+                        let id = &avail[i].id;
+                        let d = devices
+                            .into_iter()
+                            .find(|d| d.id().ok().map(|x| x.to_string()).as_ref() == Some(id))
+                            .context("device vanished")?;
+                        (d, None)
+                    }
+                    Resolved::Missing(name) => (default()?, Some(name)),
+                })
+            })();
+            (picked, failed)
         })
     }
 }
