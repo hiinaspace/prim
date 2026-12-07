@@ -15,11 +15,12 @@ from pathlib import Path
 TOOL = Path(__file__).resolve().parent / "check-glibc-floor.py"
 
 
-def build_elf(needs, undefined=(), little=True, elf_class=2):
+def build_elf(needs, undefined=(), little=True, elf_class=2, dt_needed=None):
     """A minimal ELF64 shared object with .dynsym/.gnu.version/.gnu.version_r.
 
     needs: list of (soname, [(version name, weak flag)]); the i-th version gets index 2 + i overall.
     undefined: list of (symbol name, version name or None).
+    dt_needed: None for no .dynamic section, else a list of DT_NEEDED sonames.
     """
     assert little and elf_class == 2
     strtab = bytearray(b"\0")
@@ -42,6 +43,10 @@ def build_elf(needs, undefined=(), little=True, elf_class=2):
             anext = 16 if vi < len(versions) - 1 else 0
             verneed += struct.pack("<IHHII", 0, 2 if weak else 0, other, s(vname), anext)
             other += 1
+    dynamic = bytearray()
+    for so in dt_needed or ():
+        dynamic += struct.pack("<qQ", 1, s(so))  # DT_NEEDED
+    dynamic += struct.pack("<qQ", 0, 0)
     dynsym = bytearray(struct.pack("<IBBHQQ", 0, 0, 0, 0, 0, 0))
     versym = bytearray(struct.pack("<H", 0))
     for name, ver in undefined:
@@ -49,7 +54,7 @@ def build_elf(needs, undefined=(), little=True, elf_class=2):
         versym += struct.pack("<H", index[ver] if ver else 1)
     shstr = bytearray(b"\0")
     names = {}
-    for n in (".dynsym", ".gnu.version", ".gnu.version_r", ".dynstr", ".shstrtab"):
+    for n in (".dynsym", ".gnu.version", ".gnu.version_r", ".dynstr", ".shstrtab", ".dynamic"):
         names[n] = len(shstr)
         shstr += n.encode() + b"\0"
 
@@ -67,6 +72,8 @@ def build_elf(needs, undefined=(), little=True, elf_class=2):
     place(".gnu.version", versym, 2)
     place(".gnu.version_r", verneed)
     place(".shstrtab", shstr, 1)
+    if dt_needed is not None:
+        place(".dynamic", dynamic)
     while (0x40 + len(body)) % 8:
         body.append(0)
     shoff = 0x40 + len(body)
@@ -78,13 +85,15 @@ def build_elf(needs, undefined=(), little=True, elf_class=2):
         (".gnu.version_r", 0x6FFFFFFE, 1, len(needs), 0, 8, 0),
         (".shstrtab", 3, 0, 0, 0, 1, 0),
     ]
+    if dt_needed is not None:
+        spec.append((".dynamic", 6, 1, 0, 16, 8, 0))
     sh = bytearray(64)
     for name, typ, link, info, entsize, align, _ in spec:
         off, size = layout[name]
         sh += struct.pack("<IIQQQQIIQQ", names[name], typ, 2, 0, off, size, link, info, align, entsize)
     # .dynsym's sh_link is .dynstr (1); .gnu.version links to .dynsym (2)
     header = bytearray(b"\x7fELF" + bytes([2, 1, 1, 0]) + bytes(8))
-    header += struct.pack("<HHIQQQIHHHHHH", 3, 62, 1, 0, 0, shoff, 0, 64, 0, 0, 64, 6, 5)
+    header += struct.pack("<HHIQQQIHHHHHH", 3, 62, 1, 0, 0, shoff, 0, 64, 0, 0, 64, len(spec) + 1, 5)
     return bytes(header) + bytes(body) + bytes(sh)
 
 
@@ -209,6 +218,41 @@ class Cli(Fixtures):
         (self.dir / "link.so").symlink_to(real)
         r = run(self.dir, "--floor", "2.31", "--json")
         self.assertEqual(len(json.loads(r.stdout)["files"]), 1)
+
+    def test_allow_needed_rejects_a_library_outside_the_host_list(self):
+        self.write("bin/prim", build_elf([("libc.so.6", [("GLIBC_2.17", False)])],
+                                         dt_needed=["libasound.so.2", "libm.so.6", "libc.so.6", "libstdc++.so.6"]))
+        allow = "libc.so.6,libm.so.6,libasound.so.2"
+        self.assertEqual(run(self.dir, "--floor", "2.34").returncode, 0)  # not enforced unless asked
+        r = run(self.dir, "--floor", "2.34", "--allow-needed", allow)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("libstdc++.so.6", r.stdout)
+        self.assertIn("bin/prim", r.stdout)
+        self.assertNotIn("FAIL bin/prim: needs library libasound", r.stdout)
+        r = run(self.dir, "--floor", "2.34", "--allow-needed", allow + ",libstdc++.so.*")
+        self.assertEqual(r.returncode, 0, r.stdout)
+
+    def test_allow_needed_rejects_an_absolute_store_path_needed(self):
+        self.write("x.so", build_elf([("libc.so.6", [("GLIBC_2.17", False)])],
+                                     dt_needed=["/nix/store/aaaa-alsa/lib/libasound.so.2", "libc.so.6"]))
+        r = run(self.dir, "--floor", "2.34", "--allow-needed", "libc.so.6,libasound.so.2")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("/nix/store/aaaa-alsa/lib/libasound.so.2", r.stdout)
+
+    def test_allow_needed_with_no_dynamic_section_in_a_file_with_dependencies_is_not_silent(self):
+        # a file whose version needs name libstdc++ but has no .dynamic is read from the verneed file names
+        self.write("y.so", build_elf([("libc.so.6", [("GLIBC_2.17", False)]),
+                                      ("libstdc++.so.6", [("GLIBCXX_3.4.20", False)])]))
+        r = run(self.dir, "--floor", "2.34", "--allow-needed", "libc.so.6")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("libstdc++.so.6", r.stdout)
+
+    def test_symbol_needing_a_newer_version_fails_the_floor_even_when_needed_list_is_clean(self):
+        self.write("z.so", build_elf([("libc.so.6", [("GLIBC_2.17", False), ("GLIBC_2.38", False)])],
+                                     [("__isoc23_strtol", "GLIBC_2.38")], dt_needed=["libc.so.6"]))
+        r = run(self.dir, "--floor", "2.34", "--allow-needed", "libc.so.6")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("__isoc23_strtol", r.stdout)
 
 
 if __name__ == "__main__":

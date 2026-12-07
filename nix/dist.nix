@@ -21,6 +21,12 @@ let
   noGit = dir: fs.fileFilter (f: f.name != ".git") dir;
   mpvPkgs = libmpv-zero.packages.${system};
 
+  # ---- the portable baseline: the glibc every shipped ELF file may ask of the host, and the
+  # libraries a shipped file may expect the host to supply (the glibc family, ALSA, libstdc++/libgcc for
+  # prebuilt Steam Audio). Everything else is bundled or linked statically.
+  glibcFloor = "2.34";
+  hostLibs = "libc.so.6,libm.so.6,libdl.so.2,libpthread.so.0,librt.so.1,ld-linux-x86-64.so.2,libasound.so.2";
+
   # ---- sources
   engineSrc = fs.toSource {
     root = ./..;
@@ -65,6 +71,7 @@ let
     ];
   };
   # The last step (pack, revision, check-no-nix) has its own tools: editing them leaves `binaries` alone.
+  floorSrc = fs.toSource { root = ./..; fileset = ../tools/check-glibc-floor.py; };
   stampSrc = fs.toSource { root = ./..; fileset = ../tools/package-stamp.py; };
   finishSrc = fs.toSource { root = ./..; fileset = fs.unions [ ../tools/package-finish.py ../tools/check-no-nix.py ]; };
 
@@ -163,12 +170,69 @@ let
       cargoExtraArgs = "--locked -p prim";
       PRIM_PACKAGE_VERSION = version;
     });
+
+    # ---- the same Rust, linked for an old glibc (portable baseline R1).
+    # cargo-zigbuild links with zig against the glibc named by the target suffix, so the binaries ask
+    # the host for symbol versions up to `glibcFloor` only and use the host's glibc at run time.
+    # tools/check-glibc-floor.py proves it (portable-floor-check below). libasound comes from the nix
+    # store at link time only (it is a host library at run time, see hostLibs); the store copy was
+    # built against a newer glibc, so the linker's shared-library undefined check is off.
+    zigTarget = "x86_64-unknown-linux-gnu.${glibcFloor}";
+    zigCommon = rustCommon // {
+      nativeBuildInputs = rustCommon.nativeBuildInputs ++ [ p.zig p.cargo-zigbuild ];
+      LIBOPUS_STATIC = "1";
+      CMAKE_POLICY_VERSION_MINIMUM = "3.5";
+      postUnpack = rustCommon.postUnpack + ''
+        export RUSTFLAGS="$RUSTFLAGS -C link-arg=-Wl,--allow-shlib-undefined"
+        export ZIG_GLOBAL_CACHE_DIR="$TMPDIR/zig-global" ZIG_LOCAL_CACHE_DIR="$TMPDIR/zig-local" HOME="$TMPDIR"
+      '';
+    };
+    zigBuild = pkgsArg: "cargo zigbuild --release --locked --target ${zigTarget} ${pkgsArg}";
+    zigDeps = craneLib.buildDepsOnly (zigCommon // {
+      inherit dummySrc;
+      pname = "prim-deps-portable";
+      version = "0";
+      buildPhaseCargoCommand = zigBuild "-p prim -p prim_native";
+      cargoCheckCommand = "true";
+    });
+    portable-prim-native = craneLib.buildPackage (zigCommon // {
+      cargoArtifacts = zigDeps;
+      pname = "prim-native-portable";
+      version = "0";
+      buildPhaseCargoCommand = zigBuild "-p prim_native";
+      doInstallCargoArtifacts = false;
+      installPhaseCommand = ''
+        mkdir -p $out/lib
+        cp target/x86_64-unknown-linux-gnu/release/libprim_native.so $out/lib/
+      '';
+    });
+    portable-prim = craneLib.buildPackage (zigCommon // {
+      cargoArtifacts = zigDeps;
+      pname = "prim-portable";
+      version = "0";
+      buildPhaseCargoCommand = zigBuild "-p prim";
+      doInstallCargoArtifacts = false;
+      PRIM_PACKAGE_VERSION = version;
+      installPhaseCommand = ''
+        mkdir -p $out/bin
+        cp target/x86_64-unknown-linux-gnu/release/prim $out/bin/
+      '';
+    });
+    # The gate: every ELF file of the portable Rust outputs needs at most glibc `glibcFloor` and depends
+    # only on the host libraries listed. (A copy, not a link: the checker does not follow symlinks.)
+    portable-floor-check = p.runCommand "prim-portable-floor-check" { nativeBuildInputs = [ p.python3 ]; } ''
+      mkdir -p tree $out
+      cp ${portable-prim}/bin/prim tree/prim
+      cp ${portable-prim-native}/lib/libprim_native.so tree/libprim_native.so
+      python3 -I ${floorSrc}/tools/check-glibc-floor.py tree --floor ${glibcFloor} --allow-needed ${hostLibs} | tee $out/report.txt
+    '';
   };
 
   release = { version ? "0.4.0-dev", sourceRev ? (self.rev or self.dirtyRev or "dirty"), shipPkgs ? pkgs, shipMpvPkgs ? mpvPkgs }: rec {
     dev = pieces { p = pkgs; mpv = mpvPkgs; inherit version; };
     ship = pieces { p = shipPkgs; mpv = shipMpvPkgs; inherit version; };
     inherit (dev) godot-prim video prim-native prim;
+    inherit (ship) portable-prim portable-prim-native portable-floor-check;
 
     content = pkgs.runCommand "prim-content" {
       nativeBuildInputs = with pkgs; [ python3 patchelf binutils glibc.bin ];
@@ -205,7 +269,7 @@ let
   default = release { };
 in {
   packages.${system} = {
-    inherit (default) godot-prim video prim prim-native content binaries package package-stamped;
+    inherit (default) godot-prim video prim prim-native content binaries package package-stamped portable-prim portable-prim-native portable-floor-check;
   };
   lib.${system}.release = release;
 }

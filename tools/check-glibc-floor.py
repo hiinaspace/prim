@@ -2,7 +2,7 @@
 """Fail when a packaged tree needs a newer glibc (or libstdc++) than the floor we promise hosts.
 
   tools/check-glibc-floor.py DIR --floor 2.31 [--glibcxx-floor 3.4.28] [--cxxabi-floor 1.3.12]
-                             [--allow-weak] [--json] [--quiet]
+                             [--allow-needed LIST] [--allow-weak] [--json] [--quiet]
 
 Every ELF file under DIR (symlinks are not followed; the target is seen under its own name) is read
 from its section headers, with no external tools: .gnu.version_r gives the versions the file asks of
@@ -13,6 +13,9 @@ A requirement above its floor is a finding. That includes a requirement marked W
 a weak tag lets an old loader start the program but the symbol then fails at first use, so it is
 flagged "weak" and still fails unless --allow-weak is given (it stays listed either way).
 GLIBC_ABI_DT_RELR (what `-z pack-relative-relocs` asks of the loader) counts as GLIBC 2.36.
+--allow-needed takes comma-separated sonames or fnmatch patterns (libc.so.6,libasound.so.2,libstdc++.so.*):
+any other library a file depends on (DT_NEEDED, or the file name of one of its version needs; an absolute
+path such as a /nix/store one never matches a bare name) is a finding. This is the host-library allowlist.
 GLIBCXX and CXXABI are enforced only when their floor option is given; they are always printed.
 
 Exit 0 clean, 1 on a finding or an unreadable ELF, 2 on a usage problem or when DIR holds no ELF file.
@@ -20,6 +23,7 @@ What is not covered is printed at the end: files of other ELF classes or byte or
 dlopen()ed libraries, whose names are not in the file at all.
 """
 import argparse
+import fnmatch
 import json
 import os
 import re
@@ -28,7 +32,8 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
-SHT_DYNSYM, SHT_VERSYM, SHT_VERNEED = 11, 0x6FFFFFFF, 0x6FFFFFFE
+SHT_DYNSYM, SHT_VERSYM, SHT_VERNEED, SHT_DYNAMIC = 11, 0x6FFFFFFF, 0x6FFFFFFE, 6
+DT_NEEDED = 1
 VER_FLG_WEAK = 2
 FAMILY = re.compile(r"^(GLIBCXX|GLIBC|CXXABI|GCC)_(\d+(?:\.\d+)*)$")
 ABI_TAGS = {"GLIBC_ABI_DT_RELR": ("GLIBC", (2, 36))}
@@ -42,6 +47,7 @@ class Info:
     needs: dict = field(default_factory=dict)     # (family, version) -> set of version names (string form)
     weak: set = field(default_factory=set)        # {(family, version)} marked weak in verneed
     symbols: dict = field(default_factory=dict)   # (family, version) -> [undefined symbol names]
+    libs: set = field(default_factory=set)        # sonames the file depends on (DT_NEEDED, and the file names of its version needs)
     unknown: list = field(default_factory=list)   # version names that are not in a known family
     error: str = ""
     skipped: str = ""
@@ -120,7 +126,8 @@ def _analyze64(fh, head, info: Info) -> Info:
         blob, strs = data(sec), data(secs[sec[6]])
         pos = 0
         for _ in range(sec[7]):
-            _v, cnt, _file, aux, nxt = struct.unpack_from("<HHIII", blob, pos)
+            _v, cnt, vfile, aux, nxt = struct.unpack_from("<HHIII", blob, pos)
+            info.libs.add(cstr(strs, vfile))
             ap = pos + aux
             for _ in range(cnt):
                 _h, flags, other, name, anext = struct.unpack_from("<IHHII", blob, ap)
@@ -143,6 +150,17 @@ def _analyze64(fh, head, info: Info) -> Info:
             pos += nxt
             if not nxt:
                 break
+
+    for sec in secs:
+        if sec[1] != SHT_DYNAMIC:
+            continue
+        blob, strs = data(sec), data(secs[sec[6]])
+        for i in range(len(blob) // 16):
+            tag, val = struct.unpack_from("<qQ", blob, i * 16)
+            if tag == 0:
+                break
+            if tag == DT_NEEDED:
+                info.libs.add(cstr(strs, val))
 
     versym = next((s for s in secs if s[1] == SHT_VERSYM), None)
     dynsym = next((s for s in secs if s[1] == SHT_DYNSYM), None)
@@ -174,6 +192,7 @@ def main(argv=None) -> int:
     ap.add_argument("--floor", required=True, help="highest GLIBC version allowed, e.g. 2.31")
     ap.add_argument("--glibcxx-floor", help="enforce GLIBCXX, e.g. 3.4.28 (omit to only report)")
     ap.add_argument("--cxxabi-floor", help="enforce CXXABI, e.g. 1.3.12 (omit to only report)")
+    ap.add_argument("--allow-needed", help="comma-separated sonames/patterns a file may depend on; anything else is a finding")
     ap.add_argument("--allow-weak", action="store_true", help="do not fail on weak-tagged requirements above the floor")
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--quiet", action="store_true", help="print findings only")
@@ -192,6 +211,7 @@ def main(argv=None) -> int:
         print("floors look like 2.31 or 3.4.28", file=sys.stderr)
         return 2
 
+    allow = [x.strip() for x in a.allow_needed.split(",") if x.strip()] if a.allow_needed is not None else None
     infos = []
     for p in find_files(root):
         info = analyze(p)
@@ -220,6 +240,12 @@ def main(argv=None) -> int:
                 continue
             bad.append({"family": fam, "version": fmt(ver), "name": sorted(names)[0], "weak": weak,
                         "symbols": sorted(set(info.symbols.get((fam, ver), [])))})
+        if allow is not None:
+            extra = sorted(l for l in info.libs if not any(fnmatch.fnmatchcase(l, pat) for pat in allow))
+            if extra:
+                row["not_allowed_needed"] = extra
+                for l in extra:
+                    findings.append(f"{info.path}: depends on {l}, which is not in the allowed host-library list")
         weak_all = sorted(f"{f}_{fmt(v)}" for f, v in info.weak if f in floors and v > floors[f])
         if weak_all:
             row["weak"] = weak_all
