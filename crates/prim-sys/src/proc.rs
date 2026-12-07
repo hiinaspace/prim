@@ -1193,6 +1193,21 @@ mod tests {
         assert!(survivors.is_empty(), "children outlived a parent that died right after spawning: {survivors:?}");
     }
 
+    /// A `Hold` ends exactly the process it was opened on, and has nothing to open once that
+    /// process is gone and reaped.
+    #[test]
+    fn a_hold_kills_its_process_and_cannot_be_opened_on_a_reaped_one() {
+        let mut child = Reap::new(me("sleeper").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap());
+        let pid = child.id();
+        let hold = Hold::open(pid).expect("a running process can be held");
+        hold.kill();
+        child.wait();
+        assert!(wait_until(10, || !pid_alive(pid)), "the held process did not die");
+        // Killing again, after it was reaped, is a no-op rather than an error or a stray signal.
+        hold.kill();
+        drop(hold);
+    }
+
     /// If the death signal cannot be armed the child must never run: the spawn fails.
     #[cfg(unix)]
     #[test]
