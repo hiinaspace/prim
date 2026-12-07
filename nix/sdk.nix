@@ -27,6 +27,7 @@ let
     dontStrip = true;
     dontPatchShebangs = true; # the sysroot's scripts are target files, not ours to rewrite
     dontPatchELF = true;
+    dontCheckForBrokenSymlinks = true; # sysroot links such as dev/fd point at /proc, which is not in the store
     sourceRoot = "${triple}_sdk-buildroot";
     installPhase = ''
       runHook preInstall
