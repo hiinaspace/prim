@@ -25,7 +25,8 @@ let
     autoPatchelfIgnoreMissingDeps = true;
     dontAutoPatchelf = true; # done below, on the host side only
     dontStrip = true;
-    dontFixup = false;
+    dontPatchShebangs = true; # the sysroot's scripts are target files, not ours to rewrite
+    dontPatchELF = true;
     sourceRoot = "${triple}_sdk-buildroot";
     installPhase = ''
       runHook preInstall
@@ -37,7 +38,7 @@ let
       runHook postInstall
     '';
     postFixup = ''
-      autoPatchelf --paths $out/bin $out/lib $out/libexec $out/${triple}/bin
+      autoPatchelf $out/bin $out/lib $out/libexec $out/${triple}/bin
     '';
     passthru = { inherit triple; cc = "${sdk}/bin/${triple}-gcc"; cxx = "${sdk}/bin/${triple}-g++"; };
   };
