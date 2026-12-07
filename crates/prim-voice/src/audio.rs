@@ -693,6 +693,9 @@ pub mod dev {
                 // Someone else already replaced it: use theirs.
                 return true;
             }
+            if self.next_rebuild.is_some_and(|t| now < t) {
+                return false;
+            }
             self.wait = if self.wait.is_zero() { REBUILD_FIRST } else { (self.wait * 2).min(REBUILD_MAX) };
             self.next_rebuild = Some(now + self.wait);
             self.slot = None;
