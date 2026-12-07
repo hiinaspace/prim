@@ -275,13 +275,16 @@ mod tests {
     fn a_live_window_of_an_older_build_keeps_the_session() {
         let d = dir();
         let mut a = Windows::join(d.path()).unwrap();
-        // This test process stands in for the older window; its name is whatever it is.
-        a.legacy_comm = std::fs::read_to_string("/proc/self/comm").unwrap().trim().to_string();
-        let pid = std::process::id();
-        std::fs::write(d.path().join(pid.to_string()), start_time(pid).unwrap()).unwrap();
+        // The older window: another live process, with its start time recorded under its pid.
+        let mut child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        a.legacy_comm = "sleep".into();
+        std::fs::write(d.path().join(child.id().to_string()), start_time(child.id()).unwrap()).unwrap();
         let (r, stopped) = leave(a);
+        let kept = d.path().join(child.id().to_string()).exists();
+        let _ = child.kill();
+        let _ = child.wait();
         assert_eq!((r, stopped), (Left::Others, false));
-        assert!(d.path().join(pid.to_string()).exists(), "a live older entry is not deleted from here");
+        assert!(kept, "a live older entry is not deleted from here");
     }
 
     /// What an older build's closer does with the registry: it counts only `<pid>` entries whose

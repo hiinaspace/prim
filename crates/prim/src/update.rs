@@ -12,8 +12,6 @@ use anyhow::{Context, Result};
 use prim_update::{Config, Outcome, Timeouts};
 use semver::Version;
 
-pub use prim_update::private_dir;
-
 const ROOT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/update_root.json"));
 const FEED: Option<&str> = option_env!("PRIM_UPDATE_FEED");
 const CHANNEL: &str = env!("PRIM_UPDATE_CHANNEL");
