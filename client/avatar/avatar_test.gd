@@ -174,7 +174,7 @@ func _ik() -> void:
 			# the ankle may tilt in a crouch (heel up, toe down): require it above the floor and not floating
 			_check("%s: %s foot on the floor (ankle 0.02 m above ground up to 4 cm over its standing height)" % [l, side], f["y"] >= 0.02 and f["dy"] <= 0.04, f)
 			_check("%s: %s foot under the body (within 0.6 m of the head's footprint)" % [l, side], f["xz_from_head"] <= 0.6, f)
-		_check("%s: head bone under the eye point" % l, sc["head"]["xz_err"] <= 0.12 and sc["head"]["bone_y"] < sc["head"]["eye_y"] and sc["head"]["bone_y"] > sc["head"]["eye_y"] - 0.25, sc["head"])
+		_check("%s: head bone under the eye point (within 12 cm plus the avatar's own eye-forward offset)" % l, sc["head"]["xz_err"] <= 0.12 + absf(app.local_body.body.view_offset.z) * app.local_body.body.model_scale and sc["head"]["bone_y"] < sc["head"]["eye_y"] and sc["head"]["bone_y"] > sc["head"]["eye_y"] - 0.25, sc["head"])
 	# fingers: the scripted curls are what is shown
 	var lb = app.local_body
 	var curl_ok := true
