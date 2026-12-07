@@ -125,6 +125,8 @@ let
       # (postUnpack: the one hook every phase sequence runs, the dependency-only build included)
       postUnpack = ''
         export RUSTFLAGS="$RUSTFLAGS --remap-path-prefix=$NIX_BUILD_TOP=/build"
+        # the bundled opus is C (built by the cc crate): its __FILE__ strings need the C-side remap
+        export NIX_CFLAGS_COMPILE="$NIX_CFLAGS_COMPILE -ffile-prefix-map=$NIX_BUILD_TOP=/build"
       '';
     };
     # audiopus (a registry crate) compiles against the patched-in opus-sys: it must be real, not a
