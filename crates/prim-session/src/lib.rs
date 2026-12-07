@@ -188,6 +188,7 @@ fn status_of(s: &State) -> SessionStatus {
         room_socket: s.room_socket.display().to_string(),
         voice: s.voice.view(),
         tray_live: tray::live(),
+        version: prim_client::PACKAGE_VERSION.to_string(),
     }
 }
 
