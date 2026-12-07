@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::Result;
-use prim_client::transport::UnixTransport;
+use prim_client::transport::LocalTransport;
 use prim_client::wire::{unb64, Event, UpdateJson};
 use prim_client::{pose, Client, ClientEvent};
 use room_core::ids::Key;
@@ -130,7 +130,7 @@ pub fn spawn(sh: Arc<Shared>, room_socket: std::path::PathBuf) -> Result<std::th
     Ok(std::thread::Builder::new()
         .name("voice-poses".into())
         .spawn(move || {
-            let mut client = Client::start(UnixTransport::new(room_socket));
+            let mut client = Client::start(LocalTransport::new(room_socket));
             let sub = client.subscribe("member/*/pose").ok();
             let me = sh.self_key.hex();
             while !sh.is_shutdown() {

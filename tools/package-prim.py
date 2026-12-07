@@ -21,6 +21,7 @@ daemons or load GPU drivers). Needs patchelf, strip, ldd, readelf from the build
 """
 import argparse, hashlib, json, os, re, shutil, subprocess, sys, tempfile
 from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # python -I drops the script dir; version_marker and client_pack live beside this file
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -186,22 +187,33 @@ def glibc_floor(files: list[Path]) -> str:
     return f"{best[0]}.{best[1]}"
 
 
+MARKER_SUFFIX = ".package-prim-out"  # a sibling file, so the marker is not part of the package
+# Where the friends launcher packer writes (tools/pack-launcher.py): never ours to clear.
+FRIENDS_DIRS = (".local/launcher-releases", ".local/launcher-tools", "launcher/releases")
+
+
+def marker_of(dest: Path) -> Path:
+    return dest.parent / (dest.name + MARKER_SUFFIX)
+
+
 def safe_out(out: Path) -> Path:
-    """The output directory is cleared only of exactly what an earlier finished run of this tool put in it
-    (tools/owned_dir.py); anything else in it, or an unfinished earlier run, makes this refuse."""
-    import atexit, owned_dir
-    try:
-        dest = owned_dir.claim(out, keep_away=[ROOT / d for d in FRIENDS_DIRS], not_holding=[ROOT])
-    except owned_dir.Refuse as e:
-        sys.exit(f"refusing --out {out}: {e}")
-    atexit.register(owned_dir.seal, dest)  # also after a failed run, so the next one can clear it
+    """The output directory is cleared only when it is empty or a previous run of this tool made it."""
+    dest = out.resolve()
+    for bad in FRIENDS_DIRS:
+        b = (ROOT / bad).resolve()
+        if dest == b or b in dest.parents or dest in b.parents:
+            sys.exit(f"refusing --out {dest}: it is, or holds, the friends packer's directory {b}")
+    if dest == Path(dest.anchor) or dest == Path.home().resolve() or dest == ROOT or dest in ROOT.parents or (dest / ".git").exists():
+        sys.exit(f"refusing --out {dest}: not a package output directory")
+    if dest.exists():
+        if not dest.is_dir():
+            sys.exit(f"--out {dest} is a file")
+        if any(dest.iterdir()) and not marker_of(dest).is_file():
+            sys.exit(f"refusing to clear {dest}: it is not empty and was not made by this tool (no {marker_of(dest).name} beside it); use a new or empty directory")
+        shutil.rmtree(dest)
+    dest.mkdir(parents=True)
+    marker_of(dest).write_text("made by tools/package-prim.py; the directory beside it may be cleared by it\n")
     return dest
-
-
-def note(dest: Path) -> None:
-    """Record what exists now as made by this run, so a run that is killed part-way is still clearable."""
-    import owned_dir
-    owned_dir.record(dest)
 
 
 def main() -> None:
@@ -213,8 +225,12 @@ def main() -> None:
     ap.add_argument("--out", required=True)
     ap.add_argument("--version", required=True)
     ap.add_argument("--sample-avatar", action="store_true", help="keep client/avatar/models in the pack (off by default)")
-    ap.add_argument("--source-sha", default=os.environ.get("PRIM_SOURCE_SHA"), help="commit the tree was built from (default: git HEAD)")
+    ap.add_argument("--source-sha", default=os.environ.get("PRIM_SOURCE_SHA"), help="commit the tree was built from (default: git HEAD; not recorded with --layer binaries)")
     ap.add_argument("--keep-scratch", action="store_true")
+    ap.add_argument("--compat-lib", help="a prebuilt libprim-compat.so (tools/compat/prim-compat.c); default: compile it with the host cc")
+    ap.add_argument("--pck", help="use this prebuilt client pack (the flake's `content` output) instead of exporting one")
+    ap.add_argument("--layer", choices=["all", "binaries"], default="all",
+                    help="binaries: everything but client/prim.pck and the source revision (the layer that does not change when only client/ does; tools/package-finish.py completes it)")
     ap.add_argument("--source-client-out", help="also leave the imported client source tree (extensions staged, sample avatar out) here, for tools/test-package.py --src-client; not part of the package")
     a = ap.parse_args()
     dest = safe_out(Path(a.out))
@@ -226,7 +242,6 @@ def main() -> None:
     # --- prim: the host's loader, host libasound and libgcc_s; nothing of ours to find at run time
     shutil.copy2(rel / "prim", dest / "prim")
     fix(dest / "prim", None, interp=True)
-    note(dest)
 
     # --- engine and its libraries
     eng_real = (Path(a.engine) / "libexec").glob("godot.linuxbsd.editor.x86_64")
@@ -234,7 +249,6 @@ def main() -> None:
     native_real = rel / "libprim_native.so"
     shutil.copy2(eng_real, dest / "engine/prim-engine")
     shutil.copy2(native_real, dest / "engine/libprim_native.so")
-    note(dest)
     libs, host = closure([eng_real, native_real])
 
     # --- video runtime: stage-video resolves libmpv's closure (the same walk, kept as the one source)
@@ -246,7 +260,6 @@ def main() -> None:
     (scratch / "video/bin/libmpv_zero.gdextension").exists() or sys.exit("stage-video wrote no .gdextension")
     for name, src_ in libs.items():
         shutil.copy2(src_, dest / "engine/lib" / name)
-    note(dest)
     clashes = []
     for f in sorted(vid.iterdir()):
         if f.name == "stage-video.json":
@@ -259,12 +272,15 @@ def main() -> None:
             clashes.append(f.name)  # both closures need it: one copy in lib/ serves both (same pinned nixpkgs)
             continue
         shutil.copy2(f, dest / "engine/bin/linux" / f.name)
-    shim = scratch / "libprim-compat.so"
-    run("cc", "-shared", "-fPIC", "-O2", "-o", shim, ROOT / "tools/compat/prim-compat.c")
+    if a.compat_lib:  # the flake builds the shim with the shipping toolchain (release { shipPkgs })
+        shim = Path(a.compat_lib)
+    else:
+        shim = scratch / "libprim-compat.so"
+        run("cc", "-shared", "-fPIC", "-O2", "-o", shim, ROOT / "tools/compat/prim-compat.c")
     shutil.copy2(shim, dest / "engine/lib/libprim-compat.so")
     lowered = []
-    top = [dest / "prim", dest / "engine/prim-engine", dest / "engine/libprim_native.so"] + list(dest.glob("engine/libmpv_zero.*.so"))
-    for f in list((dest / "engine/lib").iterdir()) + list((dest / "engine/bin/linux").iterdir()) + top:
+    top = [dest / "prim", dest / "engine/prim-engine", dest / "engine/libprim_native.so"] + sorted(dest.glob("engine/libmpv_zero.*.so"))
+    for f in sorted((dest / "engine/lib").iterdir()) + sorted((dest / "engine/bin/linux").iterdir()) + top:
         if f.name != "libprim-compat.so":
             lowered += compat(f, "libprim-compat.so")
     # Host libraries (libpulse -> libsndfile) load the host's own copy of these first, and a loaded
@@ -276,14 +292,14 @@ def main() -> None:
                 new = old.replace("lib", "libprim-", 1)
                 f.rename(f.with_name(new))
                 run("patchelf", "--set-soname", new, f.with_name(new))
-                for g in list((dest / "engine/lib").iterdir()) + list((dest / "engine/bin/linux").iterdir()):
+                for g in sorted((dest / "engine/lib").iterdir()) + sorted((dest / "engine/bin/linux").iterdir()):
                     if g.is_file() and not g.is_symlink() and g.read_bytes()[:4] == b"\x7fELF" and old in needed(g):
                         run("patchelf", "--replace-needed", old, new, g)
-    for f in (dest / "engine/lib").iterdir():
+    for f in sorted((dest / "engine/lib").iterdir()):
         fix(f, "$ORIGIN")
-    for f in (dest / "engine/bin/linux").iterdir():
+    for f in sorted((dest / "engine/bin/linux").iterdir()):
         fix(f, "$ORIGIN:$ORIGIN/../../lib")
-    for e in dest.glob("engine/libmpv_zero.*.so"):
+    for e in sorted(dest.glob("engine/libmpv_zero.*.so")):
         fix(e, "$ORIGIN/lib:$ORIGIN/bin/linux")
     fix(dest / "engine/prim-engine", "$ORIGIN/lib", interp=True)
     fix(dest / "engine/libprim_native.so", "$ORIGIN/lib")
@@ -302,7 +318,7 @@ def main() -> None:
     if len(hits) != 1:
         sys.exit(f"expected one vulkan-loader path in the engine, found {len(hits)}")
     eng.write_bytes(pat.sub(lambda m: b"libvulkan.so.1".ljust(len(m.group(0)), b"\0"), blob))
-    for f in dest.rglob("*"):
+    for f in sorted(dest.rglob("*")):
         if f.is_file() and not f.is_symlink() and f.stat().st_size > 4:
             with f.open("rb") as fh:
                 if fh.read(4) != b"\x7fELF":
@@ -312,34 +328,14 @@ def main() -> None:
             if n:
                 f.write_bytes(data.replace(b"/nix/store/", b"/var/empty/"))
                 scrubbed[str(f.relative_to(dest))] = n
-    # --- the client pack. The pack needs the extensions loadable at export time, from a scratch copy.
-    src = scratch / "client-src"
-    shutil.copytree(ROOT / "client", src, ignore=shutil.ignore_patterns(".godot", "linux", "*.import~"))
-    (src / "bin/linux").mkdir(parents=True, exist_ok=True)
-    shutil.copy2(scratch / "video/bin/libmpv_zero.gdextension", src / "bin/libmpv_zero.gdextension")
-    for f in (scratch / "video/bin/linux").iterdir():
-        shutil.copy2(f, src / "bin/linux" / f.name)
-    for e in exts:
-        shutil.copy2(a.video_ext + "/" + e.name, src / "bin/linux" / e.name)
-    shutil.copy2(native_real, src / "bin/linux/libprim_native.so")
-    if not a.sample_avatar:
-        shutil.rmtree(src / "avatar/models", ignore_errors=True)
-    # Files the client reads as raw bytes at run time (GLTFDocument.append_from_file) must travel as
-    # themselves: the editor would import them and a pack carries only the import's product.
-    for raw in RAW_FILES:
-        (src / (raw + ".import")).write_text('[remap]\n\nimporter="keep"\n')
-    godot = Path(a.engine) / "bin/godot"
-    env = dict(os.environ, HOME=str(scratch / "home"))
-    (scratch / "home").mkdir()
-    base = [godot, "--headless", "--xr-mode", "off", "--path", src]
-    run(*base, "--import", env=env, stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
-    pck = dest / "client/prim.pck"
-    p = subprocess.run([str(x) for x in base] + ["--export-pack", "Linux", str(pck)], env=env, text=True, capture_output=True)
-    if p.returncode != 0 or not pck.exists():
-        sys.exit(f"pack export failed ({p.returncode}):\n{p.stdout[-2000:]}\n{p.stderr[-2000:]}")
-    if a.source_client_out:
-        sc = safe_out(Path(a.source_client_out))
-        shutil.copytree(src, sc, dirs_exist_ok=True, symlinks=True)
+    # --- the client pack (tools/client_pack.py); a binaries-layer build leaves it to the content layer
+    if a.pck:
+        shutil.copy2(a.pck, dest / "client/prim.pck")
+    elif a.layer != "binaries":
+        import client_pack
+        client_pack.export_pack(client=ROOT / "client", godot=Path(a.engine) / "bin/godot", mpv=Path(a.mpv), video_ext=Path(a.video_ext),
+                                native_so=native_real, out_pck=dest / "client/prim.pck", sample_avatar=a.sample_avatar, scratch=scratch / "pack",
+                                source_client_out=safe_out(Path(a.source_client_out)) if a.source_client_out else None)
     # --- licences and notices that exist in the tree
     for rel_, to in [("UNLICENSE", "UNLICENSE"), ("LICENSES.md", "LICENSES.md"), ("docs/LICENSING_PLAN.md", "LICENSING_PLAN.md"),
                      ("native/viseme-model/LICENSE", "viseme-model-LICENSE-Apache-2.0"),
@@ -353,22 +349,22 @@ def main() -> None:
         s = ROOT / rel_
         if s.exists():
             shutil.copy2(s, dest / "licenses" / to)
-    if a.sample_avatar:
+    if a.sample_avatar and a.layer != "binaries":
         shutil.copy2(ROOT / "client/avatar/models/ATTRIBUTION.md", dest / "licenses/avatar-ATTRIBUTION.md")
-    sha = a.source_sha or out("git", "-C", ROOT, "rev-parse", "HEAD")
+    sha = None if a.layer == "binaries" else (a.source_sha or out("git", "-C", ROOT, "rev-parse", "HEAD"))
     store_names = sorted({p.parts[3] for p in list(libs.values()) + [eng_real, Path(a.mpv).resolve()] if p.parts[:3] == ("/", "nix", "store")} if False else
                          {Path(*p.parts[:4]).name for p in list(libs.values()) + [eng_real] if p.parts[:3] == ("/", "nix", "store")})
     (dest / "licenses/BUNDLED_COMPONENTS.txt").write_text(
         "Components bundled in engine/lib and engine/bin/linux, by the name of the build they were copied from.\n"
         "The mpv/ffmpeg/libplacebo build is GPL (docs/LICENSING_PLAN.md); recipes and patches are in the Prim source\n"
-        f"at revision {sha} (dependencies/godot-libmpv-zero, build-support/godot).\n\n" + "\n".join(store_names) + "\n")
+        f"at the revision recorded in package-info.json (dependencies/godot-libmpv-zero, build-support/godot).\n\n" + "\n".join(store_names) + "\n")
     # --- facts
-    elfs = [f for f in dest.rglob("*") if f.is_file() and f.read_bytes()[:4] == b"\x7fELF"]
+    elfs = [f for f in sorted(dest.rglob("*")) if f.is_file() and f.read_bytes()[:4] == b"\x7fELF"]
     info = {"version": a.version, "source_sha": sha, "min_host_glibc": glibc_floor(elfs),
             "host_libraries": sorted(h for h in host if not h.startswith("libpulsecommon")),  # libpulse finds its own private library "interpreter": INTERP,
-            "glibc_symbol_versions_lowered": lowered, "glibc_version_tags_made_weak": WEAKENED, "store_paths_scrubbed_in": scrubbed, "sample_avatar_in_pack": bool(a.sample_avatar), "libs_shared_by_engine_and_video": clashes,
+            "glibc_symbol_versions_lowered": sorted(lowered), "glibc_version_tags_made_weak": WEAKENED, "store_paths_scrubbed_in": scrubbed, "sample_avatar_in_pack": bool(a.sample_avatar), "libs_shared_by_engine_and_video": sorted(clashes),
             "bytes": sum(f.stat().st_size for f in dest.rglob("*") if f.is_file())}
-    (dest / "package-info.json").write_text(json.dumps(info, indent=1) + "\n")
+    (dest / "package-info.json").write_text(json.dumps(info, indent=1, sort_keys=True) + "\n")
     if not a.keep_scratch:
         shutil.rmtree(scratch, ignore_errors=True)
     # The version is part of the binary (PRIM_PACKAGE_VERSION at cargo build time); a package labelled
@@ -377,7 +373,7 @@ def main() -> None:
     bad = version_marker.check(dest / "prim", a.version)
     if bad:
         sys.exit(bad)
-    chk = subprocess.run([sys.executable, str(ROOT / "tools/check-no-nix.py"), str(dest)], text=True, capture_output=True)
+    chk = subprocess.run([sys.executable, str(ROOT / "tools/check-no-nix.py"), "--strict-home", str(dest)], text=True, capture_output=True)
     sys.stdout.write("\n".join(l for l in chk.stdout.splitlines() if not l.startswith("warn ")) + "\n")
     if chk.returncode != 0:
         sys.exit("check-no-nix failed: the package is not self-contained (left in place for inspection, not to be packed)")

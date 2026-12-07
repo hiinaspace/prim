@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 
 use prim_client::pose::{self, Core, Pose};
 use prim_client::wire::{unb64, Event, ReplyJson, UpdateJson};
-use prim_client::transport::UnixTransport;
+use prim_client::transport::LocalTransport;
 use prim_client::{Client, ClientEvent};
 use prim_events::{ev, Sink};
 use serde_json::json;
@@ -66,7 +66,7 @@ fn main() {
         None => Sink::from_env("bot"),
     };
     sink.emit(ev::SPAWN, json!({"what": "bot"}));
-    let client = Client::start(UnixTransport::new(&socket));
+    let client = Client::start(LocalTransport::new(&socket));
 
     // Wait for the daemon, then for membership + a coordinator (state writes need a room).
     let deadline = Instant::now() + Duration::from_secs(60);

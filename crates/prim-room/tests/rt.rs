@@ -3,6 +3,9 @@
 //! the in-memory transport; clients are raw `SOCK_SEQPACKET` sessions built from
 //! `room_core::rt`.
 
+// The realtime lane is `SOCK_SEQPACKET` on Linux; the Windows transport is round W2.
+#![cfg(unix)]
+
 #[macro_use]
 mod common;
 

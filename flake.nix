@@ -1,7 +1,15 @@
 {
   description = "Native development tools for the prim theater prototype";
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/dc5d91f840324650bac8c379428c7037a416959a";
-  outputs = { self, nixpkgs }: let
+  # The patched engine's patches and the video runtime's sources live in git submodules: take them with the flake source.
+  inputs.self.submodules = true;
+  inputs.crane.url = "github:ipetkov/crane";
+  # The video runtime's own flake (mpv and libplacebo recipes): the submodule checkout is the one source of its pins.
+  inputs.libmpv-zero = {
+    url = "path:./dependencies/godot-libmpv-zero";
+    inputs.nixpkgs.follows = "nixpkgs";
+  };
+  outputs = { self, nixpkgs, crane, libmpv-zero }: let
     pkgs = import nixpkgs { system = "x86_64-linux"; };
     rustWithTools = pkgs.runCommand "prim-rustc-with-llvm-tools" { nativeBuildInputs = [ pkgs.makeWrapper ]; } ''
       mkdir -p "$out"
@@ -18,7 +26,14 @@
     # aarch64 cross shell (Steam Frame, SteamOS glibc 2.39): nixpkgs' rustc built with the aarch64 std,
     # the pinned aarch64 gcc as linker. Binaries get the system loader and no Nix rpath so they run on the Frame.
     arm = pkgs.pkgsCross.aarch64-multiplatform;
+    dist = import ./nix/dist.nix { inherit self pkgs crane libmpv-zero; };
   in {
+    # One package set: the distribution outputs (nix/dist.nix) plus the patched Windows engine
+    # (`nix build .#godot-windows`).
+    packages.x86_64-linux = dist.packages.x86_64-linux // {
+      godot-windows = import ./build-support/godot/windows.nix { inherit pkgs; };
+    };
+    inherit (dist) lib;
     devShells.x86_64-linux.windows = pkgs.mkShell {
       packages = with pkgs; [ cargo mingw.buildPackages.rustc pkg-config cmake ninja zstd
         (python3.withPackages (ps: [ ps.jinja2 ps.mako ])) mingw.stdenv.cc binutils ];
@@ -51,7 +66,7 @@
     };
     devShells.x86_64-linux.default = pkgs.mkShell {
       packages = with pkgs; [ cargo rustWithTools rustfmt clippy pkg-config cmake ninja
-        (python3.withPackages (ps: [ ps.jinja2 ps.mako ])) scons clang lld patchelf binutils ffmpeg mpv yt-dlp libpulseaudio meson zstd nasm vulkan-headers
+        (python3.withPackages (ps: [ ps.jinja2 ps.mako ])) scons clang lld patchelf binutils ffmpeg mpv yt-dlp libpulseaudio pulseaudio meson zstd nasm vulkan-headers
         # Test runner for CI: one process per test, binaries in parallel (.config/nextest.toml).
         cargo-nextest ];
       buildInputs = with pkgs; [ opus openssl alsa-lib ];

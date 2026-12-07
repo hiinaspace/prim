@@ -1,5 +1,55 @@
 {
   "nodes": {
+    "crane": {
+      "locked": {
+        "lastModified": 1796168165,
+        "narHash": "sha256-YWX0RjFUUEPLpV0YAtHc9YNWkcR8Y7RDJ97E5Dmo5gE=",
+        "owner": "ipetkov",
+        "repo": "crane",
+        "rev": "5b11710bb76ad7a97764dc630775a89d34d8c019",
+        "type": "github"
+      },
+      "original": {
+        "owner": "ipetkov",
+        "repo": "crane",
+        "type": "github"
+      }
+    },
+    "libmpv-zero": {
+      "inputs": {
+        "mpv-src": "mpv-src",
+        "nixpkgs": [
+          "nixpkgs"
+        ],
+        "nixpkgs-mpv": "nixpkgs-mpv"
+      },
+      "locked": {
+        "path": "./dependencies/godot-libmpv-zero",
+        "type": "path"
+      },
+      "original": {
+        "path": "./dependencies/godot-libmpv-zero",
+        "type": "path"
+      },
+      "parent": []
+    },
+    "mpv-src": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1795046426,
+        "narHash": "sha256-yo2keCH0ZZdCXeJUbd+I1pn9k1TUKuw6JcINbmU5eRo=",
+        "owner": "hiinaspace",
+        "repo": "mpv",
+        "rev": "5f4d6211187375568c273262eacb44304ea618b1",
+        "type": "github"
+      },
+      "original": {
+        "owner": "hiinaspace",
+        "repo": "mpv",
+        "rev": "5f4d6211187375568c273262eacb44304ea618b1",
+        "type": "github"
+      }
+    },
     "nixpkgs": {
       "locked": {
         "lastModified": 1788752844,
@@ -16,8 +66,27 @@
         "type": "github"
       }
     },
+    "nixpkgs-mpv": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1794890597,
+        "narHash": "sha256-lME2lHoDHAaSHP3/okgiVoJ0icVEvsQH8LeU3We7tcc=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "04906337b6d53e8bb0eaf0470ae9f070a4d4eb55",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "04906337b6d53e8bb0eaf0470ae9f070a4d4eb55",
+        "type": "github"
+      }
+    },
     "root": {
       "inputs": {
+        "crane": "crane",
+        "libmpv-zero": "libmpv-zero",
         "nixpkgs": "nixpkgs"
       }
     }

@@ -31,7 +31,12 @@ static func default_settings_path() -> String:
 	if p != "":
 		return p.get_base_dir().path_join("prim-menu.json")
 	var base := OS.get_environment("XDG_CONFIG_HOME")
-	if base == "" and OS.get_environment("HOME") != "":
+	if base == "" and OS.get_name() == "Windows":
+		# Windows, as prim-sys config_home: %APPDATA%, then %LOCALAPPDATA%.
+		base = OS.get_environment("APPDATA")
+		if base == "":
+			base = OS.get_environment("LOCALAPPDATA")
+	if base == "" and OS.get_name() != "Windows" and OS.get_environment("HOME") != "":
 		base = OS.get_environment("HOME").path_join(".config")
 	return base.path_join("prim").path_join("prim-menu.json") if base != "" else SETTINGS_PATH
 

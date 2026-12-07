@@ -174,17 +174,9 @@ def run_case(a, case: str, install: Path, rootfs: Path) -> bool:
         for l in lines[:5]:
             r.check(False, f"{log.name}: {l.strip()[:200]}")
     if a.out and out.exists():
-        import owned_dir
-        try:
-            dest = owned_dir.claim(Path(a.out) / case)  # clears only what an earlier finished run of this tool left
-        except owned_dir.Refuse as e:
-            print(f"  FAIL cannot keep the reports in {Path(a.out) / case}: {e}")
-            r.check(False, "report directory is ours to write")
-        else:
-            try:
-                shutil.copytree(out, dest, dirs_exist_ok=True)
-            finally:
-                owned_dir.seal(dest)
+        dest = Path(a.out) / case
+        shutil.rmtree(dest, ignore_errors=True)
+        shutil.copytree(out, dest)
     shutil.rmtree(work, ignore_errors=True)
     return r.ok
 
@@ -199,7 +191,8 @@ def main() -> int:
     ap.add_argument("--timeout", type=int, default=420)
     a = ap.parse_args()
     install, rootfs = Path(a.install).resolve(), Path(a.rootfs).resolve()
-    assert not (rootfs / "nix").exists(), "the sandbox root must not have /nix"
+    if (rootfs / "nix").exists():
+        sys.exit("the sandbox root must not have /nix")
     for d in ("opt/prim", "opt/src-client", "home/prim", "run/user/1000"):  # mount points (the root is bound read-only)
         (rootfs / d).mkdir(parents=True, exist_ok=True)
     (rootfs / "opt/test-inner.sh").touch()

@@ -4609,6 +4609,7 @@ dependencies = [
  "prim-client",
  "prim-room",
  "prim-session",
+ "prim-sys",
  "prim-ui",
  "prim-update",
  "prim-voice",
@@ -4630,6 +4631,7 @@ dependencies = [
  "libc",
  "prim-events",
  "prim-room",
+ "prim-sys",
  "room-core",
  "serde",
  "serde_json",
@@ -4649,6 +4651,7 @@ name = "prim-events"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "prim-sys",
  "serde_json",
 ]
 
@@ -4679,6 +4682,7 @@ dependencies = [
  "getrandom 0.4.3",
  "iroh",
  "libc",
+ "prim-sys",
  "room-core",
  "serde",
  "serde_json",
@@ -4695,7 +4699,19 @@ dependencies = [
  "anyhow",
  "libc",
  "prim-client",
+ "prim-sys",
  "serde_json",
+]
+
+[[package]]
+name = "prim-sys"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "getrandom 0.4.3",
+ "libc",
+ "tokio",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4707,6 +4723,7 @@ dependencies = [
  "libc",
  "prim-client",
  "prim-room",
+ "prim-sys",
  "prim-voice",
  "room-core",
  "serde_json",
@@ -4756,6 +4773,7 @@ dependencies = [
  "libc",
  "prim-client",
  "prim-hrtf",
+ "prim-sys",
  "room-core",
  "serde_json",
  "voice-core",
@@ -4771,6 +4789,7 @@ dependencies = [
  "prim-client",
  "prim-cowatch",
  "prim-room",
+ "prim-sys",
  "serde_json",
 ]
 

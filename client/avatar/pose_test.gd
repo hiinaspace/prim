@@ -24,6 +24,9 @@ func run(main, m: String, d: String) -> void:
 	_go.call_deferred()
 
 
+var thresholds := {}
+
+
 func _check(name: String, ok: bool, detail := {}) -> bool:
 	checks.append({"name": name, "pass": ok, "detail": detail})
 	print("pose-test[%s]: %s %s %s" % [mode, "PASS" if ok else "FAIL", name, JSON.stringify(detail)])
@@ -93,6 +96,8 @@ func _main() -> void:
 	var worst_curve := 0.0
 	var worst_lag := -1.0
 	var best_lag_min := 99.0
+	var shot_start := false
+	var shot_moved := false
 	var side_ok := true
 	var seen_ok := true
 	var side_detail := {}
@@ -116,10 +121,16 @@ func _main() -> void:
 				changed += 1
 		prev_t = tsec
 		var shots := OS.get_environment("POSE_TEST_SHOTS")
-		if shots != "" and n % 200 == 0 and tsec > 2.0 and tsec < 3.5 or (shots != "" and n % 200 == 0 and tsec > 6.0 and tsec < 7.5):
-			# Review stills: host view of the guest avatar, before and after the host moves.
+		# Review stills: host view of the guest avatar, before and after the host moves. One of each, by
+		# time and not by frame count, so a software renderer at a few frames a second still writes them.
+		if shots != "" and ((not shot_start and tsec > 2.5) or (not shot_moved and moved and tsec > 6.5)):
+			var label := "moved" if moved else "start"
+			if moved:
+				shot_moved = true
+			else:
+				shot_start = true
 			await RenderingServer.frame_post_draw
-			get_viewport().get_texture().get_image().save_png("%s/host-sees-guest-%s.png" % [shots, "moved" if moved else "start"])
+			get_viewport().get_texture().get_image().save_png("%s/host-sees-guest-%s.png" % [shots, label])
 		prev_pos = hp
 		n += 1
 		if av.samples.is_empty():
@@ -156,17 +167,28 @@ func _main() -> void:
 			var rc: Vector3 = cinv * hr
 			if not (lc.x > rc.x):
 				seen_ok = false
-	_check("avatar tracks the bot's pose within 1 cm of its trajectory", worst_curve < 0.01, {"worst_m": snappedf(worst_curve, 0.0001)})
+	# Thresholds actually applied (named in the check and written to the report): the default is the
+	# hardware bar; PRIM_SOFT_RENDER (a software renderer, opt-in) loosens the frame-rate-dependent ones.
+	var soft0 := OS.get_environment("PRIM_SOFT_RENDER") != ""
+	var track_m := 0.05 if soft0 else 0.01
+	var speed_mps := 12.0 if soft0 else 2.0
+	var publish_min := 9 * 4 if soft0 else 9 * 15
+	thresholds = {"soft_render": soft0, "tracking_m": track_m, "max_speed_mps": speed_mps, "publish_min": publish_min}
+	_check("avatar tracks the bot's pose within %d cm of its trajectory" % roundi(track_m * 100.0), worst_curve < track_m, {"worst_m": snappedf(worst_curve, 0.0001), "limit_m": track_m})
 	_check("avatar trails the newest sample by at most 0.35 s (interpolation delay, no more)",
 		best_lag_min > -0.03 and worst_lag < 0.35, {"min_lag_s": snappedf(best_lag_min, 0.001), "max_lag_s": snappedf(worst_lag, 0.001)})
-	_check("avatar moves smoothly: no frame faster than 2 m/s, changes nearly every frame",
-		max_speed < 2.0 and changed > n * 0.6, {"max_speed_mps": snappedf(max_speed, 0.01), "frames": n, "changed": changed})
+	_check("avatar moves smoothly: no frame faster than %d m/s, changes nearly every frame" % roundi(speed_mps),
+		max_speed < speed_mps and changed > n * 0.6,
+		{"max_speed_mps": snappedf(max_speed, 0.01), "limit_mps": speed_mps, "frames": n, "changed": changed})
 	_check("left hand on the left, right on the right, left raised (person's own frame)", side_ok, side_detail)
 	_check("seen from the viewer, the bot's left hand is on the viewer's right (they face each other)", seen_ok)
 	var shown: String = av.label.text
 	_check("name label shows the member's profile name", shown == "pose-bot", {"label": shown})
 	_check("no malformed pose records", app.avatars.bad_records == 0, {"bad": app.avatars.bad_records})
-	_check("published at about 20 Hz", app.publisher.sent >= 9 * 15, {"sent": app.publisher.sent})
+	# A software renderer (PRIM_SOFT_RENDER, windowed smoke on a machine with no GPU) runs a few frames a second
+	# and the publisher is frame-driven, so it only has to keep publishing, not reach 20 Hz.
+	_check("published at about 20 Hz" if not soft0 else "published steadily (software renderer)",
+		app.publisher.sent >= publish_min, {"sent": app.publisher.sent, "min": publish_min})
 	_drop("camera.json", {"a": _t(cam_a), "b": _t(cam_b), "t_move_unix": t_move,
 		"xr": app.xr_active, "seq_sent": app.publisher.seq})
 
@@ -200,6 +222,6 @@ func _kill() -> void:
 func _finish() -> void:
 	var failures := checks.filter(func(c): return not c["pass"]).size()
 	var f := FileAccess.open(dir.path_join(mode + ".report.json"), FileAccess.WRITE)
-	f.store_string(JSON.stringify({"mode": mode, "checks": checks, "failures": failures}, "  "))
+	f.store_string(JSON.stringify({"mode": mode, "checks": checks, "failures": failures, "thresholds": thresholds}, "  "))
 	f.close()
 	get_tree().quit(1 if failures else 0)

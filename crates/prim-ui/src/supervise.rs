@@ -1,13 +1,11 @@
 //! What the dev window still does by itself: launch other clients (`prim watch`) and short
 //! audio helpers. The room daemon and `prim voice` are the session supervisor's
 //! (`prim session`, crate `prim-session`); [`start_daemon`], [`stop_daemon`] and [`Voice`]
-//! here only send it requests. Unix only, like the daemon itself.
+//! here only send it requests.
 
 use std::collections::VecDeque;
 use prim_client::session::{SessionClient, SessionRequest};
 use std::fs::File;
-use std::os::unix::net::UnixStream;
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -24,11 +22,7 @@ pub fn exe() -> PathBuf {
 
 /// Where the window keeps logs of what it spawned.
 pub fn log_dir() -> PathBuf {
-    let base = std::env::var_os("XDG_STATE_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))
-        .unwrap_or_else(|| PathBuf::from("."));
+    let base = prim_sys::paths::state_home();
     let d = base.join("prim").join("ui");
     let _ = std::fs::create_dir_all(&d);
     d
@@ -53,7 +47,60 @@ pub fn meter_levels_path(socket: &Path) -> PathBuf {
 }
 
 pub fn daemon_alive(socket: &Path) -> bool {
-    UnixStream::connect(socket).is_ok()
+    prim_sys::ipc::alive(socket)
+}
+
+/// Asks "is the daemon there?" on a worker thread, so the window never waits on a
+/// connect (a stale endpoint can make one take seconds). One probe at a time.
+pub struct AliveProbe {
+    rx: Option<std::sync::mpsc::Receiver<bool>>,
+}
+
+impl AliveProbe {
+    pub fn new() -> Self {
+        Self { rx: None }
+    }
+
+    pub fn in_flight(&self) -> bool {
+        self.rx.is_some()
+    }
+
+    /// Start a probe unless one is already running. Returns at once.
+    pub fn begin(&mut self, socket: &Path) {
+        if self.rx.is_some() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let socket = socket.to_path_buf();
+        self.rx = Some(rx);
+        let spawned = std::thread::Builder::new().name("daemon-probe".into()).spawn(move || {
+            let _ = tx.send(daemon_alive(&socket));
+        });
+        if spawned.is_err() {
+            self.rx = None;
+        }
+    }
+
+    /// The finished probe's answer, if there is one. Never blocks.
+    pub fn poll(&mut self) -> Option<bool> {
+        match self.rx.as_ref()?.try_recv() {
+            Ok(v) => {
+                self.rx = None;
+                Some(v)
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.rx = None;
+                None
+            }
+        }
+    }
+}
+
+impl Default for AliveProbe {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 fn log_file(name: &str) -> Result<File> {
@@ -83,8 +130,8 @@ pub(crate) fn command(args: &[String], log: &str) -> Result<Command> {
     c.args(args)
         .stdin(Stdio::null())
         .stdout(log_file(log)?)
-        .stderr(log_file(log)?)
-        .process_group(0);
+        .stderr(log_file(log)?);
+    prim_sys::proc::own_group(&mut c);
     Ok(c)
 }
 
@@ -108,10 +155,7 @@ pub fn start_daemon(mode: &StartMode, socket: &Path) -> Result<()> {
 }
 
 pub fn terminate(pid: i32) {
-    // SAFETY: plain signal to a pid we started ourselves.
-    unsafe {
-        libc::kill(pid, libc::SIGTERM);
-    }
+    prim_sys::proc::terminate(pid as u32);
 }
 
 /// Leave the room and stop the daemon (and voice), through the session.
@@ -175,9 +219,21 @@ impl Supervised {
         self.child.is_some()
     }
 
-    pub fn start(&mut self, args: &[String]) -> Result<()> {
+    /// Start a helper that lives as long as the session `session_pid`: not tied to this
+    /// window (it survives the window closing or crashing) but to the program that owns
+    /// the call, so it can never outlive it.
+    pub fn start(&mut self, args: &[String], session_pid: u32, session_start: Option<String>) -> Result<()> {
         self.stop(); // never overwrite (and so orphan) a live child
-        let c = command(args, &format!("{}.log", self.id))?.spawn()?;
+        // The session reported its own pid and start time: the helper checks both, so a pid
+        // that was reused in the meantime cannot redirect it. Without the start time there is
+        // nothing to pin the pid to, and no helper is started.
+        let Some(start) = session_start.filter(|s| !s.is_empty()) else {
+            anyhow::bail!("the session did not report its start time; not starting a helper it cannot be tied to");
+        };
+        let mut cmd = command(args, &format!("{}.log", self.id))?;
+        cmd.env(prim_sys::proc::DIE_WITH_ENV, session_pid.to_string());
+        cmd.env(prim_sys::proc::DIE_WITH_START_ENV, start);
+        let c = cmd.spawn()?;
         self.child = Some(c);
         self.state = ProcState::Running;
         Ok(())
@@ -317,5 +373,203 @@ impl Voice {
         if let Ok(st) = SessionClient::new(&self.socket).status() {
             self.apply(&st);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader};
+
+    const ROLE: &str = "PRIM_UI_TEST_ROLE";
+    const HELPER: &str = "PRIM_UI_TEST_HELPER";
+
+    fn me(test: &str) -> Command {
+        let mut c = Command::new(std::env::current_exe().unwrap());
+        c.args(["--exact", test, "--nocapture", "--test-threads=1"]);
+        c
+    }
+
+    /// The program the window supervises, and the stand-in for the session: the same test
+    /// binary, told which by the environment.
+    #[test]
+    fn helper_role() {
+        match std::env::var(HELPER).as_deref() {
+            Ok("helper") => {
+                // What `prim watch` does at start.
+                prim_sys::proc::die_with_session(|| std::process::exit(0));
+                std::thread::sleep(Duration::from_secs(120));
+            }
+            Ok("session") => std::thread::sleep(Duration::from_secs(120)),
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn window_role() {
+        if std::env::var(ROLE).as_deref() != Ok("window") {
+            return;
+        }
+        let dir = std::env::var("PRIM_UI_TEST_STATE").unwrap();
+        let session: u32 = std::env::var("PRIM_UI_TEST_SESSION").unwrap().parse().unwrap();
+        std::env::set_var("XDG_STATE_HOME", &dir);
+        std::env::set_var("LOCALAPPDATA", &dir);
+        std::env::set_var("PRIM_UI_EXE", std::env::current_exe().unwrap());
+        std::env::set_var(HELPER, "helper");
+        let mut s = Supervised::new("t");
+        s.start(&["--exact".into(), "supervise::tests::helper_role".into(), "--nocapture".into()], session, std::env::var("PRIM_UI_TEST_START").ok()).unwrap();
+        println!("\nHELPER {}", s.child.as_ref().unwrap().id());
+        use std::io::Write;
+        std::io::stdout().flush().unwrap();
+        std::process::exit(0);
+    }
+
+    fn wait_until(secs: u64, mut f: impl FnMut() -> bool) -> bool {
+        let end = Instant::now() + Duration::from_secs(secs);
+        while Instant::now() < end {
+            if f() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        f()
+    }
+
+    /// Kills (and reaps) what a test started, even when an assertion unwinds first.
+    struct Reap(Option<std::process::Child>);
+    impl Drop for Reap {
+        fn drop(&mut self) {
+            if let Some(c) = &mut self.0 {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        }
+    }
+
+    /// Start a stand-in session and a window that starts a helper for it with `start` as the
+    /// session's start token. Returns the guard for the session, the helper's pid and a guard
+    /// that kills the helper if the test ends before it did.
+    fn start_helper(start: &str) -> (Reap, u32, HelperGuard) {
+        let state = tempfile::tempdir().unwrap();
+        let session = me("supervise::tests::helper_role").env(HELPER, "session").stdout(Stdio::null()).spawn().unwrap();
+        let session_id = session.id();
+        let session = Reap(Some(session));
+        let start = if start.is_empty() { prim_sys::proc::start_token(session_id).expect("the stand-in session has a start time") } else { start.to_string() };
+        let window = me("supervise::tests::window_role")
+            .env(ROLE, "window")
+            .env("PRIM_UI_TEST_STATE", state.path())
+            .env("PRIM_UI_TEST_SESSION", session_id.to_string())
+            .env("PRIM_UI_TEST_START", start)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut window = Reap(Some(window));
+        let mut lines = BufReader::new(window.0.as_mut().unwrap().stdout.take().unwrap()).lines();
+        let pid: u32 = loop {
+            let l = lines.next().expect("the window exited before reporting").unwrap();
+            if let Some(p) = l.trim().strip_prefix("HELPER ") {
+                break p.trim().parse().unwrap();
+            }
+        };
+        let guard = HelperGuard(prim_sys::proc::Hold::open(pid));
+        window.0.as_mut().unwrap().wait().unwrap();
+        (session, pid, guard)
+    }
+
+    /// Kills, at the end of the test, exactly the helper process it holds (a pidfd / process
+    /// handle taken when the pid was reported), never whatever may later have the same pid.
+    struct HelperGuard(Option<prim_sys::proc::Hold>);
+    impl Drop for HelperGuard {
+        fn drop(&mut self) {
+            if let Some(h) = &self.0 {
+                h.kill();
+            }
+        }
+    }
+
+    /// A helper the window starts outlives the window (closing or crashing it does not end a
+    /// call) and ends with the session, which owns the call.
+    #[test]
+    fn a_helper_dies_with_the_session_not_with_the_window() {
+        let (mut session, pid, _guard) = start_helper("");
+        std::thread::sleep(Duration::from_millis(700));
+        let with_window = prim_sys::proc::pid_alive(pid);
+        let s = session.0.as_mut().unwrap();
+        s.kill().unwrap();
+        s.wait().unwrap();
+        let after_session = wait_until(10, || !prim_sys::proc::pid_alive(pid));
+        assert!(with_window, "the helper died with the window");
+        assert!(after_session, "the helper outlived the session");
+    }
+
+    /// The session's pid alone is not trusted: if the pid no longer names the process that
+    /// reported it (it was reused), the helper does not tie itself to a stranger and
+    /// outlive nothing; it stops at once. Red against a helper that only checks the pid.
+    #[test]
+    fn a_helper_told_the_session_start_time_exits_when_the_pid_names_something_else() {
+        let (_session, pid, _guard) = start_helper("1");
+        assert!(wait_until(10, || !prim_sys::proc::pid_alive(pid)), "the helper kept running tied to a process that is not the session");
+    }
+
+    /// No start time from the session: no helper (the pid alone cannot be trusted).
+    #[test]
+    fn no_helper_is_started_without_the_sessions_start_time() {
+        // If this ever started a helper, it must be a harmless one: these arguments run a test
+        // that returns at once (with no args the whole test binary would start, and with it
+        // this test again).
+        let harmless: Vec<String> = ["--exact", "supervise::tests::helper_role", "--nocapture"].map(String::from).to_vec();
+        let mut s = Supervised::new("t");
+        assert!(s.start(&harmless, std::process::id(), None).is_err());
+        assert!(s.start(&harmless, std::process::id(), Some(String::new())).is_err());
+        assert!(!s.running());
+    }
+
+    /// A helper that is given a session pid but no start time exits at once instead of
+    /// watching the pid alone. Red against a helper with a pid-only fallback.
+    #[test]
+    fn a_helper_with_a_pid_but_no_start_time_exits() {
+        let session = me("supervise::tests::helper_role").env(HELPER, "session").stdout(Stdio::null()).spawn().unwrap();
+        let session = Reap(Some(session));
+        let helper = me("supervise::tests::helper_role")
+            .env(HELPER, "helper")
+            .env(prim_sys::proc::DIE_WITH_ENV, session.0.as_ref().unwrap().id().to_string())
+            .env_remove(prim_sys::proc::DIE_WITH_START_ENV)
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut helper = Reap(Some(helper));
+        let end = Instant::now() + Duration::from_secs(10);
+        let mut exited = false;
+        while Instant::now() < end {
+            if matches!(helper.0.as_mut().unwrap().try_wait(), Ok(Some(_))) {
+                exited = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(exited, "the helper kept running with a session pid it could not pin");
+    }
+
+    /// The window asks about the daemon every second or so: asking must never wait on the
+    /// answer.
+    #[test]
+    fn the_liveness_probe_never_blocks_the_caller() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("room.sock");
+        let mut probe = AliveProbe::new();
+        let t = Instant::now();
+        probe.begin(&sock);
+        assert!(probe.in_flight() || probe.poll().is_some());
+        let _ = probe.poll();
+        assert!(t.elapsed() < Duration::from_millis(200), "begin/poll waited {:?}", t.elapsed());
+        let end = Instant::now() + Duration::from_secs(6);
+        let answer = loop {
+            if let Some(a) = probe.poll() {
+                break a;
+            }
+            assert!(Instant::now() < end, "the probe never finished");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert!(!answer);
     }
 }
