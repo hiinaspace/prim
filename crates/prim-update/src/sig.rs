@@ -117,6 +117,26 @@ LLo9lQYBAAAACQ==
         assert!(verify(&keys, "other", b"testing", SK_SIG.as_bytes()).is_err());
     }
 
+    /// A signature made by the real `ssh-keygen -Y sign -n prim-release:PrimBeta:beta-linux` (a
+    /// throwaway key) over the bytes `feed bytes\n`.
+    const KEYGEN_PUB: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHuP1VjNHc+bYB9lkbTg1pPKAWB+htiIzkED6jQ9KACb t";
+    const KEYGEN_SIG: &str = "-----BEGIN SSH SIGNATURE-----
+U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAge4/VWM0dz5tgH2WRtODWk8oBYH
+6G2IjOQQPqND0oAJsAAAAgcHJpbS1yZWxlYXNlOlByaW1CZXRhOmJldGEtbGludXgAAAAA
+AAAABnNoYTUxMgAAAFMAAAALc3NoLWVkMjU1MTkAAABAGXq875PaJsRUJqNCy8yNK0DVlm
+aEcmZY7hfi7OtleRHL7PQ0RSAJztKBOBamLVwLS0t+djVe7PcetSfgfLBjCw==
+-----END SSH SIGNATURE-----
+";
+
+    #[test]
+    fn a_signature_made_by_the_real_ssh_keygen_verifies_only_for_its_channel() {
+        let keys = parse_keys(&[KEYGEN_PUB.to_string()]).unwrap();
+        let ns = namespace("PrimBeta", "beta-linux");
+        verify(&keys, &ns, b"feed bytes\n", KEYGEN_SIG.as_bytes()).expect("ssh-keygen output verifies");
+        assert!(verify(&keys, &ns, b"feed bytes", KEYGEN_SIG.as_bytes()).is_err());
+        assert!(verify(&keys, &namespace("PrimBeta", "beta-win"), b"feed bytes\n", KEYGEN_SIG.as_bytes()).is_err());
+    }
+
     #[test]
     fn unusable_keys_disable_updating() {
         assert_eq!(parse_keys(&[]).unwrap_err().kind, Kind::Disabled);

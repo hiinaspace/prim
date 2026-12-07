@@ -513,6 +513,17 @@ fn partial_files_of_a_killed_run_are_swept_by_the_next_one() {
     let r = w.update();
     assert!(r.has(INSTALLED2), "{}", r.out);
     assert!(!cached(&w.s).iter().any(|n| n.starts_with(".part.")), "{:?}", cached(&w.s));
+    // Also when this run fails after the sweep (the bytes are wrong): the old partial is gone.
+    let w = world(good);
+    w.srv.rule("PrimBeta-2.0.0", Behavior::Replace(vec![1, 2, 3]));
+    let cache = w.s.state_dir().join("cache");
+    std::fs::create_dir_all(&cache).unwrap();
+    std::fs::set_permissions(cache.parent().unwrap(), std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(&cache, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+    std::fs::write(cache.join(".part.1.2"), b"half").unwrap();
+    let r = w.update();
+    assert!(r.has("ERROR"), "{}", r.out);
+    assert!(cached(&w.s).is_empty(), "{:?}", cached(&w.s));
 }
 
 // ---- attempts ----
