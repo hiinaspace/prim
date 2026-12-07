@@ -459,7 +459,6 @@ def stop_stale_sessions(build: Path, socket: Path | None = None) -> None:
 
 
 def env_for(build: Path) -> dict:
-    settle_xr_runtime()
     env = dict(os.environ)
     env["PRIM_GODOT"] = str(engine(build))
     env["PRIM_BIN"] = str(build / "target/debug/prim")
@@ -570,7 +569,6 @@ def settle_xr_runtime() -> None:
 
 def find_runtime_manifest() -> Path | None:
     """The active OpenXR runtime manifest, in the order the loader looks."""
-    settle_xr_runtime()
     env = os.environ.get("XR_RUNTIME_JSON")
     if env:
         return Path(env) if Path(env).exists() else None
@@ -980,6 +978,7 @@ def main() -> int:
     ap.add_argument("--voice", choices=["a", "b", "both", "none"], default="a")
     a = ap.parse_args(argv)
     a.rest = rest
+    settle_xr_runtime()
     if a.list:
         return listing()
     if a.stop:

@@ -110,5 +110,52 @@ class GlibcCheck(unittest.TestCase):
         self.assertIsNone(self.pt.xr_runtime_problem(self.engine(["2.42"])))
 
 
+
+class SessionRuntime(unittest.TestCase):
+    """A shell that inherited XR_RUNTIME_JSON from before a runtime switch must not send the client
+    to the old runtime (sayu, 2026-12-07: Monado named, WiVRn running, the client quit at once)."""
+
+    def setUp(self):
+        self.pt = load()
+        self.pt.say = lambda msg: self.said.append(msg)
+        self.said = []
+        for var in ("XR_RUNTIME_JSON", "PRIM_TRY_XR_RUNTIME_JSON"):
+            os.environ.pop(var, None)
+
+    tearDown = setUp
+
+    def settle(self, inherited, session, explicit=None):
+        if inherited:
+            os.environ["XR_RUNTIME_JSON"] = inherited
+        if explicit:
+            os.environ["PRIM_TRY_XR_RUNTIME_JSON"] = explicit
+        self.pt.session_xr_runtime = lambda: session
+        self.pt.settle_xr_runtime()
+        return os.environ.get("XR_RUNTIME_JSON")
+
+    def test_session_runtime_wins_over_a_stale_shell(self):
+        self.assertEqual(self.settle("/r/openxr_monado.json", "/r/openxr_wivrn.json"), "/r/openxr_wivrn.json")
+        self.assertTrue(any("openxr_monado.json" in m for m in self.said))
+
+    def test_matching_runtime_is_quiet(self):
+        self.assertEqual(self.settle("/r/openxr_wivrn.json", "/r/openxr_wivrn.json"), "/r/openxr_wivrn.json")
+        self.assertEqual(self.said, [])
+
+    def test_explicit_choice_wins(self):
+        self.assertEqual(self.settle("/r/a.json", "/r/openxr_wivrn.json", explicit="/r/openxr_monado.json"),
+                         "/r/openxr_monado.json")
+
+    def test_no_session_value_keeps_the_shell(self):
+        self.assertEqual(self.settle("/r/openxr_monado.json", None), "/r/openxr_monado.json")
+
+    def test_desktop_clients_keep_openxr_off(self):
+        build = Path(tempfile.mkdtemp())
+        (build / "tools").mkdir()
+        (build / "tools/run-client").write_text("#!/bin/sh\n")
+        desk = self.pt.client_cmd(build, {"PRIM_GODOT": "godot"}, False, [])
+        self.assertEqual(desk[:3], ["godot", "--xr-mode", "off"])
+        self.assertIn("--desktop", desk)
+        self.assertEqual(self.pt.client_cmd(build, {"PRIM_GODOT": "godot"}, True, [])[1:2], ["--xr"])
+
 if __name__ == "__main__":
     unittest.main()
