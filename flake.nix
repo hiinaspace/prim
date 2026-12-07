@@ -53,7 +53,7 @@
     };
     devShells.x86_64-linux.default = pkgs.mkShell {
       packages = with pkgs; [ cargo rustWithTools rustfmt clippy pkg-config cmake ninja
-        (python3.withPackages (ps: [ ps.jinja2 ps.mako ])) scons clang lld patchelf binutils ffmpeg mpv yt-dlp libpulseaudio meson zstd nasm vulkan-headers
+        (python3.withPackages (ps: [ ps.jinja2 ps.mako ])) scons clang lld patchelf binutils ffmpeg mpv yt-dlp libpulseaudio pulseaudio meson zstd nasm vulkan-headers
         # Test runner for CI: one process per test, binaries in parallel (.config/nextest.toml).
         cargo-nextest ];
       buildInputs = with pkgs; [ opus openssl alsa-lib ];

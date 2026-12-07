@@ -634,11 +634,114 @@ pub mod dev {
     /// pipewire plugin). Otherwise ALSA. `PRIM_AUDIO_HOST=alsa|pulse` forces one.
     /// A forced host is strict: if it cannot start, that is the error (no quiet fall back to
     /// the automatic choice), and an unknown name is an error too.
-    pub fn host() -> Result<cpal::Host> {
-        match host_choice(std::env::var("PRIM_AUDIO_HOST").ok().as_deref())? {
+    ///
+    /// There is one host for the whole process, made on first use and reused by every listing,
+    /// default lookup and pick. A PulseAudio host is one connection to the server, and cpal's
+    /// client never closes it when the host is dropped: its reader thread sleeps in `poll` and
+    /// only ends when a server reply happens to arrive after the last handle went away. A host per
+    /// call therefore leaked a connection now and then (the 2 s device relist: about one in a
+    /// hundred), until the server refused every client. The connection ends with the process.
+    pub fn host() -> Result<Arc<cpal::Host>> {
+        let want = std::env::var("PRIM_AUDIO_HOST").ok();
+        HOST.lock().unwrap_or_else(|e| e.into_inner()).get(&want, &make_host)
+    }
+
+    fn make_host(want: &Option<String>) -> Result<cpal::Host> {
+        Ok(match host_choice(want.as_deref())? {
             Some((name, id)) => cpal::host_from_id(id)
-                .map_err(|e| anyhow::anyhow!("PRIM_AUDIO_HOST={name}: that audio host cannot start: {e}")),
-            None => Ok(cpal::default_host()),
+                .map_err(|e| anyhow::anyhow!("PRIM_AUDIO_HOST={name}: that audio host cannot start: {e}"))?,
+            None => cpal::default_host(),
+        })
+    }
+
+    static HOST: Mutex<Cache<cpal::Host>> = Mutex::new(Cache::new());
+
+    /// How soon after a rebuild the next one may happen, first and at most.
+    const REBUILD_FIRST: Duration = Duration::from_secs(30);
+    const REBUILD_MAX: Duration = Duration::from_secs(300);
+
+    /// The shared host, and the policy for replacing it. Replacing a host whose connection is
+    /// still alive leaks that connection (see `host`), so a listing that keeps failing against a
+    /// server that still accepts connections must not rebuild every time it runs: the first
+    /// rebuild is at once, the next no sooner than 30 s later, then the wait doubles up to 5
+    /// minutes; a listing that works resets it. Between rebuilds the failure is returned as it is.
+    pub(crate) struct Cache<H> {
+        slot: Option<(Option<String>, Arc<H>)>,
+        next_rebuild: Option<Instant>,
+        wait: Duration,
+    }
+
+    impl<H> Cache<H> {
+        pub(crate) const fn new() -> Self {
+            Cache { slot: None, next_rebuild: None, wait: Duration::ZERO }
+        }
+
+        pub(crate) fn get(&mut self, key: &Option<String>, make: &dyn Fn(&Option<String>) -> Result<H>) -> Result<Arc<H>> {
+            if let Some((k, h)) = &self.slot {
+                if k == key {
+                    return Ok(h.clone());
+                }
+            }
+            let h = Arc::new(make(key)?);
+            self.slot = Some((key.clone(), h.clone()));
+            Ok(h)
+        }
+
+        /// A listing failed on `dead`: may it be replaced now? If so it is forgotten.
+        fn may_rebuild(&mut self, dead: &Arc<H>, now: Instant) -> bool {
+            if !self.slot.as_ref().is_some_and(|(_, h)| Arc::ptr_eq(h, dead)) {
+                // Someone else already replaced it: use theirs.
+                return true;
+            }
+            if self.next_rebuild.is_some_and(|t| now < t) {
+                return false;
+            }
+            self.wait = if self.wait.is_zero() { REBUILD_FIRST } else { (self.wait * 2).min(REBUILD_MAX) };
+            self.next_rebuild = Some(now + self.wait);
+            self.slot = None;
+            true
+        }
+
+        fn listed(&mut self) {
+            self.next_rebuild = None;
+            self.wait = Duration::ZERO;
+        }
+    }
+
+    /// Run `f` on the shared host. If the host could not list devices (its connection died with
+    /// the sound server), connect afresh, if the policy allows, and run it once more.
+    pub(crate) fn with_cache<H, T>(
+        cache: &Mutex<Cache<H>>,
+        key: &Option<String>,
+        make: &dyn Fn(&Option<String>) -> Result<H>,
+        now: Instant,
+        f: impl Fn(&H) -> (Result<T>, bool),
+    ) -> Result<T> {
+        let host = cache.lock().unwrap_or_else(|e| e.into_inner()).get(key, make)?;
+        let (v, failed) = f(&host);
+        if !failed {
+            cache.lock().unwrap_or_else(|e| e.into_inner()).listed();
+            return v;
+        }
+        let rebuild = cache.lock().unwrap_or_else(|e| e.into_inner()).may_rebuild(&host, now);
+        if !rebuild {
+            return v;
+        }
+        drop(host);
+        let fresh = cache.lock().unwrap_or_else(|e| e.into_inner()).get(key, make)?;
+        let (v, failed) = f(&fresh);
+        if !failed {
+            cache.lock().unwrap_or_else(|e| e.into_inner()).listed();
+        }
+        v
+    }
+
+    /// The devices of one direction, and whether the host failed to list them.
+    fn devices_of(host: &cpal::Host, input: bool) -> (Vec<cpal::Device>, bool) {
+        let r = if input { host.input_devices().map(|i| i.collect()) } else { host.output_devices().map(|i| i.collect()) };
+        match r {
+            Ok(v) => (v, false),
+            Err(_) => (Vec::new(), true),
         }
     }
 
@@ -671,43 +774,50 @@ pub mod dev {
         }
     }
 
+    fn with_host<T>(f: impl Fn(&cpal::Host) -> (Result<T>, bool)) -> Result<T> {
+        let want = std::env::var("PRIM_AUDIO_HOST").ok();
+        with_cache(&HOST, &want, &make_host, Instant::now(), f)
+    }
+
     /// Enumerates without opening any stream (no microphone is touched).
     pub fn list() -> Result<Listing> {
-        let host = host()?;
-        let inputs = host.input_devices().map(|i| i.filter_map(|d| info(&d)).collect()).unwrap_or_default();
-        let outputs = host.output_devices().map(|i| i.filter_map(|d| info(&d)).collect()).unwrap_or_default();
-        Ok(Listing {
-            inputs: super::selectable(tidy(inputs)),
-            outputs: super::selectable(tidy(outputs)),
-            default_input: host.default_input_device().and_then(|d| info(&d)),
-            default_output: host.default_output_device().and_then(|d| info(&d)),
+        with_host(|host| {
+            let (inputs, e1) = devices_of(host, true);
+            let (outputs, e2) = devices_of(host, false);
+            let l = Listing {
+                inputs: super::selectable(tidy(inputs.iter().filter_map(info).collect())),
+                outputs: super::selectable(tidy(outputs.iter().filter_map(info).collect())),
+                default_input: host.default_input_device().and_then(|d| info(&d)),
+                default_output: host.default_output_device().and_then(|d| info(&d)),
+            };
+            (Ok(l), e1 || e2)
         })
     }
 
     /// The device to open, and whether a saved choice was missing (so the default is used).
     pub fn pick(input: bool, want: &Option<DeviceRef>) -> Result<(cpal::Device, Option<String>)> {
-        let host = host()?;
-        let devices: Vec<cpal::Device> = if input {
-            host.input_devices().map(|i| i.collect()).unwrap_or_default()
-        } else {
-            host.output_devices().map(|i| i.collect()).unwrap_or_default()
-        };
-        let avail: Vec<DeviceRef> = devices.iter().filter_map(info).collect();
-        let default = || {
-            if input { host.default_input_device() } else { host.default_output_device() }
-                .context(if input { "no default input device" } else { "no default output device" })
-        };
-        Ok(match resolve(want, &avail) {
-            Resolved::Default => (default()?, None),
-            Resolved::Named(i) => {
-                let id = &avail[i].id;
-                let d = devices
-                    .into_iter()
-                    .find(|d| d.id().ok().map(|x| x.to_string()).as_ref() == Some(id))
-                    .context("device vanished")?;
-                (d, None)
-            }
-            Resolved::Missing(name) => (default()?, Some(name)),
+        with_host(|host| {
+            let (devices, failed) = devices_of(host, input);
+            let avail: Vec<DeviceRef> = devices.iter().filter_map(info).collect();
+            let default = || {
+                if input { host.default_input_device() } else { host.default_output_device() }
+                    .context(if input { "no default input device" } else { "no default output device" })
+            };
+            let picked = (|| {
+                Ok(match resolve(want, &avail) {
+                    Resolved::Default => (default()?, None),
+                    Resolved::Named(i) => {
+                        let id = &avail[i].id;
+                        let d = devices
+                            .into_iter()
+                            .find(|d| d.id().ok().map(|x| x.to_string()).as_ref() == Some(id))
+                            .context("device vanished")?;
+                        (d, None)
+                    }
+                    Resolved::Missing(name) => (default()?, Some(name)),
+                })
+            })();
+            (picked, failed)
         })
     }
 }
@@ -1212,5 +1322,49 @@ mod tests {
         let d = std::env::temp_dir().join(format!("prim-audio-test-{}-{}", std::process::id(), crate::clock::mono_us()));
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    /// A listing that keeps failing on a connected server must not make a host (a connection that is
+    /// never closed) every time the 2 s relist runs.
+    #[cfg(feature = "device")]
+    #[test]
+    fn a_listing_that_keeps_failing_does_not_make_a_host_each_time() {
+        use super::dev::{with_cache, Cache};
+        use std::cell::Cell;
+        let cache = Mutex::new(Cache::<u32>::new());
+        let made = Cell::new(0u32);
+        let make = |_: &Option<String>| {
+            made.set(made.get() + 1);
+            Ok(made.get())
+        };
+        let key = None;
+        let t0 = Instant::now();
+        let failing = |_: &u32| (Err::<(), _>(anyhow::anyhow!("introspection failed")), true);
+        // A relist every 2 s for 25 s: the host and one rebuild, no more.
+        for i in 0..13 {
+            let _ = with_cache(&cache, &key, &make, t0 + Duration::from_secs(2 * i), failing);
+        }
+        assert_eq!(made.get(), 2, "hosts made in 25 s of failing relists");
+        // Past 30 s one more; the wait then doubles, so the next is not before 60 s after that.
+        let _ = with_cache(&cache, &key, &make, t0 + Duration::from_secs(31), failing);
+        assert_eq!(made.get(), 3);
+        for i in 0..20 {
+            let _ = with_cache(&cache, &key, &make, t0 + Duration::from_secs(33 + 2 * i), failing);
+        }
+        assert_eq!(made.get(), 3, "no rebuild within the doubled wait");
+        let _ = with_cache(&cache, &key, &make, t0 + Duration::from_secs(95), failing);
+        assert_eq!(made.get(), 4);
+        // Hours of failing relists: bounded by the 5 minute cap.
+        for i in 0..1800 {
+            let _ = with_cache(&cache, &key, &make, t0 + Duration::from_secs(100 + 2 * i), failing);
+        }
+        assert!(made.get() <= 4 + 3600 / 300 + 1, "hosts made in an hour of failing relists: {}", made.get());
+        // A listing that works resets the wait: the next failure rebuilds at once.
+        let ok = |_: &u32| (Ok::<(), anyhow::Error>(()), false);
+        let t1 = t0 + Duration::from_secs(4000);
+        with_cache(&cache, &key, &make, t1, ok).unwrap();
+        let before = made.get();
+        let _ = with_cache(&cache, &key, &make, t1 + Duration::from_secs(2), failing);
+        assert_eq!(made.get(), before + 1);
     }
 }
