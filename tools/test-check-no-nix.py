@@ -44,11 +44,11 @@ NO_ZSTD = ("import sys, runpy; sys.modules['compression.zstd'] = None; sys.modul
            "sys.argv = sys.argv[1:]; runpy.run_path(sys.argv[0], run_name='__main__')")
 
 
-def check(files: dict[str, bytes], zstd_available: bool = True) -> tuple[int, str]:
+def check(files: dict[str, bytes], zstd_available: bool = True, flags: tuple = ()) -> tuple[int, str]:
     with tempfile.TemporaryDirectory() as t:
         for name, data in files.items():
             (Path(t) / name).write_bytes(data)
-        cmd = [sys.executable, str(HERE / "check-no-nix.py"), t] if zstd_available else [sys.executable, "-c", NO_ZSTD, str(HERE / "check-no-nix.py"), t]
+        cmd = [sys.executable, str(HERE / "check-no-nix.py"), *flags, t] if zstd_available else [sys.executable, "-c", NO_ZSTD, str(HERE / "check-no-nix.py"), *flags, t]
         p = subprocess.run(cmd, text=True, capture_output=True)
         return p.returncode, p.stdout + p.stderr
 
@@ -56,9 +56,9 @@ def check(files: dict[str, bytes], zstd_available: bool = True) -> tuple[int, st
 def main() -> int:
     ok = True
 
-    def case(name, files, want_fail, needle="", zstd_available=True):
+    def case(name, files, want_fail, needle="", zstd_available=True, flags=()):
         nonlocal ok
-        rc, out = check(files, zstd_available)
+        rc, out = check(files, zstd_available, flags)
         good = (rc != 0) == want_fail and needle in out
         ok = ok and good
         print(f"{'ok  ' if good else 'FAIL'} {name}" + ("" if good else f"\n{out}"))
@@ -68,6 +68,12 @@ def main() -> int:
     case("store path inside compressed GDScript tokens is caught", {"a.pck": pck([("res://x.gdc", gdsc(b"load('" + STORE + b"')"), 0)])}, True, "/nix")
     case("clean compressed GDScript passes", {"a.pck": pck([("res://x.gdc", gdsc(b"print('hello world, long enough to compress ' * 4)"), 0)])}, False)
     case("compressed GDScript with no zstd module fails", {"a.pck": pck([("res://x.gdc", gdsc(b"print('hello world, long enough to compress ' * 4)"), 0)])}, True, "no zstd module", zstd_available=False)
+    case("a compressed member that decompresses to the wrong size fails", {"a.pck": pck([("res://x.gdc", b"GDSC" + struct.pack("<II", 100, 5) + compress(b"print('hello world, long enough to compress ' * 4)"), 0)])}, True, "size")
+    case("a compressed member shorter than declared fails", {"a.pck": pck([("res://x.gdc", b"GDSC" + struct.pack("<II", 100, 5000) + compress(b"print(1)"), 0)])}, True, "size")
+    LUA = b"-- fs-root/home/dos-drive/builtin\n"
+    case("the mpv Lua comment is not a strict-home finding", {"libmpv.txt": LUA}, False, flags=("--strict-home",))
+    case("another path under the same directory is a strict-home finding", {"x.txt": b"/home/dos-drive/private/build.c\0"}, True, "home path", flags=("--strict-home",))
+    case("the Lua comment does not hide a second path next to it", {"x.txt": LUA + b"/home/dos-drive/private/build.c\0"}, True, "home path", flags=("--strict-home",))
     case("a damaged compressed member fails", {"a.pck": pck([("res://x.gdc", b"GDSC" + struct.pack("<II", 100, 50) + b"not zstd at all", 0)])}, True)
     case("an encrypted member fails", {"a.pck": pck([("res://x.bin", b"\x01" * 32, 1)])}, True, "encrypted")
     case("a member whose range does not fit the pack fails", {"a.pck": pck([("res://x.gd", b"print(1)", 0)], lie=100000)}, True, "past the end")

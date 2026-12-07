@@ -17,6 +17,7 @@ nothing is built. Run from a checkout with the submodules initialised and the tr
   tools/package-finish.py       package
   README.md                     nothing
   crates/prim-voice/README.md   nothing                (docs are not cargo inputs)
+  opus-sys/.../README.md        nothing                (same filter on the opus-sys subtree)
   release { shipPkgs = other }  binaries, package, and the compat shim (content and the dev-toolchain pieces unchanged)
 
 The public default outputs are compared, with the revision the flake really bakes in. Every edit
@@ -38,6 +39,7 @@ CASES = [
     ("tools/package-stamp.py", "# layer-check\n", set()),
     ("README.md", "<!-- layer-check -->\n", set()),
     ("crates/prim-voice/README.md", "<!-- layer-check -->\n", set()),
+    ("dependencies/godot-network-audio/opus-sys/opus/cmake/README.md", "<!-- layer-check -->\n", set()),
 ]
 
 

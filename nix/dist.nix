@@ -45,7 +45,7 @@ let
       ]);
   };
   # The one subtree the dependency-only build needs as real code (see dummySrc).
-  opusSysSrc = fs.toSource { root = ../dependencies/godot-network-audio/opus-sys; fileset = noGit ../dependencies/godot-network-audio/opus-sys; };
+  opusSysSrc = fs.toSource { root = ../dependencies/godot-network-audio/opus-sys; fileset = fs.difference (noGit ../dependencies/godot-network-audio/opus-sys) (fs.fileFilter notCargo ../dependencies/godot-network-audio/opus-sys); };
   compatSrc = fs.toSource { root = ./..; fileset = ../tools/compat/prim-compat.c; };
   clientSrc = fs.toSource {
     root = ./..;

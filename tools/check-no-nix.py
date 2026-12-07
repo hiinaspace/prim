@@ -29,7 +29,9 @@ from pathlib import Path
 
 PAT = re.compile(rb"/nix(/|\b)")
 HOME = re.compile(rb"/(?:home|Users)/[A-Za-z0-9_.-]+/")
-HOME_BENIGN = {b"/home/dos-drive/"}  # a comment in mpv's bundled Lua ("fs-root/home/dos-drive/builtin"), not a path
+# the one literal exempted: a comment in mpv's bundled Lua, not a path. Only this exact string is removed
+# before counting, so any other path under the same directory is still a finding.
+HOME_BENIGN = b"fs-root/home/dos-drive/builtin"
 KEY_NAMES = (".pem", ".key", ".p12", ".pfx")
 KEY_BODY = re.compile(rb"-----BEGIN [A-Z ]*PRIVATE KEY-----\s*[A-Za-z0-9+/=\r\n]{40,}")  # the header alone appears in TLS libraries
 
@@ -105,9 +107,12 @@ def gdsc(body: bytes):
         except ImportError:
             return body, False
     try:
-        return dec(payload), True
+        out = dec(payload)
     except Exception as e:  # a damaged member is unread content too
         raise ValueError(f"GDSC member does not decompress ({e})")
+    if len(out) != dsize:
+        raise ValueError(f"GDSC member decompresses to {len(out)} bytes, declared size is {dsize}")
+    return out, True
 
 
 def main() -> int:
@@ -136,7 +141,7 @@ def main() -> int:
                 bad.append(f"{rel}: {len(hits)} /nix string(s) in {kind}, e.g. {hits[0][:70]!r}")
         if KEY_BODY.search(data) and not Path(rel.split("!")[0]).name.startswith(TEST_KEY_LIBS):
             bad.append(f"{rel}: contains key material ({kind})")
-        h = len([m for m in HOME.findall(data) if m not in HOME_BENIGN])
+        h = len(HOME.findall(data.replace(HOME_BENIGN, b"")))
         if h:
             if strict_home:
                 bad.append(f"{rel}: {h} builder home path(s) in {kind}")
