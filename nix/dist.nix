@@ -7,7 +7,9 @@
 #   prim         the `prim` multi-call binary                             inputs: Rust sources
 #   content      client/prim.pck, exported by the patched engine          inputs: client/, godot-prim, video, prim-native
 #   binaries     the package tree without client/prim.pck and revision    inputs: prim, prim-native, godot-prim, video, packaging tools
-#   package      binaries + content + revision, checked by check-no-nix    the tree tools/test-package.py runs
+#   package      binaries + content, checked by check-no-nix --strict-home  the tree tools/test-package.py runs
+#   package-stamped  package + the source revision (package-info.json)     for publishing; the only output a
+#                                                                          docs-only commit rebuilds
 #
 # Every derivation reads its sources through a lib.fileset filter, never the whole flake source,
 # so editing a GDScript changes `content` and `package` and nothing else.
@@ -25,14 +27,26 @@ let
     fileset = fs.unions [ ../build-support/godot ../dependencies/godot-libmpv-zero/patches/godot ];
   };
   videoSrc = fs.toSource { root = ../dependencies/godot-libmpv-zero; fileset = noGit ../dependencies/godot-libmpv-zero; };
+  # Prose, scripts and model documents are not cargo inputs: editing them rebuilds nothing.
+  notCargo = f: f.hasExt "md" || f.hasExt "py" || f.hasExt "qnt";
   rustSrc = fs.toSource {
     root = ./..;
-    fileset = fs.unions [
-      ../Cargo.toml ../Cargo.lock ../.cargo
-      ../crates ../native ../tools/iroh-hello ../tools/plc-spike
-      (noGit ../dependencies/godot-network-audio)
-    ];
+    fileset = fs.difference
+      (fs.unions [
+        ../Cargo.toml ../Cargo.lock ../.cargo
+        ../crates ../native ../tools/iroh-hello ../tools/plc-spike
+        (noGit ../dependencies/godot-network-audio)
+      ])
+      (fs.unions [
+        (fs.fileFilter notCargo ../crates) (fs.fileFilter notCargo ../native)
+        (fs.fileFilter notCargo ../tools/iroh-hello) (fs.fileFilter notCargo ../tools/plc-spike)
+        (fs.fileFilter notCargo ../dependencies/godot-network-audio)
+        ../crates/room-core/model ../crates/room-core/proptest-regressions
+      ]);
   };
+  # The one subtree the dependency-only build needs as real code (see dummySrc).
+  opusSysSrc = fs.toSource { root = ../dependencies/godot-network-audio/opus-sys; fileset = noGit ../dependencies/godot-network-audio/opus-sys; };
+  compatSrc = fs.toSource { root = ./..; fileset = ../tools/compat/prim-compat.c; };
   clientSrc = fs.toSource {
     root = ./..;
     fileset = fs.unions [ (noGit ../client) ../tools/client_pack.py ../tools/stage-video.py ];
@@ -51,6 +65,7 @@ let
     ];
   };
   # The last step (pack, revision, check-no-nix) has its own tools: editing them leaves `binaries` alone.
+  stampSrc = fs.toSource { root = ./..; fileset = ../tools/package-stamp.py; };
   finishSrc = fs.toSource { root = ./..; fileset = fs.unions [ ../tools/package-finish.py ../tools/check-no-nix.py ]; };
 
   # ---- the compiled pieces, parameterised by the package set they are built with.
@@ -86,6 +101,13 @@ let
       '';
     };
 
+    # libprim-compat.so (tools/compat/prim-compat.c): compiled with the package set the pieces use, so
+    # the shipping toolchain swap reaches it too.
+    compat = p.runCommandCC "prim-compat" { } ''
+      mkdir -p $out/lib
+      cc -shared -fPIC -O2 -o $out/lib/libprim-compat.so ${compatSrc}/tools/compat/prim-compat.c
+    '';
+
     # Rust: one dependency build shared by `prim` and `prim_native`
     craneLib = crane.mkLib p;
     rustCommon = {
@@ -103,7 +125,7 @@ let
       src = rustSrc;
       extraDummyScript = ''
         rm -rf $out/dependencies/godot-network-audio/opus-sys
-        cp -r ${rustSrc}/dependencies/godot-network-audio/opus-sys $out/dependencies/godot-network-audio/opus-sys
+        cp -r ${opusSysSrc} $out/dependencies/godot-network-audio/opus-sys
         chmod -R u+w $out/dependencies/godot-network-audio/opus-sys
       '';
     };
@@ -147,26 +169,33 @@ let
     '';
 
     binaries = pkgs.runCommand "prim-binaries-${version}" {
-      nativeBuildInputs = with pkgs; [ python3 patchelf binutils glibc.bin stdenv.cc ];
+      nativeBuildInputs = with pkgs; [ python3 patchelf binutils glibc.bin ];
     } ''
       mkdir rel
       ln -s ${ship.prim}/bin/prim rel/prim
       ln -s ${ship.prim-native}/lib/libprim_native.so rel/libprim_native.so
-      python3 -I ${toolsSrc}/tools/package-prim.py --layer binaries --release rel --engine ${ship.godot-prim} \
+      python3 -I ${toolsSrc}/tools/package-prim.py --layer binaries --release rel --engine ${ship.godot-prim} --compat-lib ${ship.compat}/lib/libprim-compat.so \
         --mpv ${ship.video}/mpv --video-ext ${ship.video}/bin --version ${version} --out "$TMPDIR/tree"
       cp -r "$TMPDIR/tree" $out
     '';
 
+    # check-no-nix must be able to decode every packed member: this python has compression.zstd.
     package = pkgs.runCommand "prim-linux-${version}" {
       nativeBuildInputs = with pkgs; [ python3 binutils patchelf glibc.bin ];
     } ''
-      python3 -I ${finishSrc}/tools/package-finish.py ${binaries} $out --pck ${content}/prim.pck --source-sha ${sourceRev}
+      python3 -I -c 'from compression import zstd'
+      python3 -I ${finishSrc}/tools/package-finish.py ${binaries} $out --pck ${content}/prim.pck
+    '';
+
+    # The revision is the only thing that changes with every commit, so it lives outside `package`.
+    package-stamped = pkgs.runCommand "prim-linux-${version}-stamped" { nativeBuildInputs = [ pkgs.python3 ]; } ''
+      python3 -I ${stampSrc}/tools/package-stamp.py ${package} $out --source-sha ${sourceRev}
     '';
   };
   default = release { };
 in {
   packages.${system} = {
-    inherit (default) godot-prim video prim prim-native content binaries package;
+    inherit (default) godot-prim video prim prim-native content binaries package package-stamped;
   };
   lib.${system}.release = release;
 }

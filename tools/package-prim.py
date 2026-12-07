@@ -227,6 +227,7 @@ def main() -> None:
     ap.add_argument("--sample-avatar", action="store_true", help="keep client/avatar/models in the pack (off by default)")
     ap.add_argument("--source-sha", default=os.environ.get("PRIM_SOURCE_SHA"), help="commit the tree was built from (default: git HEAD; not recorded with --layer binaries)")
     ap.add_argument("--keep-scratch", action="store_true")
+    ap.add_argument("--compat-lib", help="a prebuilt libprim-compat.so (tools/compat/prim-compat.c); default: compile it with the host cc")
     ap.add_argument("--pck", help="use this prebuilt client pack (the flake's `content` output) instead of exporting one")
     ap.add_argument("--layer", choices=["all", "binaries"], default="all",
                     help="binaries: everything but client/prim.pck and the source revision (the layer that does not change when only client/ does; tools/package-finish.py completes it)")
@@ -271,12 +272,15 @@ def main() -> None:
             clashes.append(f.name)  # both closures need it: one copy in lib/ serves both (same pinned nixpkgs)
             continue
         shutil.copy2(f, dest / "engine/bin/linux" / f.name)
-    shim = scratch / "libprim-compat.so"
-    run("cc", "-shared", "-fPIC", "-O2", "-o", shim, ROOT / "tools/compat/prim-compat.c")
+    if a.compat_lib:  # the flake builds the shim with the shipping toolchain (release { shipPkgs })
+        shim = Path(a.compat_lib)
+    else:
+        shim = scratch / "libprim-compat.so"
+        run("cc", "-shared", "-fPIC", "-O2", "-o", shim, ROOT / "tools/compat/prim-compat.c")
     shutil.copy2(shim, dest / "engine/lib/libprim-compat.so")
     lowered = []
-    top = [dest / "prim", dest / "engine/prim-engine", dest / "engine/libprim_native.so"] + list(dest.glob("engine/libmpv_zero.*.so"))
-    for f in list((dest / "engine/lib").iterdir()) + list((dest / "engine/bin/linux").iterdir()) + top:
+    top = [dest / "prim", dest / "engine/prim-engine", dest / "engine/libprim_native.so"] + sorted(dest.glob("engine/libmpv_zero.*.so"))
+    for f in sorted((dest / "engine/lib").iterdir()) + sorted((dest / "engine/bin/linux").iterdir()) + top:
         if f.name != "libprim-compat.so":
             lowered += compat(f, "libprim-compat.so")
     # Host libraries (libpulse -> libsndfile) load the host's own copy of these first, and a loaded
@@ -288,14 +292,14 @@ def main() -> None:
                 new = old.replace("lib", "libprim-", 1)
                 f.rename(f.with_name(new))
                 run("patchelf", "--set-soname", new, f.with_name(new))
-                for g in list((dest / "engine/lib").iterdir()) + list((dest / "engine/bin/linux").iterdir()):
+                for g in sorted((dest / "engine/lib").iterdir()) + sorted((dest / "engine/bin/linux").iterdir()):
                     if g.is_file() and not g.is_symlink() and g.read_bytes()[:4] == b"\x7fELF" and old in needed(g):
                         run("patchelf", "--replace-needed", old, new, g)
-    for f in (dest / "engine/lib").iterdir():
+    for f in sorted((dest / "engine/lib").iterdir()):
         fix(f, "$ORIGIN")
-    for f in (dest / "engine/bin/linux").iterdir():
+    for f in sorted((dest / "engine/bin/linux").iterdir()):
         fix(f, "$ORIGIN:$ORIGIN/../../lib")
-    for e in dest.glob("engine/libmpv_zero.*.so"):
+    for e in sorted(dest.glob("engine/libmpv_zero.*.so")):
         fix(e, "$ORIGIN/lib:$ORIGIN/bin/linux")
     fix(dest / "engine/prim-engine", "$ORIGIN/lib", interp=True)
     fix(dest / "engine/libprim_native.so", "$ORIGIN/lib")
@@ -314,7 +318,7 @@ def main() -> None:
     if len(hits) != 1:
         sys.exit(f"expected one vulkan-loader path in the engine, found {len(hits)}")
     eng.write_bytes(pat.sub(lambda m: b"libvulkan.so.1".ljust(len(m.group(0)), b"\0"), blob))
-    for f in dest.rglob("*"):
+    for f in sorted(dest.rglob("*")):
         if f.is_file() and not f.is_symlink() and f.stat().st_size > 4:
             with f.open("rb") as fh:
                 if fh.read(4) != b"\x7fELF":
@@ -355,12 +359,12 @@ def main() -> None:
         "The mpv/ffmpeg/libplacebo build is GPL (docs/LICENSING_PLAN.md); recipes and patches are in the Prim source\n"
         f"at the revision recorded in package-info.json (dependencies/godot-libmpv-zero, build-support/godot).\n\n" + "\n".join(store_names) + "\n")
     # --- facts
-    elfs = [f for f in dest.rglob("*") if f.is_file() and f.read_bytes()[:4] == b"\x7fELF"]
+    elfs = [f for f in sorted(dest.rglob("*")) if f.is_file() and f.read_bytes()[:4] == b"\x7fELF"]
     info = {"version": a.version, "source_sha": sha, "min_host_glibc": glibc_floor(elfs),
             "host_libraries": sorted(h for h in host if not h.startswith("libpulsecommon")),  # libpulse finds its own private library "interpreter": INTERP,
-            "glibc_symbol_versions_lowered": lowered, "glibc_version_tags_made_weak": WEAKENED, "store_paths_scrubbed_in": scrubbed, "sample_avatar_in_pack": bool(a.sample_avatar), "libs_shared_by_engine_and_video": clashes,
+            "glibc_symbol_versions_lowered": sorted(lowered), "glibc_version_tags_made_weak": WEAKENED, "store_paths_scrubbed_in": scrubbed, "sample_avatar_in_pack": bool(a.sample_avatar), "libs_shared_by_engine_and_video": sorted(clashes),
             "bytes": sum(f.stat().st_size for f in dest.rglob("*") if f.is_file())}
-    (dest / "package-info.json").write_text(json.dumps(info, indent=1) + "\n")
+    (dest / "package-info.json").write_text(json.dumps(info, indent=1, sort_keys=True) + "\n")
     if not a.keep_scratch:
         shutil.rmtree(scratch, ignore_errors=True)
     # The version is part of the binary (PRIM_PACKAGE_VERSION at cargo build time); a package labelled
@@ -369,7 +373,7 @@ def main() -> None:
     bad = version_marker.check(dest / "prim", a.version)
     if bad:
         sys.exit(bad)
-    chk = subprocess.run([sys.executable, str(ROOT / "tools/check-no-nix.py"), str(dest)], text=True, capture_output=True)
+    chk = subprocess.run([sys.executable, str(ROOT / "tools/check-no-nix.py"), "--strict-home", str(dest)], text=True, capture_output=True)
     sys.stdout.write("\n".join(l for l in chk.stdout.splitlines() if not l.startswith("warn ")) + "\n")
     if chk.returncode != 0:
         sys.exit("check-no-nix failed: the package is not self-contained (left in place for inspection, not to be packed)")

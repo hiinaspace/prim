@@ -16,7 +16,14 @@ nothing is built. Run from a checkout with the submodules initialised and the tr
   tools/package-prim.py         binaries, package
   tools/package-finish.py       package
   README.md                     nothing
-  release { shipPkgs = other }  binaries, package (content and the dev-toolchain pieces unchanged)
+  crates/prim-voice/README.md   nothing                (docs are not cargo inputs)
+  release { shipPkgs = other }  binaries, package, and the compat shim (content and the dev-toolchain pieces unchanged)
+
+The public default outputs are compared, with the revision the flake really bakes in. Every edit
+here may also change the tree's revision, so `package-stamped` (the only output that carries the
+revision) follows `package` and is otherwise ignored; "nothing" above means nothing else. Known limit: a CLI-only edit
+in crates/prim still rebuilds prim-native (and so content): the workspace shares one source tree
+and one lockfile, so splitting the inputs needs per-crate stub sources.
 """
 import json, subprocess, sys
 from pathlib import Path
@@ -28,7 +35,9 @@ CASES = [
     ("crates/room-core/src/lib.rs", "// layer-check\n", {"prim", "prim-native", "content", "binaries", "package"}),
     ("tools/package-prim.py", "# layer-check\n", {"binaries", "package"}),
     ("tools/package-finish.py", "# layer-check\n", {"package"}),
+    ("tools/package-stamp.py", "# layer-check\n", set()),
     ("README.md", "<!-- layer-check -->\n", set()),
+    ("crates/prim-voice/README.md", "<!-- layer-check -->\n", set()),
 ]
 
 
@@ -40,12 +49,9 @@ def nix_eval(*args: str) -> str:
 
 
 def drvs() -> dict[str, str]:
-    # The revision recorded in `package` differs between a clean and an edited tree by design;
-    # fix it so the comparison sees only the inputs under test.
-    d = json.loads(nix_eval("--json", f".#lib.x86_64-linux.release", "--apply",
-                            'r: builtins.mapAttrs (n: v: v.drvPath) (removeAttrs (r { sourceRev = "check"; }) [ "dev" "ship" ])'))
-    for name in ("godot-prim", "video"):
-        d[name] = nix_eval("--raw", f".#{ATTR}.{name}.drvPath")
+    # The public default outputs (the revision the flake bakes in is part of `package-stamped` only).
+    d = json.loads(nix_eval("--json", f".#{ATTR}", "--apply", "ps: builtins.mapAttrs (n: v: v.drvPath) ps"))
+    d["compat"] = nix_eval("--raw", ".#lib.x86_64-linux.release", "--apply", "r: (r { }).ship.compat.drvPath")
     d["devShell"] = nix_eval("--raw", ".#devShells.x86_64-linux.default.drvPath")
     return d
 
@@ -58,6 +64,8 @@ def main() -> int:
         print(f"  {k:12} {v}")
     ok = True
     for rel, text, expect in CASES:
+        if not (ROOT / rel).exists():
+            sys.exit(f"{rel}: not found")
         f = ROOT / rel
         orig = f.read_bytes()
         try:
@@ -66,6 +74,12 @@ def main() -> int:
         finally:
             f.write_bytes(orig)
         changed = {k for k in base if now.get(k) != base[k]}
+        # package-stamped follows `package`; on its own it only moves when the commit does (a clean tree
+        # committed vs edited), which this check cannot assert either way.
+        if "package" in expect:
+            expect = expect | {"package-stamped"}
+        else:
+            changed -= {"package-stamped"}
         good = changed == expect
         ok = ok and good
         print(f"{'ok  ' if good else 'FAIL'} {rel}: changed {sorted(changed) or 'nothing'}" + ("" if good else f", expected {sorted(expect) or 'nothing'}"))
@@ -76,13 +90,13 @@ def main() -> int:
     # The toolchain swap point: shipping binaries built with another package set must change
     # `binaries` and `package` and leave `content` alone.
     expr = ('let f = builtins.getFlake (toString ./.); '
-            'alt = import f.inputs.nixpkgs { system = "x86_64-linux"; overlays = [ (fin: prev: { alsa-lib = prev.alsa-lib.overrideAttrs (o: { pname = o.pname + "-alt"; }); }) ]; }; '
+            'alt = import f.inputs.nixpkgs { system = "x86_64-linux"; overlays = [ (fin: prev: { alsa-lib = prev.alsa-lib.overrideAttrs (o: { pname = o.pname + "-alt"; }); stdenv = prev.stdenvAdapters.addAttrsToDerivation { ALT_TOOLCHAIN = "1"; } prev.stdenv; }) ]; }; '
             'r = f.lib.x86_64-linux.release { sourceRev = "check"; shipPkgs = alt; }; d = f.lib.x86_64-linux.release { sourceRev = "check"; }; '
-            'in builtins.mapAttrs (n: _: d.${n}.drvPath == r.${n}.drvPath) { content = 1; binaries = 1; package = 1; prim = 1; }')
+            'in builtins.mapAttrs (n: g: g d == g r) { content = x: x.content.drvPath; binaries = x: x.binaries.drvPath; package = x: x.package.drvPath; prim = x: x.dev.prim.drvPath; compat = x: x.ship.compat.drvPath; }')
     same = json.loads(nix_eval("--impure", "--json", "--expr", expr))
-    good = same == {"content": True, "binaries": False, "package": False, "prim": True}
+    good = same == {"content": True, "binaries": False, "package": False, "prim": True, "compat": False}
     ok = ok and good
-    print(f"{'ok  ' if good else 'FAIL'} shipPkgs swap: unchanged outputs {sorted(k for k, v in same.items() if v)} (want content, prim)")
+    print(f"{'ok  ' if good else 'FAIL'} shipPkgs swap: unchanged outputs {sorted(k for k, v in same.items() if v)} (want content, prim; binaries, package and the compat shim must change)")
     print("PASS" if ok else "FAIL")
     return 0 if ok else 1
 

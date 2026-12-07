@@ -191,7 +191,8 @@ def main() -> int:
     ap.add_argument("--timeout", type=int, default=420)
     a = ap.parse_args()
     install, rootfs = Path(a.install).resolve(), Path(a.rootfs).resolve()
-    assert not (rootfs / "nix").exists(), "the sandbox root must not have /nix"
+    if (rootfs / "nix").exists():
+        sys.exit("the sandbox root must not have /nix")
     for d in ("opt/prim", "opt/src-client", "home/prim", "run/user/1000"):  # mount points (the root is bound read-only)
         (rootfs / d).mkdir(parents=True, exist_ok=True)
     (rootfs / "opt/test-inner.sh").touch()
