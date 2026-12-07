@@ -34,6 +34,7 @@ let
   sdk-hello-check = pkgs.runCommand "godot-sdk-hello-check" { nativeBuildInputs = [ pkgs.python3 ]; } ''
     mkdir -p tree $out
     cat > hello.c <<'EOT'
+    #define _GNU_SOURCE
     #include <stdio.h>
     #include <math.h>
     #include <pthread.h>
