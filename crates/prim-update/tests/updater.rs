@@ -319,6 +319,7 @@ fn state_left_by_an_earlier_build_is_never_read() {
     let w = world(good);
     let st = w.s.state_dir();
     std::fs::create_dir_all(&st).unwrap();
+    std::fs::set_permissions(&st, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
     mkfifo(&st.join("tuf.current"));
     std::fs::create_dir(st.join("tuf.0123456789abcdef")).unwrap();
     std::fs::create_dir(st.join("work.1.2")).unwrap();
@@ -366,6 +367,7 @@ fn a_cached_package_that_is_not_the_selected_target_is_not_used() {
     let (srv, _d) = serve(&f);
     let cache = s.state_dir().join("cache");
     std::fs::create_dir_all(&cache).unwrap();
+    std::fs::set_permissions(cache.parent().unwrap(), std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
     std::fs::set_permissions(&cache, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
     // The older, perfectly valid v2 package, planted under the name of v3's hash.
     std::fs::write(cache.join(format!("{}.nupkg", sha256(&f.packages[0].bytes))), pkg("2.0.0").bytes).unwrap();
@@ -505,6 +507,7 @@ fn partial_files_of_a_killed_run_are_swept_by_the_next_one() {
     let w = world(good);
     let cache = w.s.state_dir().join("cache");
     std::fs::create_dir_all(&cache).unwrap();
+    std::fs::set_permissions(cache.parent().unwrap(), std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
     std::fs::set_permissions(&cache, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
     std::fs::write(cache.join(".part.1.2"), b"half").unwrap();
     let r = w.update();
