@@ -541,6 +541,48 @@ fn a_package_whose_handoff_keeps_failing_is_given_up_on_after_three_tries() {
     assert_eq!(w.s.image_version(), "1.0.0");
 }
 
+/// Two genuine signed feeds served alternately (a CDN that flips between them) must not reset each
+/// other's count: each target stops at its own limit.
+#[test]
+fn two_targets_served_alternately_each_stop_at_the_limit() {
+    let w = world(|k| Feed::new(PACK, CH, k).with_package(pkg("2.0.0")));
+    let a = Feed::new(PACK, CH, &w.key).with_package(pkg("2.0.0"));
+    let b = Feed::new(PACK, CH, &w.key).with_package(pkg("3.0.0"));
+    for _ in 0..3 {
+        for f in [&a, &b] {
+            f.write(w.dir.path());
+            let out = w.run("update", &[], &[("FAKE_FAIL", "1")]);
+            assert!(out.has("ERROR Apply"), "{}", out.out);
+        }
+    }
+    assert_eq!(w.s.helper_runs(), 6);
+    for f in [&a, &b, &a, &b] {
+        f.write(w.dir.path());
+        let out = w.update();
+        assert!(out.has("OUTCOME GaveUp"), "{}", out.out);
+    }
+    assert_eq!(w.s.helper_runs(), 6, "the helper was invoked again for a target at its limit");
+}
+
+/// A partial file left by a killed run goes at the start of the next run that gets the lock, even
+/// when that run's feed is refused, and nothing else changes.
+#[test]
+fn a_leftover_partial_is_swept_even_when_the_feed_is_refused() {
+    let w = world(|k| {
+        let mut f = good(k);
+        f.unsigned = true;
+        f
+    });
+    let cache = w.s.state_dir().join("cache");
+    std::fs::create_dir_all(&cache).unwrap();
+    std::fs::set_permissions(cache.parent().unwrap(), std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(&cache, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+    std::fs::write(cache.join(".part.1.2"), b"half").unwrap();
+    let r = w.update();
+    assert!(r.has("ERROR Signature"), "{}", r.out);
+    w.assert_nothing_happened("unsigned with a leftover partial");
+}
+
 /// An unreadable or unwritable attempt record disables handoff, it does not allow it.
 #[test]
 fn an_attempt_record_that_cannot_be_read_or_written_disables_the_handoff() {

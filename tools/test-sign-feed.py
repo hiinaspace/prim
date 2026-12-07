@@ -66,6 +66,24 @@ class SignFeed(unittest.TestCase):
         self.assertEqual(self.sign(k, pack="a:b").returncode, 2)
         self.assertEqual(self.sign(k, channel="x y").returncode, 2)
 
+    def test_feed_name_must_match_the_channel(self):
+        k = self.key("k")
+        stable = self.d / "releases.stable.json"
+        stable.write_bytes(FEED)
+        # the beta feed under the stable channel's namespace, and the other way round
+        r = run(T / "sign-feed", "PrimBeta", "stable", self.feed, k)
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertFalse((self.d / (self.feed.name + ".sig")).exists())
+        r = run(T / "sign-feed", "PrimBeta", "beta-linux", stable, k)
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertFalse((self.d / "releases.stable.json.sig").exists())
+        # verify applies the same rule
+        self.sign(k)
+        (self.d / "x.json").write_bytes(FEED)
+        (self.d / "x.json.sig").write_bytes((self.d / (self.feed.name + ".sig")).read_bytes())
+        r = run(T / "verify-feed", "PrimBeta", "beta-linux", self.d / "x.json", str(k) + ".pub")
+        self.assertEqual(r.returncode, 2, r.stderr)
+
     def test_resigning_replaces(self):
         k = self.key("k")
         self.sign(k)
