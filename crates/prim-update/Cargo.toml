@@ -4,25 +4,23 @@ version = "0.1.0"
 edition = "2021"
 license = "Unlicense"
 publish = false
-description = "TUF-verified in-app updater for an installed Prim AppImage"
+description = "In-app updater for an installed Prim AppImage: a Velopack feed under one pinned-key signature"
 
 [dependencies]
 anyhow = "1"
 backhand = { version = "=0.25.1", default-features = false, features = ["gzip", "zstd", "xz", "lz4"] }
-async-trait = "0.1"
 futures = "0.3"
-jiff = "0.2"
 libc = "0.2"
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream"] }
 ring = "0.17"
 roxmltree = "=0.21.1"
 semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+ssh-key = { version = "=0.6.7", default-features = false, features = ["alloc", "std", "ed25519"] }
 tokio = { version = "1", features = ["rt", "time"] }
-tough = { version = "=0.24.0", default-features = false, features = ["http"] }
 url = "2"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
-olpc-cjson = "0.1"
 tempfile = "3"

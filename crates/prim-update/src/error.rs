@@ -6,28 +6,22 @@ use std::fmt;
 pub enum Kind {
     /// Not running from an installed copy: nothing to say.
     NotInstalled,
+    /// This build carries no signing keys (or no feed): updating is off.
+    Disabled,
     /// The install to replace could not be established as the running one.
     Identity,
-    /// The saved update state is unreadable; nothing is reset.
+    /// The saved attempt record is unreadable or unwritable; nothing is handed over.
     State,
-    /// Signed metadata is past its expiry date.
-    Expired,
-    /// The feed is older than what this install has already seen.
-    Behind,
-    /// A signature, threshold or key check failed.
+    /// The feed is unsigned, signed by no trusted key, or signed for something else.
     Signature,
-    /// The feed could not be reached, or is mid-publish (a CDN serving some of the new files).
+    /// The feed or package could not be reached, or was cut off.
     Unreachable,
-    /// The feed carries other channels, not ours.
-    WrongChannel,
-    /// A feed entry for our channel is not what it claims to be.
+    /// A feed entry for our pack is not what it claims to be, or the feed is not a feed.
     Malformed,
-    /// A downloaded package does not match its signed hash or length.
+    /// A downloaded package does not match what the signed feed says.
     Package,
     /// The deadline ran out.
     Timeout,
-    /// The system clock is earlier than the last time it was used.
-    Clock,
     /// UpdateNix failed or did not finish.
     Apply,
     /// Anything else.
@@ -64,29 +58,3 @@ impl From<anyhow::Error> for UpdateError {
 }
 
 pub type Result<T> = std::result::Result<T, UpdateError>;
-
-/// Turn what `tough` reports into a kind and a plain sentence.
-pub fn classify(e: &tough::error::Error) -> UpdateError {
-    use tough::error::Error as E;
-    match e {
-        E::ExpiredMetadata { role, .. } => UpdateError::new(
-            Kind::Expired,
-            format!("the update feed's {role} metadata has expired: the feed is stale or frozen, so it is not trusted (it will be again once it is refreshed)"),
-        ),
-        E::OlderMetadata { role, current_version, new_version, .. } => behind(&format!("{role} version {new_version}, after having seen {current_version}")),
-        E::OlderSnapshotInTimestamp { snapshot_new, snapshot_old, .. } => behind(&format!("snapshot version {snapshot_new}, after having seen {snapshot_old}")),
-        E::SnapshotRoleRollback { role, new_role_version, old_role_version, .. } => behind(&format!("{role} version {new_role_version}, after having seen {old_role_version}")),
-        E::SnapshotRoleMissing { role, .. } => UpdateError::new(Kind::WrongChannel, format!("this update feed no longer has {role}, which this install has seen in its feed before; it is another channel or an older mirror, ignoring it")),
-        E::VerifyMetadata { role, .. } => UpdateError::new(Kind::Signature, format!("the update feed's {role} metadata is not signed by the keys this install trusts; refusing it")),
-        E::VerifyRoleMetadata { role, .. } => UpdateError::new(Kind::Signature, format!("the update feed's {role} metadata is not signed by the keys this install trusts; refusing it")),
-        E::VerifyTrustedMetadata { .. } => UpdateError::new(Kind::Signature, "the root metadata this install trusts does not verify; refusing to update"),
-        E::HashMismatch { .. } | E::MaxSizeExceeded { .. } => UpdateError::new(Kind::Package, "a file from the update feed does not match its signed hash or size; discarded"),
-        E::SystemTimeSteppedBackward { .. } => UpdateError::new(Kind::Clock, "this computer's clock reads earlier than the last time this install checked for updates (saved in the current update state generation's latest_known_time.json); not checking until the clock catches up. If the clock was wrong then, remove the directory .*.update next to the AppImage"),
-        E::Transport { url, .. } => UpdateError::new(Kind::Unreachable, format!("the update feed could not be read ({url}); it may be down or part-way through publishing, will retry next start")),
-        other => UpdateError::new(Kind::Other, format!("the update feed was refused: {other}")),
-    }
-}
-
-fn behind(what: &str) -> UpdateError {
-    UpdateError::new(Kind::Behind, format!("the update feed is older than what this install has already seen ({what}); ignoring it (a stale mirror or a replayed feed)"))
-}

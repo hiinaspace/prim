@@ -1,144 +1,135 @@
-//! Reading the signed feed with `tough` (root, timestamp, snapshot, targets, one delegated role per
-//! channel), and choosing what it offers for our channel and pack.
+//! Fetching the signed feed, and choosing what it offers.
 //!
-//! Target names are `<channel>@<pack>-<version>-full.nupkg`, with `custom` fields saying the same
-//! (`kind`, `pack_id`, `channel`, `version`). The delegation for a channel can only sign names
-//! under `<channel>@`, which `tough` enforces; this module additionally refuses an entry for our
-//! channel whose own fields disagree with its name or with this build.
-//!
-//! Every load starts from the root built into this program and lets `tough` walk any rotations
-//! (up to `MAX_ROOT_UPDATES` of them) against the datastore it is given. Nothing here keeps or
-//! judges versions, keys or expiry on its own: that is `tough`'s job.
+//! The feed is Velopack's own `releases.<channel>.json`, exactly as `vpk` wrote it, with its detached
+//! signature beside it (`releases.<channel>.json.sig`, see `sig`). The signature is checked over the
+//! bytes as received, before any of it is parsed. Only then is the JSON read: the newest FULL entry
+//! for this pack id whose version is strictly newer (SemVer precedence) than the running one is the
+//! offer. An entry for our pack that is malformed refuses the whole feed.
 
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::time::Duration;
 
-use async_trait::async_trait;
+use futures::StreamExt;
 use semver::Version;
-use tough::{ExpirationEnforcement, HttpTransport, HttpTransportBuilder, Limits, Repository, RepositoryLoader, Transport, TransportError, TransportStream};
-use url::Url;
+use serde::Deserialize;
 
 use crate::config::{prec, Config};
-use crate::error::{classify, Kind, Result, UpdateError};
+use crate::error::{Kind, Result, UpdateError};
 
-/// Far above any chain a feed will publish; the overall deadline is what actually bounds a walk.
-const MAX_ROOT_UPDATES: u64 = 1024;
+/// A feed of a few releases is a few KiB; this is far above any real one.
+pub const MAX_FEED: u64 = 1 << 20;
+/// No package of this product comes near it.
+pub const MAX_PACKAGE: u64 = 4 << 30;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Candidate {
     pub version: Version,
-    pub name: tough::TargetName,
+    /// A plain file name, below the feed base.
     pub file: String,
     pub length: u64,
     pub sha256: String,
 }
 
-pub struct Loaded {
-    pub repo: Repository,
-    pub candidate: Option<Candidate>,
+#[derive(Deserialize)]
+struct RawFeed {
+    #[serde(rename = "Assets")]
+    assets: Vec<RawAsset>,
 }
 
-/// Metadata and packages go through two transports: a short deadline for the small signed files,
-/// a long one for the package itself.
-#[derive(Clone, Debug)]
-struct Split {
-    meta: HttpTransport,
-    pkg: HttpTransport,
-}
-
-#[async_trait]
-impl Transport for Split {
-    async fn fetch(&self, url: Url) -> std::result::Result<TransportStream, TransportError> {
-        if url.path().ends_with(".json") {
-            self.meta.fetch(url).await
-        } else {
-            self.pkg.fetch(url).await
-        }
-    }
+#[derive(Deserialize)]
+struct RawAsset {
+    #[serde(rename = "PackageId")]
+    package_id: String,
+    #[serde(rename = "Version")]
+    version: String,
+    #[serde(rename = "Type")]
+    kind: String,
+    #[serde(rename = "FileName")]
+    file_name: String,
+    #[serde(rename = "SHA256", default)]
+    sha256: String,
+    #[serde(rename = "Size")]
+    size: u64,
 }
 
 pub fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
-/// Load the feed against `datastore` (a directory this run owns; `tough` reads its floors from it
-/// and writes what it verified into it).
-pub async fn load(cfg: &Config, datastore: &Path) -> Result<Loaded> {
-    let t = &cfg.timeouts;
-    let transport = Split {
-        meta: HttpTransportBuilder::new()
-            .timeout(t.metadata_request)
-            .connect_timeout(t.metadata_request.min(std::time::Duration::from_secs(8)))
-            .tries(2)
-            .initial_backoff(std::time::Duration::from_millis(200))
-            .build(),
-        pkg: HttpTransportBuilder::new().timeout(t.package_request).connect_timeout(std::time::Duration::from_secs(10)).tries(3).build(),
-    };
-    let limits = Limits { max_root_size: 256 << 10, max_targets_size: 512 << 10, max_timestamp_size: 256 << 10, max_snapshot_size: 256 << 10, max_root_updates: MAX_ROOT_UPDATES };
-    let repo = RepositoryLoader::new(&cfg.root_json, cfg.metadata_url(), cfg.targets_url())
-        .transport(transport)
-        .datastore(datastore)
-        .limits(limits)
-        .expiration_enforcement(ExpirationEnforcement::Safe)
-        .load()
-        .await
-        .map_err(|e| classify(&e))?;
-    if !repo.root().signed.consistent_snapshot {
-        return Err(UpdateError::new(Kind::Malformed, "the update feed's root does not use consistent snapshots, which this updater requires; refusing the feed"));
-    }
-    let candidate = choose(cfg, &repo)?;
-    Ok(Loaded { repo, candidate })
+fn malformed(what: impl std::fmt::Display) -> UpdateError {
+    UpdateError::new(Kind::Malformed, format!("the update feed is not usable: {what}; refusing it"))
 }
 
-/// The earliest moment any role this load relied on expires.
-pub fn earliest_expiry(cfg: &Config, repo: &Repository) -> jiff::Timestamp {
-    let mut v = vec![repo.root().signed.expires, repo.timestamp().signed.expires, repo.snapshot().signed.expires, repo.targets().signed.expires];
-    if let Some(t) = repo.delegated_role(&cfg.channel).and_then(|r| r.targets.as_ref()) {
-        v.push(t.signed.expires);
-    }
-    v.into_iter().min().expect("not empty")
+fn plain_file_name(n: &str) -> bool {
+    !n.is_empty() && n.len() <= 200 && !n.starts_with('.') && n.ends_with("-full.nupkg") && n.chars().all(|c| c.is_ascii_alphanumeric() || "._+-".contains(c))
 }
 
-fn malformed(name: &str, why: &str) -> UpdateError {
-    UpdateError::new(Kind::Malformed, format!("the update feed lists {name}, but {why}; refusing the whole feed"))
-}
-
-fn choose(cfg: &Config, repo: &Repository) -> Result<Option<Candidate>> {
-    // Channel evidence comes from signed delegation names, never from target names: a feed with no
-    // role for our channel is not our feed, whatever it lists, and is refused before anything is saved.
-    let roles: BTreeSet<String> = repo.targets().signed.delegations.as_ref().map(|d| d.roles.iter().map(|r| r.name.clone()).collect()).unwrap_or_default();
-    if !roles.contains(&cfg.channel) {
-        let list: Vec<_> = roles.into_iter().collect();
-        let have = if list.is_empty() { "no channels".to_string() } else { format!("the channel(s) {}", list.join(", ")) };
-        return Err(UpdateError::new(Kind::WrongChannel, format!("this update feed carries {have}, not {}; ignoring it (is the feed address right?)", cfg.channel)));
-    }
+/// Choose the offer from signed feed bytes. `Ok(None)`: nothing newer than `cfg.current`.
+pub fn choose(cfg: &Config, bytes: &[u8]) -> Result<Option<Candidate>> {
+    let raw: RawFeed = serde_json::from_slice(bytes).map_err(|e| malformed(format!("it is not a Velopack feed ({e})")))?;
+    let mut seen = BTreeSet::new();
     let mut best: Option<Candidate> = None;
-    for (name, t) in repo.all_targets() {
-        let raw = name.raw();
-        let Some((ch, file)) = raw.split_once('@') else { continue };
-        if ch != cfg.channel {
+    for a in raw.assets {
+        if a.package_id != cfg.pack_id || a.kind != "Full" {
             continue;
         }
-        let custom = |k: &str| t.custom.get(k).and_then(|v| v.as_str());
-        if custom("kind") != Some("velopack-full") {
-            return Err(malformed(raw, "it is not a full package"));
+        let ver = Version::parse(&a.version).map_err(|e| malformed(format!("{} has no usable version ({e})", a.file_name)))?;
+        if !seen.insert(ver.to_string()) {
+            return Err(malformed(format!("it lists {} {ver} twice", a.package_id)));
         }
-        if custom("channel") != Some(cfg.channel.as_str()) {
-            return Err(malformed(raw, "its channel field disagrees with its name"));
+        if !plain_file_name(&a.file_name) {
+            return Err(malformed(format!("{:?} is not a plain package file name", a.file_name)));
         }
-        if custom("pack_id") != Some(cfg.pack_id.as_str()) {
-            return Err(malformed(raw, &format!("it is not for pack {}", cfg.pack_id)));
+        let sha = a.sha256.to_ascii_lowercase();
+        if sha.len() != 64 || !sha.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err(malformed(format!("{} has no SHA-256", a.file_name)));
         }
-        let Some(ver) = custom("version").and_then(|v| Version::parse(v).ok()) else {
-            return Err(malformed(raw, "it has no usable version"));
-        };
-        if file != format!("{}-{}-full.nupkg", cfg.pack_id, ver) {
-            return Err(malformed(raw, "its file name disagrees with its version"));
+        if a.size == 0 || a.size > MAX_PACKAGE {
+            return Err(malformed(format!("{} has an unusable size", a.file_name)));
         }
-        let c = Candidate { version: ver, name: name.clone(), file: file.to_string(), length: t.length, sha256: hex(&t.hashes.sha256.clone().into_vec()) };
-        if best.as_ref().is_none_or(|b| prec(&c.version) > prec(&b.version)) {
+        let c = Candidate { version: ver, file: a.file_name, length: a.size, sha256: sha };
+        // Newest by precedence; between versions that differ only in build metadata, the greater.
+        if best.as_ref().is_none_or(|b| (prec(&c.version), &c.version) > (prec(&b.version), &b.version)) {
             best = Some(c);
         }
     }
-    Ok(best)
+    Ok(best.filter(|c| prec(&c.version) > prec(&cfg.current)))
+}
+
+fn unreachable(what: &str, e: impl std::fmt::Display) -> UpdateError {
+    UpdateError::new(Kind::Unreachable, format!("{what} could not be read ({e}); it may be down or part-way through publishing, will retry next start"))
+}
+
+pub fn client(timeout: Duration) -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .timeout(timeout)
+        .connect_timeout(timeout.min(Duration::from_secs(10)))
+        .redirect(reqwest::redirect::Policy::limited(5))
+        .user_agent("prim-update")
+        .build()
+        .map_err(|e| UpdateError::new(Kind::Other, format!("no http client: {e}")))
+}
+
+/// A response that is 200 and not longer than `cap`; the body is read as a stream so a lie about the
+/// length cannot get past the cap either.
+pub async fn get(c: &reqwest::Client, url: url::Url, cap: u64, what: &str) -> Result<Vec<u8>> {
+    let r = c.get(url).send().await.map_err(|e| unreachable(what, e))?;
+    if !r.status().is_success() {
+        let missing = r.status() == reqwest::StatusCode::NOT_FOUND;
+        let kind = if missing && what.contains("signature") { Kind::Signature } else { Kind::Unreachable };
+        return Err(UpdateError::new(kind, format!("{what} is not available (HTTP {}); ignoring the feed this time", r.status())));
+    }
+    if r.content_length().is_some_and(|n| n > cap) {
+        return Err(UpdateError::new(Kind::Malformed, format!("{what} is larger than the {cap} bytes this updater accepts; refusing it")));
+    }
+    let mut out = Vec::new();
+    let mut s = r.bytes_stream();
+    while let Some(b) = s.next().await {
+        let b = b.map_err(|e| unreachable(what, e))?;
+        if out.len() as u64 + b.len() as u64 > cap {
+            return Err(UpdateError::new(Kind::Malformed, format!("{what} is larger than the {cap} bytes this updater accepts; refusing it")));
+        }
+        out.extend_from_slice(&b);
+    }
+    Ok(out)
 }

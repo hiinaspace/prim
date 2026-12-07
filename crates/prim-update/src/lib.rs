@@ -1,38 +1,40 @@
-//! The in-app updater for an installed Prim AppImage, built on the `tough` TUF client.
+//! The in-app updater for an installed Prim AppImage: Velopack's own feed and helper, under one
+//! pinned-key signature.
 //!
-//! The design rule: every rule about roles, keys, versions, floors and expiry belongs to `tough`.
-//! This crate gives `tough` a private copy of its datastore, always starting from the root built
-//! into the program (so it walks any key rotations itself), saves the copy whole if the check
-//! succeeded and throws it away if not, and then does what `tough` cannot know: choose a package,
-//! check that it says what was signed, check that the file to replace is really this build's own
-//! install, and run Velopack's helper.
+//! The publisher signs Velopack's per-channel feed file (`releases.<channel>.json`, unchanged) with
+//! an ssh key; the signature (sshsig, namespace `prim-release:<pack id>:<channel>`) sits next to it.
+//! A build bakes the pack id, channel, feed address and a short list of allowed public keys. The
+//! feed host and the CDN are not trusted: they can serve bytes, not make them acceptable. The
+//! package is then held to the feed's size and SHA-256 and to its own manifest, the file to replace
+//! is held to the running build's identity by content, and Velopack's helper does the replacing.
 //!
 //! # Threat model
 //!
-//! Defended against: the network, the CDN and the feed host; a compromised online (CI) signing key
-//! (it cannot sign roots, and what it signs is bounded by version, expiry and delegation); other
-//! user accounts on the machine; and accidents: crashes, races between launchers, an inherited or
-//! stale `$APPIMAGE` naming another copy, damaged state files, a clock set wrongly.
+//! Defended against: the network, the CDN and the feed host; other user accounts on the machine; and
+//! accidents: crashes, races between launchers, an inherited or stale `$APPIMAGE` naming another
+//! copy, damaged state files.
 //!
-//! Out of scope, deliberately: a process already running as the same user (it can rewrite the
-//! install, the state and this program's environment directly); freshness on a first contact beyond
-//! the build time baked into the program (the running version is always the floor, so a stale view
-//! can only hide an update, never cause a downgrade); migrating installs made by earlier builds.
+//! Accepted limits, deliberately:
+//! * No trust state is kept on disk, so a replayed old signed feed can only withhold an update; it
+//!   can never downgrade (the running version is the floor and only strictly newer is offered).
+//! * There is no freshness or freeze protection: a feed host that serves an old signed feed hides
+//!   new releases until it stops.
+//! * Revoking a key needs a new build (the keys are baked in).
+//! * A process already running as the same user (it can rewrite the install and this program's
+//!   environment directly); the helper replaces a pathname after our last identity check; a hung
+//!   holder keeps the per-install lock until it exits.
 //!
 //! # Policies stated once
 //!
 //! * `prim play` starts at once and never reads update state on its launch path. An update runs in
 //!   the background and installs for the next start.
-//! * A package reaches the helper only from the process that verified it against the online feed
-//!   in that same run (`engine`). Saved state and cached bytes authorize nothing.
+//! * A package reaches the helper only from the process that verified the signed feed in that same
+//!   run (`engine`). The cache and the attempt record authorize nothing.
 //! * One updater per install at a time; a second one skips, it never waits.
-//! * Damaged saved state fails the check closed (and says which file) but never stops the app.
-//! * The running version is the floor: an offer that is not newer is no update.
-//! * Channel evidence is the signed delegated role name.
-//! * A known limitation of `tough` 0.24: after a root rotation that changes the timestamp or
-//!   snapshot keys, those two roles' saved versions are cleared at the next check (it replays from
-//!   the baked root), so a replay of an older timestamp or snapshot signed by the new keys is not
-//!   caught by version at that one check; expiry, signatures and the targets floor still hold.
+//! * Damaged attempt state fails closed (and says which file) but never stops the app.
+//! * The running version is the floor: an offer that is not strictly newer is no update.
+//! * Identity (a package's manifest, the file to replace) is the whole version string, build
+//!   metadata included; SemVer precedence only decides what is newer.
 
 pub mod config;
 pub mod engine;
@@ -41,6 +43,7 @@ pub mod feed;
 pub mod fsx;
 pub mod identity;
 pub mod package;
+pub mod sig;
 pub mod store;
 
 pub use config::{Config, Timeouts};

@@ -107,16 +107,19 @@ def claim(d: Path, keep_away=(), not_holding=()) -> Path:
         if not real.is_dir():
             raise Refuse(f"{real} is a file")
         have = _walk(real)
-        if have:
+        if have or (os.path.lexists(m) and not m.is_symlink()):
+            # A directory that holds anything, even only a record, is cleared only if the record is
+            # ours: readable, of this schema, and made for this very directory. A `.owned.json` that
+            # something else wrote (unreadable, another schema, another directory) is never replaced.
             if m.is_symlink() or not m.is_file():
                 raise Refuse(f"{real} is not empty and this tool did not make it; use a new or empty directory")
             try:
                 rec = json.loads(m.read_text())
-                if rec.get("version") != VERSION or not isinstance(rec.get("paths"), dict):
+                if not isinstance(rec, dict) or rec.get("version") != VERSION or not isinstance(rec.get("paths"), dict):
                     raise ValueError("unknown format")
             except (OSError, ValueError) as e:
                 raise Refuse(f"{real}: its record {m.name} cannot be read ({e}); remove the directory by hand") from e
-            if not rec.get("sealed"):
+            if have and not rec.get("sealed"):
                 raise Refuse(f"{real} was not finished by the run that made it (no complete record), so what is in it is not known; remove it by hand")
             if rec.get("identity") != _identity(real):
                 raise Refuse(f"{real} is not the directory the record {m.name} was made for; remove it by hand")

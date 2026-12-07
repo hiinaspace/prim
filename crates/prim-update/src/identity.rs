@@ -18,12 +18,13 @@ use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-use crate::config::{prec, Config};
+use crate::config::Config;
 use crate::error::{Kind, Result, UpdateError};
 use crate::fsx::{self, Dir};
 use crate::package::{self, Manifest};
 
 const MANIFEST_PATH: &str = "/usr/bin/sq.version";
+const MANIFEST_CAP: u64 = 1 << 20;
 
 /// The install that is running and that we may replace.
 #[derive(Debug)]
@@ -128,7 +129,11 @@ pub fn read_destination(path: &Path) -> Result<Destination> {
         if node.fullpath == Path::new(MANIFEST_PATH) {
             if let backhand::InnerNode::File(file) = &node.inner {
                 let mut buf = Vec::new();
-                fs.file(file).reader().take(1 << 20).read_to_end(&mut buf).map_err(|e| cannot(path, format!("its manifest: {e}")))?;
+                // One byte more than the cap: a longer manifest is refused, never read as a prefix.
+                fs.file(file).reader().take(MANIFEST_CAP + 1).read_to_end(&mut buf).map_err(|e| cannot(path, format!("its manifest: {e}")))?;
+                if buf.len() as u64 > MANIFEST_CAP {
+                    return Err(cannot(path, "its manifest is larger than expected"));
+                }
                 manifest = Some(buf);
             }
         }
@@ -141,7 +146,7 @@ pub fn read_destination(path: &Path) -> Result<Destination> {
 /// This running build's own identity must be what the destination says.
 pub fn require_same(cfg: &Config, d: &Destination) -> Result<()> {
     let m = &d.manifest;
-    if m.id == cfg.pack_id && m.channel == cfg.channel && prec(&m.version) == prec(&cfg.current) {
+    if m.id == cfg.pack_id && m.channel == cfg.channel && m.version == cfg.current {
         return Ok(());
     }
     Err(UpdateError::new(

@@ -3,7 +3,7 @@
 //!
 //! prim-update-driver MODE [options]
 //!   MODE   start [--wait-bg SECS] | update [--check] | detect
-//!   --root FILE --feed URL --channel C --pack P --current V [--built-at RFC3339]
+//!   --keys FILE (one public key per line) --feed URL --channel C --pack P --current V
 //!   [--meta-ms N] [--pkg-ms N] [--overall-ms N] [--apply-ms N]
 //! `$APPIMAGE` is read from the environment, the way `prim` reads it.
 
@@ -33,7 +33,7 @@ fn main() {
         }
     };
     let need = |v: Option<String>, n: &str| v.unwrap_or_else(|| panic!("missing {n}"));
-    let root = need(opt("--root"), "--root");
+    let keys = need(opt("--keys"), "--keys");
     let feed = need(opt("--feed"), "--feed");
     let channel = need(opt("--channel"), "--channel");
     let pack = need(opt("--pack"), "--pack");
@@ -46,11 +46,10 @@ fn main() {
         overall: ms(opt("--overall-ms"), d.overall.as_millis() as u64),
         apply: ms(opt("--apply-ms"), d.apply.as_millis() as u64),
     };
-    let built_at = opt("--built-at");
     let wait_bg = opt("--wait-bg").and_then(|v| v.parse::<u64>().ok());
     let check_only = flag(&mut a, "--check");
     let cfg = Config {
-        root_json: std::fs::read(&root).expect("root file"),
+        keys: std::fs::read_to_string(&keys).expect("keys file").lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).map(String::from).collect(),
         feed: feed.parse().expect("feed url"),
         channel,
         pack_id: pack,
@@ -58,7 +57,6 @@ fn main() {
         exe: std::env::current_exe().expect("current_exe"),
         appimage: std::env::var_os("APPIMAGE").map(Into::into),
         timeouts,
-        built_at,
     };
     let code = match mode.as_str() {
         "start" => {

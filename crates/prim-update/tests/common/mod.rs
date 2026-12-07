@@ -146,9 +146,9 @@ impl Site {
         image_version(&self.image)
     }
 
-    pub fn args(&self, srv: &Server, root: &Path, mode: &str, extra: &[&str]) -> Vec<String> {
+    pub fn args(&self, srv: &Server, keys: &Path, mode: &str, extra: &[&str]) -> Vec<String> {
         let mut v: Vec<String> = vec![self.bin.join("prim-update-driver").to_string_lossy().to_string(), mode.into()];
-        for (k, val) in [("--root", root.to_string_lossy().to_string()), ("--feed", srv.url.clone()), ("--channel", self.channel.clone()), ("--pack", self.pack.clone()), ("--current", self.current.clone())] {
+        for (k, val) in [("--keys", keys.to_string_lossy().to_string()), ("--feed", srv.url.clone()), ("--channel", self.channel.clone()), ("--pack", self.pack.clone()), ("--current", self.current.clone())] {
             v.push(k.into());
             v.push(val);
         }
@@ -156,15 +156,16 @@ impl Site {
         v
     }
 
-    pub fn write_root(&self, name: &str, bytes: &[u8]) -> PathBuf {
-        let p = self.base.join(name);
-        std::fs::write(&p, bytes).unwrap();
+    /// The keys file a build would bake in: one public key per line.
+    pub fn keys(&self, keys: &[&Key]) -> PathBuf {
+        let p = self.base.join("keys.txt");
+        std::fs::write(&p, keys.iter().map(|k| format!("{}\n", k.public_line())).collect::<String>()).unwrap();
         p
     }
 
     /// Start the driver the way `prim` runs: `$APPIMAGE` set to the install, in its own process group.
-    pub fn spawn(&self, srv: &Server, root: &Path, mode: &str, extra: &[&str], env: &[(&str, &str)]) -> std::process::Child {
-        let a = self.args(srv, root, mode, extra);
+    pub fn spawn(&self, srv: &Server, keys: &Path, mode: &str, extra: &[&str], env: &[(&str, &str)]) -> std::process::Child {
+        let a = self.args(srv, keys, mode, extra);
         let mut cmd = Command::new(&a[0]);
         cmd.args(&a[1..]);
         cmd.env("APPIMAGE", &self.image).env("PRIM_TEST_TOKEN", &self.token).env("FAKE_LOG", self.log_path()).env("FAKE_NEW_IMAGE", self.base.join("new-2.0.0.AppImage"));
@@ -227,38 +228,23 @@ impl Site {
         Run { out, code, elapsed: t0.elapsed() }
     }
 
-    pub fn run(&self, srv: &Server, root: &Path, mode: &str, extra: &[&str], env: &[(&str, &str)]) -> Run {
-        let c = self.spawn(srv, root, mode, extra, env);
+    pub fn run(&self, srv: &Server, keys: &Path, mode: &str, extra: &[&str], env: &[(&str, &str)]) -> Run {
+        let c = self.spawn(srv, keys, mode, extra, env);
         self.wait(c, Duration::from_secs(60))
     }
 
-    /// `update` against `srv` with this root, with the install's own environment.
-    pub fn update(&self, srv: &Server, root: &[u8]) -> Run {
-        let r = self.write_root("root.json", root);
-        self.run(srv, &r, "update", &[], &[])
+    /// `update` against `srv`, trusting `keys`, with the install's own environment.
+    pub fn update(&self, srv: &Server, keys: &Path) -> Run {
+        self.run(srv, keys, "update", &[], &[])
     }
 
-    pub fn check(&self, srv: &Server, root: &[u8]) -> Run {
-        let r = self.write_root("root.json", root);
-        self.run(srv, &r, "update", &["--check"], &[])
+    pub fn check(&self, srv: &Server, keys: &Path) -> Run {
+        self.run(srv, keys, "update", &["--check"], &[])
     }
 
     /// Processes still carrying this site's token in their environment.
     pub fn leftover(&self) -> Vec<u32> {
-        let needle = format!("PRIM_TEST_TOKEN={}", self.token).into_bytes();
-        let me = std::process::id();
-        let mut v = Vec::new();
-        for e in std::fs::read_dir("/proc").unwrap().flatten() {
-            let Some(pid) = e.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else { continue };
-            if pid == me {
-                continue;
-            }
-            let Ok(env) = std::fs::read(format!("/proc/{pid}/environ")) else { continue };
-            if env.split(|b| *b == 0).any(|kv| kv == needle.as_slice()) {
-                v.push(pid);
-            }
-        }
-        v
+        with_token(&self.token)
     }
 
     /// The names inside the state directory.
@@ -266,23 +252,6 @@ impl Site {
         let mut v: Vec<String> = std::fs::read_dir(self.state_dir()).map(|rd| rd.flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect()).unwrap_or_default();
         v.sort();
         v
-    }
-
-    /// The directory of the committed generation, if there is one.
-    pub fn generation(&self) -> Option<PathBuf> {
-        let name = std::fs::read_to_string(self.state_dir().join("tuf.current")).ok()?;
-        Some(self.state_dir().join(name.trim()))
-    }
-
-    /// `signed.version` of a saved metadata file in the committed generation.
-    pub fn saved(&self, name: &str) -> Option<u64> {
-        let b = std::fs::read(self.generation()?.join(name)).ok()?;
-        let v: serde_json::Value = serde_json::from_slice(&b).ok()?;
-        v["signed"]["version"].as_u64()
-    }
-
-    pub fn saved_bytes(&self, name: &str) -> Option<Vec<u8>> {
-        std::fs::read(self.generation()?.join(name)).ok()
     }
 }
 
@@ -292,6 +261,43 @@ impl Drop for Site {
             // SAFETY: killing a process of this test.
             unsafe { libc::kill(pid as i32, libc::SIGKILL) };
         }
+    }
+}
+
+/// Processes (other than this one) whose environment carries `PRIM_TEST_TOKEN=<token>`: whatever a
+/// test started, in whatever process group, however deep.
+pub fn with_token(token: &str) -> Vec<u32> {
+    let needle = format!("PRIM_TEST_TOKEN={token}").into_bytes();
+    let me = std::process::id();
+    let mut v = Vec::new();
+    for e in std::fs::read_dir("/proc").unwrap().flatten() {
+        let Some(pid) = e.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else { continue };
+        if pid == me {
+            continue;
+        }
+        let Ok(env) = std::fs::read(format!("/proc/{pid}/environ")) else { continue };
+        if env.split(|b| *b == 0).any(|kv| kv == needle.as_slice()) {
+            v.push(pid);
+        }
+    }
+    v
+}
+
+/// Kills everything carrying `token` when dropped (and on demand).
+pub struct Reaper(pub String);
+
+impl Reaper {
+    pub fn kill(&self) {
+        for pid in with_token(&self.0) {
+            // SAFETY: killing a process this test started.
+            unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+        }
+    }
+}
+
+impl Drop for Reaper {
+    fn drop(&mut self) {
+        self.kill();
     }
 }
 
@@ -320,7 +326,7 @@ pub fn image_version(p: &Path) -> String {
 }
 
 /// A feed served from a fresh directory.
-pub fn serve(feed: &mut Feed) -> (Server, tempfile::TempDir) {
+pub fn serve(feed: &Feed) -> (Server, tempfile::TempDir) {
     let d = tempfile::tempdir().unwrap();
     feed.write(d.path());
     (Server::start(d.path().to_path_buf()), d)

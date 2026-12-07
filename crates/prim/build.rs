@@ -1,8 +1,10 @@
 // The update configuration is fixed when `prim` is built, never read from the environment when it
 // runs: a release build must not be redirected by a variable in a friend's shell.
 //
-//   PRIM_UPDATE_ROOT_FILE    The TUF `root.json` this build trusts (a signed file; it holds public keys only).
-//                            Absent: updates are off.
+//   PRIM_UPDATE_KEYS_FILE    The public keys this build trusts for the release feed: one OpenSSH public
+//                            key per line (`ssh-ed25519 ...` or `sk-ssh-ed25519@openssh.com ...`), the
+//                            current key and a backup; any one valid signature suffices. Absent: updates
+//                            are off.
 //   PRIM_UPDATE_FEED_URL     Where the feed lives (`metadata/` and `targets/` beneath it). https, or
 //                            http on 127.0.0.1 for test builds.
 //   PRIM_UPDATE_CHANNEL      Channel (default beta-linux).
@@ -29,39 +31,31 @@ fn feed_ok(u: &str) -> bool {
     false
 }
 
-/// `secs` since the epoch as RFC 3339 UTC (days-to-civil, no dependency).
-fn rfc3339(secs: u64) -> String {
-    let (days, rem) = ((secs / 86400) as i64, secs % 86400);
-    let z = days + 719468;
-    let era = z.div_euclid(146097);
-    let doe = z.rem_euclid(146097);
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = yoe + era * 400 + i64::from(m <= 2);
-    format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z", rem / 3600, rem % 3600 / 60, rem % 60)
+/// One line of the keys file: an OpenSSH ed25519 public key (the runtime parses it for real; this only
+/// catches a wrong kind of file, and a private key, at build time).
+fn key_line_ok(l: &str) -> bool {
+    let mut it = l.split_whitespace();
+    let (Some(kind), Some(blob)) = (it.next(), it.next()) else { return false };
+    (kind == "ssh-ed25519" || kind == "sk-ssh-ed25519@openssh.com") && blob.chars().all(|c| c.is_ascii_alphanumeric() || "+/=".contains(c))
 }
 
 fn main() {
-    // The earliest time the clock can truthfully read: the update check refuses a clock set before it.
-    println!("cargo:rerun-if-env-changed=SOURCE_DATE_EPOCH");
-    let built = env::var("SOURCE_DATE_EPOCH").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or_else(|| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0));
-    println!("cargo:rustc-env=PRIM_UPDATE_BUILT_AT={}", rfc3339(built));
-    for v in ["PRIM_UPDATE_ROOT_FILE", "PRIM_UPDATE_FEED_URL", "PRIM_UPDATE_CHANNEL", "PRIM_UPDATE_PACK_ID", "PRIM_PACKAGE_VERSION"] {
+    for v in ["PRIM_UPDATE_KEYS_FILE", "PRIM_UPDATE_FEED_URL", "PRIM_UPDATE_CHANNEL", "PRIM_UPDATE_PACK_ID", "PRIM_PACKAGE_VERSION"] {
         println!("cargo:rerun-if-env-changed={v}");
     }
-    let out = PathBuf::from(env::var("OUT_DIR").unwrap()).join("update_root.json");
-    let root = env::var("PRIM_UPDATE_ROOT_FILE").ok().filter(|v| !v.is_empty());
-    match &root {
+    let out = PathBuf::from(env::var("OUT_DIR").unwrap()).join("update_keys.txt");
+    let keys = env::var("PRIM_UPDATE_KEYS_FILE").ok().filter(|v| !v.is_empty());
+    match &keys {
         Some(f) => {
             println!("cargo:rerun-if-changed={f}");
-            let bytes = fs::read(f).unwrap_or_else(|e| panic!("PRIM_UPDATE_ROOT_FILE {f}: {e}"));
-            let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_else(|e| panic!("PRIM_UPDATE_ROOT_FILE {f} is not JSON: {e}"));
-            assert_eq!(v["signed"]["_type"], "root", "PRIM_UPDATE_ROOT_FILE must be a TUF root.json");
-            assert!(!String::from_utf8_lossy(&bytes).contains("PRIVATE"), "that file holds a private key");
-            fs::write(&out, bytes).unwrap();
+            let text = fs::read_to_string(f).unwrap_or_else(|e| panic!("PRIM_UPDATE_KEYS_FILE {f}: {e}"));
+            assert!(!text.contains("PRIVATE"), "that file holds a private key");
+            let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).collect();
+            assert!(!lines.is_empty() && lines.len() <= 4, "PRIM_UPDATE_KEYS_FILE must hold between one and four public keys");
+            for l in &lines {
+                assert!(key_line_ok(l), "PRIM_UPDATE_KEYS_FILE: not an ssh-ed25519 or sk-ssh-ed25519 public key line");
+            }
+            fs::write(&out, lines.join("\n") + "\n").unwrap();
         }
         None => fs::write(&out, b"").unwrap(),
     }
@@ -73,6 +67,8 @@ fn main() {
     let channel = env::var("PRIM_UPDATE_CHANNEL").unwrap_or_else(|_| "beta-linux".into());
     let pack = env::var("PRIM_UPDATE_PACK_ID").unwrap_or_else(|_| "PrimBeta".into());
     assert!(!channel.starts_with("friends-"), "channel {channel}: friends channels are not available to this build (no release setting exists yet)");
+    let name_ok = |n: &str| !n.is_empty() && n.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c));
+    assert!(name_ok(&channel) && name_ok(&pack), "channel and pack id may only hold letters, digits, - _ . (the signature namespace joins them with ':')");
     assert!(pack != "Prim", "pack id Prim is the friends release; this build only knows beta pack ids");
     println!("cargo:rustc-env=PRIM_UPDATE_CHANNEL={channel}");
     println!("cargo:rustc-env=PRIM_UPDATE_PACK_ID={pack}");

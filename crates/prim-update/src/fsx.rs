@@ -10,22 +10,9 @@ use std::io::Write;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 use anyhow::{bail, Context, Result};
-
-/// Device and inode: what the kernel means by "the same file".
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FileId {
-    pub dev: u64,
-    pub ino: u64,
-}
-
-impl FileId {
-    pub fn of(m: &fs::Metadata) -> FileId {
-        FileId { dev: m.dev(), ino: m.ino() }
-    }
-}
 
 pub fn euid() -> u32 {
     // SAFETY: geteuid has no preconditions.
@@ -112,10 +99,6 @@ impl Dir {
         Ok(())
     }
 
-    pub fn id(&self) -> Result<FileId> {
-        Ok(FileId::of(&self.f.metadata()?))
-    }
-
     /// The directory itself, as a path that stays valid as long as `self` lives.
     pub fn here(&self) -> PathBuf {
         PathBuf::from(format!("/proc/self/fd/{}", self.f.as_raw_fd()))
@@ -158,7 +141,8 @@ impl Dir {
             let _ = fs::remove_file(self.path(&tmp));
         }
         r.with_context(|| format!("writing {name}"))?;
-        self.f.sync_all().ok();
+        // The rename is only durable once the directory is: a failure here is a failure to save.
+        self.f.sync_all().with_context(|| format!("saving {name}: flushing the directory"))?;
         Ok(())
     }
 
@@ -169,66 +153,8 @@ impl Dir {
         read_regular(&self.path(name), limit).with_context(|| format!("reading {name}"))
     }
 
-    /// Remove a directory we made, with everything in it. Only for names this tool created.
-    pub fn remove_tree(&self, name: &str) {
-        let _ = fs::remove_dir_all(self.path(name));
-    }
-
     pub fn remove_file(&self, name: &str) {
         let _ = fs::remove_file(self.path(name));
-    }
-
-    /// A scratch directory for one run. It carries a lock that its owner holds for as long as it lives
-    /// (the kernel drops it if the owner dies), so `sweep_scratch` can tell a dead run's leftovers
-    /// from a live run's work without a lock on the whole install.
-    pub fn scratch(&self) -> Result<Scratch> {
-        let name = format!("work.{}", unique_suffix());
-        let dir = self.private_sub(&name)?;
-        let alive = Lock::try_exclusive(&dir, ".alive")?.context("a new scratch directory was already locked")?;
-        Ok(Scratch { name, dir, parent: self.here(), _alive: alive })
-    }
-
-    /// Remove scratch directories whose owner is gone. A directory that is very new is left alone
-    /// (its owner may not have taken its lock yet).
-    pub fn sweep_scratch(&self) {
-        let Ok(names) = self.list() else { return };
-        for n in names {
-            if !n.starts_with("work.") {
-                continue;
-            }
-            let p = self.path(&n);
-            let Ok(m) = fs::symlink_metadata(&p) else { continue };
-            if !m.file_type().is_dir() || m.uid() != euid() {
-                continue;
-            }
-            let old = m.modified().ok().and_then(|t| t.elapsed().ok()).is_some_and(|e| e > Duration::from_secs(30));
-            if !old {
-                continue;
-            }
-            let held = match OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC).open(p.join(".alive")) {
-                // SAFETY: flock on an fd we own.
-                Ok(f) => (unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }) != 0,
-                Err(_) => false,
-            };
-            if !held {
-                let _ = fs::remove_dir_all(&p);
-            }
-        }
-    }
-}
-
-/// One run's scratch directory (see `Dir::scratch`); removed when dropped.
-#[derive(Debug)]
-pub struct Scratch {
-    pub name: String,
-    pub dir: Dir,
-    parent: PathBuf,
-    _alive: Lock,
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(self.parent.join(&self.name));
     }
 }
 

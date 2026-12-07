@@ -183,6 +183,22 @@ class T(unittest.TestCase):
             od.claim(self.out)
         self.assertTrue((d / "prim").exists())
 
+    def test_a_directory_holding_only_a_record_somebody_else_wrote_is_refused_and_untouched(self):
+        for text in ["not json at all", '{"version": 1, "paths": {}}', '{"version": 3, "sealed": true, "identity": [1, 2], "paths": {}}', '[]']:
+            d = self.base / "other"
+            d.mkdir()
+            m = d / od.MANIFEST
+            m.write_text(text)
+            with self.assertRaises(od.Refuse):
+                od.claim(d)
+            self.assertEqual(m.read_text(), text, text)
+            m.unlink()
+            d.rmdir()
+
+    def test_a_directory_claimed_by_a_run_that_made_nothing_is_claimed_again(self):
+        d = od.claim(self.out)
+        self.assertEqual(od.claim(self.out), d)
+
     def test_places_that_are_never_output_directories(self):
         for bad in (Path("/"), Path.home()):
             with self.assertRaises(od.Refuse):

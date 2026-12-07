@@ -9,7 +9,7 @@ use url::Url;
 
 #[derive(Debug, Clone)]
 pub struct Timeouts {
-    /// One metadata request, start to last byte.
+    /// The feed and its signature, each start to last byte.
     pub metadata_request: Duration,
     /// One package request, start to last byte.
     pub package_request: Duration,
@@ -27,9 +27,11 @@ impl Default for Timeouts {
 
 #[derive(Debug, Clone)]
 pub struct Config {
-    /// The trusted `root.json`, as shipped in this build.
-    pub root_json: Vec<u8>,
-    /// Feed base: metadata is under `metadata/`, packages under `targets/`.
+    /// The public keys this build trusts for the feed, one OpenSSH public key per entry (`ssh-ed25519
+    /// AAAA...` or `sk-ssh-ed25519@openssh.com AAAA...`): the current key and a backup. A valid
+    /// signature from any one of them is enough. Empty: updating is disabled.
+    pub keys: Vec<String>,
+    /// Feed base: `releases.<channel>.json`, its signature and the packages are directly below it.
     pub feed: Url,
     pub channel: String,
     pub pack_id: String,
@@ -41,31 +43,34 @@ pub struct Config {
     /// which file to replace: the file's own contents must agree with this build (see `identity`).
     pub appimage: Option<PathBuf>,
     pub timeouts: Timeouts,
-    /// When this build was made (RFC 3339, UTC). A first run with no saved time takes it as the
-    /// earliest the clock can truthfully read, so a clock set before the build is refused rather than
-    /// believed. `None` for tests that do not care.
-    pub built_at: Option<String>,
 }
 
 impl Config {
-    pub fn metadata_url(&self) -> Url {
-        base(&self.feed, "metadata/")
+    /// The feed file Velopack writes for this channel, unchanged.
+    pub fn feed_url(&self) -> Url {
+        self.below(&format!("releases.{}.json", self.channel))
     }
 
-    pub fn targets_url(&self) -> Url {
-        base(&self.feed, "targets/")
+    /// Its detached signature, next to it.
+    pub fn signature_url(&self) -> Url {
+        self.below(&format!("releases.{}.json.sig", self.channel))
+    }
+
+    pub fn package_url(&self, file: &str) -> Url {
+        self.below(file)
+    }
+
+    fn below(&self, name: &str) -> Url {
+        let mut f = self.feed.clone();
+        if !f.path().ends_with('/') {
+            f.set_path(&format!("{}/", f.path()));
+        }
+        f.join(name).expect("a plain file name joins")
     }
 }
 
-fn base(feed: &Url, sub: &str) -> Url {
-    let mut f = feed.clone();
-    if !f.path().ends_with('/') {
-        f.set_path(&format!("{}/", f.path()));
-    }
-    f.join(sub).expect("a relative path joins")
-}
-
-/// SemVer precedence: build metadata does not count.
+/// SemVer precedence: build metadata does not count. Used only to decide what is newer; identity
+/// comparisons use the whole version.
 pub fn prec(v: &Version) -> Version {
     let mut v = v.clone();
     v.build = semver::BuildMetadata::EMPTY;

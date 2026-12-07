@@ -1,4 +1,4 @@
-//! The self-update entry points of `prim`. The work (TUF verification, staging, applying) is in the
+//! The self-update entry points of `prim`. The work (signature check, download, applying) is in the
 //! `prim-update` crate; this file only turns the build's baked-in settings and the process's own facts
 //! into its `Config` and acts on the result.
 //!
@@ -12,7 +12,7 @@ use anyhow::{Context, Result};
 use prim_update::{Config, Outcome, Timeouts};
 use semver::Version;
 
-const ROOT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/update_root.json"));
+const KEYS: &str = include_str!(concat!(env!("OUT_DIR"), "/update_keys.txt"));
 const FEED: Option<&str> = option_env!("PRIM_UPDATE_FEED");
 const CHANNEL: &str = env!("PRIM_UPDATE_CHANNEL");
 const PACK_ID: &str = env!("PRIM_UPDATE_PACK_ID");
@@ -20,13 +20,14 @@ const PACK_ID: &str = env!("PRIM_UPDATE_PACK_ID");
 /// None for a build without an update feed (a development build), and for a version that is not semver.
 fn config() -> Option<Config> {
     let feed = FEED?;
-    if ROOT.is_empty() {
+    let keys: Vec<String> = KEYS.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).map(String::from).collect();
+    if keys.is_empty() {
         return None;
     }
     let current = Version::parse(prim_client::PACKAGE_VERSION).ok()?;
     let exe = std::env::current_exe().ok()?;
     Some(Config {
-        root_json: ROOT.to_vec(),
+        keys,
         feed: url::Url::parse(&format!("{feed}/")).ok()?,
         channel: CHANNEL.into(),
         pack_id: PACK_ID.into(),
@@ -34,7 +35,6 @@ fn config() -> Option<Config> {
         exe,
         appimage: std::env::var_os("APPIMAGE").map(PathBuf::from),
         timeouts: Timeouts::default(),
-        built_at: Some(env!("PRIM_UPDATE_BUILT_AT").into()),
     })
 }
 
@@ -51,7 +51,7 @@ pub fn run(args: Vec<String>) -> Result<ExitCode> {
         return Ok(ExitCode::from(2));
     }
     let check_only = args.iter().any(|a| a == "--check");
-    let cfg = config().context("this build has no update feed")?;
+    let cfg = config().context("this build has no update feed or no update signing keys, so updating is disabled")?;
     let running = prim_client::PACKAGE_VERSION;
     match prim_update::update_now(&cfg, check_only).map_err(|e| anyhow::anyhow!("{e}"))? {
         Outcome::UpToDate => println!("prim {running} is the newest version"),

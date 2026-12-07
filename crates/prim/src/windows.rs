@@ -170,14 +170,36 @@ fn probe(path: &Path) -> Probe {
     }
 }
 
+/// What a read of `/proc/<pid>/...` says about the process: its text, `Ok(None)` when the process is
+/// gone, `Err` when that cannot be told (the read failed some other way, or procfs itself is not
+/// readable, in which case "no such file" would prove nothing).
+fn proc_text(proc: &Path, pid: u32, file: &str) -> std::result::Result<Option<String>, String> {
+    match std::fs::read_to_string(proc.join(pid.to_string()).join(file)) {
+        Ok(t) => Ok(Some(t)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound || e.raw_os_error() == Some(libc::ESRCH) => {
+            std::fs::read_to_string(proc.join("self/stat")).map_err(|e| format!("{} is not readable: {e}", proc.display()))?;
+            Ok(None)
+        }
+        Err(e) => Err(format!("cannot read /proc/{pid}/{file}: {e}")),
+    }
+}
+
 fn start_time(pid: u32) -> Option<String> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    start_time_of(&std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)
+}
+
+fn start_time_of(stat: &str) -> Option<String> {
     let rest = &stat[stat.rfind(')')? + 1..];
     rest.split_whitespace().nth(19).map(str::to_string) // field 22
 }
 
-/// Is the process an older window entry names still that window? `Err`: the entry cannot be read.
+/// Is the process an older window entry names still that window? `Err`: that cannot be told (the
+/// entry cannot be read, or `/proc` cannot), and the caller must then keep the session.
 fn legacy_alive(path: &Path, pid: &str, comm: &str) -> std::result::Result<bool, String> {
+    legacy_alive_in(Path::new("/proc"), path, pid, comm)
+}
+
+fn legacy_alive_in(proc: &Path, path: &Path, pid: &str, comm: &str) -> std::result::Result<bool, String> {
     let meta = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
     if !meta.file_type().is_file() {
         return Err("it is not a plain file".into());
@@ -187,8 +209,13 @@ fn legacy_alive(path: &Path, pid: &str, comm: &str) -> std::result::Result<bool,
     if recorded.trim().is_empty() || !recorded.trim().chars().all(|c| c.is_ascii_digit()) {
         return Err("it does not hold a start time".into());
     }
-    let name = std::fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default();
-    Ok(name.trim() == comm && start_time(pid).is_some_and(|t| t == recorded.trim()))
+    let Some(name) = proc_text(proc, pid, "comm")? else { return Ok(false) };
+    if name.trim() != comm {
+        return Ok(false);
+    }
+    let Some(stat) = proc_text(proc, pid, "stat")? else { return Ok(false) };
+    let started = start_time_of(&stat).ok_or_else(|| "its /proc stat is not readable text".to_string())?;
+    Ok(started == recorded.trim())
 }
 
 fn write_legacy(path: &Path, started: &str) -> io::Result<()> {
@@ -215,6 +242,23 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         d
+    }
+
+    /// A child process that is killed and reaped however the test ends, from the moment it exists.
+    struct Reap(std::process::Child);
+    impl Reap {
+        fn sleeper() -> Reap {
+            Reap(std::process::Command::new("sleep").arg("30").spawn().unwrap())
+        }
+        fn id(&self) -> u32 {
+            self.0.id()
+        }
+    }
+    impl Drop for Reap {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
     }
 
     fn leave(w: Windows) -> (Left, bool) {
@@ -276,13 +320,11 @@ mod tests {
         let d = dir();
         let mut a = Windows::join(d.path()).unwrap();
         // The older window: another live process, with its start time recorded under its pid.
-        let mut child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let child = Reap::sleeper();
         a.legacy_comm = "sleep".into();
         std::fs::write(d.path().join(child.id().to_string()), start_time(child.id()).unwrap()).unwrap();
         let (r, stopped) = leave(a);
         let kept = d.path().join(child.id().to_string()).exists();
-        let _ = child.kill();
-        let _ = child.wait();
         assert_eq!((r, stopped), (Left::Others, false));
         assert!(kept, "a live older entry is not deleted from here");
     }
@@ -315,13 +357,33 @@ mod tests {
         let mut a = Windows::join(d.path()).unwrap();
         a.legacy_comm = "no-such-comm".into(); // our own entry must not count as the older window
         // The older window: a live process with a start time recorded under its pid.
-        let mut child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let child = Reap::sleeper();
         std::fs::write(d.path().join(child.id().to_string()), start_time(child.id()).unwrap()).unwrap();
         a.legacy_comm = "sleep".into();
         let (r, stopped) = leave(a);
-        let _ = child.kill();
-        let _ = child.wait();
         assert_eq!((r, stopped), (Left::Others, false));
+    }
+
+    /// The procfs read for a live older window fails some way other than "not there" (or procfs is
+    /// not readable at all): that is "cannot tell", which keeps the session, never "dead".
+    #[test]
+    fn an_inconclusive_probe_of_an_older_entry_keeps_the_session() {
+        let proc = tempfile::tempdir().unwrap();
+        let entry = tempfile::tempdir().unwrap();
+        let file = entry.path().join("4242");
+        std::fs::write(&file, "123").unwrap();
+        // comm is a directory: reading it fails with something other than NotFound.
+        std::fs::create_dir_all(proc.path().join("4242/comm")).unwrap();
+        let r = legacy_alive_in(proc.path(), &file, "4242", "prim");
+        assert!(r.is_err(), "{r:?}");
+        // The process is not there and procfs is not readable either: nothing is proven.
+        let empty = tempfile::tempdir().unwrap();
+        let r = legacy_alive_in(empty.path(), &file, "4242", "prim");
+        assert!(r.is_err(), "{r:?}");
+        // The process is not there and procfs works: it is gone.
+        std::fs::create_dir_all(empty.path().join("self")).unwrap();
+        std::fs::write(empty.path().join("self/stat"), "1 (x) S").unwrap();
+        assert_eq!(legacy_alive_in(empty.path(), &file, "4242", "prim"), Ok(false));
     }
 
     #[test]
@@ -362,13 +424,6 @@ mod tests {
         let d = dir();
         let a = Windows::join(d.path()).unwrap();
         let exe = std::env::current_exe().unwrap();
-        struct Reap(std::process::Child);
-        impl Drop for Reap {
-            fn drop(&mut self) {
-                let _ = self.0.kill();
-                let _ = self.0.wait();
-            }
-        }
         let mut child = Reap(std::process::Command::new(exe)
             .args(["--exact", "windows::tests::child_holds_a_window", "--nocapture", "--test-threads=1"])
             .env("PRIM_WINDOWS_TEST_DIR", d.path())

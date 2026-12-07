@@ -49,7 +49,9 @@ pub fn parse(bytes: &[u8]) -> Result<Manifest> {
         if n.children().any(|c| c.is_element()) {
             return Err(bad(format!("{name} has nested elements")));
         }
-        let v: String = n.children().filter_map(|c| c.text()).collect::<String>().trim().to_string();
+        // Character data only: roxmltree gives a comment's body through `text()` too, and a comment
+        // inside a required field must not satisfy it.
+        let v: String = n.children().filter(|c| c.is_text()).filter_map(|c| c.text()).collect::<String>().trim().to_string();
         if v.is_empty() {
             return Err(bad(format!("{name} is empty")));
         }
@@ -83,12 +85,16 @@ pub fn read_nupkg(path: &Path) -> Result<Manifest> {
     }
     let mut buf = Vec::new();
     f.take(LIMIT + 1).read_to_end(&mut buf).map_err(|e| UpdateError::new(Kind::Package, format!("the package archive is damaged: {e}")))?;
+    if buf.len() as u64 > LIMIT {
+        return Err(bad("the manifest is too large"));
+    }
     parse(&buf)
 }
 
-/// A package must be the one the signed feed entry said it is, for this install.
+/// A package must be the one the signed feed entry said it is, for this install: the same version
+/// string, build metadata included.
 pub fn check(m: &Manifest, pack_id: &str, channel: &str, signed: &Version) -> Result<()> {
-    if m.id != pack_id || m.channel != channel || crate::config::prec(&m.version) != crate::config::prec(signed) {
+    if m.id != pack_id || m.channel != channel || m.version != *signed {
         return Err(UpdateError::new(
             Kind::Package,
             format!("the package says it is {} {} on {}, not the {} {} on {} the feed signed; discarded", m.id, m.version, m.channel, pack_id, signed, channel),
@@ -140,6 +146,25 @@ mod tests {
             let r = parse(format!("<package {NS}><metadata>{body}</metadata></package>").as_bytes());
             assert!(r.is_err(), "{body}");
         }
+    }
+
+    #[test]
+    fn a_comment_inside_a_required_field_does_not_satisfy_it() {
+        for body in ["<id>A</id><version>1.0.0</version><channel><!--beta-linux--></channel>", "<id><!--A--></id><version>1.0.0</version><channel>c</channel>", "<id>A</id><version><!--1.0.0--></version><channel>c</channel>"] {
+            let r = parse(format!("<package {NS}><metadata>{body}</metadata></package>").as_bytes());
+            assert!(r.is_err(), "{body}");
+        }
+        // text around a comment is still the field's text
+        let m = ok("<id>A</id><version>1.0.0</version><channel>be<!--x-->ta</channel>");
+        assert_eq!(m.channel, "beta");
+    }
+
+    #[test]
+    fn build_metadata_is_part_of_the_identity() {
+        let m = ok("<id>PrimBeta</id><version>2.0.0+release2</version><channel>c</channel>");
+        assert!(check(&m, "PrimBeta", "c", &"2.0.0+release2".parse().unwrap()).is_ok());
+        assert!(check(&m, "PrimBeta", "c", &"2.0.0+release1".parse().unwrap()).is_err());
+        assert!(check(&m, "PrimBeta", "c", &"2.0.0".parse().unwrap()).is_err());
     }
 
     #[test]
