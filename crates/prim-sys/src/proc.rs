@@ -1130,8 +1130,18 @@ mod tests {
     }
 
     /// Run `role` as a plain child with piped stdout and return it with the pid on its
-    /// `CHILD` line. Both are guarded from the moment they exist.
+    /// `CHILD` line. For a role that stays alive after reporting (so the pid is pinned while
+    /// the handle is taken), both are guarded from the moment they exist.
     fn run_reporting(role: &str) -> (Reap, u32, Held) {
+        let (p, pid) = run_reporting_unheld(role);
+        (p, pid, Held::open(pid))
+    }
+
+    /// Like [`run_reporting`] for roles that die right after reporting (`burst`, `between`),
+    /// where the tie itself is under test: the reported child can be gone, and its pid reused,
+    /// before any handle opens, so no handle is taken and the caller must not kill by pid.
+    /// A child the tie failed to end sleeps for a bounded time and then exits on its own.
+    fn run_reporting_unheld(role: &str) -> (Reap, u32) {
         let mut c = me(role);
         c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
         detach(&mut c);
@@ -1143,7 +1153,7 @@ mod tests {
                 break v.trim().parse().unwrap();
             }
         };
-        (p, pid, Held::open(pid))
+        (p, pid)
     }
 
     #[test]
@@ -1181,10 +1191,8 @@ mod tests {
     #[test]
     fn a_child_never_outlives_a_parent_that_dies_right_after_spawning_it() {
         let mut survivors = vec![];
-        let mut guards = vec![]; // every pid this test started is killed at the end, pass or fail
         for _ in 0..25 {
-            let (mut p, pid, g) = run_reporting("burst");
-            guards.push(g);
+            let (mut p, pid) = run_reporting_unheld("burst");
             p.wait();
             if !wait_until(10, || !pid_alive(pid)) {
                 survivors.push(pid);
@@ -1228,11 +1236,9 @@ mod tests {
     /// the job / armed when it exists, with nothing left to do afterwards.
     #[test]
     fn a_child_does_not_survive_a_parent_that_dies_inside_spawn() {
-        let mut guards = vec![];
         let mut survivors = vec![];
         for _ in 0..15 {
-            let (mut p, pid, g) = run_reporting("between");
-            guards.push(g);
+            let (mut p, pid) = run_reporting_unheld("between");
             p.wait();
             if !wait_until(10, || !pid_alive(pid)) {
                 survivors.push(pid);

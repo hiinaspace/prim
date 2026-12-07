@@ -187,7 +187,7 @@ finally {
     $alive = @($daemons | Where-Object { -not $_.Proc.HasExited } | ForEach-Object { $_.Proc.Id })
     $gone = -not ($daemons | Where-Object { (Ctl $_ @('status')).Rc -eq 0 })   # the control pipe exists only while its daemon does
     $codes = $daemons | ForEach-Object { if ($_.Proc.HasExited) { $_.Proc.ExitCode } else { 'running' } }
-    foreach ($d in $daemons) { if (-not $d.Proc.HasExited) { $d.Proc.Kill() } }   # only our own children, by process object
+    foreach ($d in $daemons) { try { if (-not $d.Proc.HasExited) { $d.Proc.Kill() } } catch { } }   # only our own children, by process object; one already gone must not stop the rest
     # Every exit code must be zero: a daemon that was killed or crashed is not a clean stop.
     $zero = -not ($codes | Where-Object { $_ -ne 0 }) -and -not ($shutRc | Where-Object { $_ -ne 0 })
     $clean = ($alive.Count -eq 0) -and $gone -and $zero
