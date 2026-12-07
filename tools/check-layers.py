@@ -90,7 +90,7 @@ def main() -> int:
     # The toolchain swap point: shipping binaries built with another package set must change
     # `binaries` and `package` and leave `content` alone.
     expr = ('let f = builtins.getFlake (toString ./.); '
-            'alt = import f.inputs.nixpkgs { system = "x86_64-linux"; overlays = [ (fin: prev: { alsa-lib = prev.alsa-lib.overrideAttrs (o: { pname = o.pname + "-alt"; }); stdenv = prev.stdenvAdapters.addAttrsToDerivation { ALT_TOOLCHAIN = "1"; } prev.stdenv; }) ]; }; '
+            'alt = import f.inputs.nixpkgs { system = "x86_64-linux"; overlays = [ (fin: prev: { alsa-lib = prev.alsa-lib.overrideAttrs (o: { pname = o.pname + "-alt"; }); runCommandCC = name: env: cmd: prev.runCommandCC name (env // { ALT_TOOLCHAIN = "1"; }) cmd; }) ]; }; '
             'r = f.lib.x86_64-linux.release { sourceRev = "check"; shipPkgs = alt; }; d = f.lib.x86_64-linux.release { sourceRev = "check"; }; '
             'in builtins.mapAttrs (n: g: g d == g r) { content = x: x.content.drvPath; binaries = x: x.binaries.drvPath; package = x: x.package.drvPath; prim = x: x.dev.prim.drvPath; compat = x: x.ship.compat.drvPath; }')
     same = json.loads(nix_eval("--impure", "--json", "--expr", expr))
