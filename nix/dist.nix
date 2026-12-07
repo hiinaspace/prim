@@ -27,6 +27,34 @@ let
   glibcFloor = "2.34";
   hostLibs = "libc.so.6,libm.so.6,libdl.so.2,libpthread.so.0,librt.so.1,ld-linux-x86-64.so.2,libasound.so.2";
 
+  # ---- Godot's build SDK (nix/sdk.nix) and its gate: a C and a C++ program built inside the sandbox
+  # with it ask for glibc 2.34 at most, have no libstdc++ dependency (it is static), and the checker
+  # accepts them at the floor. The same check run on a nixpkgs-built hello fails, so it does discriminate.
+  godot-sdk = import ./sdk.nix { inherit pkgs; };
+  sdk-hello-check = pkgs.runCommand "godot-sdk-hello-check" { nativeBuildInputs = [ pkgs.python3 ]; } ''
+    mkdir -p tree $out
+    cat > hello.c <<'EOT'
+    #include <stdio.h>
+    #include <math.h>
+    #include <pthread.h>
+    #include <dlfcn.h>
+    int main(int argc, char **argv) { printf("hello %f %p\n", sqrt((double)argc), dlsym(RTLD_DEFAULT, "puts")); return 0; }
+    EOT
+    cat > hello.cc <<'EOT'
+    #include <iostream>
+    #include <string>
+    #include <vector>
+    #include <thread>
+    #include <map>
+    #include <memory>
+    int main() { std::map<std::string, std::vector<int>> m; m["a"].push_back(1); auto p = std::make_unique<int>(3);
+      std::thread t([&]{ std::cout << "hello " << m.size() << *p << "\n"; }); t.join(); try { throw std::runtime_error("x"); } catch (const std::exception &e) { std::cout << e.what(); } return 0; }
+    EOT
+    ${godot-sdk}/bin/${godot-sdk.triple}-gcc -O2 -o tree/hello-c hello.c -ldl -lm
+    ${godot-sdk}/bin/${godot-sdk.triple}-g++ -O2 -static-libgcc -static-libstdc++ -o tree/hello-cxx hello.cc -pthread
+    python3 -I ${floorSrc}/tools/check-glibc-floor.py tree --floor ${glibcFloor} --glibcxx-floor 0 --cxxabi-floor 0 --allow-needed ${hostLibs} | tee $out/report.txt
+  '';
+
   # ---- sources
   engineSrc = fs.toSource {
     root = ./..;
@@ -271,6 +299,7 @@ let
   default = release { };
 in {
   packages.${system} = {
+    inherit godot-sdk sdk-hello-check;
     inherit (default) godot-prim video prim prim-native content binaries package package-stamped portable-prim portable-prim-native portable-floor-check;
   };
   lib.${system}.release = release;
