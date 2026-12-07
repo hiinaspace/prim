@@ -5,7 +5,7 @@
       --notes notes.md [--vpk-dll PATH]
 
 Not the friends feed: packId PrimBeta, channel beta-linux, `prim` as the main exe, no launcher.
-Writes the packages and Velopack's own feed files. Signing and the signed (TUF) metadata are a separate
+Writes the packages and Velopack's own feed files. Signing and the signed feed (tools/sign-feed) are a separate
 step (the feed publisher, not this tool): this tool holds no key. Output is local; publication is a
 separate explicit operation. The output directory is created by this tool (it carries a marker) or is
 new or empty; it is never cleared, and a directory with anything else in it is refused.
