@@ -1,6 +1,7 @@
 //! End to end with the real parts: an AppImage made by the real `vpk`, the real Velopack apply
 //! helper inside it, and the real runtime, updating from 1.0.0 to 2.0.0 and restarting into 2.0.0.
-//! The app is a small shell wrapper around the test driver; the feed is the same signed TUF feed
+//! The app is a small shell wrapper around the test driver, which starts the update in the background
+//! the way `prim play` does and waits for it; the feed is the same signed TUF feed
 //! the other tests serve, with the package `vpk` made.
 //!
 //! Needs dotnet, `vpk` 1.2.0 and squashfs-tools, so it only runs when asked for:
@@ -22,10 +23,6 @@ APPIMAGE="${E2E_FAKE_APPIMAGE:-$APPIMAGE}"
 export APPIMAGE
 out=$("$d/prim-update-driver" start --root "$d/root.json" --feed "$(cat "$d/feed.txt")" --channel beta-linux --pack PrimBeta --current "$ver" --wait-bg 90 2>&1)
 echo "$out" >> "$E2E_LOG"
-case "$out" in
-  *applied=none*) ;;
-  *applied=*) echo "RESTART" >> "$E2E_LOG"; unset E2E_FAKE_APPIMAGE; exec "$APPIMAGE" ;;
-esac
 echo "RUNNING $ver" >> "$E2E_LOG"
 "#;
 
@@ -56,29 +53,57 @@ fn pack(vpk: &Path, work: &Path, version: &str, feed_url: &str, root: &[u8]) -> 
     (find(".AppImage"), find("-full.nupkg"))
 }
 
+/// Run the AppImage to completion in its own process group. The group is killed at the end or at the
+/// limit, and output is read by threads that are given a bounded time, so nothing that inherited the
+/// pipes can hold the test.
 fn launch(image: &Path, log: &Path, fake: Option<&Path>) -> String {
+    use std::io::Read;
+    use std::os::unix::process::CommandExt;
     let mut c = Command::new(image);
     c.env("APPIMAGE_EXTRACT_AND_RUN", "1").env("E2E_LOG", log).env_remove("APPDIR").env_remove("APPIMAGE");
     if let Some(f) = fake {
         c.env("E2E_FAKE_APPIMAGE", f);
     }
-    c.stdin(Stdio::null());
-    let mut child = c.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0);
+    let mut child = c.spawn().unwrap();
+    let pgid = child.id() as i32;
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    for pipe in [child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>), child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>)].into_iter().flatten() {
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            let mut b = Vec::new();
+            let mut p = pipe;
+            let _ = p.read_to_end(&mut b);
+            let _ = tx.send(String::from_utf8_lossy(&b).to_string());
+        });
+    }
+    drop(tx);
     let t0 = std::time::Instant::now();
+    let mut head = String::new();
     loop {
         if let Some(st) = child.try_wait().unwrap() {
-            let mut s = String::new();
-            use std::io::Read;
-            child.stdout.take().unwrap().read_to_string(&mut s).unwrap();
-            child.stderr.take().unwrap().read_to_string(&mut s).unwrap();
-            return format!("exit {st}\n{s}");
+            head = format!("exit {st}\n");
+            break;
         }
         if t0.elapsed() > Duration::from_secs(180) {
-            let _ = child.kill();
-            panic!("the AppImage did not finish in 180 s");
+            head = "TIMEOUT: the AppImage did not finish in 180 s\n".into();
+            break;
         }
         std::thread::sleep(Duration::from_millis(100));
     }
+    // SAFETY: the group this function created.
+    unsafe { libc::kill(-pgid, libc::SIGKILL) };
+    let _ = child.wait();
+    let until = std::time::Instant::now() + Duration::from_secs(3);
+    let mut out = head;
+    for _ in 0..2 {
+        match rx.recv_timeout(until.saturating_duration_since(std::time::Instant::now())) {
+            Ok(s) => out.push_str(&s),
+            Err(_) => break,
+        }
+    }
+    assert!(!out.starts_with("TIMEOUT"), "{out}");
+    out
 }
 
 #[test]
@@ -97,12 +122,12 @@ fn a_real_appimage_updates_to_the_next_version_and_restarts_into_it() {
     f.write(site.path());
     let srv = Server::start(site.path().to_path_buf());
     let (img1, _pkg1) = pack(&vpk, &w, "1.0.0", &srv.url, &root);
-    let (_img2, pkg2) = pack(&vpk, &w, "2.0.0", &srv.url, &root);
+    let (img2, pkg2) = pack(&vpk, &w, "2.0.0", &srv.url, &root);
 
     // What Velopack wrote inside the package is what the updater must agree with.
-    let emb = prim_update::package::read_embedded(&pkg2).expect("the real package has a readable manifest");
+    let emb = prim_update::package::read_nupkg(&pkg2).expect("the real package has a readable manifest");
     eprintln!("embedded: {emb:?}");
-    assert_eq!((emb.id.as_str(), emb.version.as_str()), ("PrimBeta", "2.0.0"));
+    assert_eq!((emb.id.as_str(), emb.version.to_string().as_str(), emb.channel.as_str()), ("PrimBeta", "2.0.0", "beta-linux"));
 
     let mut p = Pkg::new("beta-linux", "PrimBeta", "2.0.0");
     p.bytes = std::fs::read(&pkg2).unwrap();
@@ -117,30 +142,30 @@ fn a_real_appimage_updates_to_the_next_version_and_restarts_into_it() {
     std::fs::set_permissions(&apps, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
     let image = apps.join("PrimBeta.AppImage");
     std::fs::copy(&img1, &image).unwrap();
+    // Another file that says it is a different build (2.0.0): named as the install to replace by a
+    // stale or inherited $APPIMAGE, it must be refused whoever runs.
     let other = w.join("other.AppImage");
-    std::fs::copy(&img1, &other).unwrap();
+    std::fs::copy(&img2, &other).unwrap();
     let log = w.join("e2e.log");
-
-    // First start: runs 1.0.0, finds and stages 2.0.0, installs nothing.
-    let out = launch(&image, &log, None);
-    let text = std::fs::read_to_string(&log).unwrap_or_default();
-    assert!(text.contains("RUNNING 1.0.0"), "first run:\n{out}\n{text}");
-    assert!(text.contains("BACKGROUND ok Staged"), "the update was not staged:\n{out}\n{text}");
     let before = std::fs::read(&image).unwrap();
-
-    // Another copy named as the install to replace: refused, nothing changes anywhere.
     let before_other = std::fs::read(&other).unwrap();
+
     let out = launch(&image, &log, Some(&other));
-    let text = std::fs::read_to_string(&log).unwrap();
-    assert!(!text.contains("RESTART"), "a wrong claim restarted something:\n{out}\n{text}");
-    assert!(text.matches("RUNNING 1.0.0").count() >= 2, "{out}\n{text}");
+    let text = std::fs::read_to_string(&log).unwrap_or_default();
+    assert!(text.contains("RUNNING 1.0.0"), "{out}\n{text}");
+    assert!(text.contains("BACKGROUND err Identity"), "a wrong claim was not refused:\n{out}\n{text}");
     assert!(before == std::fs::read(&image).unwrap() && before_other == std::fs::read(&other).unwrap(), "an image changed");
 
-    // Second start: applies the staged package with the real helper, restarts, and runs 2.0.0.
+    // The app starts at once and the update runs in the background: the real helper replaces the
+    // image, and the next start runs 2.0.0.
     let out = launch(&image, &log, None);
     let text = std::fs::read_to_string(&log).unwrap();
-    assert!(text.contains("RESTART"), "no update was applied:\n{out}\n{text}");
-    assert!(text.contains("RUNNING 2.0.0"), "did not restart into 2.0.0:\n{out}\n{text}");
+    assert!(text.contains("BACKGROUND ok Installed"), "the update was not installed:\n{out}\n{text}");
     assert!(before != std::fs::read(&image).unwrap(), "the image on disk did not change");
     assert!(before_other == std::fs::read(&other).unwrap(), "the other copy changed");
+    let out = launch(&image, &log, None);
+    let text = std::fs::read_to_string(&log).unwrap();
+    assert!(text.contains("RUNNING 2.0.0"), "did not start into 2.0.0:\n{out}\n{text}");
+    // The old build, started again from memory (or the new one), finds nothing newer.
+    assert!(text.contains("BACKGROUND ok UpToDate"), "{out}\n{text}");
 }

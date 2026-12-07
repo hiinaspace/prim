@@ -7,19 +7,22 @@ and the next run would delete all of it. This helper records the exact set of pa
 anything else is in the directory. It never follows symlinks and never deletes outside the directory.
 
     out = owned_dir.claim(Path(args.out), keep_away=[...])   # a fresh, empty directory that is ours
-    ... fill it ...
-    owned_dir.seal(out)                                       # in a `finally:`, so a failed run is sealed too
+    ... fill it, calling owned_dir.record(out) after each output that was created ...
+    owned_dir.record(out)                                     # (also `seal`, its older name) in a `finally:`
 
-A run killed before `seal` leaves an unsealed directory; the next run refuses to clear it (it cannot know
-what is in there) and says to remove it by hand.
+The record lives inside the claimed directory (`.owned.json`), never beside it: a sibling file with the
+same stem as the directory (`out.owned.json`) belongs to somebody else and is never read or written.
+A run killed before its first `record` leaves a directory that was never recorded; the next run refuses to
+clear it (it cannot know what is in there) and says to remove it by hand. Files created after the last
+`record` make the next run refuse too, naming them; nothing is deleted on a refusal.
 """
 import json
 import os
 import stat
 from pathlib import Path
 
-SUFFIX = ".owned.json"
-VERSION = 2
+MANIFEST = ".owned.json"
+VERSION = 3
 
 
 class Refuse(Exception):
@@ -27,7 +30,7 @@ class Refuse(Exception):
 
 
 def manifest_of(d: Path) -> Path:
-    return d.parent / (d.name + SUFFIX)  # beside the directory, so it is not part of what is shipped
+    return Path(d) / MANIFEST  # inside the directory it describes, so it can never collide with a sibling
 
 
 def _walk(d: Path):
@@ -41,6 +44,8 @@ def _walk(d: Path):
         with os.scandir(cur) as it:
             for e in it:
                 rel = Path(e.path).relative_to(d).as_posix()
+                if rel == MANIFEST:
+                    continue  # the record itself is not one of the recorded files
                 st = e.stat(follow_symlinks=False)
                 mode = st.st_mode
                 if stat.S_ISDIR(mode):
@@ -135,9 +140,10 @@ def claim(d: Path, keep_away=(), not_holding=()) -> Path:
     return real
 
 
-def seal(d: Path) -> None:
-    """Record everything now in d as made by this run. Refuses if something in it belongs to another
-    user: the record must not adopt files this run did not create."""
+def record(d: Path) -> None:
+    """Record everything now in d as made by this run (call it as outputs are created; it is cheap and
+    repeatable). Refuses if something in it belongs to another user: the record must not adopt files
+    this run did not create."""
     d = Path(d)
     paths = _walk(d)
     me = os.getuid()
@@ -145,3 +151,6 @@ def seal(d: Path) -> None:
     if foreign:
         raise Refuse(f"{d} holds files owned by another user ({', '.join(foreign[:3])}); not recording them as made by this run")
     _write_record(manifest_of(d), {"version": VERSION, "sealed": True, "identity": _identity(d), "paths": paths})
+
+
+seal = record  # the older name

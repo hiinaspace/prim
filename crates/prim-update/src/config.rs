@@ -13,31 +13,15 @@ pub struct Timeouts {
     pub metadata_request: Duration,
     /// One package request, start to last byte.
     pub package_request: Duration,
-    /// The whole background check and download: nothing runs longer.
+    /// Check and download together: nothing runs longer. (The helper has its own limit below.)
     pub overall: Duration,
     /// UpdateNix, from start to exit.
     pub apply: Duration,
-    /// Waiting for another updater of the same install, at the point of applying.
-    pub lock_wait: Duration,
-    /// Applying a staged package at start, from the first look at the lock to the helper's exit:
-    /// nothing local delays the app longer than this.
-    pub start_apply: Duration,
-    /// How long after the saved timestamp and snapshot expire a package that was verified earlier may
-    /// still be installed without a fresh look at the feed (a laptop that was off for a while).
-    pub offline_grace: Duration,
 }
 
 impl Default for Timeouts {
     fn default() -> Self {
-        Timeouts {
-            metadata_request: Duration::from_secs(15),
-            package_request: Duration::from_secs(20 * 60),
-            overall: Duration::from_secs(30 * 60),
-            apply: Duration::from_secs(120),
-            lock_wait: Duration::from_secs(20),
-            start_apply: Duration::from_secs(150),
-            offline_grace: Duration::from_secs(14 * 24 * 3600),
-        }
+        Timeouts { metadata_request: Duration::from_secs(15), package_request: Duration::from_secs(20 * 60), overall: Duration::from_secs(30 * 60), apply: Duration::from_secs(120) }
     }
 }
 
@@ -53,11 +37,9 @@ pub struct Config {
     pub current: Version,
     /// This executable (`current_exe`).
     pub exe: PathBuf,
-    /// `$APPIMAGE` and `$APPDIR` as the AppImage runtime set them, captured once at start.
+    /// `$APPIMAGE` as the AppImage runtime set it, captured once at start. It is only a claim about
+    /// which file to replace: the file's own contents must agree with this build (see `identity`).
     pub appimage: Option<PathBuf>,
-    pub appdir: Option<PathBuf>,
-    /// The FUSE device whose holder is the AppImage's mount daemon (`/dev/fuse`).
-    pub fuse_dev: PathBuf,
     pub timeouts: Timeouts,
     /// When this build was made (RFC 3339, UTC). A first run with no saved time takes it as the
     /// earliest the clock can truthfully read, so a clock set before the build is refused rather than

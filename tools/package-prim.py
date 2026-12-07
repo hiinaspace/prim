@@ -198,6 +198,12 @@ def safe_out(out: Path) -> Path:
     return dest
 
 
+def note(dest: Path) -> None:
+    """Record what exists now as made by this run, so a run that is killed part-way is still clearable."""
+    import owned_dir
+    owned_dir.record(dest)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--release", required=True, help="cargo target/release")
@@ -220,6 +226,7 @@ def main() -> None:
     # --- prim: the host's loader, host libasound and libgcc_s; nothing of ours to find at run time
     shutil.copy2(rel / "prim", dest / "prim")
     fix(dest / "prim", None, interp=True)
+    note(dest)
 
     # --- engine and its libraries
     eng_real = (Path(a.engine) / "libexec").glob("godot.linuxbsd.editor.x86_64")
@@ -227,6 +234,7 @@ def main() -> None:
     native_real = rel / "libprim_native.so"
     shutil.copy2(eng_real, dest / "engine/prim-engine")
     shutil.copy2(native_real, dest / "engine/libprim_native.so")
+    note(dest)
     libs, host = closure([eng_real, native_real])
 
     # --- video runtime: stage-video resolves libmpv's closure (the same walk, kept as the one source)
@@ -238,6 +246,7 @@ def main() -> None:
     (scratch / "video/bin/libmpv_zero.gdextension").exists() or sys.exit("stage-video wrote no .gdextension")
     for name, src_ in libs.items():
         shutil.copy2(src_, dest / "engine/lib" / name)
+    note(dest)
     clashes = []
     for f in sorted(vid.iterdir()):
         if f.name == "stage-video.json":

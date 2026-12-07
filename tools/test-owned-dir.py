@@ -33,7 +33,7 @@ class T(unittest.TestCase):
     def test_a_fresh_directory_is_claimed_and_a_finished_one_is_cleared_again(self):
         d = self.made()
         d2 = od.claim(self.out)
-        self.assertEqual(list(d2.iterdir()), [])
+        self.assertEqual([p for p in d2.iterdir() if p.name != od.MANIFEST], [])
         self.assertTrue(Path("/etc").exists())  # the symlink was removed, not followed
 
     def test_a_sealed_directory_that_gained_an_unrelated_file_is_refused_and_untouched(self):
@@ -90,6 +90,46 @@ class T(unittest.TestCase):
         od.seal(d)
         self.assertEqual(victim.read_text(), "precious")
         self.assertFalse(od.manifest_of(self.out).is_symlink())
+
+    def test_a_sibling_file_named_like_the_old_record_is_never_touched(self):
+        """Finding: the record used to sit beside the directory as `<name>.owned.json`, so a user's own
+        file of that name was read as the record, and overwritten by the next run."""
+        mine = self.base / "out.owned.json"
+        mine.write_text("my own notes")
+        d = self.made()
+        self.assertEqual(mine.read_text(), "my own notes")
+        od.claim(self.out)
+        od.record(self.out)
+        self.assertEqual(mine.read_text(), "my own notes")
+        self.assertTrue(od.manifest_of(self.out).parent == self.out, "the record is inside the directory")
+        # and a directory with only that sibling is a new directory, not a claimed one
+        other = self.base / "other"
+        other.mkdir()
+        (other / "x").write_text("1")
+        (self.base / "other.owned.json").write_text(od.manifest_of(self.out).read_text())
+        with self.assertRaises(od.Refuse):
+            od.claim(other)
+        self.assertTrue((other / "x").exists())
+
+    def test_what_was_recorded_as_it_was_made_can_be_cleared_after_a_kill(self):
+        """A run killed part-way (never reaching its final record) leaves a directory whose recorded
+        outputs are still known; only a file made after the last record makes the next run refuse."""
+        d = od.claim(self.out)
+        (d / "prim").write_text("y")
+        od.record(d)
+        (d / "engine").mkdir()
+        (d / "engine/prim-engine").write_text("x")
+        od.record(d)
+        # killed here: nothing more written
+        d2 = od.claim(self.out)
+        self.assertEqual([p for p in d2.iterdir() if p.name != od.MANIFEST], [])
+        (d2 / "early").write_text("1")
+        od.record(d2)
+        (d2 / "late").write_text("1")  # made after the last record, then killed
+        with self.assertRaises(od.Refuse) as e:
+            od.claim(self.out)
+        self.assertIn("late", str(e.exception))
+        self.assertTrue((d2 / "late").exists())
 
     def test_the_directory_is_private_while_a_run_fills_it(self):
         d = od.claim(self.out)

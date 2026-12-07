@@ -108,13 +108,15 @@ pub struct Pkg {
     pub custom_version: Option<String>,
     pub custom_kind: Option<String>,
     pub file: Option<String>,
+    /// A manifest to write verbatim instead of the generated one.
+    pub nuspec_override: Option<String>,
 }
 
 impl Pkg {
     /// A real zip archive with a Velopack-style manifest and some payload. The manifest's text is
     /// stored uncompressed so the stand-in updater can read the version with `grep`.
     pub fn new(channel: &str, pack: &str, version: &str) -> Pkg {
-        let mut p = Pkg { channel: channel.into(), role: channel.into(), pack: pack.into(), version: version.into(), bytes: vec![], embed_pack: pack.into(), embed_version: version.into(), embed_channel: Some(channel.into()), custom_channel: None, custom_pack: None, custom_version: None, custom_kind: None, file: None };
+        let mut p = Pkg { channel: channel.into(), role: channel.into(), pack: pack.into(), version: version.into(), bytes: vec![], embed_pack: pack.into(), embed_version: version.into(), embed_channel: Some(channel.into()), custom_channel: None, custom_pack: None, custom_version: None, custom_kind: None, file: None, nuspec_override: None };
         p.rebuild();
         p
     }
@@ -124,7 +126,7 @@ impl Pkg {
         let mut z = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
         let stored = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
         let ch = self.embed_channel.as_ref().map(|c| format!("<channel>{c}</channel>")).unwrap_or_default();
-        let nuspec = format!("<?xml version=\"1.0\"?><package><metadata><id>{}</id><version>{}</version>{ch}</metadata></package>", self.embed_pack, self.embed_version);
+        let nuspec = self.nuspec_override.clone().unwrap_or_else(|| format!("<?xml version=\"1.0\"?><package xmlns=\"http://schemas.microsoft.com/packaging/2010/07/nuspec.xsd\"><metadata><id>{}</id><version>{}</version>{ch}</metadata></package>", self.embed_pack, self.embed_version));
         z.start_file(format!("{}.nuspec", self.embed_pack), stored).unwrap();
         z.write_all(nuspec.as_bytes()).unwrap();
         z.start_file("lib/app/payload.bin", stored).unwrap();
@@ -148,6 +150,7 @@ pub struct Feed {
     pub root_keys: Vec<Key>,
     pub root_threshold: u64,
     pub root_version: u64,
+    pub consistent_snapshot: bool,
     pub root_signers: Vec<Key>,
     /// Every root version written, so a client can walk `N.root.json`.
     pub roots: BTreeMap<u64, Vec<u8>>,
@@ -181,6 +184,7 @@ impl Feed {
             keys,
             root_threshold: 1,
             root_version: 1,
+            consistent_snapshot: true,
             roots: BTreeMap::new(),
             timestamp_version: 1,
             timestamp_points_at: None,
@@ -232,7 +236,7 @@ impl Feed {
             keys.insert(k.id(), k.json());
         }
         let body = json!({
-            "_type": "root", "spec_version": "1.0.0", "consistent_snapshot": true,
+            "_type": "root", "spec_version": "1.0.0", "consistent_snapshot": self.consistent_snapshot,
             "version": self.root_version, "expires": at(self.expires_root), "keys": keys,
             "roles": {
                 "root": {"keyids": self.root_keys.iter().map(Key::id).collect::<Vec<_>>(), "threshold": self.root_threshold},

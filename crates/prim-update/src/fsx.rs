@@ -10,7 +10,7 @@ use std::io::Write;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 
 use anyhow::{bail, Context, Result};
 
@@ -162,20 +162,11 @@ impl Dir {
         Ok(())
     }
 
-    /// Read a whole small file; `Ok(None)` when it is not there.
+    /// Read a whole small file; `Ok(None)` when it is not there. It is opened without blocking and
+    /// without following a link, and must be a regular file: a FIFO or a directory left at a state
+    /// path is an error, never a hang.
     pub fn read_opt(&self, name: &str, limit: u64) -> Result<Option<Vec<u8>>> {
-        use std::io::Read;
-        let f = match OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(self.path(name)) {
-            Ok(f) => f,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e).with_context(|| format!("reading {name}")),
-        };
-        let mut buf = Vec::new();
-        f.take(limit + 1).read_to_end(&mut buf).with_context(|| format!("reading {name}"))?;
-        if buf.len() as u64 > limit {
-            bail!("{name} is larger than expected");
-        }
-        Ok(Some(buf))
+        read_regular(&self.path(name), limit).with_context(|| format!("reading {name}"))
     }
 
     /// Remove a directory we made, with everything in it. Only for names this tool created.
@@ -254,9 +245,16 @@ impl Lock {
             .truncate(false)
             .write(true)
             .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            // O_NONBLOCK: a FIFO left at the lock's name is an error, never a wait.
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
             .open(dir.path(name))
             .with_context(|| format!("opening lock {name}"))
+            .and_then(|f| {
+                if !f.metadata()?.file_type().is_file() {
+                    bail!("lock {name} is not a regular file");
+                }
+                Ok(f)
+            })
     }
 
     /// `Ok(None)` when somebody else holds it.
@@ -272,19 +270,6 @@ impl Lock {
         }
         Err(e).context("locking")
     }
-
-    pub fn wait_exclusive(dir: &Dir, name: &str, wait: Duration) -> Result<Option<Lock>> {
-        let end = Instant::now() + wait;
-        loop {
-            if let Some(l) = Lock::try_exclusive(dir, name)? {
-                return Ok(Some(l));
-            }
-            if Instant::now() >= end {
-                return Ok(None);
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-    }
 }
 
 /// Create (0700) or check a directory that only we may use, below ancestors that only we or root
@@ -295,4 +280,30 @@ pub fn private_dir(d: &Path) -> Result<PathBuf> {
     }
     Dir::open_private(d)?;
     Ok(d.to_path_buf())
+}
+
+/// Open a path for reading a regular file only: no link followed, no waiting on a FIFO, the type
+/// checked on the open descriptor. `Ok(None)` when it is not there.
+pub fn open_regular(p: &Path) -> Result<Option<File>> {
+    let f = match OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC).open(p) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("opening {}", p.display())),
+    };
+    if !f.metadata()?.file_type().is_file() {
+        bail!("{} is not a regular file", p.display());
+    }
+    Ok(Some(f))
+}
+
+/// A whole small regular file (see `open_regular`); at most `limit` bytes.
+pub fn read_regular(p: &Path, limit: u64) -> Result<Option<Vec<u8>>> {
+    use std::io::Read;
+    let Some(f) = open_regular(p)? else { return Ok(None) };
+    let mut buf = Vec::new();
+    f.take(limit + 1).read_to_end(&mut buf)?;
+    if buf.len() as u64 > limit {
+        bail!("{} is larger than expected", p.display());
+    }
+    Ok(Some(buf))
 }

@@ -2,15 +2,14 @@
 //! `prim-update` crate; this file only turns the build's baked-in settings and the process's own facts
 //! into its `Config` and acts on the result.
 //!
-//! `prim play` calls `on_start`: it applies a package staged earlier (local files only), starts the
-//! check in the background and returns at once, so a slow or broken feed never delays the app.
+//! `prim play` calls `on_start`, which starts the update run in the background and returns at once:
+//! nothing on the launch path reads update state or waits for the network.
 
-use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
-use std::process::{Command, ExitCode};
+use std::process::ExitCode;
 
 use anyhow::{Context, Result};
-use prim_update::{Config, Timeouts, UpdateReport};
+use prim_update::{Config, Outcome, Timeouts};
 use semver::Version;
 
 pub use prim_update::private_dir;
@@ -36,39 +35,32 @@ fn config() -> Option<Config> {
         current,
         exe,
         appimage: std::env::var_os("APPIMAGE").map(PathBuf::from),
-        appdir: std::env::var_os("APPDIR").map(PathBuf::from),
-        fuse_dev: PathBuf::from("/dev/fuse"),
         timeouts: Timeouts::default(),
         built_at: Some(env!("PRIM_UPDATE_BUILT_AT").into()),
     })
 }
 
-/// Before `prim play` starts anything. `args` are `prim play`'s own arguments.
-pub fn on_start(args: &[String]) {
+/// Before `prim play` starts anything. The update run is on its own thread; it is deliberately not
+/// waited for, and if `prim play` exits first the run ends with it.
+pub fn on_start() {
     let Some(cfg) = config() else { return };
-    let start = prim_update::on_start(cfg);
-    if let Some((version, image)) = start.applied {
-        eprintln!("prim: now running {version}");
-        let e = Command::new(&image).arg("play").arg("--no-update").args(args).exec();
-        eprintln!("prim: updated, but could not restart ({e}); run prim play again");
-    }
-    // The background check runs on its own thread until it finishes or its deadline passes; it is
-    // deliberately not waited for.
-    drop(start.background);
+    drop(prim_update::spawn(cfg));
 }
 
 pub fn run(args: Vec<String>) -> Result<ExitCode> {
     if args.iter().any(|a| a == "--help" || a == "-h") {
-        eprintln!("prim update [--check]\n\nLooks for a newer version of this install on the feed it was built with, verifies it and\nreplaces this install. --check only reports. `prim play` checks by itself in the background and\ninstalls at the next start. An install you cannot write to is never updated (Prim does not ask for\nadministrator rights).");
+        eprintln!("prim update [--check]\n\nLooks for a newer version of this install on the feed it was built with, verifies it and\nreplaces this install. --check only reports. `prim play` does the same by itself in the\nbackground and the new version runs at the next start. An install you cannot write to is never updated (Prim does not ask for\nadministrator rights).");
         return Ok(ExitCode::from(2));
     }
     let check_only = args.iter().any(|a| a == "--check");
     let cfg = config().context("this build has no update feed")?;
     let running = prim_client::PACKAGE_VERSION;
     match prim_update::update_now(&cfg, check_only).map_err(|e| anyhow::anyhow!("{e}"))? {
-        UpdateReport::UpToDate => println!("prim {running} is the newest version"),
-        UpdateReport::Available(v) => println!("prim {v} is available (running {running})"),
-        UpdateReport::Updated(v) => println!("updated to prim {v}; run `prim play` to use it"),
+        Outcome::UpToDate => println!("prim {running} is the newest version"),
+        Outcome::Available(v) => println!("prim {v} is available (running {running})"),
+        Outcome::Installed(v) => println!("updated to prim {v}; run `prim play` to use it"),
+        Outcome::GaveUp(v) => println!("prim {v} could not be installed after several tries; it will be tried again when a newer one is released"),
+        Outcome::Busy => println!("another update of this install is running; try again in a moment"),
     }
     Ok(ExitCode::SUCCESS)
 }

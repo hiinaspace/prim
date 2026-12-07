@@ -48,7 +48,6 @@ pub fn run(args: Vec<String>) -> Result<ExitCode> {
         Some(i) => (args[..i].to_vec(), args[i + 1..].to_vec()),
         None => (args, Vec::new()),
     };
-    let all_args: Vec<String> = ours.iter().cloned().chain(if rest.is_empty() { None } else { Some("--".to_string()) }).chain(rest.iter().cloned()).collect();
     let (mut xr, mut headless, mut no_update) = (false, false, false);
     let (mut profile, mut engine_override): (Option<String>, Option<PathBuf>) = (None, None);
     let mut it = ours.into_iter();
@@ -74,7 +73,7 @@ pub fn run(args: Vec<String>) -> Result<ExitCode> {
         }
     }
     if !no_update {
-        crate::update::on_start(&all_args);
+        crate::update::on_start();
     }
     let me = std::env::current_exe()?.canonicalize()?;
     let root = me.parent().context("no install directory")?.to_path_buf();

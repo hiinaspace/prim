@@ -5,6 +5,10 @@
 //! (`kind`, `pack_id`, `channel`, `version`). The delegation for a channel can only sign names
 //! under `<channel>@`, which `tough` enforces; this module additionally refuses an entry for our
 //! channel whose own fields disagree with its name or with this build.
+//!
+//! Every load starts from the root built into this program and lets `tough` walk any rotations
+//! (up to `MAX_ROOT_UPDATES` of them) against the datastore it is given. Nothing here keeps or
+//! judges versions, keys or expiry on its own: that is `tough`'s job.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -16,6 +20,9 @@ use url::Url;
 
 use crate::config::{prec, Config};
 use crate::error::{classify, Kind, Result, UpdateError};
+
+/// Far above any chain a feed will publish; the overall deadline is what actually bounds a walk.
+const MAX_ROOT_UPDATES: u64 = 1024;
 
 #[derive(Debug, Clone)]
 pub struct Candidate {
@@ -54,7 +61,9 @@ pub fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
-pub async fn load(cfg: &Config, trusted_root: &[u8], datastore: &Path) -> Result<Loaded> {
+/// Load the feed against `datastore` (a directory this run owns; `tough` reads its floors from it
+/// and writes what it verified into it).
+pub async fn load(cfg: &Config, datastore: &Path) -> Result<Loaded> {
     let t = &cfg.timeouts;
     let transport = Split {
         meta: HttpTransportBuilder::new()
@@ -65,8 +74,8 @@ pub async fn load(cfg: &Config, trusted_root: &[u8], datastore: &Path) -> Result
             .build(),
         pkg: HttpTransportBuilder::new().timeout(t.package_request).connect_timeout(std::time::Duration::from_secs(10)).tries(3).build(),
     };
-    let limits = Limits { max_root_size: 256 << 10, max_targets_size: 512 << 10, max_timestamp_size: 256 << 10, max_snapshot_size: 256 << 10, max_root_updates: 32 };
-    let repo = RepositoryLoader::new(&trusted_root, cfg.metadata_url(), cfg.targets_url())
+    let limits = Limits { max_root_size: 256 << 10, max_targets_size: 512 << 10, max_timestamp_size: 256 << 10, max_snapshot_size: 256 << 10, max_root_updates: MAX_ROOT_UPDATES };
+    let repo = RepositoryLoader::new(&cfg.root_json, cfg.metadata_url(), cfg.targets_url())
         .transport(transport)
         .datastore(datastore)
         .limits(limits)
@@ -74,8 +83,20 @@ pub async fn load(cfg: &Config, trusted_root: &[u8], datastore: &Path) -> Result
         .load()
         .await
         .map_err(|e| classify(&e))?;
+    if !repo.root().signed.consistent_snapshot {
+        return Err(UpdateError::new(Kind::Malformed, "the update feed's root does not use consistent snapshots, which this updater requires; refusing the feed"));
+    }
     let candidate = choose(cfg, &repo)?;
     Ok(Loaded { repo, candidate })
+}
+
+/// The earliest moment any role this load relied on expires.
+pub fn earliest_expiry(cfg: &Config, repo: &Repository) -> jiff::Timestamp {
+    let mut v = vec![repo.root().signed.expires, repo.timestamp().signed.expires, repo.snapshot().signed.expires, repo.targets().signed.expires];
+    if let Some(t) = repo.delegated_role(&cfg.channel).and_then(|r| r.targets.as_ref()) {
+        v.push(t.signed.expires);
+    }
+    v.into_iter().min().expect("not empty")
 }
 
 fn malformed(name: &str, why: &str) -> UpdateError {

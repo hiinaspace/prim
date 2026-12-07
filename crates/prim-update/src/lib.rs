@@ -1,33 +1,38 @@
 //! The in-app updater for an installed Prim AppImage, built on the `tough` TUF client.
 //!
+//! The design rule: every rule about roles, keys, versions, floors and expiry belongs to `tough`.
+//! This crate gives `tough` a private copy of its datastore, always starting from the root built
+//! into the program (so it walks any key rotations itself), saves the copy whole if the check
+//! succeeded and throws it away if not, and then does what `tough` cannot know: choose a package,
+//! check that it says what was signed, check that the file to replace is really this build's own
+//! install, and run Velopack's helper.
+//!
 //! # Threat model
 //!
 //! Defended against: the network, the CDN and the feed host; a compromised online (CI) signing key
 //! (it cannot sign roots, and what it signs is bounded by version, expiry and delegation); other
 //! user accounts on the machine; and accidents: crashes, races between launchers, an inherited or
-//! stale `$APPIMAGE` naming another copy, damaged state files, a clock that is wrong in either
-//! direction.
+//! stale `$APPIMAGE` naming another copy, damaged state files, a clock set wrongly.
 //!
-//! Not defended against: a process already running as the same user. It can rewrite the install, the
-//! state or this program's environment directly, so the updater does not try to defend those (it
-//! does not, for instance, guard against a same-user rename of the staged file between hashing it
-//! and handing it to the helper). Accidents must still fail safe: when the identity of the install
-//! cannot be tied to what is running, nothing is updated.
+//! Out of scope, deliberately: a process already running as the same user (it can rewrite the
+//! install, the state and this program's environment directly); freshness on a first contact beyond
+//! the build time baked into the program (the running version is always the floor, so a stale view
+//! can only hide an update, never cause a downgrade); migrating installs made by earlier builds.
 //!
 //! # Policies stated once
 //!
-//! * First contact: the saved clock floor starts at the build time baked into the program, so a
-//!   clock set before the build is refused; a stale CDN view of a first contact can only hide an
-//!   update (the running version is always the floor, so it cannot cause a downgrade).
-//! * A clock far ahead makes good metadata look expired and is refused as expired; the clock floor
-//!   is saved only by a run that succeeded, so one such run does not strand the install.
-//! * A package that was verified and staged installs offline until the saved metadata has been
-//!   expired for longer than `Timeouts::offline_grace` (14 days), unless a later check withdrew it.
-//! * Damaged saved state fails closed for checks (and says which file) but never stops the app from
-//!   starting; a damaged staged-package record is discarded.
-//!
-//! See `engine` for what runs when, `identity` for how the install to replace is established,
-//! `feed` for the metadata and channel checks and `state` for what is saved between runs.
+//! * `prim play` starts at once and never reads update state on its launch path. An update runs in
+//!   the background and installs for the next start.
+//! * A package reaches the helper only from the process that verified it against the online feed
+//!   in that same run (`engine`). Saved state and cached bytes authorize nothing.
+//! * One updater per install at a time; a second one skips, it never waits.
+//! * Damaged saved state fails the check closed (and says which file) but never stops the app.
+//! * The running version is the floor: an offer that is not newer is no update.
+//! * Channel evidence is the signed delegated role name.
+//! * A known limitation of `tough` 0.24: after a root rotation that changes the timestamp or
+//!   snapshot keys, those two roles' saved versions are cleared at the next check (it replays from
+//!   the baked root), so a replay of an older timestamp or snapshot signed by the new keys is not
+//!   caught by version at that one check; expiry, signatures and the targets floor still hold.
 
 pub mod config;
 pub mod engine;
@@ -36,10 +41,10 @@ pub mod feed;
 pub mod fsx;
 pub mod identity;
 pub mod package;
-pub mod state;
+pub mod store;
 
 pub use config::{Config, Timeouts};
-pub use engine::{apply_staged, check_and_stage, check_blocking, on_start, update_now, Background, Outcome, Start, UpdateReport};
+pub use engine::{spawn, update_now, Background, Outcome};
 pub use error::{Kind, UpdateError};
 pub use fsx::private_dir;
 pub use identity::Install;

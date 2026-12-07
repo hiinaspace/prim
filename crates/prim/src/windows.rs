@@ -28,6 +28,8 @@ pub struct Windows {
     dir: PathBuf,
     name: String,
     held: Option<File>,
+    /// The numeric `<pid>` entry an older build's closer looks for (see `join`).
+    legacy: PathBuf,
     /// The process name an older build's window has in `/proc/<pid>/comm`.
     legacy_comm: String,
 }
@@ -81,7 +83,18 @@ impl Windows {
         let name = format!("{PREFIX}{}.{}", std::process::id(), nonce());
         let f = open_file(&dir.join(&name), true).context("cannot register this window")?;
         flock(&f, libc::LOCK_SH).context("cannot register this window")?;
-        Ok(Windows { dir: dir.to_path_buf(), name, held: Some(f), legacy_comm: "prim".into() })
+        // An older build's closer knows only numeric `<pid>` entries holding the process start time
+        // and ignores every other name; without this entry it would stop the session under us when
+        // it closes first. The entry carries no lock (the older build checks the process itself),
+        // and is removed when we leave.
+        let pid = std::process::id();
+        let started = start_time(pid).context("cannot read this process's start time")?;
+        let legacy = dir.join(pid.to_string());
+        if let Err(e) = write_legacy(&legacy, &started) {
+            let _ = std::fs::remove_file(dir.join(&name));
+            return Err(e).context("cannot register this window for older builds");
+        }
+        Ok(Windows { dir: dir.to_path_buf(), name, held: Some(f), legacy, legacy_comm: "prim".into() })
     }
 
     /// Deregister this window; when no other window is alive, run `stop` while the mutex is held,
@@ -92,6 +105,7 @@ impl Windows {
             Err(e) => return Left::Unknown(format!("{e:#}")),
         };
         let _ = std::fs::remove_file(self.dir.join(&self.name));
+        let _ = std::fs::remove_file(&self.legacy);
         self.held = None; // drops our shared lock
         let entries = match std::fs::read_dir(&self.dir) {
             Ok(e) => e,
@@ -105,11 +119,13 @@ impl Windows {
             };
             let n = e.file_name().to_string_lossy().to_string();
             if n.parse::<u32>().is_ok() {
-                // A window of an older build, which registered `<pid>` holding its start time. It
-                // counts while that process is the same one; it is never deleted from here.
+                // A window of an older build (or the legacy entry of a newer one), registered as
+                // `<pid>` holding its start time. It counts while that process is the same one.
                 match legacy_alive(&e.path(), &n, &self.legacy_comm) {
                     Ok(true) => others = true,
-                    Ok(false) => {}
+                    Ok(false) => {
+                        let _ = std::fs::remove_file(e.path());
+                    }
                     Err(why) => return Left::Unknown(format!("cannot tell whether the older window {n} is alive: {why}")),
                 }
                 continue;
@@ -173,6 +189,15 @@ fn legacy_alive(path: &Path, pid: &str, comm: &str) -> std::result::Result<bool,
     }
     let name = std::fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default();
     Ok(name.trim() == comm && start_time(pid).is_some_and(|t| t == recorded.trim()))
+}
+
+fn write_legacy(path: &Path, started: &str) -> io::Result<()> {
+    use std::io::Write;
+    // A leftover entry of a dead process with this pid is replaced; a link is never followed.
+    let _ = std::fs::remove_file(path);
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC).open(path)?;
+    f.write_all(started.as_bytes())?;
+    f.sync_all()
 }
 
 fn nonce() -> String {
@@ -256,7 +281,44 @@ mod tests {
         std::fs::write(d.path().join(pid.to_string()), start_time(pid).unwrap()).unwrap();
         let (r, stopped) = leave(a);
         assert_eq!((r, stopped), (Left::Others, false));
-        assert!(d.path().join(pid.to_string()).exists(), "an older entry is not deleted from here");
+        assert!(d.path().join(pid.to_string()).exists(), "a live older entry is not deleted from here");
+    }
+
+    /// What an older build's closer does with the registry: it counts only `<pid>` entries whose
+    /// process is still the one that wrote them, and ignores every other name.
+    fn older_closer_finds_a_window(dir: &Path, comm: &str) -> bool {
+        std::fs::read_dir(dir).unwrap().flatten().any(|e| {
+            let n = e.file_name().to_string_lossy().to_string();
+            n.parse::<u32>().is_ok() && legacy_alive(&e.path(), &n, comm).unwrap_or(false)
+        })
+    }
+
+    /// Finding 6, order one: an older window closes first. It must see the newer window.
+    #[test]
+    fn an_older_window_closing_first_sees_the_newer_one() {
+        let d = dir();
+        let comm = std::fs::read_to_string("/proc/self/comm").unwrap().trim().to_string();
+        let a = Windows::join(d.path()).unwrap();
+        assert!(older_closer_finds_a_window(d.path(), &comm), "the older build's closer cannot see the new window");
+        let (r, stopped) = leave(a);
+        assert_eq!((r, stopped), (Left::Last, true));
+        assert!(!older_closer_finds_a_window(d.path(), &comm), "a closed window left an entry behind");
+    }
+
+    /// Finding 6, order two: the newer window closes first while an older one is alive.
+    #[test]
+    fn a_newer_window_closing_first_leaves_the_older_one_running() {
+        let d = dir();
+        let mut a = Windows::join(d.path()).unwrap();
+        a.legacy_comm = "no-such-comm".into(); // our own entry must not count as the older window
+        // The older window: a live process with a start time recorded under its pid.
+        let mut child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        std::fs::write(d.path().join(child.id().to_string()), start_time(child.id()).unwrap()).unwrap();
+        a.legacy_comm = "sleep".into();
+        let (r, stopped) = leave(a);
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!((r, stopped), (Left::Others, false));
     }
 
     #[test]
