@@ -643,33 +643,95 @@ pub mod dev {
     /// hundred), until the server refused every client. The connection ends with the process.
     pub fn host() -> Result<Arc<cpal::Host>> {
         let want = std::env::var("PRIM_AUDIO_HOST").ok();
-        let mut g = HOST.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((key, h)) = g.as_ref() {
-            if *key == want {
-                return Ok(h.clone());
-            }
-        }
-        let h = Arc::new(match host_choice(want.as_deref())? {
+        HOST.lock().unwrap_or_else(|e| e.into_inner()).get(&want, &make_host)
+    }
+
+    fn make_host(want: &Option<String>) -> Result<cpal::Host> {
+        Ok(match host_choice(want.as_deref())? {
             Some((name, id)) => cpal::host_from_id(id)
                 .map_err(|e| anyhow::anyhow!("PRIM_AUDIO_HOST={name}: that audio host cannot start: {e}"))?,
             None => cpal::default_host(),
-        });
-        *g = Some((want, h.clone()));
-        Ok(h)
+        })
     }
 
-    /// Drop the shared host so the next `host()` connects afresh (the sound server restarted and
-    /// the old connection is dead). Only done after a failed listing, never routinely: a host that
-    /// is still connected is not released by dropping it.
-    fn forget_host(dead: &Arc<cpal::Host>) {
-        let mut g = HOST.lock().unwrap_or_else(|e| e.into_inner());
-        if g.as_ref().is_some_and(|(_, h)| Arc::ptr_eq(h, dead)) {
-            *g = None;
+    static HOST: Mutex<Cache<cpal::Host>> = Mutex::new(Cache::new());
+
+    /// How soon after a rebuild the next one may happen, first and at most.
+    const REBUILD_FIRST: Duration = Duration::from_secs(30);
+    const REBUILD_MAX: Duration = Duration::from_secs(300);
+
+    /// The shared host, and the policy for replacing it. Replacing a host whose connection is
+    /// still alive leaks that connection (see `host`), so a listing that keeps failing against a
+    /// server that still accepts connections must not rebuild every time it runs: the first
+    /// rebuild is at once, the next no sooner than 30 s later, then the wait doubles up to 5
+    /// minutes; a listing that works resets it. Between rebuilds the failure is returned as it is.
+    pub(crate) struct Cache<H> {
+        slot: Option<(Option<String>, Arc<H>)>,
+        next_rebuild: Option<Instant>,
+        wait: Duration,
+    }
+
+    impl<H> Cache<H> {
+        pub(crate) const fn new() -> Self {
+            Cache { slot: None, next_rebuild: None, wait: Duration::ZERO }
+        }
+
+        pub(crate) fn get(&mut self, key: &Option<String>, make: &dyn Fn(&Option<String>) -> Result<H>) -> Result<Arc<H>> {
+            if let Some((k, h)) = &self.slot {
+                if k == key {
+                    return Ok(h.clone());
+                }
+            }
+            let h = Arc::new(make(key)?);
+            self.slot = Some((key.clone(), h.clone()));
+            Ok(h)
+        }
+
+        /// A listing failed on `dead`: may it be replaced now? If so it is forgotten.
+        fn may_rebuild(&mut self, dead: &Arc<H>, now: Instant) -> bool {
+            if !self.slot.as_ref().is_some_and(|(_, h)| Arc::ptr_eq(h, dead)) {
+                // Someone else already replaced it: use theirs.
+                return true;
+            }
+            self.wait = if self.wait.is_zero() { REBUILD_FIRST } else { (self.wait * 2).min(REBUILD_MAX) };
+            self.next_rebuild = Some(now + self.wait);
+            self.slot = None;
+            true
+        }
+
+        fn listed(&mut self) {
+            self.next_rebuild = None;
+            self.wait = Duration::ZERO;
         }
     }
 
-    type SharedHost = Option<(Option<String>, Arc<cpal::Host>)>;
-    static HOST: Mutex<SharedHost> = Mutex::new(None);
+    /// Run `f` on the shared host. If the host could not list devices (its connection died with
+    /// the sound server), connect afresh, if the policy allows, and run it once more.
+    pub(crate) fn with_cache<H, T>(
+        cache: &Mutex<Cache<H>>,
+        key: &Option<String>,
+        make: &dyn Fn(&Option<String>) -> Result<H>,
+        now: Instant,
+        f: impl Fn(&H) -> (Result<T>, bool),
+    ) -> Result<T> {
+        let host = cache.lock().unwrap_or_else(|e| e.into_inner()).get(key, make)?;
+        let (v, failed) = f(&host);
+        if !failed {
+            cache.lock().unwrap_or_else(|e| e.into_inner()).listed();
+            return v;
+        }
+        let rebuild = cache.lock().unwrap_or_else(|e| e.into_inner()).may_rebuild(&host, now);
+        if !rebuild {
+            return v;
+        }
+        drop(host);
+        let fresh = cache.lock().unwrap_or_else(|e| e.into_inner()).get(key, make)?;
+        let (v, failed) = f(&fresh);
+        if !failed {
+            cache.lock().unwrap_or_else(|e| e.into_inner()).listed();
+        }
+        v
+    }
 
     /// The devices of one direction, and whether the host failed to list them.
     fn devices_of(host: &cpal::Host, input: bool) -> (Vec<cpal::Device>, bool) {
@@ -709,17 +771,9 @@ pub mod dev {
         }
     }
 
-    /// Run `f` on the shared host. If the host could not list devices (its connection died with
-    /// the sound server), connect afresh and run it once more.
     fn with_host<T>(f: impl Fn(&cpal::Host) -> (Result<T>, bool)) -> Result<T> {
-        let host = host()?;
-        let (v, failed) = f(&host);
-        if !failed {
-            return v;
-        }
-        forget_host(&host);
-        drop(host);
-        f(&*self::host()?).0
+        let want = std::env::var("PRIM_AUDIO_HOST").ok();
+        with_cache(&HOST, &want, &make_host, Instant::now(), f)
     }
 
     /// Enumerates without opening any stream (no microphone is touched).
@@ -1265,5 +1319,49 @@ mod tests {
         let d = std::env::temp_dir().join(format!("prim-audio-test-{}-{}", std::process::id(), crate::clock::mono_us()));
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    /// A listing that keeps failing on a connected server must not make a host (a connection that is
+    /// never closed) every time the 2 s relist runs.
+    #[cfg(feature = "device")]
+    #[test]
+    fn a_listing_that_keeps_failing_does_not_make_a_host_each_time() {
+        use super::dev::{with_cache, Cache};
+        use std::cell::Cell;
+        let cache = Mutex::new(Cache::<u32>::new());
+        let made = Cell::new(0u32);
+        let make = |_: &Option<String>| {
+            made.set(made.get() + 1);
+            Ok(made.get())
+        };
+        let key = None;
+        let t0 = Instant::now();
+        let failing = |_: &u32| (Err::<(), _>(anyhow::anyhow!("introspection failed")), true);
+        // A relist every 2 s for 25 s: the host and one rebuild, no more.
+        for i in 0..13 {
+            let _ = with_cache(&cache, &key, &make, t0 + Duration::from_secs(2 * i), failing);
+        }
+        assert_eq!(made.get(), 2, "hosts made in 25 s of failing relists");
+        // Past 30 s one more; the wait then doubles, so the next is not before 60 s after that.
+        let _ = with_cache(&cache, &key, &make, t0 + Duration::from_secs(31), failing);
+        assert_eq!(made.get(), 3);
+        for i in 0..20 {
+            let _ = with_cache(&cache, &key, &make, t0 + Duration::from_secs(33 + 2 * i), failing);
+        }
+        assert_eq!(made.get(), 3, "no rebuild within the doubled wait");
+        let _ = with_cache(&cache, &key, &make, t0 + Duration::from_secs(95), failing);
+        assert_eq!(made.get(), 4);
+        // Hours of failing relists: bounded by the 5 minute cap.
+        for i in 0..1800 {
+            let _ = with_cache(&cache, &key, &make, t0 + Duration::from_secs(100 + 2 * i), failing);
+        }
+        assert!(made.get() <= 4 + 3600 / 300 + 1, "hosts made in an hour of failing relists: {}", made.get());
+        // A listing that works resets the wait: the next failure rebuilds at once.
+        let ok = |_: &u32| (Ok::<(), anyhow::Error>(()), false);
+        let t1 = t0 + Duration::from_secs(4000);
+        with_cache(&cache, &key, &make, t1, ok).unwrap();
+        let before = made.get();
+        let _ = with_cache(&cache, &key, &make, t1 + Duration::from_secs(2), failing);
+        assert_eq!(made.get(), before + 1);
     }
 }
