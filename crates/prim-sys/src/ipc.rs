@@ -128,16 +128,20 @@ mod tests {
         let p = endpoint("expect");
         let l = bind(&p).unwrap();
         let server = std::thread::spawn(move || {
-            // Two clients: the first (wrong pid) must never have sent anything; the second
-            // (this process's pid, which serves) is let through and writes.
+            // Everything any client sent, until the one that is allowed through has written.
+            // (A refused client may or may not be seen here at all: one that left before it
+            // was served is dropped. Either way it must have sent nothing.)
             let mut got = Vec::new();
-            for _ in 0..2 {
+            loop {
                 let (mut s, _) = l.accept().unwrap();
                 let mut b = Vec::new();
                 let _ = s.read_to_end(&mut b);
+                let done = !b.is_empty();
                 got.push(b);
+                if done {
+                    return got;
+                }
             }
-            got
         });
         let wrong = std::process::id().wrapping_add(1);
         let e = connect_expecting(&p, wrong).err().expect("a server with another pid must be refused");
@@ -146,8 +150,9 @@ mod tests {
         c.write_all(b"ok").unwrap();
         drop(c);
         let got = server.join().unwrap();
-        assert!(got[0].is_empty(), "bytes reached a server that was not the expected process: {:?}", got[0]);
-        assert_eq!(got[1], b"ok");
+        let (last, before) = got.split_last().unwrap();
+        assert_eq!(last, b"ok");
+        assert!(before.iter().all(|b| b.is_empty()), "bytes reached a server that was not the expected process: {before:?}");
     }
 
     #[test]
