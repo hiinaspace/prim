@@ -110,6 +110,98 @@ class GlibcCheck(unittest.TestCase):
         self.assertIsNone(self.pt.xr_runtime_problem(self.engine(["2.42"])))
 
 
+    # ---- running the engine under the runtime's own glibc ----
+
+    def newer_glibc(self, defines):
+        """A fake runtime-side glibc: loader, libc, plus a libstdc++ dir, and the ldd text naming them."""
+        g = self.tmp / "newglibc/lib"
+        g.mkdir(parents=True, exist_ok=True)
+        (g / "libc.so.6").write_bytes(b"\0".join(f"GLIBC_{v}".encode() for v in defines) + b"\0")
+        (g / "ld-linux-x86-64.so.2").write_text("")
+        c = self.tmp / "gcclib/lib"
+        c.mkdir(parents=True, exist_ok=True)
+        return (f"\tlinux-vdso.so.1 (0x1)\n"
+                f"\tlibstdc++.so.6 => {c}/libstdc++.so.6 (0x2)\n"
+                f"\tlibc.so.6 => {g}/libc.so.6 (0x3)\n"
+                f"\tlibgcc_s.so.1 => {c}/libgcc_s.so.1 (0x4)\n"
+                f"\t{g}/ld-linux-x86-64.so.2 (0x5)\n"), g, c
+
+    def test_parse_ldd_finds_loader_and_the_libc_and_gcc_dirs(self):
+        text, g, c = self.newer_glibc(["2.43"])
+        ld, dirs = self.pt.parse_ldd(text)
+        self.assertEqual(ld, g / "ld-linux-x86-64.so.2")
+        self.assertEqual(dirs, [g, c])
+
+    def test_parse_ldd_without_an_interp_line_uses_the_libc_dir(self):
+        text, g, _ = self.newer_glibc(["2.43"])
+        text = "\n".join(l for l in text.splitlines() if "ld-linux" not in l)
+        self.assertEqual(self.pt.parse_ldd(text)[0], g / "ld-linux-x86-64.so.2")
+
+    def test_older_engine_runs_under_the_runtimes_glibc(self):
+        exe = self.engine(["2.42"])
+        self.runtime(["2.43"])
+        text, g, c = self.newer_glibc(["2.43", "2.44"])
+        self.pt.ldd_output = lambda lib: text
+        self.assertIsNone(self.pt.xr_runtime_problem(exe))
+        plan = self.pt.xr_loader_plan(exe)
+        self.assertEqual(plan["ld"], g / "ld-linux-x86-64.so.2")
+        self.assertEqual(plan["glibc"], (2, 44))
+        self.assertIn("2.44", self.pt.xr_loader_note(exe))
+
+    def test_no_plan_when_the_engine_is_already_new_enough(self):
+        exe = self.engine(["2.43"])
+        self.runtime(["2.43"])
+        self.pt.ldd_output = lambda lib: self.fail("ldd must not be needed")
+        self.assertIsNone(self.pt.xr_loader_plan(exe))
+        self.assertIsNone(self.pt.xr_runtime_problem(exe))
+
+    def test_runtime_glibc_too_old_for_the_runtime_keeps_the_failure(self):
+        exe = self.engine(["2.42"])
+        self.runtime(["2.43"])
+        text, _, _ = self.newer_glibc(["2.42"])
+        self.pt.ldd_output = lambda lib: text
+        self.assertIsNotNone(self.pt.xr_runtime_problem(exe))
+
+    def test_no_usable_loader_keeps_the_failure(self):
+        exe = self.engine(["2.42"])
+        self.runtime(["2.43"])
+        self.pt.ldd_output = lambda lib: "\tnot a dynamic executable\n"
+        self.assertIsNotNone(self.pt.xr_runtime_problem(exe))
+
+    def test_wrapper_script_execs_the_real_engine_under_the_loader(self):
+        exe = self.engine(["2.42"])
+        self.runtime(["2.43"])
+        text, g, c = self.newer_glibc(["2.43"])
+        self.pt.ldd_output = lambda lib: text
+        (self.tmp / "build").mkdir()
+        w = self.pt.write_engine_wrapper(self.tmp / "build", exe, self.pt.xr_loader_plan(exe))
+        body = w.read_text()
+        self.assertTrue(os.access(w, os.X_OK))
+        self.assertIn(f"exec {g}/ld-linux-x86-64.so.2 --library-path {g}:{c} --argv0 {exe} {exe}", body)
+        self.assertIn('"$@"', body)
+        self.assertNotIn("--preload", body)
+
+    def test_engines_own_vulkan_loader_is_preloaded_so_only_one_loader_runs(self):
+        exe = self.engine(["2.42"])
+        vk = self.tmp / "store/vulkan-loader-1.4.357.0/lib"
+        vk.mkdir(parents=True)
+        (vk / "libvulkan.so").write_text("")
+        # nix store paths have a 32 character hash; the fake keeps the shape the scan looks for
+        fake = f"/nix/store/{'a' * 32}-vulkan-loader-1.4.357.0/lib/libvulkan.so".encode()
+        exe.write_bytes(exe.read_bytes() + b"\0" + fake + b"\0")
+        self.assertIsNone(self.pt.engine_vulkan_loader(exe))  # not on this machine: nothing to preload
+        self.pt.VULKAN_LOADER_RE = __import__("re").compile(
+            __import__("re").escape(str(self.tmp / "store").encode()) + rb"/vulkan-loader-[^/\x00]+/lib/libvulkan\.so(?=\x00)")
+        exe.write_bytes(exe.read_bytes() + b"\0" + str(vk / "libvulkan.so").encode() + b"\0")
+        self.assertEqual(self.pt.engine_vulkan_loader(exe), vk / "libvulkan.so")
+        self.runtime(["2.43"])
+        text, g, c = self.newer_glibc(["2.43"])
+        self.pt.ldd_output = lambda lib: text
+        (self.tmp / "build").mkdir()
+        w = self.pt.write_engine_wrapper(self.tmp / "build", exe, self.pt.xr_loader_plan(exe))
+        self.assertIn(f"--preload {vk}/libvulkan.so --library-path", w.read_text())
+        self.assertIn("own Vulkan loader", self.pt.xr_loader_note(exe))
+
 
 class SessionRuntime(unittest.TestCase):
     """A shell that inherited XR_RUNTIME_JSON from before a runtime switch must not send the client

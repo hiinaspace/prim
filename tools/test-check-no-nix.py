@@ -63,6 +63,18 @@ def main() -> int:
         ok = ok and good
         print(f"{'ok  ' if good else 'FAIL'} {name}" + ("" if good else f"\n{out}"))
 
+    case("four bytes that read /nix followed by a non-path byte in binary data pass", {"data.bin": b"\x00\x01/nix\xbbg Uk\xd2##\x00"}, False)
+    case("/nixos-style words pass", {"x.txt": b"see /nixos for details\0"}, False)
+    case("a bare /nix path ending a string is caught", {"x.bin": b"abc\0/nix\0def"}, True, "/nix")
+    case("a /nix directory in a search list is caught", {"x.bin": b"/usr/lib:/nix:/opt\0"}, True, "/nix")
+    case("the nix profile directory is caught", {"x.bin": b"/nix/profiles/default/etc/ssl/certs/ca-bundle.crt\0"}, True, "/nix")
+    case("a shell expansion that builds /nix/profiles is caught", {"run.sh": b"#!/bin/sh\nexec /nix${p:-/profiles/default}/bin/tool\n"}, True, "/nix")
+    case("a /nix followed by a command substitution is caught", {"run.sh": b"cd /nix$(echo)/x\n"}, True, "/nix")
+    case("a /nix followed by a variable is caught", {"x.bin": b"\0/nix$PROFILE/bin\0"}, True, "/nix")
+    case("a /nix followed by a glob is caught", {"x.bin": b"\0/nix*\0"}, True, "/nix")
+    case("a shell test that passes exactly /nix to a command is caught", {"run.sh": b"#!/bin/sh\nmountpoint -q /nix&&exit 1\n"}, True, "/nix")
+    case("markdown that ends a path with emphasis marks is caught, as on main", {"README.md": b"**See example.org/nix**\n"}, True, "/nix")
+    case("a /nix followed by a dot or dash is caught, as on main", {"x.txt": b"\0/nix.\0/nix-\0"}, True, "/nix")
     case("clean pack passes", {"a.pck": pck([("res://x.gd", b"print(1)", 0)])}, False)
     case("plain store path in a packed file is caught", {"a.pck": pck([("res://x.txt", STORE, 0)])}, True, "/nix")
     case("store path inside compressed GDScript tokens is caught", {"a.pck": pck([("res://x.gdc", gdsc(b"load('" + STORE + b"')"), 0)])}, True, "/nix")
