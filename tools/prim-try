@@ -56,6 +56,7 @@ import http.client
 import json
 import os
 import re
+import shlex
 import shutil
 import struct
 import subprocess
@@ -581,9 +582,106 @@ def find_runtime_manifest() -> Path | None:
     return None
 
 
+def runtime_library(manifest_path: Path) -> Path:
+    lib = json.loads(manifest_path.read_text())["runtime"]["library_path"]
+    return Path(lib) if os.path.isabs(lib) else manifest_path.parent / lib
+
+
+def ldd_output(lib: Path) -> str:
+    """What the host's ldd resolves for a library: the libc, libstdc++ and loader it really links."""
+    p = subprocess.run(["ldd", str(lib)], text=True, capture_output=True, timeout=30)
+    return p.stdout
+
+
+def parse_ldd(text: str) -> tuple[Path | None, list[Path]]:
+    """The dynamic loader and the directories of libc / libstdc++ / libgcc_s from ldd output."""
+    ld, dirs, libc_dir = None, [], None
+    for l in text.splitlines():
+        m = re.match(r"\s*(/\S*/ld-linux[^\s/]*)\s", l)
+        if m:
+            ld = Path(m.group(1))
+        m = re.match(r"\s*(libc|libstdc\+\+|libgcc_s)\.so\.\d+ => (/\S+)/[^/\s]+ ", l)
+        if m:
+            d = Path(m.group(2))
+            if m.group(1) == "libc":
+                libc_dir = d
+                if d in dirs:
+                    dirs.remove(d)
+                dirs.insert(0, d)
+            elif d not in dirs:
+                dirs.append(d)
+    if ld is None and libc_dir is not None:
+        ld = libc_dir / "ld-linux-x86-64.so.2"
+    return ld, dirs
+
+
+def xr_glibc_needs(engine_exe: Path) -> tuple[Path, list, list] | None:
+    """(runtime library, versions it needs, versions the engine's libc has) when both are
+    readable, else None. Raises OSError/ValueError/KeyError/TypeError on an unreadable runtime."""
+    manifest_path = find_runtime_manifest()
+    if manifest_path is None:
+        return None
+    lib_path = runtime_library(manifest_path)
+    needs = glibc_versions(lib_path)
+    try:
+        interp = elf_interp(engine_exe)
+        have = glibc_versions(interp.parent / "libc.so.6") if interp else []
+    except OSError:
+        have = []
+    if not needs or not have:
+        return None
+    return lib_path, needs, have
+
+
+def xr_loader_plan(engine_exe: Path) -> dict | None:
+    """When the active runtime needs a newer glibc than the engine has: how to start the engine
+    on the runtime's own glibc (its loader, library dirs, version), if that glibc really is new
+    enough. None when nothing is needed or no usable loader exists."""
+    if os.environ.get("PRIM_TRY_IGNORE_XR_GLIBC"):
+        return None
+    try:
+        got = xr_glibc_needs(engine_exe)
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    if got is None or max(got[1]) <= max(got[2]):
+        return None
+    lib_path, needs, _ = got
+    try:
+        ld, dirs = parse_ldd(ldd_output(lib_path))
+        if ld is None or not ld.exists() or not dirs:
+            return None
+        provided = [v for d in dirs if (d / "libc.so.6").exists() for v in glibc_versions(d / "libc.so.6")]
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if not provided or max(provided) < max(needs):
+        return None
+    return {"ld": ld, "dirs": dirs, "glibc": max(provided), "runtime": lib_path}
+
+
+def xr_loader_note(engine_exe: Path) -> str | None:
+    plan = xr_loader_plan(engine_exe)
+    if not plan:
+        return None
+    return f"engine will run under the runtime's glibc {fmt_version(plan['glibc'])} ({plan['ld']})"
+
+
+def write_engine_wrapper(build: Path, engine_exe: Path, plan: dict) -> Path:
+    """A launcher the bundle's PRIM_GODOT can point at: the engine started through the runtime's
+    glibc loader, whose --library-path comes before the engine's own RUNPATH, so the newer libc
+    (and libstdc++) win. --argv0 keeps the engine's own path as its executable path."""
+    w = build / ".prim-try-xr-engine"
+    libs = ":".join(map(str, plan["dirs"]))
+    w.write_text("#!/bin/sh\n# written by prim-try: the engine on the OpenXR runtime's glibc\n"
+                 f"exec {shlex.quote(str(plan['ld']))} --library-path {shlex.quote(libs)} "
+                 f"--argv0 {shlex.quote(str(engine_exe))} {shlex.quote(str(engine_exe))} \"$@\"\n")
+    w.chmod(0o755)
+    return w
+
+
 def xr_runtime_problem(engine_exe: Path) -> str | None:
-    """None when the engine can load the active OpenXR runtime (or there is none to check),
-    otherwise a plain explanation. PRIM_TRY_IGNORE_XR_GLIBC=1 skips the check."""
+    """None when the engine can load the active OpenXR runtime (or there is none to check, or
+    xr_loader_plan can run it on a newer glibc), otherwise a plain explanation.
+    PRIM_TRY_IGNORE_XR_GLIBC=1 skips the check."""
     if os.environ.get("PRIM_TRY_IGNORE_XR_GLIBC"):
         return None
     manifest_path = find_runtime_manifest()
@@ -592,21 +690,19 @@ def xr_runtime_problem(engine_exe: Path) -> str | None:
     lib = "?"
     try:
         lib = json.loads(manifest_path.read_text())["runtime"]["library_path"]
-        lib_path = Path(lib) if os.path.isabs(lib) else manifest_path.parent / lib
-        needs = glibc_versions(lib_path)
+        got = xr_glibc_needs(engine_exe)
     except (OSError, ValueError, KeyError, TypeError) as e:
         return f"the OpenXR runtime library {lib} named by {manifest_path} cannot be read ({e}); the headset will not start"
-    try:
-        interp = elf_interp(engine_exe)
-        have = glibc_versions(interp.parent / "libc.so.6") if interp else []
-    except OSError:
-        have = []
-    if not needs or not have:
+    if got is None:
         return None  # not enough to judge; the engine's own log still shows a load failure
+    lib_path, needs, have = got
     if max(needs) <= max(have):
         return None
+    if xr_loader_plan(engine_exe):
+        return None
     return (f"the engine's glibc is {fmt_version(max(have))} but the OpenXR runtime {lib_path.name} "
-            f"(from {manifest_path}) needs {fmt_version(max(needs))}, so the loader will refuse it and "
+            f"(from {manifest_path}) needs {fmt_version(max(needs))}, no loader with a glibc that new was "
+            f"found among the runtime's own libraries, so the loader will refuse it and "
             f"the client would silently open a desktop window. Use a build whose engine was built from "
             f"a nixpkgs with glibc >= {fmt_version(max(needs))}; PRIM_TRY_IGNORE_XR_GLIBC=1 skips this check.")
 
@@ -642,7 +738,8 @@ def check(build: Path) -> int:
         print("  note no OpenXR runtime is configured here; engine glibc vs runtime not checked")
     else:
         print(f"  note OpenXR runtime: {find_runtime_manifest()}")
-        line(xr_msg is None, "engine glibc can load the active OpenXR runtime", xr_msg or "")
+        line(xr_msg is None, "engine glibc can load the active OpenXR runtime",
+             xr_msg or xr_loader_note(Path(env["PRIM_GODOT"])) or "")
     print("  not checked: a real window, Vulkan on this GPU, voice, a headset, joining a room")
     return 0 if ok else 1
 
@@ -1017,6 +1114,10 @@ def main() -> int:
         problem = xr_runtime_problem(Path(env["PRIM_GODOT"]))
         if problem:
             die(f"refusing --xr: {problem}")
+        plan = xr_loader_plan(Path(env["PRIM_GODOT"]))
+        if plan:
+            say(xr_loader_note(Path(env["PRIM_GODOT"])))
+            env["PRIM_GODOT"] = str(write_engine_wrapper(build, Path(env["PRIM_GODOT"]), plan))
     if a.ctl:
         # The bundle's own prim, on that profile's socket: what `prim ctl` needs, with nothing to look up.
         env = profile_env(env, a.ctl)
