@@ -11,7 +11,10 @@ nothing is built. Run from a checkout with the submodules initialised and the tr
 
   edit                          changes
   client/main.gd                content, package        (a script edit rebuilds only the content layer)
-  crates/room-core/src/lib.rs   prim, prim-native, content, binaries, package
+  crates/room-core/src/lib.rs   prim, prim-native, content, binaries, package, and the portable (zig, glibc 2.34) twins of
+                                prim, prim-native, binaries and package, plus portable-floor-check
+  tools/check-glibc-floor.py    the three floor gates (portable-floor-check, engine-floor-check, sdk-hello-check)
+  client/main.gd (also)         package-portable follows content like package does
                                 (content reads prim-native: the pack export loads the extension)
   tools/package-prim.py         binaries, package
   tools/package-finish.py       package
@@ -33,8 +36,8 @@ ROOT = Path(__file__).resolve().parents[1]
 ATTR = "packages.x86_64-linux"
 CASES = [
     ("client/main.gd", "# layer-check\n", {"content", "package", "package-portable"}),
-    ("crates/room-core/src/lib.rs", "// layer-check\n", {"prim", "prim-native", "content", "binaries", "package", "portable-prim", "portable-prim-native", "portable-floor-check"}),
-    ("tools/check-glibc-floor.py", "# layer-check\n", {"portable-floor-check"}),
+    ("crates/room-core/src/lib.rs", "// layer-check\n", {"prim", "prim-native", "content", "binaries", "package", "binaries-portable", "package-portable", "portable-prim", "portable-prim-native", "portable-floor-check"}),
+    ("tools/check-glibc-floor.py", "# layer-check\n", {"portable-floor-check", "engine-floor-check", "sdk-hello-check"}),
     ("tools/test-check-glibc-floor.py", "# layer-check\n", set()),
     ("tools/package-prim.py", "# layer-check\n", {"binaries", "package", "binaries-portable", "package-portable"}),
     ("tools/package-finish.py", "# layer-check\n", {"package", "package-portable"}),
