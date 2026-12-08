@@ -35,7 +35,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use prim_client::paths;
 use prim_client::session::{
-    read_request, write_reply, SessionClient, SessionReply, SessionRequest, SessionStatus,
+    read_request, write_reply, SessionClient, SessionReply, SessionRequest, SessionStatus, WindowStatus,
 };
 
 use daemon::{Room, RoomKind};
@@ -255,6 +255,9 @@ impl Control {
     }
 }
 
+/// How long a quitting session keeps answering so every client sees `window.quitting`.
+const QUIT_LINGER: Duration = Duration::from_millis(2500);
+
 fn quit_locked(s: &mut State) {
     let sock = s.room_socket.clone();
     s.window.stop();
@@ -274,13 +277,16 @@ fn status_of(s: &State) -> SessionStatus {
         room_socket: s.room_socket.display().to_string(),
         voice: s.voice.view(),
         tray_live: tray::live(),
-        window: s.window.status(),
+        window: WindowStatus { quitting: s.quit, ..s.window.status() },
         version: prim_client::PACKAGE_VERSION.to_string(),
     }
 }
 
 /// One supervision step: notice exits, relaunch what should run.
 pub(crate) fn tick(s: &mut State) {
+    if s.quit {
+        return; // winding down: nothing is restarted
+    }
     let sock = s.room_socket.clone();
     s.room.poll(&sock);
     let room_up = s.room.phase() == "up";
@@ -348,11 +354,19 @@ pub fn run(opts: Options) -> Result<()> {
     }
     tray::start(control.clone());
     listener.set_nonblocking(true)?;
+    let mut quit_at: Option<std::time::Instant> = None;
     loop {
         if control.lock().quit {
-            // Let the reply to Quit flush.
-            std::thread::sleep(Duration::from_millis(200));
-            break;
+            // Keep answering for a moment: a window this session did not start learns from the
+            // status (`window.quitting`) that it should end, instead of finding the session
+            // gone and starting another. Its reports come at least once a second.
+            let t = *quit_at.get_or_insert_with(|| {
+                tray::stop();
+                std::time::Instant::now()
+            });
+            if t.elapsed() > QUIT_LINGER {
+                break;
+            }
         }
         match listener.accept() {
             Ok((stream, _)) => {

@@ -155,6 +155,11 @@ pub struct WindowStatus {
     /// brings its window to the front.
     #[serde(default)]
     pub raise_seq: u32,
+    /// The session is quitting (it answers for a moment longer). A client that sees this ends
+    /// itself and must not start another session: this is how a window the session did not
+    /// start is told to go.
+    #[serde(default)]
+    pub quitting: bool,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]

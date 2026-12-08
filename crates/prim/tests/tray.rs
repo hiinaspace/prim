@@ -790,3 +790,18 @@ fn a_relative_socket_reaches_the_window_as_an_absolute_one() {
     let seen = wait_for(10, "the window reports its socket", || std::fs::read_to_string(&out).ok().filter(|s| !s.is_empty()));
     assert_eq!(seen.trim(), dir.path().join("run/room.sock").display().to_string());
 }
+
+/// A window the session did not start learns that Prim is quitting from the status it polls: the
+/// session says so for a moment after Quit, and restarts nothing in that time.
+#[test]
+fn a_quitting_session_says_so_for_a_moment_and_restarts_nothing() {
+    let mut rig = Rig::start(tmp(), None);
+    let st = rig.call(SessionRequest::Quit);
+    assert!(st.window.quitting, "the reply to Quit does not say quitting");
+    std::thread::sleep(Duration::from_millis(800));
+    let st = rig.client().status().expect("still answering during the linger");
+    assert!(st.window.quitting);
+    assert_ne!(st.room, "up", "the room was brought back while quitting");
+    assert!(!st.voice.running, "voice was brought back while quitting");
+    wait_for(20, "the session ends", || rig.session.try_wait().ok().flatten());
+}

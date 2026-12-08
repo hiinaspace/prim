@@ -20,6 +20,7 @@ signal changed
 
 const POLL_S := 0.15
 const SESSION_POLL_S := 0.5
+const HIDDEN_FPS := 10 # a hidden window still answers events, but does not spin a core
 const CONNECT_WAIT_S := 3.0
 const INTENT_WAIT_MS := 3000
 ## A session snapshot older than this is not shown as current (the session may be stalled).
@@ -56,6 +57,8 @@ var _last := ""
 var _cancelling := false
 var _starting := false
 var _reviving := false
+var _quitting := false # this window is ending (asked to, or the session said it is quitting): never start another session
+var _prev_fps := 0
 var _session_room := "none"
 var _session_error := ""
 var _calls := {} # session request id -> [Callable(data), request number]
@@ -194,6 +197,10 @@ func close_window() -> void:
 func on_close_request() -> void:
 	if OS.get_environment("PRIM_CLOSE_KEEPS_SESSION") == "1" or "--keep-session" in OS.get_cmdline_user_args():
 		close_window()
+	elif hidden:
+		# Closed again while "hidden": the window is evidently still on screen (a compositor
+		# that ignores minimize), so a second close is the way out.
+		leave_and_quit()
 	elif get_viewport().use_xr:
 		if tray_live:
 			close_window()
@@ -226,8 +233,24 @@ func _minimize() -> void:
 	# "hidden" is minimized and not rendering.
 	_prev_mode = get_window().mode
 	get_window().mode = Window.MODE_MINIMIZED
-	RenderingServer.render_loop_enabled = false
 	_report_t = 0.2
+	_settle_hidden()
+
+
+## Rendering stops and the loop slows down only once the window is really gone. A compositor
+## that ignores minimize (tiling ones) leaves the window up and focused; freezing it then would
+## leave a window that looks hung, so there closing quits, as it does with no tray.
+func _settle_hidden() -> void:
+	if DisplayServer.get_name() != "headless":
+		await get_tree().create_timer(0.7).timeout
+		if not hidden:
+			return
+		if DisplayServer.window_is_focused():
+			leave_and_quit()
+			return
+	_prev_fps = Engine.max_fps
+	Engine.max_fps = HIDDEN_FPS
+	RenderingServer.render_loop_enabled = false
 
 
 ## Bring the window back (the tray's Show): no reload, rendering resumes.
@@ -236,6 +259,7 @@ func show_window() -> void:
 		return
 	hidden = false
 	RenderingServer.render_loop_enabled = true
+	Engine.max_fps = _prev_fps
 	get_window().mode = _prev_mode if _prev_mode != Window.MODE_MINIMIZED else Window.MODE_WINDOWED
 	get_window().grab_focus()
 	_request("window_visible", "", [], _apply_session)
@@ -243,6 +267,7 @@ func show_window() -> void:
 
 ## Leave the room (so friends see it), then stop the session, room daemon and voice.
 func leave_and_quit() -> void:
+	_quitting = true
 	# A session that does not answer must not leave a window nobody can close.
 	get_tree().create_timer(4.0).timeout.connect(func(): get_tree().quit())
 	# One request: the session leaves and quits on its own time, so a slow leave cannot be
@@ -252,6 +277,7 @@ func leave_and_quit() -> void:
 
 ## Stop everything (voice, the room daemon, the session), then close Godot.
 func quit_prim() -> void:
+	_quitting = true
 	_request("quit", "", [], func(_d): get_tree().quit())
 
 
@@ -362,6 +388,8 @@ func voice_off_reason() -> String:
 
 func _apply_session(d: Dictionary) -> void:
 	if not d.get("ok", false):
+		if _quitting:
+			return
 		# The session went away (killed, crashed): bring one back. Its room daemon and voice
 		# died with it, so the call is over; the next session starts clean.
 		# What it last said about voice is stale now; do not keep showing live controls.
@@ -375,6 +403,12 @@ func _apply_session(d: Dictionary) -> void:
 				session_ready = r.get("ok", false)
 				if session_ready:
 					_apply_session(r))
+		return
+	if d.get("window", {}).get("quitting", false):
+		# Prim is quitting (the tray's Quit, `prim ctl session quit`): this window is part of it,
+		# whoever started it, and must not bring a session back.
+		_quitting = true
+		get_tree().quit()
 		return
 	# A reply older than one already applied (two requests in flight) is dropped.
 	if _cur_n != 0:

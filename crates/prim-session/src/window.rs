@@ -51,6 +51,7 @@ impl Window {
             client_pid: self.child.as_ref().map(|c| c.id()),
             can_launch: self.launch.is_some(),
             raise_seq: self.raise_seq,
+            quitting: false,
         }
     }
 

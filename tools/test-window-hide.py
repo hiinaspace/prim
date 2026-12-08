@@ -22,6 +22,8 @@ from pathlib import Path
 
 ap = argparse.ArgumentParser()
 ap.add_argument("out", nargs="?", default="/tmp/prim-window-hide")
+ap.add_argument("--scenario", choices=["kill", "quit", "close2"], default="kill",
+                help="kill: hide/Show, CPU while hidden, SIGKILL of Godot; quit: the tray's Quit ends a window the session did not start")
 args = ap.parse_args()
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -171,6 +173,46 @@ try:
     back = wait_for(lambda: (lambda s: s if (s.get("window") or {}).get("visible") else None)(jctl("session", "status")), 10)
     check("Show brings the same window back, no new Godot", shown is not None and not shown["hidden"] 
           and back is not None and g.poll() is None, shown)
+
+    # The window here was started directly and the session ensured by it (the way an older
+    # prim-try starts it): everything below must work for it as for a session-owned window.
+    def cpu_s(pid):
+        f = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+        return (int(f[11]) + int(f[12])) / os.sysconf("SC_CLK_TCK")
+
+    jctl("session", "hide")
+    wait_for(lambda: (lambda s: s if (s.get("window") or {}).get("client_alive") and not s["window"]["visible"] else None)(jctl("session", "status")), 10)
+    time.sleep(1.5)
+    c0 = cpu_s(g.pid)
+    time.sleep(4)
+    busy = (cpu_s(g.pid) - c0) / 4
+    check("a hidden window does not spin a core (under 50% of one)", busy < 0.5, {"cpu_fraction": round(busy, 2)})
+    jctl("session", "show")
+    wait_for(lambda: (lambda s: s if (s.get("window") or {}).get("visible") else None)(jctl("session", "status")), 10)
+
+    if args.scenario == "close2":
+        # Hidden, but the window is still on screen (a compositor that ignores minimize): the
+        # user's next close must be a way out, not a no-op.
+        jctl("session", "hide")
+        wait_for(lambda: (lambda s: s if (s.get("window") or {}).get("client_alive") and not s["window"]["visible"] else None)(jctl("session", "status")), 10)
+        (OUT / "close-now").write_text("1")  # the role closes its window once more
+        gone = wait_for(lambda: g.poll() is not None, 12)
+        check("a second close while hidden quits the window", bool(gone), g.poll())
+        time.sleep(6)
+        after = jctl("session", "status")
+        check("and Prim ends with it (no session left)", "_error" in after and not alive(b["pid"]), after.get("pid"))
+        raise SystemExit
+
+    if args.scenario == "quit":
+        # What the tray's Quit does to a window the session did not start: it ends, and nothing
+        # brings a session back.
+        jctl("session", "quit")
+        gone = wait_for(lambda: g.poll() is not None, 12)
+        check("tray Quit ends a window the session did not start", bool(gone), g.poll())
+        time.sleep(6)
+        after = jctl("session", "status")
+        check("no session answers afterwards (the window did not start another)", "_error" in after and not alive(b["pid"]), after.get("pid"))
+        raise SystemExit
 
     # Godot killed hard: the session and the voice go on.
     os.killpg(g.pid, signal.SIGKILL)
