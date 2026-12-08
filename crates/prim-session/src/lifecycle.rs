@@ -21,6 +21,13 @@
 //!   client;
 //! - `Idle`: nothing wanted yet or any more (before the first Show; the window crashed or was
 //!   killed). The session keeps running and does not start one by itself.
+//!
+//! The session never stays alive with no control surface (a window process, running or being
+//! started, or a live tray icon). Once it has had one, the state "no window and no live tray" is
+//! left by quitting (leave the room, stop everything), after at most one recovery attempt: a tray
+//! that goes away with no window up starts one; if that window ends or cannot start while the
+//! tray is still gone, the session quits. A foreign client that goes quiet is the one exception
+//! (it was never ours: `--keep-session` and dev clients leave the session as it was).
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Proc {
@@ -128,6 +135,12 @@ pub(crate) enum Mut {
     StaleReportRevives,
     /// Show after Quit still starts a window.
     ShowAfterQuit,
+    /// A window ending with no tray leaves the session running with nothing to control it.
+    ExitedWithoutTrayKeeps,
+    /// A window that cannot start with no tray leaves the session running with nothing.
+    SpawnFailedWithoutTrayKeeps,
+    /// A tray lost with no window and nothing hidden does nothing.
+    TrayLostWithoutWindowKeeps,
 }
 
 pub fn step(s: Life, e: Event) -> (Life, Vec<Effect>) {
@@ -194,9 +207,14 @@ pub(crate) fn step_with(m: Mut, mut s: Life, e: Event) -> (Life, Vec<Effect>) {
                 if s.want == Want::Hidden && m == Mut::RespawnOnExit {
                     s.proc = Proc::Mine;
                     fx.push(SpawnWindow);
+                } else if !s.tray && m != Mut::ExitedWithoutTrayKeeps {
+                    // The window ended and no icon is left to bring one back: nothing could
+                    // control this session (or its microphone) any more.
+                    quit(&mut s, &mut fx, true, m);
                 } else if s.want == Want::Shown {
                     // A window that was wanted shown ended by itself (crashed, was killed, or an
-                    // XR window closed): the call goes on and nothing starts by itself.
+                    // XR window closed) while the icon stays: the call goes on, nothing starts by
+                    // itself, and Show starts a new one.
                     s.want = Want::Idle;
                 }
             }
@@ -220,10 +238,14 @@ pub(crate) fn step_with(m: Mut, mut s: Life, e: Event) -> (Life, Vec<Effect>) {
         }
         Event::TrayUp => s.tray = true,
         Event::TrayLost => {
+            let was = s.tray;
             s.tray = false;
-            // A hidden window with no icon cannot be got back: show it again (not quit), so the
-            // person finds Prim where they left it and the icon returns with the tray host.
-            if s.want == Want::Hidden && m != Mut::TrayLostKeepsHidden {
+            // No window up and no icon: nothing could be clicked. One recovery attempt: show the
+            // window again (not quit), so the person finds Prim where they left it and the icon
+            // returns with the tray host. If that window ends or cannot start, the session quits.
+            let hidden = s.want == Want::Hidden && m != Mut::TrayLostKeepsHidden;
+            let bare = was && s.proc == Proc::Gone && m != Mut::TrayLostWithoutWindowKeeps;
+            if hidden || bare {
                 s.want = Want::Shown;
                 if s.proc == Proc::Mine {
                     fx.push(KillWindow);
@@ -245,7 +267,10 @@ pub(crate) fn step_with(m: Mut, mut s: Life, e: Event) -> (Life, Vec<Effect>) {
             if s.want == Want::Shown && s.proc == Proc::Gone {
                 s.want = Want::Idle;
             }
-            if unreachable && !s.tray {
+            // With no tray and no window nothing is left to control the session (whatever the
+            // failed start was for), so it quits.
+            let _ = unreachable;
+            if !s.tray && s.proc == Proc::Gone && m != Mut::SpawnFailedWithoutTrayKeeps {
                 quit(&mut s, &mut fx, true, m);
             }
         }
@@ -310,7 +335,10 @@ mod tests {
     ///    and a session window hides it and touches neither room, voice nor session;
     /// 7. a window process ending starts nothing and asks for nothing;
     /// 8. a tray that goes away under a hidden window shows it again (a window exists after);
-    /// 9. a report from the window that was hidden changes nothing.
+    /// 9. a report from the window that was hidden changes nothing;
+    /// 10. liveness: once the session has a control surface (a live tray or a window process), a
+    ///     state with neither and no quit is unreachable: the step that would produce it quits.
+    ///     (A foreign client going quiet is the one exemption.)
     fn check(f: fn(Life, Event) -> (Life, Vec<Effect>), events: &[Event]) -> Result<(), String> {
         let (mut s, mut w) = (Life::new(), World::default());
         for (i, &e) in events.iter().enumerate() {
@@ -358,6 +386,9 @@ mod tests {
             if n.quit && (n.proc != Proc::Gone || n.want != Want::Idle || w.procs != 0) {
                 return Err(ctx("quit left a window wanted or running"));
             }
+            if !n.quit && !n.tray && n.proc == Proc::Gone && (s.tray || s.proc != Proc::Gone) && e != Event::ForeignGone {
+                return Err(ctx("the session was left running with no window and no live tray"));
+            }
             if n.want == Want::Hidden && (!n.tray || n.proc == Proc::Foreign) {
                 return Err(ctx("hidden without a live tray, or with a foreign client"));
             }
@@ -376,12 +407,17 @@ mod tests {
                         }
                     }
                 }
-                Event::Exited if s.proc == Proc::Mine => {
+                Event::Exited if s.proc == Proc::Mine && s.tray => {
                     if !fx.is_empty() {
-                        return Err(ctx("a window ending caused an effect"));
+                        return Err(ctx("a window ending under a live tray caused an effect"));
                     }
                 }
-                Event::TrayLost if s.want == Want::Hidden && !s.quit => {
+                Event::Exited if s.proc == Proc::Mine && !s.tray => {
+                    if !(n.quit && fx.contains(&Effect::LeaveRoom) && fx.contains(&Effect::StopAll)) {
+                        return Err(ctx("a window ending with no tray did not leave and quit"));
+                    }
+                }
+                Event::TrayLost if (s.want == Want::Hidden || s.proc == Proc::Gone) && s.tray && !s.quit => {
                     if n.want != Want::Shown || n.proc != Proc::Mine {
                         return Err(ctx("a lost tray left the hidden window hidden"));
                     }
@@ -412,7 +448,7 @@ mod tests {
         use Event::*;
         // One short story per mutant, enough to reach the defect; the property test above finds
         // them without a story. Each fn pointer carries one defect.
-        let stories: [(&str, fn(Life, Event) -> (Life, Vec<Effect>), Vec<Event>); 8] = [
+        let stories: [(&str, fn(Life, Event) -> (Life, Vec<Effect>), Vec<Event>); 11] = [
             ("DoubleSpawn", |s, e| step_with(Mut::DoubleSpawn, s, e), vec![Show { can_launch: true }, Show { can_launch: true }]),
             ("TrayLostKeepsHidden", |s, e| step_with(Mut::TrayLostKeepsHidden, s, e), vec![TrayUp, Show { can_launch: true }, Close, TrayLost]),
             ("CloseWithoutTrayHides", |s, e| step_with(Mut::CloseWithoutTrayHides, s, e), vec![Show { can_launch: true }, Close]),
@@ -425,6 +461,22 @@ mod tests {
                 vec![TrayUp, Show { can_launch: true }, Close, Exited, Reported { from_hidden_window: true }],
             ),
             ("ShowAfterQuit", |s, e| step_with(Mut::ShowAfterQuit, s, e), vec![Quit, Show { can_launch: true }]),
+            // The outside check's story: the recovery window ends before it maps a window.
+            (
+                "ExitedWithoutTrayKeeps",
+                |s, e| step_with(Mut::ExitedWithoutTrayKeeps, s, e),
+                vec![TrayUp, Show { can_launch: true }, Close, Exited, TrayLost, Exited],
+            ),
+            (
+                "SpawnFailedWithoutTrayKeeps",
+                |s, e| step_with(Mut::SpawnFailedWithoutTrayKeeps, s, e),
+                vec![TrayUp, Show { can_launch: true }, Close, TrayLost, SpawnFailed { unreachable: false }],
+            ),
+            (
+                "TrayLostWithoutWindowKeeps",
+                |s, e| step_with(Mut::TrayLostWithoutWindowKeeps, s, e),
+                vec![TrayUp, Show { can_launch: true }, Exited, TrayLost],
+            ),
         ];
         for (name, f, story) in stories {
             assert!(check(step, &story).is_ok(), "{name}: the real step fails its own story");
@@ -461,9 +513,47 @@ mod tests {
 
     #[test]
     fn a_crash_while_shown_keeps_the_session_and_starts_nothing() {
-        let (s, _) = step(Life::new(), Event::Show { can_launch: true });
+        let (s, _) = step(Life { tray: true, ..Life::new() }, Event::Show { can_launch: true });
         let (s, fx) = step(s, Event::Exited);
         assert!(fx.is_empty() && !s.quit);
         assert_eq!((s.want, s.proc), (Want::Idle, Proc::Gone));
+    }
+
+    #[test]
+    fn the_outside_checks_tray_loss_story_ends_in_quit() {
+        use Event::*;
+        let t = Show { can_launch: true };
+        let mut s = Life::new();
+        for e in [TrayUp, t, Close, Exited, TrayLost] {
+            s = step(s, e).0;
+        }
+        assert_eq!((s.want, s.proc, s.quit), (Want::Shown, Proc::Mine, false), "one recovery attempt");
+        let (s, fx) = step(s, Exited);
+        assert!(s.quit);
+        assert_eq!(fx, vec![Effect::LeaveRoom, Effect::StopAll]);
+    }
+
+    #[test]
+    fn a_failed_show_under_a_live_tray_still_has_a_recovery_when_the_tray_goes() {
+        use Event::*;
+        let t = Show { can_launch: true };
+        let mut s = Life::new();
+        for e in [TrayUp, t, Close, t, SpawnFailed { unreachable: false }] {
+            s = step(s, e).0;
+        }
+        assert!(!s.quit && s.proc == Proc::Gone && s.tray);
+        let (s, fx) = step(s, TrayLost);
+        assert_eq!((s.proc, s.want), (Proc::Mine, Want::Shown));
+        assert_eq!(fx, vec![Effect::SpawnWindow]);
+    }
+
+    #[test]
+    fn a_crash_with_no_tray_quits_and_with_a_tray_stays() {
+        let (s, _) = step(Life::new(), Event::Show { can_launch: true });
+        let (s2, fx) = step(s, Event::Exited);
+        assert!(s2.quit && fx == vec![Effect::LeaveRoom, Effect::StopAll]);
+        let (s, _) = step(Life { tray: true, ..Life::new() }, Event::Show { can_launch: true });
+        let (s, fx) = step(s, Event::Exited);
+        assert!(!s.quit && fx.is_empty());
     }
 }

@@ -2848,9 +2848,14 @@ def vc_safety_run(args, res, audio, label, t_extra=(), ctl_tray=False, kill=True
     os.makedirs(run, exist_ok=True)
     cl = vc_cluster(run, args, audio, "vc-safety-" + label)
     out = {"label": label}
+    tray_file = os.path.join(run, "tray-%s" % label)
     try:
         L, T1 = cl.L, cl.T[0]
         wav = os.path.join(run, "safety-%s.wav" % label)
+        if ctl_tray:
+            with open(tray_file, "w") as f:
+                f.write("0")
+            t_extra = list(t_extra) + ["--tray-file=" + tray_file]
         vc_start_pair(cl, t_extra=t_extra, l_wav=wav)
         tracker = Proc("track", [args.prim, "voice", "track", "--rt-socket", T1.rt, "--rate", "60", "--yaw", "0"], os.path.join(cl.logdir, "track.log"))
         cl.helpers.append(tracker)
@@ -2859,7 +2864,10 @@ def vc_safety_run(args, res, audio, label, t_extra=(), ctl_tray=False, kill=True
         v0 = vc_wait_running(T1)
         out["before"] = v0
         if ctl_tray:
-            vc_call(T1, tray_live=True)
+            # The tray state reaches voice only through the supervising session's file
+            # (`--tray-file`); the room socket refuses `tray_live`.
+            with open(tray_file, "w") as f:
+                f.write("1")
         time.sleep(0.5)
         t_kill = mono()
         if kill:

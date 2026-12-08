@@ -38,11 +38,13 @@ pub struct Window {
     seen: Option<Instant>,
     /// When the window process that asked to hide was told to go, and which process it was.
     hide_at: Option<(Instant, u32)>,
+    /// A room is up or starting in this session (told to the window it starts).
+    room_up: bool,
 }
 
 impl Window {
     pub fn new(launch: Option<ClientLaunch>, room_socket: std::path::PathBuf) -> Window {
-        Window { launch, room_socket, child: None, life: Life::new(), visible: false, seen: None, hide_at: None }
+        Window { launch, room_socket, child: None, life: Life::new(), visible: false, seen: None, hide_at: None, room_up: false }
     }
 
     /// Is `pid` the window process this session started?
@@ -53,6 +55,10 @@ impl Window {
     /// Was `pid` the window process that was just hidden (it may still be on its way out)?
     pub fn is_hidden_window(&self, pid: u32) -> bool {
         self.hide_at.is_some_and(|(_, p)| p == pid)
+    }
+
+    pub fn set_room_up(&mut self, up: bool) {
+        self.room_up = up;
     }
 
     pub fn can_launch(&self) -> bool {
@@ -120,7 +126,7 @@ impl Window {
         let Some(l) = &self.launch else {
             return Err("no window is running, and this session was not told how to start one (start Prim with `prim play`)".into());
         };
-        let child = procs::spawn_client(&l.exe, &l.args, l.cwd.as_deref(), &self.room_socket).map_err(|e| format!("could not start the window: {e}"))?;
+        let child = procs::spawn_client(&l.exe, &l.args, l.cwd.as_deref(), &self.room_socket, self.room_up).map_err(|e| format!("could not start the window: {e}"))?;
         self.child = Some(child);
         self.hide_at = None;
         self.visible = false; // until it says so

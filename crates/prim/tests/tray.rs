@@ -621,6 +621,44 @@ fn a_close_with_no_live_icon_quits_everything() {
     }
 }
 
+/// With no tray, a window that ends by itself leaves nothing to control the session (or its live
+/// microphone): the session leaves the room and quits.
+#[test]
+fn a_window_that_ends_with_no_tray_quits_everything() {
+    let mut rig = Rig::start_with(tmp(), None, &["--client=sh", "--client-arg=-c", "--client-arg=sleep 2"]);
+    rig.show();
+    rig.wait_client();
+    let tree = descendants(rig.pid());
+    wait_for(30, "the session ends on its own", || rig.session.try_wait().ok().flatten());
+    for pid in tree {
+        wait_for(10, &format!("pid {pid} is gone"), || pid_dead(pid).then_some(()));
+    }
+}
+
+/// Closed to the tray, the tray host dies: one window is started again. If that one ends too while
+/// the tray is still gone, nothing can control the session: it quits, and nothing is left running.
+#[test]
+fn a_recovery_window_that_ends_with_the_tray_still_gone_quits_everything() {
+    let dir = tmp();
+    let bus = Bus::start(dir.path());
+    let mut desk = Desktop::start(&bus);
+    let mut rig = Rig::start(dir, Some(&bus));
+    rig.wait_tray(true);
+    rig.show();
+    let first = rig.wait_client();
+    rig.call(SessionRequest::HideWindow);
+    wait_for(20, "the window is ended", || pid_dead(first).then_some(()));
+    desk.kill_watcher();
+    let recovery = wait_for(20, "a window is started again", || rig.status().window.client_pid);
+    assert_ne!(recovery, first);
+    let tree = descendants(rig.pid());
+    unsafe { libc::kill(recovery as i32, libc::SIGKILL) };
+    wait_for(30, "the session ends on its own", || rig.session.try_wait().ok().flatten());
+    for pid in tree {
+        wait_for(10, &format!("pid {pid} is gone"), || pid_dead(pid).then_some(()));
+    }
+}
+
 /// Quit with no tray does not wait on the window's process surviving a slow Leave: one request
 /// answered at once, and the session then ends everything on its own.
 #[test]
@@ -851,7 +889,8 @@ fn a_quitting_session_says_so_for_a_moment_and_restarts_nothing() {
 
 /// Who may hide the window: the kernel-reported process the session started, nobody else. A second
 /// engine that inherited a window's environment (or `prim ctl`, or any other process) asking to hide
-/// is told no, and its caller then quits instead (see `hide_window` in room_session.gd).
+/// is told no, and that engine just exits (see `hide_window` in room_session.gd): only the window the
+/// session started can move the session.
 #[test]
 fn hide_is_refused_from_any_process_but_the_window_the_session_started() {
     let dir = tmp();

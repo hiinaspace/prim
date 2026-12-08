@@ -262,6 +262,7 @@ impl Owner {
     /// The link thread: keep asking voice, and keep telling it what is wanted until it
     /// agrees. Runs for the life of the session.
     pub fn run_link(self: Arc<Self>, sock: PathBuf) {
+        let sock_path = sock.clone();
         let client = prim_client::Client::start(prim_client::transport::LocalTransport::new(sock));
         loop {
             let (pid, incarnation, epoch, gen, want_mic, want_deaf, push) = {
@@ -301,15 +302,15 @@ impl Owner {
                 self.done.notify_all();
                 continue;
             }
-            // The session owns the tray, so it is the mute authority (see prim-voice
-            // `--tray-live`): voice is told on every exchange, so a window that ends (closed to
-            // the tray) and drops its tracking lease does not mute a live microphone. With no tray
-            // the lease loss mutes, as before.
-            let tray = Some(crate::tray::live());
+            // The session owns the tray, so it is the mute authority: voice learns the tray state
+            // from a file only this session writes (`publish_tray`), kept current on every
+            // exchange, so a window that ends (closed to the tray) and drops its tracking lease
+            // does not mute a live microphone, and a tray that goes away mutes one nothing holds.
+            publish_tray(&paths::voice_tray_state(&sock_path), crate::tray::live());
             let answer = if push {
-                client.voice_control(Some(want_mic), Some(want_deaf), tray)
+                client.voice_control(Some(want_mic), Some(want_deaf), None)
             } else {
-                client.voice_control(None, None, tray)
+                client.voice_control(None, None, None)
             };
             let mut g = self.lock();
             let mut failed = false;
@@ -481,6 +482,7 @@ impl Voice {
             format!("--room-socket={}", sock.display()),
             format!("--levels={}", paths::voice_levels(sock).display()),
             format!("--audio-state={}", paths::voice_audio_state(sock).display()),
+            format!("--tray-file={}", paths::voice_tray_state(sock).display()),
             format!("--capture={capture}"),
             format!("--output={output}"),
         ];
@@ -500,6 +502,7 @@ impl Voice {
             return;
         }
         self.audio_state = Some(paths::voice_audio_state(sock));
+        publish_tray(&paths::voice_tray_state(sock), crate::tray::live());
         let incarnation = random_incarnation();
         let args = self.args(sock, takeover, incarnation);
         match procs::spawn_tied(&args, "voice.log") {
@@ -816,5 +819,14 @@ Error: opening the output stream (48 kHz stereo f32)\n\nCaused by:\n    ALSA fun
             "no usable audio output (speakers): opening the output stream (48 kHz stereo f32): ALSA function 'snd_pcm_open' failed"
         );
         assert_eq!(explain_exit(2, "usage: prim voice\n"), "exited with 2: usage: prim voice");
+    }
+}
+
+/// Tell the voice client whether the tray is live: a `1` or a `0` in `path`, replaced whole.
+/// Only the session writes it.
+pub fn publish_tray(path: &Path, live: bool) {
+    let tmp = path.with_extension("tray.tmp");
+    if std::fs::write(&tmp, if live { "1" } else { "0" }).is_ok() {
+        let _ = std::fs::rename(&tmp, path);
     }
 }

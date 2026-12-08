@@ -199,6 +199,31 @@ impl Control {
         }
     }
 
+    /// Take new targets. The tray state is applied first and the control-surface check last, so
+    /// a request that unmutes while the tray goes away does not leave the microphone open: the
+    /// microphone may be live only while a control surface exists (a live tray, or a window that
+    /// holds the tracking lease), judged from the state now, not from the edge that last changed it.
+    pub fn set_targets(&self, mic: Option<bool>, deaf: Option<bool>, tray_live: Option<bool>) {
+        let tray_dropped = tray_live.is_some_and(|v| self.tray_live.swap(v, Ordering::SeqCst) && !v);
+        if let Some(v) = mic {
+            self.mic_live.store(v, Ordering::SeqCst);
+        }
+        if let Some(v) = deaf {
+            self.deaf.store(v, Ordering::SeqCst);
+        }
+        if tray_dropped {
+            self.mute_if_unwatched();
+        }
+    }
+
+    /// Mute an open microphone when neither control surface exists (no live tray, no tracking
+    /// lease). True when it muted.
+    pub fn mute_if_unwatched(&self) -> bool {
+        !self.tray_live.load(Ordering::SeqCst)
+            && !self.tracking_held.load(Ordering::SeqCst)
+            && self.mic_live.swap(false, Ordering::SeqCst)
+    }
+
     /// `report_bits` for the current targets.
     pub fn report_state(&self) -> u8 {
         let mut s = 0;
@@ -278,8 +303,13 @@ pub fn spawn(sh: Arc<Shared>, rx: Receiver<Cmd>) -> std::thread::JoinHandle<()> 
         .spawn(move || {
             let mut pending = false;
             let mut last_try = 0u64;
+            let mut tray_seen = (0u64, None);
             while !sh.is_shutdown() {
                 sh.loopback_tick();
+                if let Some(live) = poll_tray_file(&sh, &mut tray_seen) {
+                    pending = !apply(&sh, 0, None, None, Some(live));
+                    last_try = mono_us();
+                }
                 match rx.recv_timeout(Duration::from_millis(50)) {
                     Ok(Cmd::Apply {
                         req,
@@ -346,6 +376,33 @@ pub fn spawn(sh: Arc<Shared>, rx: Receiver<Cmd>) -> std::thread::JoinHandle<()> 
         .expect("spawn control")
 }
 
+/// The session's tray state, from its own file (`--tray-file`): `Some(live)` when it changed since
+/// the last look. Read about every 100 ms. Nothing else sets the tray state after start: the room
+/// socket's `tray_live` is not honoured.
+fn poll_tray_file(sh: &Shared, seen: &mut (u64, Option<bool>)) -> Option<bool> {
+    let path = sh.cfg.tray_file.as_ref()?;
+    let now = mono_us();
+    if now.saturating_sub(seen.0) < 100_000 {
+        return None;
+    }
+    seen.0 = now;
+    let live = match std::fs::read_to_string(path).ok()?.trim() {
+        "1" => true,
+        "0" => false,
+        _ => return None,
+    };
+    if seen.1 == Some(live) {
+        return None;
+    }
+    let first = seen.1.is_none();
+    seen.1 = Some(live);
+    // The first read says nothing new when it agrees with the start flag.
+    if first && live == sh.ctl.tray_live.load(Ordering::SeqCst) {
+        return None;
+    }
+    Some(live)
+}
+
 /// `true` when the report went out.
 fn apply(
     sh: &Shared,
@@ -359,15 +416,7 @@ fn apply(
         c.mic_live.load(Ordering::SeqCst),
         c.deaf.load(Ordering::SeqCst),
     );
-    if let Some(v) = tray_live {
-        c.tray_live.store(v, Ordering::SeqCst);
-    }
-    if let Some(v) = mic {
-        c.mic_live.store(v, Ordering::SeqCst);
-    }
-    if let Some(v) = deaf {
-        c.deaf.store(v, Ordering::SeqCst);
-    }
+    c.set_targets(mic, deaf, tray_live);
     let now = (
         c.mic_live.load(Ordering::SeqCst),
         c.deaf.load(Ordering::SeqCst),
@@ -652,6 +701,49 @@ mod tests {
         // The tray as mute authority keeps the mic as it is.
         c.tray_live.store(true, Ordering::SeqCst);
         assert!(c.on_tracking_lost().is_none());
+    }
+
+    /// Unmute, close to the tray (the lease drops, the tray keeps the mic), then the tray goes with
+    /// no new lease event: the microphone is muted by the tray state alone.
+    #[test]
+    fn a_tray_lost_after_the_lease_dropped_mutes_without_a_new_lease_event() {
+        let c = Control::new(&Config { start_muted: true, ..Config::default() });
+        c.set_targets(None, None, Some(true));
+        c.set_targets(Some(true), None, None);
+        c.tracking_held.store(true, Ordering::SeqCst);
+        c.tracking_held.store(false, Ordering::SeqCst);
+        assert!(c.on_tracking_lost().is_none(), "the tray keeps it live");
+        assert!(c.mic_live.load(Ordering::SeqCst));
+        c.set_targets(None, None, Some(false));
+        assert!(!c.mic_live.load(Ordering::SeqCst), "no lease and no tray: muted at once");
+    }
+
+    #[test]
+    fn a_tray_lost_while_a_window_holds_the_lease_keeps_the_mic_until_the_lease_drops() {
+        let c = Control::new(&Config { start_muted: true, tray_live: true, ..Config::default() });
+        c.set_targets(Some(true), None, None);
+        c.tracking_held.store(true, Ordering::SeqCst);
+        c.set_targets(None, None, Some(false));
+        assert!(c.mic_live.load(Ordering::SeqCst), "a window holds the lease: a surface exists");
+        c.tracking_held.store(false, Ordering::SeqCst);
+        assert!(matches!(c.on_tracking_lost(), Some(Cmd::Apply { mic: Some(false), .. })), "then the lease loss mutes");
+    }
+
+    #[test]
+    fn an_unmute_that_arrives_with_the_tray_going_is_muted() {
+        let c = Control::new(&Config { start_muted: true, tray_live: true, ..Config::default() });
+        c.set_targets(Some(true), None, Some(false));
+        assert!(!c.mic_live.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn a_tray_that_goes_while_muted_or_a_tray_that_stays_changes_nothing() {
+        let c = Control::new(&Config { start_muted: true, tray_live: true, ..Config::default() });
+        c.set_targets(None, None, Some(false));
+        assert!(!c.mic_live.load(Ordering::SeqCst));
+        let c = Control::new(&Config { start_muted: true, tray_live: true, ..Config::default() });
+        c.set_targets(Some(true), None, Some(true));
+        assert!(c.mic_live.load(Ordering::SeqCst), "the tray stays: the mic stays");
     }
 
     #[test]

@@ -958,8 +958,14 @@ async fn voice_reply(req: &Request, rt: &Option<RtShared>) -> ReplyJson {
             tray_live,
             ..
         } => {
+            // The tray state is the session's to set, on its own channel (a file the voice client
+            // reads, `--tray-file`): a caller of this socket cannot make voice believe a control
+            // surface exists.
+            if tray_live.is_some() {
+                return err("tray_live_is_set_by_the_session");
+            }
             // Nothing to change is a question: the client answers with its report.
-            match rt.voice_control(*mic, *deaf, *tray_live).await {
+            match rt.voice_control(*mic, *deaf, None).await {
                 Ok(voice) => ReplyJson::Voice { voice },
                 Err(code) => err(code),
             }

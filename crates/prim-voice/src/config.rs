@@ -43,6 +43,7 @@ pub const VALUED_FLAGS: &[&str] = &[
     "seconds",
     "yaw",
     "audio-state",
+    "tray-file",
 ];
 
 pub const HELP: &str = "\
@@ -80,6 +81,8 @@ options:
   --supervised          a supervisor (`prim session`) owns the user's mute: start muted whatever else
                         is given, and mute when no controller has spoken for 3 s
   --start-deaf          start deafened (nothing is rendered; the outgoing stream is unaffected)
+  --tray-file PATH      the supervising session publishes whether its tray is live there (a 1 or a 0);
+                        voice follows it. It is the only way a tray state reaches voice after start
   --tray-live           the tracking process is the mute authority: do not mute when it goes away
   --input-device ID     microphone to use instead of the saved choice or the system default
   --output-device ID    speakers, likewise
@@ -181,6 +184,8 @@ pub struct Config {
     pub audio: Option<Arc<crate::audio::Audio>>,
     /// Where to publish the device lists and gains for the session (`audio-state.json`).
     pub audio_state: Option<PathBuf>,
+    /// The supervising session publishes `1` / `0` (its tray is live or not) there.
+    pub tray_file: Option<PathBuf>,
 }
 
 impl Default for Config {
@@ -214,6 +219,7 @@ impl Default for Config {
             rt_socket: None,
             audio: None,
             audio_state: None,
+            tray_file: None,
         }
     }
 }
@@ -311,6 +317,7 @@ impl Config {
         c.test_seat_shift = f.has("test-seat-shift");
         c.stats_path = f.value("stats").map(PathBuf::from);
         c.audio_state = f.value("audio-state").map(PathBuf::from);
+        c.tray_file = f.value("tray-file").map(PathBuf::from);
         c.stats_tone = f.has("stats-tone");
         c.dtx = !f.has("no-dtx");
         if let Some(v) = f.value("incarnation") {

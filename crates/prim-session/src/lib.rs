@@ -201,9 +201,12 @@ impl Control {
     /// raise the one that is up. A second Show while one is starting does not start another.
     pub fn show_window(&self, launch: Option<ClientLaunch>) -> Result<SessionStatus, String> {
         let mut s = self.lock();
+        sync_room_hint(&mut s);
         s.window.set_launch(launch);
         let can_launch = s.window.can_launch();
-        let out = s.window.apply(Event::Show { can_launch });
+        // Reap first: a window process that has already ended is replaced, never "raised".
+        let (_, mut out) = s.window.poll(tray::live());
+        out.merge(s.window.apply(Event::Show { can_launch }));
         finish(&mut s, out)
     }
 
@@ -217,14 +220,19 @@ impl Control {
     /// that copied a session window's environment is therefore not a hideable window; its close
     /// quits. `PRIM_SESSION_HIDE_FROM_ANY=1` (tests of the session alone, debug builds only) lifts
     /// the check. A refused caller gets an error reply. The reply says whether the hide is in
-    /// effect (`tray_live`, `want_visible` false); a front end that sees anything else quits.
+    /// effect (`tray_live`, `want_visible` false). The window process exits on any reply: the
+    /// session alone decides what its close meant, so a late reply cannot turn into a quit.
     pub fn hide_window(&self, peer: Option<u32>) -> Result<SessionStatus, String> {
         if cfg!(feature = "mutant-hide-leaves-room") {
             let _ = self.leave();
         }
         let mut s = self.lock();
+        // A platform that cannot name the caller (Windows pipes) has no tray either: its window's
+        // close is a quit, and the one session-owned window is the only caller to expect.
+        let unnamed = peer.is_none() && cfg!(windows) && s.window.client_alive();
         let allowed = test_hook("PRIM_SESSION_HIDE_FROM_ANY").is_some_and(|v| v == "1")
             || cfg!(feature = "mutant-hide-from-anyone")
+            || unnamed
             || peer.is_some_and(|p| s.window.is_child(p));
         if !allowed {
             // An error, not a status: a caller that is not the window must not be able to read
@@ -232,6 +240,7 @@ impl Control {
             return Err("hide refused: only the window process this session started may hide itself".into());
         }
         let live = tray::live();
+        sync_room_hint(&mut s);
         s.window.sync_tray(live);
         let out = s.window.apply(Event::Close);
         if out.rest.contains(&Effect::LeaveRoom) {
@@ -258,6 +267,8 @@ impl Control {
     pub fn tray_changed(&self) {
         let live = tray::live();
         let mut s = self.lock();
+        voice::publish_tray(&prim_client::paths::voice_tray_state(&s.room_socket), live);
+        sync_room_hint(&mut s);
         let out = s.window.sync_tray(live);
         perform(&mut s, &out.rest);
     }
@@ -386,7 +397,14 @@ pub(crate) fn tick(s: &mut State) {
 }
 
 /// Let the window notice its process, its clocks and the tray. True when its process ended.
+/// Tell the window what it should know when it is started: whether a room is up.
+fn sync_room_hint(s: &mut State) {
+    let up = matches!(s.room.phase(), "up" | "starting");
+    s.window.set_room_up(up);
+}
+
 fn tick_window(s: &mut State) -> bool {
+    sync_room_hint(s);
     let (died, out) = s.window.poll(tray::live());
     perform(s, &out.rest);
     died

@@ -62,7 +62,9 @@ var session_owned := OS.get_environment("PRIM_SESSION_CLIENT") == "1"
 var _lost_n := 0 # consecutive failed replies from the session
 var _hiding := false # a hide request is in flight: a close that arrives now is the same click
 var _quitting := false # this window is ending (asked to, or the session said it is quitting): never start another session
-var _session_room := "none"
+# A window started by the session while a room is up begins as if told so: pending until the
+# snapshot arrives or the session says there is no room (never the host/join screen on a timer).
+var _session_room := "up" if OS.get_environment("PRIM_SESSION_ROOM_UP") == "1" else "none"
 var _session_error := ""
 var _calls := {} # session request id -> [Callable(data), request number]
 var _intents := {} # "mic" / "deafen" -> {want, dirty, sent_at}
@@ -217,9 +219,10 @@ func close_window() -> void:
 	get_tree().quit()
 
 
-## The window's close request. With no tray there would be a live microphone and nothing
-## visible, so close means leave the room and stop everything; with a tray (or the
-## override) it only closes Godot.
+## The window's close request. A directly started engine (dev) has no session behind it and
+## quits. A session-owned engine never decides what the close means: it sends one request (or,
+## in XR, none) and exits; the session's rules decide (hide to a live tray; with no tray, leave
+## the room and quit). A session-owned engine therefore never sends `leave_quit` on this path.
 func on_close_request() -> void:
 	if OS.get_environment("PRIM_CLOSE_KEEPS_SESSION") == "1" or "--keep-session" in OS.get_cmdline_user_args():
 		close_window()
@@ -228,37 +231,28 @@ func on_close_request() -> void:
 		# means quit.
 		leave_and_quit()
 	elif get_viewport().use_xr:
-		if tray_live:
-			close_window()
-		else:
-			leave_and_quit()
+		# The engine's end is the close: with no tray the session sees its window end and quits
+		# (leaving the room); with one it stays.
+		close_window()
 	else:
 		hide_window()
 
 
-## Close to the tray: tell the session and end this engine. Nothing of the session stops (voice,
-## cowatch audio, the room); the tray's Show starts a new engine. The session decides (it knows
-## whether an icon is live right now; the cached `tray_live` can be stale): only an ok reply
-## that says the hide is in effect lets this engine go; anything else (no tray, a refusal, no
-## answer) is a close with no tray.
+## Close a session-owned window: one request, whatever the answer. The session decides (it knows
+## whether an icon is live right now and who is asking): with a tray it hides (this engine
+## ends, everything else runs on); with none it leaves the room and quits itself; a refusal
+## means this process is not the window it started. This engine exits on the reply, or after
+## HIDE_ANSWER_S with none: it never sends a `leave_quit` of its own, so a late answer cannot
+## turn a hide into a quit.
 func hide_window() -> void:
 	if _hiding or _quitting:
 		return
 	_hiding = true
+	_quitting = true # no other session request from this engine from here on
 	get_tree().create_timer(HIDE_ANSWER_S).timeout.connect(func():
-		if _hiding and not _quitting:
-			printerr("prim: the session did not answer the close; quitting")
-			leave_and_quit())
-	_request("hide_window", "", [], func(d):
-		_hiding = false
-		var w: Dictionary = d.get("window", {})
-		if _quitting:
-			return
-		if d.get("ok", false) == true and d.get("tray_live", false) == true and w.get("want_visible", true) == false:
-			_quitting = true # no session request from this engine after this
-			get_tree().quit()
-		else:
-			leave_and_quit())
+		printerr("prim: the session did not answer the close; ending this window")
+		get_tree().quit())
+	_request("hide_window", "", [], func(_d): get_tree().quit())
 
 
 ## Leave the room (so friends see it), then stop the session, room daemon and voice.
