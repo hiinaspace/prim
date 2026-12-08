@@ -4829,6 +4829,7 @@ dependencies = [
  "libc",
  "prim-client",
  "prim-sys",
+ "proptest",
  "serde_json",
 ]
 
