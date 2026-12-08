@@ -13,19 +13,25 @@
 #   3. off NixOS only: points Vulkan at the Mesa radeon ICD (VK_DRIVER_FILES) and turns the
 #      implicit layers off, which is what the iGPU desktop needs; NixOS needs neither
 #   4. starts the client with --desktop (use --xr to try VR instead)
+#
+# On the desktop the window is the session's child (`prim open`): the session shows a tray
+# icon, closing the window hides it, Quit in the tray ends everything, and with no tray host
+# closing quits as before. --own-window (and --xr) start the engine directly instead, as
+# before the tray round; the session then only adopts it.
 # GPU work stays short on purpose: the iGPU also drives the desktop (long compute
 # submissions reset the ring), so this never adds headless render loops or capture.
 set -euo pipefail
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$root"
 
-build=0 xr=0
+build=0 xr=0 own=0
 godot_args=()
 while (( $# )); do
     case $1 in
         --build) build=1 ;;
         --xr) xr=1 ;;
-        --help|-h) sed -n '2,19p' "${BASH_SOURCE[0]}"; exit 0 ;;
+        --own-window) own=1 ;;
+        --help|-h) sed -n '2,24p' "${BASH_SOURCE[0]}"; exit 0 ;;
         --) shift; godot_args+=("$@"); break ;;
         *) godot_args+=("$1") ;;
     esac
@@ -76,4 +82,10 @@ fi
 if [[ -z ${DISPLAY:-} && -z ${WAYLAND_DISPLAY:-} && -S /tmp/.X11-unix/X0 ]]; then export DISPLAY=:0; fi
 mode=(--desktop)
 (( xr )) && mode=()
-exec "$godot" --path client -- "${mode[@]}" "${godot_args[@]}"
+if (( xr || own )); then
+    exec "$godot" --path client -- "${mode[@]}" "${godot_args[@]}"
+fi
+# The session starts the engine and holds the run until Quit (a terminal that ran this stays).
+cargs=(--client-arg=--path --client-arg=client --client-arg=-- --client-arg=--desktop)
+for a in "${godot_args[@]}"; do cargs+=("--client-arg=$a"); done
+exec "$PRIM_BIN" open --wait --client "$godot" --client-cwd "$root" "${cargs[@]}"

@@ -499,7 +499,8 @@ def pair_up(build: Path, env: dict, voice: str, fresh: bool) -> dict[str, dict]:
 def launch_client(build: Path, env: dict, xr: bool, rest: list[str]) -> subprocess.Popen:
     runner = build / "tools/run-client"
     if runner.exists():
-        cmd = [str(runner), *(["--xr"] if xr else []), "--", *rest]
+        # --pair keeps each window its own process: two sessions, two windows, no tray apiece.
+        cmd = [str(runner), *(["--xr"] if xr else []), "--own-window", "--", *rest]
     else:
         cmd = [env["PRIM_GODOT"], "--path", "client", "--", *([] if xr else ["--desktop"]), *rest]
     return subprocess.Popen(cmd, cwd=build, env=env)
