@@ -27,6 +27,20 @@ pub fn live() -> bool {
 /// Called once by `prim session` after the control socket is up. Returns at once; the tray
 /// comes up (or does not) on its own thread.
 pub fn start(control: Control) {
+    // A session running test audio must never put an icon on the desktop it was started
+    // from. Tests that run their own private bus say so (PRIM_SESSION_TRAY_PRIVATE_BUS=1).
+    if std::env::var_os("PRIM_SESSION_VOICE_TEST").is_some()
+        && std::env::var_os("PRIM_SESSION_TRAY_PRIVATE_BUS").is_none()
+        && std::env::var_os("PRIM_SESSION_TRAY_TEST").is_none()
+    {
+        return;
+    }
+    // Test hook (like PRIM_SESSION_VOICE_TEST): report a live tray with no bus, so a front
+    // end's close-with-tray path can be driven headless. Never set outside tests.
+    if std::env::var_os("PRIM_SESSION_TRAY_TEST").is_some() {
+        LIVE.store(true, Ordering::SeqCst);
+        return;
+    }
     #[cfg(target_os = "linux")]
     linux::start(control);
     #[cfg(not(target_os = "linux"))]

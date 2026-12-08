@@ -10,9 +10,11 @@ extends Node
 ##
 ## phase: connecting -> choose (no room; see `error`) | pending (starting, or joining
 ##        and nobody has answered yet) | in_room | removed (the room removed me)
-## Closing the window leaves the session running only when a tray is live (`tray_live`) or
-## PRIM_CLOSE_KEEPS_SESSION=1; otherwise it leaves the room and quits. Killing Godot never
-## touches the session. `quit_prim()` ends everything.
+## Closing the window with a tray live (`tray_live`) hides it (no rendering; voice and cowatch
+## audio go on) and the session's tray Show brings it back; with no tray it leaves the room and
+## quits. PRIM_CLOSE_KEEPS_SESSION=1 / --keep-session close Godot alone instead. Killing Godot
+## never touches the session. `quit_prim()` ends everything. The session owns the window's
+## wanted state (`window.want_visible`); this node follows it and reports its own.
 
 signal changed
 
@@ -42,6 +44,10 @@ var starting_kind := ""
 var voice := {} # last session voice state: running, wanted, mic, deaf, state, detail, pid, starts, audio_open, audio_error
 var session_ready := false
 var tray_live := false # the session has a tray icon (round T1); false until then
+var hidden := false # the window is hidden to the tray (not rendering)
+var _raise_seen := -1
+var _prev_mode := Window.MODE_WINDOWED
+var _report_t := 0.0
 var _t := 0.0
 var _poll := 0.0
 var _session_poll := 0.0
@@ -62,6 +68,8 @@ var _voice_at := 0 # when the current `voice` snapshot arrived (ms)
 
 func setup(c: PrimClient, sock: String, default_name: String) -> void:
 	client = c
+	# Close is ours to answer: hide to the tray, or leave and quit (see on_close_request).
+	get_tree().set_auto_accept_quit(false)
 	socket = sock if sock != "" else c.default_socket_path()
 	var env_args := OS.get_environment("PRIM_DAEMON_ARGS").strip_edges()
 	if env_args != "":
@@ -184,15 +192,45 @@ func close_window() -> void:
 ## visible, so close means leave the room and stop everything; with a tray (or the
 ## override) it only closes Godot.
 func on_close_request() -> void:
-	if tray_live or OS.get_environment("PRIM_CLOSE_KEEPS_SESSION") == "1" \
+	if tray_live and not get_viewport().use_xr:
+		hide_window()
+	elif tray_live or OS.get_environment("PRIM_CLOSE_KEEPS_SESSION") == "1" \
 			or "--keep-session" in OS.get_cmdline_user_args():
 		close_window()
 	else:
 		leave_and_quit()
 
 
+## Hide the window to the tray: nothing renders; the session, voice and cowatch audio go on.
+func hide_window() -> void:
+	if hidden:
+		return
+	hidden = true
+	# Godot cannot unmap its main window ("can't change visibility of main window"), so
+	# "hidden" is minimized and not rendering.
+	_prev_mode = get_window().mode
+	get_window().mode = Window.MODE_MINIMIZED
+	RenderingServer.render_loop_enabled = false
+	_report_t = 0.2
+	# The session owns whether the window is wanted: tell it this close is a hide.
+	_request("hide_window", "", [], _apply_session)
+
+
+## Bring the window back (the tray's Show): no reload, rendering resumes.
+func show_window() -> void:
+	if not hidden:
+		return
+	hidden = false
+	RenderingServer.render_loop_enabled = true
+	get_window().mode = _prev_mode if _prev_mode != Window.MODE_MINIMIZED else Window.MODE_WINDOWED
+	get_window().grab_focus()
+	_request("window_visible", "", [], _apply_session)
+
+
 ## Leave the room (so friends see it), then stop the session, room daemon and voice.
 func leave_and_quit() -> void:
+	# A session that does not answer must not leave a window nobody can close.
+	get_tree().create_timer(4.0).timeout.connect(func(): get_tree().quit())
 	_request("leave", "", [], func(_d): quit_prim())
 
 
@@ -227,6 +265,22 @@ func _start(op: String, arg: String, kind: String) -> void:
 		if not d.get("ok", false):
 			_fail(str(d.get("error", "Could not start the room.")))
 		_apply_session(d))
+
+
+## The session says whether the window should be shown (its tray's Show, `prim open`, a tray
+## host that went away); follow it. A new `raise_seq` raises a window that is already open.
+func _follow_window(w: Dictionary) -> void:
+	if w.is_empty():
+		return
+	var want: bool = w.get("want_visible", true)
+	var seq := int(w.get("raise_seq", 0))
+	if hidden and want:
+		show_window()
+	elif not hidden and not want and tray_live and not get_viewport().use_xr:
+		hide_window()
+	elif not hidden and _raise_seen >= 0 and seq != _raise_seen:
+		get_window().grab_focus()
+	_raise_seen = seq
 
 
 ## A request to the session (see PrimClient.session_request for the ops); `cb` gets its answer.
@@ -314,6 +368,7 @@ func _apply_session(d: Dictionary) -> void:
 	voice = d.get("voice", {})
 	_voice_at = Time.get_ticks_msec()
 	tray_live = d.get("tray_live", false)
+	_follow_window(d.get("window", {}))
 	_session_room = d.get("room", "none")
 	attached = false
 	if _session_room == "failed" and error == "":
@@ -355,6 +410,11 @@ func _process(dt: float) -> void:
 	_t += dt
 	if client == null:
 		return
+	# The session counts these reports as "the window is alive and this is its state".
+	_report_t -= dt
+	if _report_t <= 0.0 and session_ready:
+		_report_t = 0.2 if hidden else 1.0
+		_request("window_hidden" if hidden else "window_visible", "", [], _apply_session)
 	_poll -= dt
 	if _poll <= 0.0:
 		_poll = POLL_S

@@ -87,6 +87,7 @@ func _go() -> void:
 		"reattach1": await _reattach1()
 		"reattach2": await _reattach2()
 		"closer": await _closer()
+		"hider": await _hider()
 		"host": await _host()
 		"guest": await _guest()
 		"forged", "forgedsig", "replay", "expired": await _intruder()
@@ -165,6 +166,24 @@ func _closer() -> void:
 	await get_tree().create_timer(1.5).timeout # a session status poll with tray_live
 	_drop("closer.json", {"tray_live": session.tray_live})
 	session.on_close_request()
+	await get_tree().create_timer(30.0).timeout
+
+
+## Round T1: with a tray live, the window's close hides it. The driver then asks for it back.
+func _hider() -> void:
+	await _wait(func(): return session.phase == "choose", 20.0)
+	menu.name_edit.text = "Hider"
+	menu.host_button.pressed.emit()
+	await _wait(func(): return session.phase == "in_room" and session.me != "", 40.0)
+	await _wait(func(): return session.voice.get("running", false), 30.0)
+	session.set_mic(true)
+	await _wait(func(): return session.voice.get("mic", false) and session.tray_live, 30.0)
+	_drop("hider.json", {"tray_live": session.tray_live})
+	session.on_close_request()
+	await _wait(func(): return session.hidden, 5.0)
+	_drop("hidden.json", {"hidden": session.hidden})
+	await _wait(func(): return not session.hidden, 40.0) # the driver's `prim ctl session show`
+	_drop("shown.json", {"hidden": session.hidden})
 	await get_tree().create_timer(30.0).timeout
 
 

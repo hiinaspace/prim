@@ -277,14 +277,18 @@ impl Rig {
     fn start(dir: tempfile::TempDir, bus: Option<&Bus>) -> Rig {
         let sock = dir.path().join("run/room.sock");
         std::fs::create_dir_all(sock.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(dir.path().join("xdg")).unwrap();
         let mut cmd = Command::new(PRIM);
         cmd.args(["session", "--socket"])
             .arg(&sock)
             .args(["--client=sleep", "--client-arg=600"])
             .env("PRIM_BIN", PRIM)
             .env("PRIM_SESSION_VOICE_TEST", "1")
+            .env("PRIM_SESSION_TRAY_PRIVATE_BUS", "1")
             .env("XDG_STATE_HOME", dir.path().join("state"))
             .env_remove("DBUS_SESSION_BUS_ADDRESS")
+            // Without this a session with no bus would find the desktop's at $XDG_RUNTIME_DIR/bus.
+            .env("XDG_RUNTIME_DIR", dir.path().join("xdg"))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());

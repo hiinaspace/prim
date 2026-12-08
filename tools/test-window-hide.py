@@ -1,0 +1,156 @@
+#!/usr/bin/env python3
+"""Round T1 oracle: closing the window with a tray live hides it and the call goes on.
+
+One headless Godot (role `hider`) hosts a room with a private tone/null voice. The session
+reports a live tray (PRIM_SESSION_TRAY_TEST, no bus needed). Godot is then asked to close its
+window, as the X would. Checked from outside:
+
+  1. the window hid itself (the session's window.visible turns false; Godot is still alive)
+  2. the session and the voice process are the same, voice was not restarted, the stream grows
+  3. `prim ctl session show` (what the tray's Show sends) brings it back, no new Godot
+  4. the same two things for the close with no tray: the `closer` role of
+     test-session-survive.py covers it (everything quits).
+  5. SIGKILL of Godot leaves the session and voice running.
+
+Red evidence: run it with client/net/room_session.gd from before the round (a close with a tray
+quits Godot); step 1 must fail.
+
+Private audio and a private socket directory only. Output directory: first positional arg.
+"""
+import argparse, json, os, shutil, signal, subprocess, sys, time
+from pathlib import Path
+
+ap = argparse.ArgumentParser()
+ap.add_argument("out", nargs="?", default="/tmp/prim-window-hide")
+args = ap.parse_args()
+
+ROOT = Path(__file__).resolve().parents[1]
+OUT = Path(args.out)
+shutil.rmtree(OUT, ignore_errors=True)
+for d in ("a", "godot"):
+    (OUT / d).mkdir(parents=True)
+prim = ROOT / "target/debug/prim"
+godot = os.environ.get("PRIM_GODOT")
+for c in (godot, ROOT / ".local/godot/bin/godot", shutil.which("godot")):
+    if c and Path(c).exists():
+        godot = str(c)
+        break
+lib = ROOT / "target/debug/libprim_native.so"
+dst = ROOT / "client/bin/linux/libprim_native.so"
+if not lib.exists() or not godot or not prim.exists():
+    sys.exit("need target/debug/prim, target/debug/libprim_native.so and a godot engine (PRIM_GODOT)")
+dst.parent.mkdir(parents=True, exist_ok=True)
+if dst.is_symlink() or dst.exists():
+    dst.unlink()
+dst.symlink_to(lib)
+if not (ROOT / "client/.godot/extension_list.cfg").exists():
+    subprocess.run([godot, "--headless", "--path", str(ROOT / "client"), "--import"], capture_output=True, timeout=300)
+
+sock = OUT / "a/room.sock"
+checks, mine = [], []
+
+
+def check(name, ok, detail=None):
+    checks.append((name, bool(ok)))
+    print(f"  {'PASS' if ok else 'FAIL'} {name}  {json.dumps(detail) if detail is not None else ''}")
+
+
+def jctl(*a):
+    r = subprocess.run([str(prim), "ctl", "--socket", str(sock), *a], capture_output=True, text=True, timeout=30)
+    try:
+        return json.loads(r.stdout)
+    except ValueError:
+        return {"_error": r.stderr or r.stdout}
+
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except (OSError, TypeError):
+        return False
+
+
+def wait_for(fn, secs):
+    end = time.time() + secs
+    while time.time() < end:
+        v = fn()
+        if v:
+            return v
+        time.sleep(0.2)
+    return None
+
+
+def drop(name):
+    f = OUT / name
+    return json.loads(f.read_text()) if f.exists() else None
+
+
+env = os.environ | {
+    "XDG_DATA_HOME": str(OUT / "godot/data"), "XDG_STATE_HOME": str(OUT / "a/state"), "XDG_RUNTIME_DIR": str(OUT / "a/run"),
+    "PRIM_SOCKET": str(sock), "PRIM_BIN": str(prim), "PRIM_SESSION_VOICE_TEST": "1", "PRIM_SESSION_TRAY_TEST": "1",
+    "PRIM_DAEMON_ARGS": f"--relay none --bind 127.0.0.1:0 --state-dir {OUT}/a/room-state",
+}
+(OUT / "a/run").mkdir(parents=True, exist_ok=True)
+(OUT / "a/run").chmod(0o700)
+g = None
+try:
+    g = subprocess.Popen([str(godot), "--headless", "--path", str(ROOT / "client"), "--xr-mode", "off", "--", "--desktop",
+                          "--role", "hider", "--test-dir", str(OUT), "--socket", str(sock), "--name", "x"],
+                         env=env, stdout=open(OUT / "godot.log", "w"), stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                         start_new_session=True)
+    mine.append(g.pid)
+    up = wait_for(lambda: drop("hider.json"), 120)
+    check("room up, voice running, session reports a live tray", up and up["tray_live"], up)
+    if not up:
+        raise SystemExit
+    before = jctl("session", "status")
+    b = {"pid": before.get("pid"), "voice": {k: (before.get("voice") or {}).get(k) for k in ("pid", "starts", "running")}}
+    st0 = jctl("status", "--json")
+    sent0 = (st0.get("rt") or {}).get("sent") or 0
+
+    hid = wait_for(lambda: (lambda s: s if (s.get("window") or {}).get("client_alive") and not s["window"]["visible"] else None)(jctl("session", "status")), 10)
+    check("closing the window hid it (session sees it hidden, Godot still running)", hid is not None and g.poll() is None,
+          (hid or {}).get("window"))
+    time.sleep(3)
+    mid = jctl("session", "status")
+    check("still hidden after 3 s, same session, voice not restarted",
+          mid.get("pid") == b["pid"] and (mid.get("voice") or {}).get("pid") == b["voice"]["pid"]
+          and (mid.get("voice") or {}).get("starts") == b["voice"]["starts"] and (mid.get("voice") or {}).get("running")
+          and not (mid.get("window") or {}).get("visible", True), mid.get("window"))
+    sent1 = (jctl("status", "--json").get("rt") or {}).get("sent") or 0
+    check("the audio stream kept flowing while hidden (rt.sent grew)", sent1 > sent0, {"before": sent0, "after": sent1})
+
+    jctl("session", "show")  # what the tray's Show sends
+    shown = wait_for(lambda: drop("shown.json"), 10)
+    back = wait_for(lambda: (lambda s: s if (s.get("window") or {}).get("visible") else None)(jctl("session", "status")), 10)
+    check("Show brings the same window back, no new Godot", shown is not None and not shown["hidden"] 
+          and back is not None and g.poll() is None, shown)
+
+    # Godot killed hard: the session and the voice go on.
+    os.killpg(g.pid, signal.SIGKILL)
+    g.wait()
+    time.sleep(3)
+    end = jctl("session", "status")
+    check("after SIGKILL of Godot: same session, same voice, still running",
+          end.get("pid") == b["pid"] and alive(b["pid"]) and (end.get("voice") or {}).get("pid") == b["voice"]["pid"]
+          and (end.get("voice") or {}).get("starts") == b["voice"]["starts"], {"voice": end.get("voice")})
+    check("the session now sees no window", not (end.get("window") or {}).get("client_alive", True), end.get("window"))
+except SystemExit:
+    pass
+finally:
+    jctl("session", "quit")
+    if g is not None and g.poll() is None:
+        g.terminate()
+    time.sleep(1)
+    for pid in mine:
+        if alive(pid):
+            try:
+                os.killpg(pid, signal.SIGKILL)
+            except OSError:
+                pass
+
+bad = [c for c in checks if not c[1]]
+print(f"logs: {OUT}")
+print("WINDOW_HIDE_PASSED" if checks and not bad else f"WINDOW_HIDE_FAILED ({len(bad)})")
+sys.exit(1 if bad or not checks else 0)
