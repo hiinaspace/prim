@@ -234,6 +234,22 @@ def new_engine(prod: Product, label: str):
     return pid
 
 
+def engine_phases(prod: Product) -> list[str]:
+    """The phases the newest engine's window went through, from its own log (the session appends one section
+    per engine, each starting with a `--- time ---` line; see `_refresh` in client/net/room_session.gd)."""
+    for f in (prod.d.rt / "state").rglob("client.log"):
+        try:
+            last = f.read_text(errors="replace").split("\n--- ")[-1]
+        except OSError:
+            continue
+        return [ln.split()[3] for ln in last.splitlines() if ln.startswith("prim: window phase ")]
+    return []
+
+
+def engine_phase_logged(prod: Product, phase: str) -> bool:
+    return phase in engine_phases(prod)
+
+
 def stray_pids(prod: Product):
     """Processes of the product that are not the session, its voice, its room daemon or the launcher."""
     known = {prod.mine[k][0] for k in ("session", "voice", "room", "launcher") if k in prod.mine}
@@ -269,17 +285,20 @@ def show_starts_engine(d, prod, res, name, item, first_pid, double=False, secs=4
     if double and clicked:
         d.click(item, "Show")  # a double click: still one engine
     shown = wait_for(lambda: toplevel_state(d)[0] >= 1, secs)
-    time.sleep(2)
+    # Back in the room, with no join prompt: the new engine's own log says its menu went straight to in_room.
+    in_room = wait_for(lambda: engine_phase_logged(prod, "in_room"), 90)
+    time.sleep(1)
+    no_prompt = "choose" not in engine_phases(prod)  # the host/join screen never showed
     st = prod.status()
     pid = new_engine(prod, name)
     n, top, mini, act = toplevel_state(d)
     one = n == 1 and len(stray_pids(prod)) == 1  # exactly one toplevel, one engine process
     same = (st.get("pid"), st.get("room_pid")) == (before.get("pid"), before.get("room_pid")) and st.get("room") == "up"
     fresh = bool(pid) and pid != first_pid and prod.mine_alive(name)
-    ok = clicked and bool(shown) and one and same and fresh and not mini
+    ok = clicked and bool(shown) and bool(in_room) and no_prompt and one and same and fresh and not mini
     d.screenshot(f"{name}.png")  # kept in the output directory: the window is in the same room (looked at by a person)
     res.add(name, ok, json.dumps({"clicked": clicked, "toplevels": n, "minimized": mini, "engines": len(stray_pids(prod)),
-                                  "new_engine": fresh, "same_session_and_room": same}))
+                                  "new_engine": fresh, "same_session_and_room": same, "engine_in_room": bool(in_room), "no_join_prompt": no_prompt, "phases": engine_phases(prod)}))
     if not ok:
         fail_artifacts(d, prod, "show did not start one new engine in the same session")
     return ok
@@ -354,12 +373,13 @@ def scenario_waybar_dies(args, out: Path, res: Results):
             os.kill(pid, signal.SIGKILL)
         # The session's lost-tray path: with no icon left to click it starts a window again (it shows, it does not quit).
         back = wait_for(lambda: toplevel_state(d)[0] >= 1, 45)
-        time.sleep(2)
+        in_room = wait_for(lambda: engine_phase_logged(prod, "in_room"), 90)
+        time.sleep(1)
         st = prod.status()
         new = new_engine(prod, "engine_back")
         n, top, mini, act = toplevel_state(d)
         session_alive = all(prod.mine_alive(k) for k in ("session", "voice", "room"))
-        ok = bool(back) and n == 1 and not mini and bool(new) and new != first and prod.mine_alive("engine_back") and session_alive \
+        ok = bool(back) and bool(in_room) and n == 1 and not mini and bool(new) and new != first and prod.mine_alive("engine_back") and session_alive \
             and st.get("room") == "up" and not st.get("tray_live", True)
         res.add(name, ok, json.dumps({"toplevels": n, "minimized": mini, "new_engine": bool(new) and new != first,
                                       "session_voice_room_alive": session_alive, "tray_live": st.get("tray_live"), "room": st.get("room")}))

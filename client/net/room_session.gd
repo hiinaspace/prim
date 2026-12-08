@@ -48,6 +48,7 @@ var voice := {} # last session voice state: running, wanted, mic, deaf, state, d
 var session_ready := false
 var tray_live := false # the session has a tray icon (round T1); false until then
 var _raise_seen := -1
+var _logged_phase := ""
 var _report_t := 0.0
 var _t := 0.0
 var _poll := 0.0
@@ -498,7 +499,9 @@ func _refresh() -> void:
 		if not _cancelling:
 			_cancelling = true
 			cancel_start() # stop the daemon so the person can try another invite
-	elif daemon_up or _starting or _session_room == "starting":
+	elif daemon_up or _starting or _session_room == "starting" or _session_room == "up":
+		# (A session whose room is up and a window that has not attached to it yet, as a new engine
+		# after a tray Show: pending, never the host/join screen.)
 		phase = "pending"
 	elif not session_ready and _t < CONNECT_WAIT_S and phase == "connecting":
 		pass
@@ -506,6 +509,11 @@ func _refresh() -> void:
 		phase = "choose"
 		if _session_error != "" and error == "":
 			error = _session_error
+	if phase != _logged_phase:
+		# One line per change in the engine's log: how a new window after a tray Show is seen to have
+		# come back into the same room (tools/test-desktop-tray.py reads it) with no join prompt.
+		_logged_phase = phase
+		print("prim: window phase ", phase, " (member ", me.left(8), ")")
 	var sig := JSON.stringify([phase, error, me, lifecycle, room_name, members, names, invite, voice])
 	if sig != _last:
 		_last = sig
