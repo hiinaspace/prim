@@ -15,6 +15,8 @@ would. Checked from outside, per --scenario:
           the room daemon, voice and the launcher; nothing is left and nothing starts again.
   direct  an engine started by hand (`godot --path client`, no session behind it) starts no
           session: it exits at once with a message, and nothing of Prim is left running.
+  orphan  the launcher (`prim open --wait`) is killed hard, as a dying terminal or test would: the
+          session, room, voice and window go with it; nothing is left orphaned.
   close2  a second close while "hidden" (a compositor that ignored minimize) quits everything.
 
 The closer role of test-session-survive.py covers close with no tray (everything quits).
@@ -26,7 +28,7 @@ from pathlib import Path
 
 ap = argparse.ArgumentParser()
 ap.add_argument("out", nargs="?", default="/tmp/prim-window-hide")
-ap.add_argument("--scenario", choices=["kill", "quit", "close2", "direct"], default="kill",
+ap.add_argument("--scenario", choices=["kill", "quit", "close2", "direct", "orphan"], default="kill",
                 help="see the module docstring")
 args = ap.parse_args()
 
@@ -245,6 +247,14 @@ try:
         time.sleep(6)
         left = [p for p in everything if alive(p)]
         check("and nothing of Prim is left running (window, session, room, voice)", not left and "_error" in jctl("session", "status"), left)
+        raise SystemExit
+
+    if args.scenario == "orphan":
+        os.kill(g.pid, signal.SIGKILL)  # the launcher only (not its group): the tie must do the rest
+        g.wait()
+        gone = wait_for(lambda: not any(alive(p) for p in everything), 15)
+        left = [p for p in everything if alive(p)]
+        check("killing the launcher takes the session, room, voice and window with it", bool(gone) and not left, left)
         raise SystemExit
 
     if args.scenario == "quit":

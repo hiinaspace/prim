@@ -22,7 +22,9 @@ window if it has none and is told how with --client.
 
   --client EXE     the window's program (the Godot engine) and its arguments, for a session
                    that does not know yet; --client-arg A is repeatable
-  --wait           stay until the session ends (a terminal that should hold the run)
+  --wait           stay until the session ends (a terminal that should hold the run). When
+                   this call starts the session, the session is its child, not detached: if
+                   this process dies, the session, room, voice and window go with it.
 ";
 
 pub fn run(args: Vec<String>) -> Result<ExitCode> {
@@ -39,10 +41,50 @@ pub fn run(args: Vec<String>) -> Result<ExitCode> {
         args: args.values("client-arg").into_iter().map(str::to_string).collect(),
         cwd: args.value("client-cwd").map(PathBuf::from),
     });
+    if args.has("wait") && !SessionClient::new(&socket).alive() {
+        if let Some(l) = launch {
+            return run_foreground(&socket, l);
+        }
+    }
     open_window(&socket, launch)?;
     if args.has("wait") {
         wait_for_end(&socket);
     }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// `--wait` with no session running: the session is this process's child, not a detached
+/// one. The launcher is the run (a terminal, prim-try, a test): if it dies, the session dies
+/// with it (parent-death signal / Job Object) and takes the room, voice and window along, so
+/// nothing is left orphaned. It returns when the session ends (Quit in the tray, or a close
+/// with no tray).
+fn run_foreground(socket: &std::path::Path, launch: ClientLaunch) -> Result<ExitCode> {
+    use prim_sys::proc::{spawn_tied, Io, Spawn};
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(prim_client::paths::log_dir().join("session.log"))?;
+    let s = Spawn::new(prim_client::paths::prim_exe())
+        .arg("session")
+        .arg(format!("--socket={}", socket.display()))
+        .args(launch.session_args())
+        .stdout(Io::File(log.try_clone()?))
+        .stderr(Io::File(log));
+    let mut child = spawn_tied(s)?;
+    let sc = SessionClient::new(socket);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !sc.alive() {
+        if let Some(st) = child.try_wait()? {
+            bail!("the Prim session ended before it started ({st}); see session.log");
+        }
+        if Instant::now() > deadline {
+            bail!("the Prim session did not start");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // An error here returns, and the session (our child) goes with this process.
+    open_window(socket, Some(launch))?;
+    let _ = child.wait();
     Ok(ExitCode::SUCCESS)
 }
 

@@ -705,6 +705,8 @@ def wait_room(env: dict, name: str, secs: float = 20) -> dict:
 def pair_up(build: Path, env: dict, voice: str, fresh: bool) -> dict[str, dict]:
     """Bring both profiles into one room; returns their envs. Reuses whatever is already up."""
     envs = {n: profile_env(env, n) for n in PAIR}
+    for e in envs.values():
+        e["PRIM_CLOSE_KEEPS_SESSION"] = "1"  # closing a window must not leave the room (read by the session's window)
     for n in PAIR:
         stop_stale_sessions(build, profile_socket(n))
     if fresh:
@@ -840,8 +842,8 @@ def client_cmd(build: Path, env: dict, xr: bool, rest: list[str]) -> list[str]:
     would otherwise open its own session on the headset's runtime, and under `--pair --xr` that
     second session can take the headset's focus from the VR client. stage() and env_for() already
     did what run-client does before it starts the engine."""
-    # A directly started engine (VR, --pair, commits from before `prim open`) is a dev run: it may
-    # start the session it attaches to. The desktop product goes through `prim open`.
+    # Only for a bundle from before `prim open`: a directly started engine is a dev run that may
+    # start the session it attaches to. Everything else goes through session_open_cmd.
     env["PRIM_DEV_ENSURE_SESSION"] = "1"
     runner = build / "tools/run-client"
     if xr and runner.exists():
@@ -850,19 +852,23 @@ def client_cmd(build: Path, env: dict, xr: bool, rest: list[str]) -> list[str]:
     return [env["PRIM_GODOT"], *([] if xr else ["--xr-mode", "off"]), "--path", "client", "--", *mode, *rest]
 
 
-def session_open_cmd(build: Path, env: dict, rest: list[str]) -> list[str] | None:
-    """`prim open` with the engine command, or None when this bundle's prim predates it."""
+def session_open_cmd(build: Path, env: dict, rest: list[str], xr: bool = False) -> list[str] | None:
+    """`prim open` with the engine command, or None when this bundle's prim predates it. Every
+    mode (desktop, VR, each --pair profile) goes through it: the session starts the window and the
+    window never starts a session. A VR window asks for OpenXR (`--require-xr`) and leaves the
+    project's OpenXR on; a desktop one turns it off so it never opens a session on the headset."""
     prim = env["PRIM_BIN"]
     p = subprocess.run([prim, "open", "--help"], text=True, capture_output=True)
     if "prim open" not in p.stderr:
         return None
-    engine_args = ["--xr-mode", "off", "--path", "client", "--", "--desktop", *rest]
+    engine_args = ["--path", "client", "--", "--require-xr", *rest] if xr else ["--xr-mode", "off", "--path", "client", "--", "--desktop", *rest]
     return [prim, "open", "--wait", "--client", env["PRIM_GODOT"], "--client-cwd", str(build),
             *[f"--client-arg={x}" for x in engine_args]]
 
 
 def launch_client(build: Path, env: dict, xr: bool, rest: list[str]) -> LoggedClient:
-    return LoggedClient(client_cmd(build, env, xr, rest), build, env, xr)
+    # Through `prim open`; only a bundle that predates it falls back to a directly started engine.
+    return LoggedClient(session_open_cmd(build, env, rest, xr) or client_cmd(build, env, xr, rest), build, env, xr)
 
 
 def pair(build: Path, env: dict, a) -> int:
@@ -1061,6 +1067,7 @@ def main() -> int:
         cmd = session_open_cmd(build, env, rest)
         if cmd:
             os.execve(cmd[0], cmd, env)
+    # VR (and the fallback for old bundles): logged, so a client that quits at once is diagnosable.
     return launch_client(build, env, a.xr, rest).wait()
 
 

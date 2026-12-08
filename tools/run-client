@@ -15,11 +15,11 @@
 #   4. starts the client with --desktop (use --xr for VR; if OpenXR then fails to start, it exits 3
 #      with the reason instead of opening a desktop window)
 #
-# On the desktop the window is the session's child (`prim open`): the session shows a tray
-# icon, closing the window hides it, Quit in the tray ends everything, and with no tray host
-# closing quits as before. --own-window (and --xr) start the engine directly instead, as
-# before the tray round; that is a dev run (PRIM_DEV_ENSURE_SESSION=1: the engine may start the
-# session), closing it quits, and nothing is hidden. The product is `prim open`.
+# The window is the session's child (`prim open`), on the desktop and in VR (--xr): the session
+# shows a tray icon, closing the window hides it, Quit in the tray ends everything, and with no
+# tray host closing quits. Only --own-window starts the engine directly: a dev run
+# (PRIM_DEV_ENSURE_SESSION=1: the engine may start the session), closing it quits, nothing is
+# hidden. The product is `prim open`.
 # GPU work stays short on purpose: the iGPU also drives the desktop (long compute
 # submissions reset the ring), so this never adds headless render loops or capture.
 set -euo pipefail
@@ -84,12 +84,17 @@ fi
 if [[ -z ${DISPLAY:-} && -z ${WAYLAND_DISPLAY:-} && -S /tmp/.X11-unix/X0 ]]; then export DISPLAY=:0; fi
 mode=(--desktop)
 (( xr )) && mode=(--require-xr) # asked for VR: failing to start OpenXR is an error, not a desktop window
-if (( xr || own )); then
-    # A direct start is a dev run: it may start the session it attaches to (the VR path still does).
+if (( own )); then
+    # A direct start is a dev run: it may start the session it attaches to.
     export PRIM_DEV_ENSURE_SESSION=1
     exec "$godot" --path client -- "${mode[@]}" "${godot_args[@]}"
 fi
-# The session starts the engine and holds the run until Quit (a terminal that ran this stays).
-cargs=(--client-arg=--xr-mode --client-arg=off --client-arg=--path --client-arg=client --client-arg=-- --client-arg=--desktop)
+# The session starts the engine and holds the run until Quit (a terminal that ran this stays;
+# if it dies, the session and everything under it go too). VR keeps OpenXR on and asks for it.
+if (( xr )); then
+    cargs=(--client-arg=--path --client-arg=client --client-arg=-- --client-arg=--require-xr)
+else
+    cargs=(--client-arg=--xr-mode --client-arg=off --client-arg=--path --client-arg=client --client-arg=-- --client-arg=--desktop)
+fi
 for a in "${godot_args[@]}"; do cargs+=("--client-arg=$a"); done
 exec "$PRIM_BIN" open --wait --client "$godot" --client-cwd "$root" "${cargs[@]}"
