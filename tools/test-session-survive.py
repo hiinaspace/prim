@@ -147,6 +147,27 @@ def learn_supervisors():
             remember(int(w[4]))
 
 
+def die_with_parent():
+    """In a child, before exec: the kernel kills it when this script dies."""
+    import ctypes
+    ctypes.CDLL(None, use_errno=True).prctl(1, signal.SIGKILL)  # PR_SET_PDEATHSIG
+
+
+def ppid_of(pid):
+    try:
+        return int(Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[1])
+    except (OSError, IndexError, ValueError):
+        return None
+
+
+def kill_window(pid, session_pid):
+    """SIGKILL the window the session reported, but only while it is still the very process we
+    recorded for that pid (same start time) and still the session's child. Anything else (a pid
+    that was reused) is never signalled."""
+    if mine_alive(pid) and ppid_of(pid) == session_pid:
+        os.kill(pid, signal.SIGKILL)
+
+
 def pid_alive(pid):
     try:
         os.kill(pid, 0)
@@ -159,6 +180,10 @@ _l = importlib.machinery.SourceFileLoader("prim_try", str(ROOT / "tools/prim-try
 prim_try = importlib.util.module_from_spec(importlib.util.spec_from_loader("prim_try", _l))
 _l.exec_module(prim_try)
 _launches = [0]
+
+
+def jctl_status_pid():
+    return jctl(sock_a, "session", "status").get("pid")
 
 
 def window_pid():
@@ -189,7 +214,7 @@ def start_godot(role, log, extra_env=None):
     rest = ["--role", role, "--test-dir", str(OUT), "--socket", str(sock_a), "--name", "Godot-default"]
     cmd = prim_try.session_open_cmd(ROOT, env, rest)
     assert cmd, "prim open is missing"
-    p = subprocess.Popen(cmd, cwd=ROOT, env=env, stdout=open(OUT / log, "w"), stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
+    p = subprocess.Popen(cmd, cwd=ROOT, env=env, stdout=open(OUT / log, "w"), stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True, preexec_fn=die_with_parent)
     remember(p.pid)
     return p
 
@@ -221,7 +246,7 @@ try:
         [str(prim), "room", "join", info["token"], "--socket", str(sock_b), "--rt-socket", str(OUT / "b/rt.sock"),
          "--relay", "none", "--bind", "127.0.0.1:0", "--state-dir", str(OUT / "b/room-state"),
          "--peer-addr", f"{info['key']}=127.0.0.1:{pa}"],
-        env=penv, stdout=open(OUT / "peer.log", "w"), stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
+        env=penv, stdout=open(OUT / "peer.log", "w"), stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True, preexec_fn=die_with_parent)
     remember(peer.pid)
     end = time.time() + 60
     before = snapshot()
@@ -236,7 +261,7 @@ try:
     # --- the property: kill the client mid-call -------------------------------------------
     w1 = window_pid()
     remember(w1)
-    os.kill(w1, signal.SIGKILL)  # the window, hard; the session that started it carries on
+    kill_window(w1, jctl_status_pid())  # the window, hard; the session that started it carries on
     wait_for_dead = time.time() + 10
     while pid_alive(w1) and time.time() < wait_for_dead:
         time.sleep(0.1)
@@ -267,7 +292,7 @@ try:
     w2 = window_pid()
     if w2:
         remember(w2)
-        os.kill(w2, signal.SIGKILL)  # the reattached window goes; the closers below launch their own
+        kill_window(w2, jctl_status_pid())  # the reattached window goes; the closers below launch their own
         t_end = time.time() + 10
         while pid_alive(w2) and time.time() < t_end:
             time.sleep(0.1)

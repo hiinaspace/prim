@@ -39,6 +39,11 @@ impl Window {
         Window { launch, room_socket, child: None, want_visible: true, visible: false, seen: None, raise_seq: 0 }
     }
 
+    /// Is `pid` the window process this session started?
+    pub fn is_child(&self, pid: u32) -> bool {
+        self.child.as_ref().is_some_and(|c| c.id() == pid)
+    }
+
     pub fn client_alive(&self) -> bool {
         self.child.is_some() || self.seen.is_some_and(|t| t.elapsed() < SEEN_FOR)
     }

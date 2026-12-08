@@ -59,6 +59,7 @@ var _starting := false
 ## Started by a session (`prim open`): that session is this window's parent and the only one it talks to.
 var session_owned := OS.get_environment("PRIM_SESSION_CLIENT") == "1"
 var _lost_n := 0 # consecutive failed replies from the session
+var _hiding := false # a hide request is in flight: a close that arrives now is the second one
 var _quitting := false # this window is ending (asked to, or the session said it is quitting): never start another session
 var _prev_fps := 0
 var _session_room := "none"
@@ -115,9 +116,9 @@ func _gone(msg: String) -> void:
 	if _quitting:
 		return
 	_quitting = true
+	# Printed (the launcher's terminal and client.log carry it) and then out: no dialog, which
+	# blocks until answered and would keep a hidden or unattended window alive.
 	printerr("prim: ", msg)
-	if DisplayServer.get_name() != "headless":
-		OS.alert(msg, "Prim")
 	get_tree().quit(2)
 
 
@@ -226,9 +227,10 @@ func on_close_request() -> void:
 		# A directly started engine (dev): no session of ours stands behind the window, so close
 		# means quit and nothing is ever hidden.
 		leave_and_quit()
-	elif hidden:
-		# Closed again while "hidden": the window is evidently still on screen (a compositor
-		# that ignores minimize), so a second close is the way out.
+	elif hidden or _hiding:
+		# Closed again while "hidden" (or before the hide was answered): the window is evidently
+		# still on screen (a compositor that ignores minimize, or a fast second click), so a
+		# second close is the way out.
 		leave_and_quit()
 	elif get_viewport().use_xr:
 		if tray_live:
@@ -243,10 +245,14 @@ func on_close_request() -> void:
 ## The session decides (it knows whether an icon is live right now; the cached `tray_live` can be
 ## stale): it accepts the hide only with a live icon, and otherwise this is a close with no tray.
 func hide_window() -> void:
-	if hidden:
+	if hidden or _hiding:
 		return
+	_hiding = true
 	_request("hide_window", "", [], func(d):
+		_hiding = false
 		var w: Dictionary = d.get("window", {})
+		if _quitting:
+			return
 		if d.get("ok", false) and d.get("tray_live", false) and not w.get("want_visible", true):
 			_minimize()
 			_apply_session(d)

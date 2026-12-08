@@ -281,6 +281,16 @@ impl Rig {
     }
 
     fn start_with(dir: tempfile::TempDir, bus: Option<&Bus>, client: &[&str]) -> Rig {
+        Rig::start_inner(dir, bus, client, false)
+    }
+
+    /// As `start_with`, but the session enforces who may ask to hide: only its own window process
+    /// (the other tests let any caller, so they can play the window from the test).
+    fn start_strict(dir: tempfile::TempDir, bus: Option<&Bus>, client: &[&str]) -> Rig {
+        Rig::start_inner(dir, bus, client, true)
+    }
+
+    fn start_inner(dir: tempfile::TempDir, bus: Option<&Bus>, client: &[&str], strict: bool) -> Rig {
         let sock = dir.path().join("run/room.sock");
         std::fs::create_dir_all(sock.parent().unwrap()).unwrap();
         std::fs::create_dir_all(dir.path().join("xdg")).unwrap();
@@ -290,6 +300,7 @@ impl Rig {
             .args(client)
             .env("PRIM_BIN", PRIM)
             .env("PRIM_SESSION_VOICE_TEST", "1")
+            .env("PRIM_SESSION_HIDE_FROM_ANY", if strict { "0" } else { "1" })
             .env("PRIM_SESSION_TRAY_PRIVATE_BUS", "1")
             .env("XDG_STATE_HOME", dir.path().join("state"))
             .env_remove("DBUS_SESSION_BUS_ADDRESS")
@@ -804,4 +815,97 @@ fn a_quitting_session_says_so_for_a_moment_and_restarts_nothing() {
     assert_ne!(st.room, "up", "the room was brought back while quitting");
     assert!(!st.voice.running, "voice was brought back while quitting");
     wait_for(20, "the session ends", || rig.session.try_wait().ok().flatten());
+}
+
+
+/// Who may hide the window: the kernel-reported process the session started, nobody else. A second
+/// engine that inherited a window's environment (or `prim ctl`, or any other process) asking to hide
+/// is told no, and its caller then quits instead (see `hide_window` in room_session.gd).
+#[test]
+fn hide_is_refused_from_any_process_but_the_window_the_session_started() {
+    let dir = tmp();
+    let bus = Bus::start(dir.path());
+    let _desk = Desktop::start(&bus);
+    let rig = Rig::start_strict(dir, Some(&bus), &["--client=sleep", "--client-arg=600"]);
+    rig.wait_tray(true);
+    rig.show();
+    rig.wait_client();
+    rig.call(SessionRequest::WindowReport { visible: true });
+    let st = rig.call(SessionRequest::HideWindow); // from this test process, which is not the window
+    assert!(st.window.want_visible, "a hide from a process that is not the window was accepted");
+}
+
+/// ... and accepted from the window process itself: here the window is `prim ctl session hide`
+/// exec'd as the session's own child, so the peer the session sees is exactly its child.
+#[test]
+fn hide_is_accepted_from_the_window_the_session_started() {
+    let dir = tmp();
+    let bus = Bus::start(dir.path());
+    let _desk = Desktop::start(&bus);
+    let script = "exec \"$PRIM_BIN\" ctl --socket \"$PRIM_SOCKET\" session hide";
+    let rig = Rig::start_strict(dir, Some(&bus), &["--client=sh", "--client-arg=-c", &format!("--client-arg={script}")]);
+    rig.wait_tray(true);
+    rig.show();
+    wait_for(15, "the window process asked to hide and was heard", || (!rig.status().window.want_visible).then_some(()));
+}
+
+/// `prim open --wait` starts the session as its own child. If that session dies before the window
+/// is shown, the launcher fails: it never starts a detached replacement and waits on nothing.
+#[test]
+fn a_wait_launcher_whose_session_dies_first_fails_and_starts_no_other() {
+    let dir = tmp();
+    std::fs::create_dir_all(dir.path().join("xdg")).unwrap();
+    let sock = dir.path().join("run/room.sock");
+    std::fs::create_dir_all(sock.parent().unwrap()).unwrap();
+    let sweep = Sweep::new(dir.path());
+    let mut open = open_cmd(dir.path(), &sock, true)
+        .arg("--wait")
+        .env("PRIM_OPEN_TEST_KILL_SESSION", "1")
+        .spawn()
+        .unwrap();
+    let mut code = None;
+    for _ in 0..200 {
+        if let Some(st) = open.try_wait().unwrap() {
+            code = Some(st);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    sweep.note();
+    if code.is_none() {
+        let _ = open.kill();
+        let _ = open.wait();
+    }
+    let code = code.expect("the launcher is still waiting on a session that is gone");
+    assert!(!code.success(), "the launcher reported success with no session");
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(lock_holders(dir.path()).is_empty(), "a session was started to replace the dead one");
+    assert!(!SessionClient::new(&sock).alive(), "something answers on the socket");
+}
+
+
+/// Plain `prim open` (a desktop entry, the friend build) is a tray app: its launcher exits and the
+/// session stays; a second `prim open` shows the same window and starts nothing new.
+#[test]
+fn plain_open_leaves_the_session_up_and_a_second_open_raises_the_same_window() {
+    let dir = tmp();
+    std::fs::create_dir_all(dir.path().join("xdg")).unwrap();
+    let sock = dir.path().join("run/room.sock");
+    std::fs::create_dir_all(sock.parent().unwrap()).unwrap();
+    let sweep = Sweep::new(dir.path());
+    let st = open_cmd(dir.path(), &sock, true).status().unwrap();
+    sweep.note();
+    assert!(st.success(), "the first open failed");
+    let sc = SessionClient::new(&sock);
+    let first = sc.status().expect("the session outlives the launcher");
+    let window = wait_for(15, "the window starts", || sc.status().ok().and_then(|s| s.window.client_pid));
+    let holders = lock_holders(dir.path());
+    assert_eq!(holders.len(), 1, "one session");
+    let st = open_cmd(dir.path(), &sock, false).status().unwrap(); // no --client: it must not need one
+    assert!(st.success(), "the second open failed");
+    let again = sc.status().unwrap();
+    assert_eq!(again.pid, first.pid, "a second session answers");
+    assert_eq!(again.window.client_pid, Some(window), "the window was replaced, not raised");
+    assert!(again.window.raise_seq > first.window.raise_seq, "the window was not asked to come forward");
+    assert_eq!(lock_holders(dir.path()), holders, "something new started");
 }

@@ -15,6 +15,12 @@ use std::path::Path;
 
 pub use imp::{bind, connect, connect_expecting, Listener, Stream};
 
+/// The process on the other end of a connection this process accepted, as the kernel reports it
+/// (Linux: `SO_PEERCRED`). `None` where that is not known (Windows pipes here).
+pub fn peer_pid(s: &Stream) -> Option<u32> {
+    imp::peer_pid(s)
+}
+
 /// Tokio flavour of the same endpoints.
 pub mod aio {
     pub use super::imp::aio::*;
@@ -37,6 +43,15 @@ mod imp {
 
     pub fn alive(path: &Path) -> bool {
         connect(path).is_ok()
+    }
+
+    pub fn peer_pid(s: &Stream) -> Option<u32> {
+        use std::os::fd::AsRawFd;
+        let mut cred = libc::ucred { pid: 0, uid: 0, gid: 0 };
+        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        // SAFETY: a valid socket and a correctly sized out buffer.
+        let r = unsafe { libc::getsockopt(s.as_raw_fd(), libc::SOL_SOCKET, libc::SO_PEERCRED, &mut cred as *mut _ as *mut libc::c_void, &mut len) };
+        (r == 0 && cred.pid > 0).then_some(cred.pid as u32)
     }
 
     /// Connect only if the process serving the socket is `pid` (kernel-reported peer
@@ -103,6 +118,11 @@ mod imp {
 
     pub fn alive(path: &Path) -> bool {
         crate::pipe::alive(path)
+    }
+
+    /// Not known on a pipe here: a caller that needs it is refused (there is no tray to hide to).
+    pub fn peer_pid(_: &Stream) -> Option<u32> {
+        None
     }
 
     /// Nothing to remove: a pipe name exists exactly as long as its server does.

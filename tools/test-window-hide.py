@@ -17,6 +17,10 @@ would. Checked from outside, per --scenario:
           session: it exits at once with a message, and nothing of Prim is left running.
   orphan  the launcher (`prim open --wait`) is killed hard, as a dying terminal or test would: the
           session, room, voice and window go with it; nothing is left orphaned.
+  rapid   two closes in the same frame (a fast double click), before the hide is answered:
+          the second must not be swallowed; everything quits.
+  lost    the hidden window loses contact with a session that is still alive but not answering
+          (stopped): the window exits by itself, with no dialog to wait on.
   close2  a second close while "hidden" (a compositor that ignored minimize) quits everything.
 
 The closer role of test-session-survive.py covers close with no tray (everything quits).
@@ -28,7 +32,7 @@ from pathlib import Path
 
 ap = argparse.ArgumentParser()
 ap.add_argument("out", nargs="?", default="/tmp/prim-window-hide")
-ap.add_argument("--scenario", choices=["kill", "quit", "close2", "direct", "orphan"], default="kill",
+ap.add_argument("--scenario", choices=["kill", "quit", "close2", "rapid", "lost", "direct", "orphan"], default="kill",
                 help="see the module docstring")
 args = ap.parse_args()
 
@@ -119,11 +123,24 @@ def learn_supervisors():
             remember(int(w[4]))
 
 
+def die_with_parent():
+    """In the child, before exec: the kernel kills it when this script dies."""
+    import ctypes
+    ctypes.CDLL(None, use_errno=True).prctl(1, signal.SIGKILL)  # PR_SET_PDEATHSIG
+
+
+def close_window():
+    """What a click on the window's X does: the hider role takes the file and closes its window."""
+    (OUT / "close-now").write_text("1")
+    wait_for(lambda: not (OUT / "close-now").exists(), 10)
+
+
 def alive(pid):
+    """Running (a zombie, ended but not yet reaped by its parent, is not)."""
     try:
         os.kill(pid, 0)
-        return True
-    except (OSError, TypeError):
+        return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] != "Z"
+    except (OSError, TypeError, IndexError):
         return False
 
 
@@ -185,8 +202,9 @@ def window_pid():
 
 
 try:
+    # Tied to this script: if the script is killed the launcher dies, and its tied session with it.
     g = subprocess.Popen(cmd, cwd=ROOT, env=env, stdout=open(OUT / "godot.log", "w"), stderr=subprocess.STDOUT,
-                         stdin=subprocess.DEVNULL, start_new_session=True)
+                         stdin=subprocess.DEVNULL, start_new_session=True, preexec_fn=die_with_parent)
     remember(g.pid)
     up = wait_for(lambda: drop("hider.json"), 120)
     check("room up, voice running, session reports a live tray", up and up["tray_live"], up)
@@ -226,7 +244,7 @@ try:
         f = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
         return (int(f[11]) + int(f[12])) / os.sysconf("SC_CLK_TCK")
 
-    jctl("session", "hide")
+    close_window()
     wait_for(lambda: (lambda s: s if (s.get("window") or {}).get("client_alive") and not s["window"]["visible"] else None)(jctl("session", "status")), 10)
     time.sleep(1.5)
     c0 = cpu_s(godot_pid)
@@ -239,9 +257,9 @@ try:
     if args.scenario == "close2":
         # Hidden, but the window is still on screen (a compositor that ignores minimize): the
         # user's next close must be a way out, not a no-op.
-        jctl("session", "hide")
+        close_window()
         wait_for(lambda: (lambda s: s if (s.get("window") or {}).get("client_alive") and not s["window"]["visible"] else None)(jctl("session", "status")), 10)
-        (OUT / "close-now").write_text("1")  # the role closes its window once more
+        close_window()  # the role closes its window once more
         gone = wait_for(lambda: not alive(godot_pid), 12)
         check("a second close while hidden quits the window", bool(gone), godot_pid)
         time.sleep(6)
@@ -249,8 +267,32 @@ try:
         check("and nothing of Prim is left running (window, session, room, voice)", not left and "_error" in jctl("session", "status"), left)
         raise SystemExit
 
+    if args.scenario == "rapid":
+        (OUT / "close-twice").write_text("1")  # both closes in one frame: no waiting for the hide
+        gone = wait_for(lambda: not alive(godot_pid), 15)
+        check("two rapid closes quit the window (the second is not swallowed by the pending hide)", bool(gone), godot_pid)
+        time.sleep(6)
+        left = [p for p in everything if alive(p)]
+        check("and nothing of Prim is left running", not left and "_error" in jctl("session", "status"), left)
+        raise SystemExit
+
+    if args.scenario == "lost":
+        close_window()
+        wait_for(lambda: (lambda s: s if (s.get("window") or {}).get("client_alive") and not s["window"]["visible"] else None)(jctl("session", "status")), 10)
+        sp = before.get("pid")
+        if mine_alive(sp):
+            os.kill(sp, signal.SIGSTOP)  # alive, not answering
+        try:
+            gone = wait_for(lambda: not alive(godot_pid), 60)
+        finally:
+            if mine_alive(sp):
+                os.kill(sp, signal.SIGCONT)
+        check("a hidden window that loses contact with a living session exits by itself", bool(gone), godot_pid)
+        raise SystemExit
+
     if args.scenario == "orphan":
-        os.kill(g.pid, signal.SIGKILL)  # the launcher only (not its group): the tie must do the rest
+        if mine_alive(g.pid):
+            os.kill(g.pid, signal.SIGKILL)  # the launcher only (not its group): the tie must do the rest
         g.wait()
         gone = wait_for(lambda: not any(alive(p) for p in everything), 15)
         left = [p for p in everything if alive(p)]
@@ -272,7 +314,8 @@ try:
         raise SystemExit
 
     # Godot killed hard: the session and the voice go on.
-    os.kill(godot_pid, signal.SIGKILL)
+    if mine_alive(godot_pid):
+        os.kill(godot_pid, signal.SIGKILL)
     time.sleep(3)
     end = jctl("session", "status")
     check("after SIGKILL of Godot: same session, same voice, still running",

@@ -705,8 +705,11 @@ def wait_room(env: dict, name: str, secs: float = 20) -> dict:
 def pair_up(build: Path, env: dict, voice: str, fresh: bool) -> dict[str, dict]:
     """Bring both profiles into one room; returns their envs. Reuses whatever is already up."""
     envs = {n: profile_env(env, n) for n in PAIR}
+    # --pair is a dev mode: its sessions are started by `prim ctl session ensure` and its headless
+    # check starts bare engines, so the dev flag is set on purpose (the windows themselves still
+    # go through `prim open`, and a session-owned window ignores it).
     for e in envs.values():
-        e["PRIM_CLOSE_KEEPS_SESSION"] = "1"  # closing a window must not leave the room (read by the session's window)
+        e["PRIM_DEV_ENSURE_SESSION"] = "1"
     for n in PAIR:
         stop_stale_sessions(build, profile_socket(n))
     if fresh:
@@ -852,15 +855,28 @@ def client_cmd(build: Path, env: dict, xr: bool, rest: list[str]) -> list[str]:
     return [env["PRIM_GODOT"], *([] if xr else ["--xr-mode", "off"]), "--path", "client", "--", *mode, *rest]
 
 
+def bundle_has_open(build: Path) -> bool:
+    """Decided from the bundle's own files, not from running its binary: its run-client uses
+    `prim open` from the commit that introduced it."""
+    try:
+        return "open --wait" in (build / "tools/run-client").read_text()
+    except OSError:
+        return False
+
+
 def session_open_cmd(build: Path, env: dict, rest: list[str], xr: bool = False) -> list[str] | None:
     """`prim open` with the engine command, or None when this bundle's prim predates it. Every
     mode (desktop, VR, each --pair profile) goes through it: the session starts the window and the
     window never starts a session. A VR window asks for OpenXR (`--require-xr`) and leaves the
     project's OpenXR on; a desktop one turns it off so it never opens a session on the headset."""
     prim = env["PRIM_BIN"]
+    if not bundle_has_open(build):
+        return None  # a bundle from before `prim open`: the dev fallback is for this case only
     p = subprocess.run([prim, "open", "--help"], text=True, capture_output=True)
     if "prim open" not in p.stderr:
-        return None
+        # The bundle says it has `prim open` and its binary does not answer: fail closed. Falling
+        # back to a bare engine here would start the product the way it must no longer start.
+        die(f"this bundle has `prim open` but `{prim} open --help` did not answer (exit {p.returncode}); not starting a bare engine")
     engine_args = ["--path", "client", "--", "--require-xr", *rest] if xr else ["--xr-mode", "off", "--path", "client", "--", "--desktop", *rest]
     return [prim, "open", "--wait", "--client", env["PRIM_GODOT"], "--client-cwd", str(build),
             *[f"--client-arg={x}" for x in engine_args]]
@@ -878,14 +894,15 @@ def pair(build: Path, env: dict, a) -> int:
         for e in envs.values():
             e["DISPLAY"] = ":0"
     for i, e in enumerate(envs.values()):
-        e["PRIM_CLOSE_KEEPS_SESSION"] = "1"  # closing a window must not leave the room
         e.setdefault("PRIM_SPAWN_X", ("-0.9", "0.9")[i % 2])  # start side by side, not inside each other
     if a.check:
         return pair_check(build, envs)
     procs = []
     for i, n in enumerate(PAIR):
         say(f"opening {n} ({envs[n]['PRIM_NAME']}){' in the headset' if a.xr and i == 0 else ''}")
-        procs.append(launch_client(build, envs[n], a.xr and i == 0, a.rest))
+        # `--keep-session` is on this window's command line, not in the session's environment: a
+        # later `--profile` relaunch (a new window) does not inherit it.
+        procs.append(launch_client(build, envs[n], a.xr and i == 0, [*a.rest, "--keep-session"]))
     say("close a window and its session stays; `prim-try --pair` reopens it. "
         "`prim-try --pair --stop` ends both.")
     codes = []

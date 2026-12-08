@@ -12,6 +12,7 @@ description = "The session supervisor (`prim session`): starts and keeps the roo
 mutant-tray-quit-noop = []
 mutant-hide-leaves-room = []
 mutant-window-death-quits = []
+mutant-hide-from-anyone = []
 
 [dependencies]
 anyhow = "1"

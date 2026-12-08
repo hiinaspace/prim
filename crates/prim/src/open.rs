@@ -71,9 +71,11 @@ fn run_foreground(socket: &std::path::Path, launch: ClientLaunch) -> Result<Exit
         .stdout(Io::File(log.try_clone()?))
         .stderr(Io::File(log));
     let mut child = spawn_tied(s)?;
-    let sc = SessionClient::new(socket);
+    // Only the session this process started: its pid is checked on every connection.
+    let mut sc = SessionClient::new(socket);
+    sc.expect_pid = Some(child.id());
     let deadline = Instant::now() + Duration::from_secs(10);
-    while !sc.alive() {
+    while sc.status().is_err() {
         if let Some(st) = child.try_wait()? {
             bail!("the Prim session ended before it started ({st}); see session.log");
         }
@@ -82,10 +84,29 @@ fn run_foreground(socket: &std::path::Path, launch: ClientLaunch) -> Result<Exit
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    // An error here returns, and the session (our child) goes with this process.
-    open_window(socket, Some(launch))?;
+    // Test hook (tests/tray.rs): the session dies between "ready" and "show the window".
+    if std::env::var_os("PRIM_OPEN_TEST_KILL_SESSION").is_some_and(|v| v == "1") {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    // From here no session is ever started by this process but the one it holds: if that one is
+    // gone the call fails (and nothing detached replaces it); an error returns, and the session,
+    // if still running, goes with this process.
+    let st = match sc.call(&SessionRequest::ShowWindow { launch: Some(launch) }) {
+        Ok(st) => st,
+        Err(e) => bail!("the Prim session ended before its window was shown: {e}"),
+    };
+    println!("{}", started_line(&st));
     let _ = child.wait();
     Ok(ExitCode::SUCCESS)
+}
+
+fn started_line(st: &prim_client::session::SessionStatus) -> String {
+    format!(
+        "Prim is running (session {}){}.",
+        st.pid,
+        if st.tray_live { "; it stays in the tray when you close the window, Quit is in the tray menu" } else { "; closing the window quits it" }
+    )
 }
 
 /// Start the session if none runs and have it show the window; prints one line about it.
@@ -109,11 +130,7 @@ pub fn open_window(socket: &std::path::Path, launch: Option<ClientLaunch>) -> Re
             bail!("{e}")
         }
     };
-    println!(
-        "Prim is running (session {}){}.",
-        st.pid,
-        if st.tray_live { "; it stays in the tray when you close the window, Quit is in the tray menu" } else { "; closing the window quits it" }
-    );
+    println!("{}", started_line(&st));
     Ok(st)
 }
 

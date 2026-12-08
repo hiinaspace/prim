@@ -184,10 +184,18 @@ func _hider() -> void:
 	_drop("hidden.json", {"hidden": session.hidden})
 	await _wait(func(): return not session.hidden, 40.0) # the driver's `prim ctl session show`
 	_drop("shown.json", {"hidden": session.hidden})
-	# The driver can have the window closed once more (what a click on its X does).
-	if await _wait(func(): return FileAccess.file_exists(_file("close-now")), 25.0):
-		session.on_close_request()
-	await get_tree().create_timer(30.0).timeout
+	# The driver has the window closed (what a click on its X does): `close-now` once, `close-twice`
+	# twice in the same frame (a fast double click). Each is taken once, in any order, for 60 s.
+	var until := Time.get_ticks_msec() + 60000
+	while Time.get_ticks_msec() < until and is_inside_tree():
+		if FileAccess.file_exists(_file("close-twice")):
+			DirAccess.remove_absolute(_file("close-twice"))
+			session.on_close_request()
+			session.on_close_request()
+		elif FileAccess.file_exists(_file("close-now")):
+			DirAccess.remove_absolute(_file("close-now"))
+			session.on_close_request()
+		await get_tree().create_timer(0.1).timeout
 
 
 func _host() -> void:

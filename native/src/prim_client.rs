@@ -438,8 +438,15 @@ impl PrimClient {
                     return;
                 }
                 // Dev only (`PRIM_DEV_ENSURE_SESSION`, see room_session.gd): start one if none runs.
+                // Enforced here, so no script in the engine can start a session by itself.
                 "ensure" => {
-                    let _ = tx.send((id, sc.ensure_running(&sock).map_err(|e| e.to_string())));
+                    let args: Vec<String> = std::env::args().collect();
+                    let r = if may_start_session(|k| std::env::var(k).ok(), &args) {
+                        sc.ensure_running(&sock).map_err(|e| e.to_string())
+                    } else {
+                        Err("this window does not start a Prim session; start Prim with `prim open` (a dev run sets PRIM_DEV_ENSURE_SESSION=1)".to_string())
+                    };
+                    let _ = tx.send((id, r));
                     return;
                 }
                 "status" => SessionRequest::Status,
@@ -691,5 +698,48 @@ impl PrimEvents {
     #[func]
     fn mono_us() -> i64 {
         prim_events::mono_us() as i64
+    }
+}
+
+
+/// May this engine start a session by itself? Never when a session started it (`prim open`);
+/// otherwise only a dev run that asked for it: `PRIM_DEV_ENSURE_SESSION=1`, `--ensure-session`,
+/// or a test role (`--role`, `--verify`). Mirrors `_may_start_session` in room_session.gd, and this
+/// copy is the one that is enforced.
+pub fn may_start_session(env: impl Fn(&str) -> Option<String>, args: &[String]) -> bool {
+    if env("PRIM_SESSION_CLIENT").as_deref() == Some("1") {
+        return false;
+    }
+    env("PRIM_DEV_ENSURE_SESSION").as_deref() == Some("1")
+        || args.iter().any(|a| matches!(a.as_str(), "--ensure-session" | "--role" | "--verify"))
+}
+
+#[cfg(test)]
+mod session_start_tests {
+    use super::may_start_session;
+
+    fn run(env: &[(&str, &str)], args: &[&str]) -> bool {
+        let e: Vec<(String, String)> = env.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        let a: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        may_start_session(|k| e.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone()), &a)
+    }
+
+    #[test]
+    fn a_bare_engine_never_starts_a_session() {
+        assert!(!run(&[], &["godot", "--path", "client", "--", "--desktop"]));
+        assert!(!run(&[("PRIM_DEV_ENSURE_SESSION", "0")], &[]));
+    }
+
+    #[test]
+    fn only_an_explicit_dev_request_may() {
+        assert!(run(&[("PRIM_DEV_ENSURE_SESSION", "1")], &[]));
+        assert!(run(&[], &["--", "--ensure-session"]));
+        assert!(run(&[], &["--", "--role", "hider"]));
+        assert!(run(&[], &["--", "--verify"]));
+    }
+
+    #[test]
+    fn a_window_a_session_started_never_does_even_with_the_flag_inherited() {
+        assert!(!run(&[("PRIM_SESSION_CLIENT", "1"), ("PRIM_DEV_ENSURE_SESSION", "1")], &["--role", "x"]));
     }
 }
