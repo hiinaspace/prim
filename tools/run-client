@@ -12,7 +12,8 @@
 #   2. stages target/debug/libprim_native.so into client/bin/linux/ (and `prim` is found via PRIM_BIN)
 #   3. off NixOS only: points Vulkan at the Mesa radeon ICD (VK_DRIVER_FILES) and turns the
 #      implicit layers off, which is what the iGPU desktop needs; NixOS needs neither
-#   4. starts the client with --desktop (use --xr to try VR instead)
+#   4. starts the client with --desktop (use --xr for VR; if OpenXR then fails to start, it exits 3
+#      with the reason instead of opening a desktop window)
 #
 # On the desktop the window is the session's child (`prim open`): the session shows a tray
 # icon, closing the window hides it, Quit in the tray ends everything, and with no tray host
@@ -81,11 +82,11 @@ fi
 # 4. go
 if [[ -z ${DISPLAY:-} && -z ${WAYLAND_DISPLAY:-} && -S /tmp/.X11-unix/X0 ]]; then export DISPLAY=:0; fi
 mode=(--desktop)
-(( xr )) && mode=()
+(( xr )) && mode=(--require-xr) # asked for VR: failing to start OpenXR is an error, not a desktop window
 if (( xr || own )); then
     exec "$godot" --path client -- "${mode[@]}" "${godot_args[@]}"
 fi
 # The session starts the engine and holds the run until Quit (a terminal that ran this stays).
-cargs=(--client-arg=--path --client-arg=client --client-arg=-- --client-arg=--desktop)
+cargs=(--client-arg=--xr-mode --client-arg=off --client-arg=--path --client-arg=client --client-arg=-- --client-arg=--desktop)
 for a in "${godot_args[@]}"; do cargs+=("--client-arg=$a"); done
 exec "$PRIM_BIN" open --wait --client "$godot" --client-cwd "$root" "${cargs[@]}"

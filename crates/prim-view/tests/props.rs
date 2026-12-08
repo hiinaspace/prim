@@ -137,7 +137,7 @@ proptest! {
             prop_assert_eq!(&t.slot_signature(), if t.tab == "own" { &base_own } else { &base_vol });
             // Every page is within the slot budget and the panel never changes size.
             let page = t.find("voice.page").unwrap();
-            prop_assert_eq!(page.children.len(), 6);
+            prop_assert_eq!(page.children.len(), prim_view::layout::ROWS);
             prop_assert!(t.page < t.pages);
             // The tree is data: it survives JSON.
             let back: UiTree = serde_json::from_str(&serde_json::to_string(&t).unwrap()).unwrap();

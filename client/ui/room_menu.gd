@@ -9,6 +9,12 @@ extends CanvasLayer
 ## a name or a link never walks the avatar into a wall. Closed: nothing of the menu is visible
 ## except the small hint line and the non-interactive mute indicator (see hud).
 ##
+## On the desktop the window is about 76% of the screen's height and 63% of its width at 16:9 (the
+## panel's own shape, 830 x 564, drawn at a scale that follows the window's height: the same text
+## and rows grow with it). In the headset (a `rig` with `xr_active`) the same panel is drawn into a
+## SubViewport on a quad in the room (ui/vr_menu.gd), opened with the left B/Y button, and there is
+## no shade, no Esc line and no screen icon: the mute icon rides on the head.
+##
 ## Test hooks (the Controls tests and room_test drive): the Room page's controls by their old names.
 
 signal opened(on: bool)
@@ -16,7 +22,12 @@ signal opened(on: bool)
 var session
 var video # RoomVideo (media/room_video.gd), or null
 var voice_panel # VoicePanel (ui/voice_panel.gd)
+var rig = null # main.gd (xr_active, xr_origin, xr_camera, hand_nodes): set before setup, null in tests
+var vr # VrMenu (ui/vr_menu.gd) in the headset, else null
 var open := false
+## The desktop window's share of the screen's height (and the widest share of its width).
+const HEIGHT_SHARE := 0.76
+const WIDTH_SHARE_MAX := 0.95
 var _shade: ColorRect
 var _hint: Label
 var _hud_holder: Control
@@ -24,6 +35,12 @@ var _first := true
 
 
 var settings_path := ""  # (tests point the saved settings elsewhere)
+var view_override := Vector2.ZERO:  # (tests: a headless window is 64 x 64; this stands in for the window's size)
+	set(v):
+		view_override = v
+		if voice_panel != null:
+			voice_panel.hud.view_override = v
+			_layout()
 
 
 func setup(s, v = null, sock := "") -> void:
@@ -31,6 +48,9 @@ func setup(s, v = null, sock := "") -> void:
 	video = v
 	layer = 10
 	name = "RoomMenu"
+	if rig != null and rig.xr_active:
+		_setup_vr(sock)
+		return
 	_shade = ColorRect.new()
 	_shade.name = "Shade"
 	_shade.color = Color(0, 0, 0, 0.45)
@@ -44,14 +64,7 @@ func setup(s, v = null, sock := "") -> void:
 		voice_panel.settings_path = settings_path
 	add_child(voice_panel)
 	voice_panel.setup(session, video, sock, "room")
-	var sz: Vector2 = voice_panel.custom_minimum_size
-	voice_panel.set_anchors_preset(Control.PRESET_CENTER)
-	voice_panel.offset_left = -sz.x / 2.0
-	voice_panel.offset_right = sz.x / 2.0
-	voice_panel.offset_top = -sz.y / 2.0
-	voice_panel.offset_bottom = sz.y / 2.0
-	voice_panel.grow_horizontal = Control.GROW_DIRECTION_BOTH
-	voice_panel.grow_vertical = Control.GROW_DIRECTION_BOTH
+	_layout()
 	# The mute hint lives beside the menu, not in it: drawn with the menu closed, hidden while it
 	# is open (the menu has the microphone toggle itself).
 	_hud_holder = Control.new()
@@ -60,6 +73,7 @@ func setup(s, v = null, sock := "") -> void:
 	_hud_holder.set_anchors_preset(Control.PRESET_FULL_RECT)
 	add_child(_hud_holder)
 	_hud_holder.add_child(voice_panel.hud)
+	voice_panel.hud.view_override = view_override
 	_hint = Label.new()
 	_hint.name = "Hint"
 	_hint.text = "Esc  menu"
@@ -74,6 +88,48 @@ func setup(s, v = null, sock := "") -> void:
 	session.changed.connect(_session_changed)
 
 
+## The headset's menu: the panel goes into a SubViewport on a quad, the mute icon onto the head.
+func _setup_vr(sock: String) -> void:
+	voice_panel = preload("res://ui/voice_panel.gd").new()
+	voice_panel.visible = false
+	voice_panel.vr_mode = true
+	if settings_path != "":
+		voice_panel.settings_path = settings_path
+	voice_panel.setup(session, video, sock, "room")
+	vr = preload("res://ui/vr_menu.gd").new()
+	rig.xr_origin.add_child(vr)
+	vr.setup(rig, voice_panel, self)
+	voice_panel.hud.setup_head(rig.xr_camera)
+	session.changed.connect(_session_changed)
+
+
+## Desktop: the panel's size follows the window's height, centered. (The width is the panel's own
+## shape; a very narrow window shrinks it to fit.)
+func _layout() -> void:
+	if vr != null or voice_panel == null:
+		return
+	var logical: Vector2 = voice_panel.logical_size
+	if logical.x <= 0.0 or logical.y <= 0.0:
+		return
+	var vp := view_size()
+	if vp == Vector2.ZERO:
+		return
+	voice_panel.set_ui_scale(minf(HEIGHT_SHARE * vp.y / logical.y, WIDTH_SHARE_MAX * vp.x / logical.x))
+	voice_panel.position = ((vp - voice_panel.size) / 2.0).round()
+
+
+## The window's size in pixels (zero before the menu is in the tree).
+func view_size() -> Vector2:
+	if view_override != Vector2.ZERO:
+		return view_override
+	return get_viewport().get_visible_rect().size if get_viewport() != null else Vector2.ZERO
+
+
+func _process(_dt: float) -> void:
+	if open:
+		_layout()
+
+
 func _session_changed() -> void:
 	# A client with no room has nothing to look at but this menu: open it once, on the Room page.
 	if _first and session.phase in ["choose", "removed"]:
@@ -84,8 +140,18 @@ func _session_changed() -> void:
 
 
 func _input(ev: InputEvent) -> void:
+	if vr != null:
+		return
 	if ev is InputEventKey and ev.pressed and not ev.echo and ev.physical_keycode == KEY_ESCAPE:
 		set_open(not open)
+		get_viewport().set_input_as_handled()
+	elif ev is InputEventKey and ev.pressed and not ev.echo and ev.physical_keycode == KEY_V \
+			and not (ev.ctrl_pressed or ev.alt_pressed or ev.meta_pressed):
+		# V toggles the microphone, as in Basis, unless a text field has the keyboard
+		var f: Control = get_viewport().gui_get_focus_owner() if get_viewport() != null else null
+		if f is LineEdit or f is TextEdit:
+			return
+		voice_panel.toggle_mic()
 		get_viewport().set_input_as_handled()
 
 
@@ -93,11 +159,17 @@ func set_open(on: bool) -> void:
 	if on == open and voice_panel.visible == on:
 		return
 	open = on
-	_shade.visible = on
 	voice_panel.visible = on
+	if vr != null:
+		vr.set_open(on)
+		voice_panel.hud.suppressed = on
+		opened.emit(on)
+		return
+	_shade.visible = on
 	_hint.visible = not on
 	_hud_holder.visible = not on
 	if on:
+		_layout()
 		add_to_group("menu_open")
 		Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
 	else:
@@ -120,7 +192,7 @@ func hud():
 ## True when something of the menu (the window or its shade) is on screen. The hint line and
 ## the indicator are not the menu.
 func menu_visible() -> bool:
-	return _shade.visible or voice_panel.visible
+	return voice_panel.visible or (_shade != null and _shade.visible)
 
 
 ## The window's rectangle in the viewport, for the "centered" check.
