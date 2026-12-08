@@ -63,19 +63,19 @@ fn rule_paging_no_state_needs_scrolling() {
 }
 
 #[test]
-fn pages_hold_three_then_six_people() {
-    // (the first page also holds media, voice and the mute hint: three rows of people)
+fn pages_hold_six_then_nine_people() {
+    // (the first page also holds media, voice and the mute hint: six rows of people)
     assert_eq!(view::volume_pages(0), 1);
-    assert_eq!(view::volume_pages(3), 1);
-    assert_eq!(view::volume_pages(4), 2);
-    assert_eq!(view::volume_pages(9), 2);
-    assert_eq!(view::volume_pages(10), 3);
+    assert_eq!(view::volume_pages(6), 1);
+    assert_eq!(view::volume_pages(7), 2);
+    assert_eq!(view::volume_pages(15), 2);
+    assert_eq!(view::volume_pages(16), 3);
 }
 
 #[test]
 fn the_pager_walks_pages_and_a_shrinking_room_clamps_it() {
     let mut r = ready();
-    r.people = people(9); // 3 + 6: two pages
+    r.people = people(15); // 6 + 9: two pages
     let (ui, _) = click(UiState::default(), &r, "tab.volumes");
     assert_eq!((ui.tab, ui.page), (Tab::Volumes, 0));
     let t = tree(&r, &ui);
@@ -96,7 +96,7 @@ fn the_pager_walks_pages_and_a_shrinking_room_clamps_it() {
     assert_eq!((t.page, t.pages), (0, 1));
     assert!(t.find("person.p0.name").is_some());
     // Changing tab starts at the first page.
-    r.people = people(9);
+    r.people = people(15);
     let (ui, _) = click(ui, &r, "pager.next");
     let (ui, _) = click(ui, &r, "tab.own");
     assert_eq!((ui.tab, ui.page), (Tab::Own, 0));
@@ -298,14 +298,14 @@ fn rule_the_menu_background_is_opaque() {
 
 #[test]
 fn rule_the_room_lists_its_members_on_pages() {
-    // 1 action page + ceil(n / 6) member pages; every page has the same six slots
-    for (n, pages) in [(1, 2), (6, 2), (7, 3), (13, 4)] {
+    // 1 action page + ceil(n / ROWS) member pages; every page has the same slots
+    for (n, pages) in [(1, 2), (9, 2), (10, 3), (19, 4)] {
         let r = in_room(n);
         let t = tree(&r, &at_tab(Tab::Room, 0));
         assert_eq!(t.pages as usize, pages, "{n} members");
         let last = tree(&r, &at_tab(Tab::Room, pages as u32 - 1));
         let shown = last.nodes().iter().filter(|x| x.id.starts_with("member.")).count();
-        assert_eq!(shown, n - (pages - 2) * 6, "{n} members, last page");
+        assert_eq!(shown, n - (pages - 2) * ROWS, "{n} members, last page");
         assert_eq!(last.root.find("voice.page").unwrap().children.len(), ROWS);
     }
 }
@@ -376,4 +376,39 @@ fn a_room_error_shows_in_the_notice_and_the_voice_notice_stays_on_the_voice_page
     assert_eq!(t.find("notice.action").unwrap().text, "the invite was refused");
     let t = tree(&r, &at_tab(Tab::Own, 0));
     assert_eq!(t.find("notice.action").unwrap().text, "");
+}
+
+#[test]
+fn the_microphone_toggles_from_any_page() {
+    // A controller button presses "voice.mic" with the Room (or Volumes) page showing: it still
+    // asks voice for the opposite of what the microphone is now.
+    let r = ready(); // muted
+    for tab in [Tab::Room, Tab::Volumes, Tab::Own] {
+        let (_, out) = update(at_tab(tab, 0), &r, Event::Activate { id: "voice.mic".into() });
+        assert!(matches!(out.as_slice(), [Intent::SetMic { on: true, .. }]), "{tab:?}: {out:?}");
+    }
+    let mut live = ready();
+    live.voice = Some(voice(true, false));
+    let (_, out) = update(at_tab(Tab::Room, 0), &live, Event::Activate { id: "voice.mic".into() });
+    assert!(matches!(out.as_slice(), [Intent::SetMic { on: false, .. }]), "{out:?}");
+    // Still the tab's own state: pressing it does not change the page.
+    let (ui, _) = update(at_tab(Tab::Room, 0), &r, Event::Activate { id: "voice.mic".into() });
+    assert_eq!(ui.tab, Tab::Room);
+}
+
+#[test]
+fn the_panel_has_the_shape_of_a_wide_menu() {
+    // 0.75 x 0.51 m in the headset and about 63% x 76% of a 16:9 screen on the desktop: the
+    // ratio is what matters, and it must stay close to 1500 : 1020.
+    let ratio = WIDTH as f64 / height() as f64;
+    assert!((ratio - 1500.0 / 1020.0).abs() < 0.01, "ratio {ratio}");
+}
+
+#[test]
+fn a_row_is_about_basis_sized_at_a_76_percent_panel() {
+    // at 1080p the panel is 76% of the window's height; a row should come out near 48 px
+    let scale = 0.76 * 1080.0 / height() as f64;
+    let row = ROW_H as f64 * scale;
+    assert!((row - 48.0).abs() <= 3.0, "row {row} px at 1080p");
+    assert!(ROWS >= 9, "about nine rows per page");
 }
