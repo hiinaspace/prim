@@ -331,9 +331,12 @@ def main() -> None:
                     continue
             data = f.read_bytes()
             n = data.count(b"/nix/store/")
-            if n:
-                f.write_bytes(data.replace(b"/nix/store/", b"/var/empty/"))
-                scrubbed[str(f.relative_to(dest))] = n
+            # other nix-only directories (openssl's fallback certificate directory is /nix/profiles/default/...):
+            # same length, so nothing refers to /nix and the lookup finds nothing
+            m = data.replace(b"/nix/store/", b"/var/empty/").count(b"/nix/")
+            if n or m:
+                f.write_bytes(data.replace(b"/nix/store/", b"/var/empty/").replace(b"/nix/", b"/var/"))
+                scrubbed[str(f.relative_to(dest))] = n + m
     # --- the client pack (tools/client_pack.py); a binaries-layer build leaves it to the content layer
     if a.pck:
         shutil.copy2(a.pck, dest / "client/prim.pck")
