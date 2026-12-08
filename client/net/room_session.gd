@@ -281,6 +281,7 @@ func _settle_hidden() -> void:
 		if not hidden:
 			return
 		if DisplayServer.window_is_focused():
+			printerr("prim: compositor ignored minimize (the window is still focused); close quits")
 			leave_and_quit()
 			return
 	_prev_fps = Engine.max_fps

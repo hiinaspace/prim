@@ -246,6 +246,12 @@ impl Control {
     pub fn leave_and_quit_later(&self) -> SessionStatus {
         // The reply is built first: the worker holds the state lock for the whole leave.
         let st = self.status();
+        // One line for the log: a window that asks to quit while it is "hidden" is a compositor that
+        // ignored minimize (or a second close); with the window shown it is an ordinary close.
+        println!(
+            "window asked to leave and quit ({}); quitting",
+            if st.window.want_visible { "close with no tray, or the window's own quit" } else { "window was hidden: compositor ignored minimize, or a second close" }
+        );
         let c = self.clone();
         match std::thread::Builder::new().name("leave-quit".into()).spawn(move || {
             c.leave_and_quit();
