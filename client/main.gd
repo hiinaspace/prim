@@ -2,7 +2,7 @@ extends Node3D
 ## Loop room shell: owns the daemon connection (PrimClient), the shared room model, hot
 ## reload of res://room/*, VR/desktop view setup, and the --verify oracles.
 ##
-## User args (after `--`): --socket PATH  --desktop  --verify  --hold SECS
+## User args (after `--`): --socket PATH  --desktop  --require-xr (exit 3 instead of falling back to the desktop when OpenXR fails)  --verify  --hold SECS
 ##   --name DISPLAY_NAME  (C1) --role host|guest|forged|replay|expired --test-dir DIR
 ##   --report FILE  --screenshot FILE  --walk SECS (desktop: strafe left/right, for tests)
 ## Env: PRIM_SOCKET, PRIM_EVENT_LOG (JSONL event sink), PRIM_FAULT (views1: attach the
@@ -56,6 +56,7 @@ var xrprobe: XRProbe
 var probe_vp: SubViewport
 var session # RoomSession (net/room_session.gd): host/join/invite/identity/profile
 var menu # RoomMenu (ui/room_menu.gd)
+var xr_move # XrMove (xr_move.gd): sticks walk and snap-turn, headset only
 var video # RoomVideo (media/room_video.gd): the screen's video, kept in step by prim-cowatch
 var avatars # AvatarManager (avatar/avatar_manager.gd): remote members' heads and hands
 var local_body # LocalBody (avatar/local_body.gd): my own Alicia, its IK, the solved-body sender, tracking
@@ -132,9 +133,14 @@ func _ready() -> void:
 	video.setup(session)
 	menu = preload("res://ui/room_menu.gd").new()
 	menu.name = "RoomMenu"
+	menu.rig = self # in the headset the menu is a quad in the room (ui/vr_menu.gd)
 	add_child(menu)
 	menu.setup(session, video if video.available else null)
 	menu.voice_panel.worlds = self # the Worlds page
+	if xr_active:
+		xr_move = preload("res://xr_move.gd").new()
+		add_child(xr_move)
+		xr_move.setup(self)
 	avatars = preload("res://avatar/avatar_manager.gd").new()
 	add_child(avatars)
 	avatars.setup(client, func(): return session.me, func(k): return session.names.get(k, ""))
@@ -267,6 +273,12 @@ func _setup_camera() -> void:
 		if xr != null and xr.is_initialized():
 			get_viewport().use_xr = true
 			xr_active = true
+		elif args.has("require-xr"):
+			# Asked for VR (prim-try --xr, tools/run-client --xr): say so and stop, rather than
+			# quietly becoming a desktop window the person in the headset cannot see.
+			var why := "no OpenXR interface in this engine" if xr == null else "the OpenXR runtime failed to start"
+			printerr("prim: VR was requested but %s. Check the engine log above (a runtime that cannot load, e.g. 'GLIBC_x.y not found', or no active runtime). Not falling back to the desktop; run with --desktop for that." % why)
+			get_tree().quit(3)
 	var origin := XROrigin3D.new()
 	origin.name = "XROrigin3D"
 	xr_origin = origin
