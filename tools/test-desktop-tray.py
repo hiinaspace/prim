@@ -1,26 +1,31 @@
 #!/usr/bin/env python3
 """Desktop tray rig: Prim, started the product way, inside a real headless Wayland desktop with a real tray host.
 
-Owner-judged property: close hides the window while the tray icon stays; tray Show brings the same window
-back; tray Quit leaves nothing of ours running. Agents run this instead of asking S to click through it.
+Owner-judged property (S, 2026-12-08: hide = end the engine): close removes the window and ends the engine
+process while the tray icon, the session, the room daemon and voice stay; tray Show starts a new engine that is
+back in the same room; tray Quit leaves nothing of ours running. Agents run this instead of asking S to click.
 
 Each scenario starts its own desktop (private D-Bus session bus, headless labwc or sway, waybar as the real
 StatusNotifierWatcher and host, software Vulkan), launches `prim open --wait --client <engine>` exactly as
-`prim-try` does (tools/prim-try `session_open_cmd`), and prints one PASS or FAIL line per property:
+`prim-try` does (tools/prim-try `session_open_cmd`), makes a one-person room with voice on through the session
+socket, and prints one PASS or FAIL line per property:
 
-  hide_show_quit (labwc)  close_hides, tray_show_restores, tray_quit_leaves_nothing
-  waybar_dies    (labwc)  killing the tray host while hidden brings the window back (the session's lost-tray path)
-  no_minimize    (sway)   a compositor that ignores minimize: close quits cleanly and says why
+  hide_show_quit (labwc)  close_ends_engine (no engine process, session/room/voice the same and running, icon
+                          registered, nothing restarts it), tray_show_starts_engine (a double Show starts one new
+                          engine, same session and room), tray_quit_leaves_nothing
+  waybar_dies    (labwc)  killing the tray host while the window is closed starts a window again (lost-tray path)
+  no_minimize    (sway)   the same three checks on a compositor that ignores minimize (it is now the same path)
 
-Nothing is read from a screenshot to pass. On a FAIL one grim screenshot, the toplevel list and every log are
-saved under the output directory, whose path is printed. Needs the tools in tools/desktop-rig/flake.nix:
+Nothing is read from a screenshot to pass. The window after Show is saved as a screenshot for a person to look
+at (kept with --keep). On a FAIL one grim screenshot, the toplevel list and every log are saved under the output
+directory, whose path is printed. Needs the tools in tools/desktop-rig/flake.nix:
 
     tools/desktop-rig/run                      # all scenarios, using the newest tried bundle
     tools/desktop-rig/run --scenario hide_show_quit --break no-waybar     # a deliberately broken run (should FAIL)
 
 --break (rig-side breakages, to see an assertion go red): no-waybar (no tray host), show-noop (Show is not
-sent), quit-noop (the Mute entry is clicked instead of Quit), no-minimize-labwc-as-sway (the sway scenario's
-assertions on labwc).
+sent), quit-noop (the Mute entry is clicked instead of Quit), engine-lingers (the close is never sent, so the
+engine is still there when it should have ended).
 """
 from __future__ import annotations
 
@@ -99,6 +104,7 @@ class Product:
             "PRIM_NAME": "rig",
         })
         self.launcher: subprocess.Popen | None = None
+        self.break_ = None
         self.mine: dict[str, tuple[int, str]] = {}  # label -> (pid, start time)
 
     def launch(self):
@@ -204,74 +210,126 @@ def wait_up(d, prod, need_tray=True, secs=90):
     return bool(ok_win), st
 
 
+def make_room(prod: Product) -> bool:
+    """A one-person room with voice on (the session's private tone and null sink), made through the
+    session's own control socket: the part of the call that must survive the window."""
+    prod.ctl("session", "create", "rig", "--relay=none", "--bind=127.0.0.1:0", f"--state-dir={prod.d.rt}/room-state", timeout=45)
+    prod.ctl("session", "voice", "on")
+
+    def up():
+        s = prod.status()
+        v = s.get("voice") or {}
+        return s if s.get("room") == "up" and v.get("running") and v.get("audio_open") else None
+
+    st = wait_for(up, 45)
+    if st:
+        prod.learn()
+    return bool(st)
+
+
+def new_engine(prod: Product, label: str):
+    """The session's current window process, recorded under `label` (with its start time)."""
+    pid = (prod.status().get("window") or {}).get("client_pid")
+    prod.remember(label, pid)
+    return pid
+
+
+def stray_pids(prod: Product):
+    """Processes of the product that are not the session, its voice, its room daemon or the launcher."""
+    known = {prod.mine[k][0] for k in ("session", "voice", "room", "launcher") if k in prod.mine}
+    return [p for p in prod.product_pids_by_token() if p not in known]
+
+
+def close_ends_engine(d, prod, res, name, quiet_s=3):
+    """The window's X, as the compositor sends it: the engine goes, the call and the tray icon stay."""
+    before = prod.status()
+    kept = {k: prod.mine[k] for k in ("session", "voice", "room") if k in prod.mine}
+    if prod.break_ != "engine-lingers":  # rig-side breakage: the close is never sent, so the engine stays
+        d.close_toplevel()
+    ended = wait_for(lambda: not prod.mine_alive("engine") and toplevel_state(d)[0] == 0, 25)
+    time.sleep(quiet_s)  # an engine that was merely slow to quit, or that is started again by itself, shows now
+    st = prod.status()
+    v = st.get("voice") or {}
+    same = all(prod.mine_alive(k) for k in kept) and (st.get("pid"), st.get("room_pid"), v.get("pid")) == (
+        before.get("pid"), before.get("room_pid"), (before.get("voice") or {}).get("pid"))
+    voice_ok = bool(v.get("running") and v.get("audio_open")) and v.get("starts") == (before.get("voice") or {}).get("starts")
+    no_engine = (st.get("window") or {}).get("client_pid") is None and not stray_pids(prod) and toplevel_state(d)[0] == 0
+    item_stays = bool(d.items()) and d.host_registered()
+    ok = bool(ended) and same and voice_ok and no_engine and item_stays and st.get("room") == "up"
+    res.add(name, ok, json.dumps({"engine_ended": bool(ended), "session_room_voice_same": same, "voice_running": voice_ok,
+                                  "no_engine_process": no_engine, "stray": stray_pids(prod), "item_registered": item_stays,
+                                  "room": st.get("room")}))
+    return ok
+
+
+def show_starts_engine(d, prod, res, name, item, first_pid, double=False, secs=45):
+    """The tray's Show with no window running: a new engine, the same session, and the room is up in it."""
+    before = prod.status()
+    clicked = bool(item and d.click(item, "Show"))
+    if double and clicked:
+        d.click(item, "Show")  # a double click: still one engine
+    shown = wait_for(lambda: toplevel_state(d)[0] >= 1, secs)
+    time.sleep(2)
+    st = prod.status()
+    pid = new_engine(prod, name)
+    n, top, mini, act = toplevel_state(d)
+    one = n == 1 and len(stray_pids(prod)) == 1  # exactly one toplevel, one engine process
+    same = (st.get("pid"), st.get("room_pid")) == (before.get("pid"), before.get("room_pid")) and st.get("room") == "up"
+    fresh = bool(pid) and pid != first_pid and prod.mine_alive(name)
+    ok = clicked and bool(shown) and one and same and fresh and not mini
+    d.screenshot(f"{name}.png")  # kept in the output directory: the window is in the same room (looked at by a person)
+    res.add(name, ok, json.dumps({"clicked": clicked, "toplevels": n, "minimized": mini, "engines": len(stray_pids(prod)),
+                                  "new_engine": fresh, "same_session_and_room": same}))
+    if not ok:
+        fail_artifacts(d, prod, "show did not start one new engine in the same session")
+    return ok
+
+
+def quit_leaves_nothing(d, prod, res, name, item):
+    qclick = (d.click(item, "Mute") if prod.break_ == "quit-noop" else d.click(item, "Quit")) if item else False
+    gone = wait_for(lambda: not any(prod.mine_alive(k) for k in prod.mine) and not prod.product_pids_by_token(), 25)
+    left = [k for k in prod.mine if prod.mine_alive(k)] + [f"pid{p}" for p in prod.product_pids_by_token()]
+    item_gone = wait_for(lambda: not d.items(), 5)
+    top_gone = wait_for(lambda: toplevel_state(d)[0] == 0, 5)
+    ok = bool(qclick) and bool(gone) and bool(item_gone) and bool(top_gone)
+    res.add(name, ok, json.dumps({"clicked": bool(qclick), "left": left, "item_left_watcher": bool(item_gone), "window_gone": bool(top_gone)}))
+    if not ok:
+        fail_artifacts(d, prod, "quit left something")
+    return ok
+
+
+def setup_with_room(args, d, prod, res, names):
+    ok_win, st = wait_up(d, prod, need_tray=args.break_ != "no-waybar")
+    items = d.items()
+    host = d.host_registered()
+    pre = ok_win and (args.break_ == "no-waybar" or (bool(items) and host))
+    room = pre and make_room(prod)
+    if not (pre and room):
+        for n in names:
+            res.add(n, False, f"setup: window={ok_win} host={host} items={items} room={room}")
+        fail_artifacts(d, prod, "setup failed")
+        return None
+    prod.remember("engine", (prod.status().get("window") or {}).get("client_pid"))
+    return items[0] if items else None
+
+
 def scenario_hide_show_quit(args, out: Path, res: Results):
     d, prod = common_start(args, "labwc", out, res, waybar=args.break_ != "no-waybar")
-    names = ("close_hides", "tray_show_restores", "tray_quit_leaves_nothing")
+    prod.break_ = args.break_
+    names = ("close_ends_engine", "tray_show_starts_engine", "tray_quit_leaves_nothing")
     try:
-        ok_win, st = wait_up(d, prod, need_tray=args.break_ != "no-waybar")
-        items = d.items()
-        host = d.host_registered()
-        pre = ok_win and (args.break_ == "no-waybar" or (bool(items) and host))
-        if not pre:
-            for n in names:
-                res.add(n, False, f"setup: window={ok_win} host={host} items={items}")
-            fail_artifacts(d, prod, "setup failed")
+        item = setup_with_room(args, d, prod, res, names)
+        if item is None and args.break_ != "no-waybar":
             return
-        n0, top0, mini0, act0 = toplevel_state(d)
-        item = items[0] if items else None
-        item_pid_ok = bool(item) and d.item_pid(item) == prod.mine["session"][0]
-        procs = [k for k in ("session", "engine") if k in prod.mine]
-        # --- close, as the window manager's X would: the compositor asks the toplevel to close
-        d.close_toplevel()
-        hidden = wait_for(lambda: (lambda s: s[0] == 1 and s[2])(toplevel_state(d)), 25)
-        n1, top1, mini1, _ = toplevel_state(d)
-        time.sleep(2)  # a window that merely lags in quitting would be gone by now
-        still = all(prod.mine_alive(k) for k in prod.mine if k != "launcher") and prod.mine_alive("launcher")
-        n2, top2, mini2, _ = toplevel_state(d)
-        item_stays = bool(d.items()) and d.host_registered()
-        ok = bool(hidden) and mini2 and n2 == 1 and still and item_stays
-        res.add(names[0], ok, json.dumps({"tray_item_is_session": item_pid_ok, "toplevels": n2, "minimized": mini2,
-                                          "processes_alive": still, "item_registered": item_stays,
-                                          "procs": sorted(prod.mine)}))
-        if not ok:
-            fail_artifacts(d, prod, "close did not hide")
-        # --- tray Show
+        first = prod.mine["engine"][0]
+        # S, 2026-12-08: close ends the engine; the session, room, voice and the tray icon stay.
+        if not close_ends_engine(d, prod, res, names[0]) and args.break_ != "no-waybar":
+            fail_artifacts(d, prod, "close did not end the engine and keep the rest")
         if args.break_ != "show-noop":
-            clicked = item and d.click(item, "Show")
+            show_starts_engine(d, prod, res, names[1], item, first, double=True)
         else:
-            clicked = False
-        if args.assist_unminimize and clicked:
-            # A taskbar click would do this: the compositor-side restore, to see the assertion pass when the
-            # window really is back. Not what the product does by itself; the line says so.
-            time.sleep(2)
-            d._tl.unminimize(top0["handle"])
-        shown = wait_for(lambda: (lambda s: s[0] == 1 and not s[2] and s[3])(toplevel_state(d)), 12)
-        n3, top3, mini3, act3 = toplevel_state(d)
-        same = bool(top0) and bool(top3) and top0["handle"] == top3["handle"] and prod.mine_alive("engine")
-        ok2 = bool(clicked) and bool(shown) and same
-        detail = {"clicked": bool(clicked), "minimized": mini3, "activated": act3, "same_window": same,
-                  "session_says_visible": bool((prod.status().get("window") or {}).get("visible"))}
-        if args.assist_unminimize:
-            detail["ASSISTED"] = "compositor-side unminimize after Show"
-        if not ok2:
-            fail_artifacts(d, prod, "show did not restore")
-            if top3 and mini3:  # diagnosis: can the compositor restore it at all (it is not a rig fault)?
-                d._tl.unminimize(top3["handle"])
-                detail["compositor_unminimize_restores"] = bool(wait_for(lambda: (lambda s: s[0] == 1 and not s[2])(toplevel_state(d)), 5))
-        res.add(names[1], ok2, json.dumps(detail))
-        # --- tray Quit
-        if args.break_ == "quit-noop":
-            qclick = item and d.click(item, "Mute")
-        else:
-            qclick = item and d.click(item, "Quit")
-        gone = wait_for(lambda: not any(prod.mine_alive(k) for k in prod.mine) and not prod.product_pids_by_token(), 25)
-        left = [k for k in prod.mine if prod.mine_alive(k)] + [f"pid{p}" for p in prod.product_pids_by_token()]
-        item_gone = wait_for(lambda: not d.items(), 5)
-        top_gone = wait_for(lambda: toplevel_state(d)[0] == 0, 5)
-        ok3 = bool(qclick) and bool(gone) and bool(item_gone) and bool(top_gone)
-        res.add(names[2], ok3, json.dumps({"clicked": bool(qclick), "left": left, "item_left_watcher": bool(item_gone), "window_gone": bool(top_gone)}))
-        if not ok3:
-            fail_artifacts(d, prod, "quit left something")
+            res.add(names[1], False, "show-noop: Show was not sent")
+        quit_leaves_nothing(d, prod, res, names[2], item)
     finally:
         collect_logs(d, prod)
         d.stop(prim=prod.prim if prod else None)
@@ -280,33 +338,31 @@ def scenario_hide_show_quit(args, out: Path, res: Results):
 def scenario_waybar_dies(args, out: Path, res: Results):
     name = "tray_host_lost_shows_window"
     d, prod = common_start(args, "labwc", out, res)
+    prod.break_ = args.break_
     try:
-        ok_win, st = wait_up(d, prod)
-        if not (ok_win and d.items() and d.host_registered()):
-            res.add(name, False, "setup failed")
-            fail_artifacts(d, prod, "setup failed")
+        if setup_with_room(args, d, prod, res, (name,)) is None:
             return
+        first = prod.mine["engine"][0]
         d.close_toplevel()
-        hidden = wait_for(lambda: (lambda s: s[0] == 1 and s[2])(toplevel_state(d)), 25)
+        hidden = wait_for(lambda: not prod.mine_alive("engine") and toplevel_state(d)[0] == 0, 25)
         if not hidden:
-            res.add(name, False, "the window did not hide first")
+            res.add(name, False, "the engine did not end first")
             fail_artifacts(d, prod, "never hidden")
             return
         pid, stt = d.pids["waybar"]
         if starttime(pid) == stt:
             os.kill(pid, signal.SIGKILL)
-        if args.assist_unminimize:
-            time.sleep(6)  # the session has asked for the window by now (its lost-tray path)
-            d._tl.unminimize(d.toplevels()[0]["handle"])
-        back = wait_for(lambda: (lambda s: s[0] == 1 and not s[2])(toplevel_state(d)), 15)
+        # The session's lost-tray path: with no icon left to click it starts a window again (it shows, it does not quit).
+        back = wait_for(lambda: toplevel_state(d)[0] >= 1, 45)
+        time.sleep(2)
+        st = prod.status()
+        new = new_engine(prod, "engine_back")
         n, top, mini, act = toplevel_state(d)
-        alive_all = all(prod.mine_alive(k) for k in prod.mine)
-        ok = bool(back) and alive_all
-        det = {"toplevels": n, "minimized": mini, "activated": act, "processes_alive": alive_all,
-               "session_says_visible": bool((prod.status().get("window") or {}).get("visible"))}
-        if args.assist_unminimize:
-            det["ASSISTED"] = "compositor-side unminimize after the host died"
-        res.add(name, ok, json.dumps(det))
+        session_alive = all(prod.mine_alive(k) for k in ("session", "voice", "room"))
+        ok = bool(back) and n == 1 and not mini and bool(new) and new != first and prod.mine_alive("engine_back") and session_alive \
+            and st.get("room") == "up" and not st.get("tray_live", True)
+        res.add(name, ok, json.dumps({"toplevels": n, "minimized": mini, "new_engine": bool(new) and new != first,
+                                      "session_voice_room_alive": session_alive, "tray_live": st.get("tray_live"), "room": st.get("room")}))
         if not ok:
             fail_artifacts(d, prod, "window did not come back after the tray host died")
     finally:
@@ -315,29 +371,18 @@ def scenario_waybar_dies(args, out: Path, res: Results):
 
 
 def scenario_no_minimize(args, out: Path, res: Results):
-    name = "no_minimize_close_quits"
-    d, prod = common_start(args, "sway" if args.break_ != "labwc-as-sway" else "labwc", out, res)
+    """sway ignores minimize. It no longer matters: closing ends the engine there too, the same path."""
+    names = ("no_minimize_close_ends_engine", "no_minimize_show_starts_engine", "no_minimize_quit_leaves_nothing")
+    d, prod = common_start(args, "sway", out, res)
+    prod.break_ = args.break_
     try:
-        ok_win, st = wait_up(d, prod)
-        if not (ok_win and d.items() and d.host_registered()):
-            res.add(name, False, f"setup failed items={d.items()}")
-            fail_artifacts(d, prod, "setup failed")
+        item = setup_with_room(args, d, prod, res, names)
+        if item is None:
             return
-        d.close_toplevel()
-        gone = wait_for(lambda: not any(prod.mine_alive(k) for k in prod.mine) and not prod.product_pids_by_token(), 25)
-        left = [k for k in prod.mine if prod.mine_alive(k)] + [f"pid{p}" for p in prod.product_pids_by_token()]
-        top_gone = wait_for(lambda: toplevel_state(d)[0] == 0, 5)
-        item_gone = wait_for(lambda: not d.items(), 5)
-        collect_logs(d, prod)
-        ok = bool(gone) and bool(top_gone) and bool(item_gone)
-        res.add(name, ok, json.dumps({"left": left, "window_gone": bool(top_gone), "item_left_watcher": bool(item_gone)}))
-        # "logs why": the engine's and the session's logs say the compositor ignored minimize
-        logs = {f.name: f.read_text(errors="replace") for f in d.out.glob("*.log") if f.name.startswith(("state-", "launcher"))}
-        needle = "compositor ignored minimize"
-        hit = {k: [ln for ln in v.splitlines() if needle in ln][:1] for k, v in logs.items() if needle in v}
-        res.add("no_minimize_logs_why", bool(hit), json.dumps(hit or {"searched": sorted(logs)}))
-        if not ok:
-            fail_artifacts(d, prod, "close under a compositor that ignores minimize did not quit")
+        first = prod.mine["engine"][0]
+        close_ends_engine(d, prod, res, names[0])
+        show_starts_engine(d, prod, res, names[1], item, first)
+        quit_leaves_nothing(d, prod, res, names[2], item)
     finally:
         collect_logs(d, prod)
         d.stop(prim=prod.prim if prod else None)
@@ -360,9 +405,7 @@ def main():
     ap.add_argument("--build", help="a tried bundle (path, or sha prefix under ~/.cache/prim-try/builds); default: newest")
     ap.add_argument("--out", help="output directory (default /tmp/prim-desktop-tray-<pid>); removed on a full pass unless --keep")
     ap.add_argument("--keep", action="store_true")
-    ap.add_argument("--assist-unminimize", action="store_true",
-                    help="after the tray's Show, ask the compositor to unminimize (as a taskbar click would): shows the Show assertion passing")
-    ap.add_argument("--break", dest="break_", choices=["no-waybar", "show-noop", "quit-noop", "labwc-as-sway"],
+    ap.add_argument("--break", dest="break_", choices=["no-waybar", "show-noop", "quit-noop", "engine-lingers"],
                     help="a deliberate rig-side breakage: the named scenario must FAIL")
     args = ap.parse_args()
     out = Path(args.out or f"/tmp/prim-desktop-tray-{os.getpid()}")

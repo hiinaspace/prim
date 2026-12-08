@@ -317,11 +317,13 @@ mod tests {
             let (s0, w0) = (s, w);
             let ctx = move |what: &str| format!("step {i} {e:?}: {what} (before {s0:?}, world {w0:?})");
             // A process that does not exist cannot end by itself.
-            if e == Event::Exited && w.procs == 0 {
+            // (A start that failed is a process that never was: the same as one that ended.)
+            let ends = matches!(e, Event::Exited | Event::SpawnFailed { .. });
+            if ends && w.procs == 0 {
                 continue;
             }
             let (n, fx) = f(s, e);
-            if e == Event::Exited {
+            if ends {
                 w.procs = 0;
             }
             let was_quit = s.quit;
