@@ -79,6 +79,7 @@ func _initialize() -> void:
 	var menu = load("res://ui/room_menu.gd").new()
 	root.add_child(menu)
 	menu.setup(s, null)
+	menu.view_override = Vector2(1280, 720) # (a headless window is 64 x 64)
 	await process_frame
 	await process_frame
 
@@ -114,7 +115,7 @@ func _initialize() -> void:
 	var sb: StyleBoxFlat = menu.voice_panel.get_node("Back").get_theme_stylebox("panel")
 	check(sb.bg_color.a == 1.0, "and the stylebox it draws really has alpha 1")
 	var r: Rect2 = menu.window_rect()
-	var vp := Vector2(root.size)
+	var vp: Vector2 = menu.view_override
 	check(r.size.x > 100 and absf((r.position.x + r.size.x / 2.0) - vp.x / 2.0) <= 1.0 and absf((r.position.y + r.size.y / 2.0) - vp.y / 2.0) <= 1.0,
 		"the window is centered: rect %s in viewport %s" % [r, vp])
 	check(menu.voice_panel.dump() == menu.voice_panel.menu.expected_dump(), "the window's Controls equal the tree (Room page)")

@@ -36,6 +36,29 @@ PRIVATE_SONAMES = ["libmpg123.so.0"]
 INTERP = "/lib64/ld-linux-x86-64.so.2"
 
 
+# Known nix-only paths compiled into libraries we ship, besides the store prefix. Each entry: the file name it comes from,
+# the literal, and what replaces it (same length). The literal must start at a byte that cannot continue a path
+# (NUL or the start of the file), so a URL or a longer path that merely contains it is not touched. Anything else that
+# names /nix stays in the file on purpose: tools/check-no-nix.py fails on it and a person decides.
+#   libcrypto.so.*   openssl's fallback certificate directory, the nix profile (a profile that does not exist on a host)
+KNOWN_NIX_LITERALS = [
+    (re.compile(r"^libcrypto\.so(\..*)?$"), b"/nix/var/nix/profiles/default/", b"/var/empty///profiles/default/"),
+]
+
+
+def scrub_nix_paths(name: str, data: bytes) -> tuple[bytes, int]:
+    """The store prefix everywhere (as the package always did), plus the known literals above. Returns (data, count)."""
+    n = data.count(b"/nix/store/")
+    data = data.replace(b"/nix/store/", b"/var/empty/")
+    for fname, lit, repl in KNOWN_NIX_LITERALS:
+        assert len(lit) == len(repl)
+        if fname.match(name):
+            pat = re.compile(rb"(?:^|(?<=\x00))" + re.escape(lit))
+            data, k = pat.subn(lambda m: repl, data)
+            n += k
+    return data, n
+
+
 def run(*a, **k):
     return subprocess.run([str(x) for x in a], check=True, text=True, **k)
 
@@ -168,6 +191,7 @@ def compat(p: Path, shim: str) -> list[str]:
     """Lower a library's glibc floor: bind the too-new symbol versions to whatever the host has."""
     done = []
     for name in too_new(p):
+        p.chmod(p.stat().st_mode | 0o200)  # copied out of the nix store: read-only
         run("patchelf", "--clear-symbol-version", name, p)
         if name in SHIMMED:
             run("patchelf", "--add-needed", shim, p)
@@ -229,6 +253,8 @@ def main() -> None:
     ap.add_argument("--keep-scratch", action="store_true")
     ap.add_argument("--compat-lib", help="a prebuilt libprim-compat.so (tools/compat/prim-compat.c); default: compile it with the host cc")
     ap.add_argument("--pck", help="use this prebuilt client pack (the flake's `content` output) instead of exporting one")
+    ap.add_argument("--portable-engine", action="store_true",
+                    help="the engine is the SDK build (nix/engine-portable.nix): it dlopens libvulkan.so.1 by name, so it must hold no vulkan-loader store path to rewrite")
     ap.add_argument("--layer", choices=["all", "binaries"], default="all",
                     help="binaries: everything but client/prim.pck and the source revision (the layer that does not change when only client/ does; tools/package-finish.py completes it)")
     ap.add_argument("--source-client-out", help="also leave the imported client source tree (extensions staged, sample avatar out) here, for tools/test-package.py --src-client; not part of the package")
@@ -278,6 +304,9 @@ def main() -> None:
         shim = scratch / "libprim-compat.so"
         run("cc", "-shared", "-fPIC", "-O2", "-o", shim, ROOT / "tools/compat/prim-compat.c")
     shutil.copy2(shim, dest / "engine/lib/libprim-compat.so")
+    for f in dest.rglob("*"):  # everything staged was copied out of the nix store (read-only); the rewrites below need to write
+        if f.is_file() and not f.is_symlink():
+            f.chmod(f.stat().st_mode | 0o200)
     lowered = []
     top = [dest / "prim", dest / "engine/prim-engine", dest / "engine/libprim_native.so"] + sorted(dest.glob("engine/libmpv_zero.*.so"))
     for f in sorted((dest / "engine/lib").iterdir()) + sorted((dest / "engine/bin/linux").iterdir()) + top:
@@ -315,18 +344,22 @@ def main() -> None:
     blob = eng.read_bytes()
     pat = re.compile(rb"/nix/store/[a-z0-9]{32}-vulkan-loader-[^\0]*/lib/libvulkan\.so\0")
     hits = pat.findall(blob)
-    if len(hits) != 1:
+    if a.portable_engine:
+        if hits:
+            sys.exit(f"the portable engine must not name a store vulkan loader, found {len(hits)} such paths")
+    elif len(hits) != 1:
         sys.exit(f"expected one vulkan-loader path in the engine, found {len(hits)}")
-    eng.write_bytes(pat.sub(lambda m: b"libvulkan.so.1".ljust(len(m.group(0)), b"\0"), blob))
+    else:
+        eng.write_bytes(pat.sub(lambda m: b"libvulkan.so.1".ljust(len(m.group(0)), b"\0"), blob))
     for f in sorted(dest.rglob("*")):
         if f.is_file() and not f.is_symlink() and f.stat().st_size > 4:
             with f.open("rb") as fh:
                 if fh.read(4) != b"\x7fELF":
                     continue
             data = f.read_bytes()
-            n = data.count(b"/nix/store/")
+            new, n = scrub_nix_paths(f.name, data)
             if n:
-                f.write_bytes(data.replace(b"/nix/store/", b"/var/empty/"))
+                f.write_bytes(new)
                 scrubbed[str(f.relative_to(dest))] = n
     # --- the client pack (tools/client_pack.py); a binaries-layer build leaves it to the content layer
     if a.pck:
@@ -383,3 +416,4 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+# layer-check
