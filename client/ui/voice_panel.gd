@@ -47,6 +47,7 @@ const LEASE_S := 1.0
 var session # RoomSession, or null (headless: reports come from inject())
 var video # RoomVideo or null; media volume is only wired when it can play
 var menu # PrimMenu (native)
+var worlds # main.gd (worlds_report(), choose_world(id)) or null: the Worlds page is absent without it
 
 var _controls := {} # node id -> Control
 var _roles := {} # node id -> role
@@ -149,6 +150,8 @@ func _sync() -> void:
 		unwired.append("media_volume")
 	var age: int = session.voice_age_ms() if session.has_method("voice_age_ms") else 0
 	menu.sync("" if v.is_empty() else JSON.stringify(v), age, JSON.stringify(people), JSON.stringify(unwired))
+	if worlds != null and menu.has_method("sync_worlds"):
+		menu.sync_worlds(JSON.stringify(worlds.worlds_report()))
 	if session.get("phase") != null:
 		menu.sync_room(JSON.stringify(_room_report()), "" if video == null or not video.available else JSON.stringify({"status": video.status_text, "spatial": video.is_spatial()}))
 
@@ -252,6 +255,9 @@ func _exec(i: Dictionary) -> void:
 			video.toggle()
 		"watch_spatial":
 			video.set_spatial(bool(i["on"]))
+		"world_choose":
+			if worlds != null:
+				worlds.choose_world(str(i["id"]))
 		"set_media_volume":
 			volume_changed.emit("media", "", float(i["percent"]))
 			_apply_volumes_to_host()

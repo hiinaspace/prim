@@ -134,6 +134,7 @@ func _ready() -> void:
 	menu.name = "RoomMenu"
 	add_child(menu)
 	menu.setup(session, video if video.available else null)
+	menu.voice_panel.worlds = self # the Worlds page
 	avatars = preload("res://avatar/avatar_manager.gd").new()
 	add_child(avatars)
 	avatars.setup(client, func(): return session.me, func(k): return session.names.get(k, ""))
@@ -313,7 +314,18 @@ func _load_view() -> void:
 	view.set_script(script)
 	add_child(view)
 	view.setup(model, not xr_active)
+	view.world_changed.connect(_place_at_spawn) # a world picked in the menu: stand at its spawn point
 	_snapshot_mtimes()
+
+
+## The menu's Worlds page asks these (ui/voice_panel.gd); the room view may be reloaded under it, so ask it fresh each time.
+func worlds_report() -> Dictionary:
+	return view.worlds_report() if view != null else {}
+
+
+func choose_world(id: String) -> void:
+	if view != null:
+		view.choose_world(id)
 
 
 func _snapshot_mtimes() -> bool:

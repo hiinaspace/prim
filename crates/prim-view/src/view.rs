@@ -303,6 +303,7 @@ pub fn pages_of(tab: Tab, r: &Reports) -> usize {
         Tab::Own => 1,
         Tab::Volumes => volume_pages(r.people.len()),
         Tab::Theater => 1,
+        Tab::Worlds => r.worlds.as_ref().map_or(1, |w| w.entries.len().div_ceil(ROWS).max(1)),
         Tab::Room => {
             if r.room.phase == "in_room" && !r.room.members.is_empty() && rule!(room_pages) {
                 1 + r.room.members.len().div_ceil(MEMBERS_PER_PAGE)
@@ -428,11 +429,45 @@ fn theater_rows(r: &Reports, ui: &UiState) -> Vec<Node> {
     rows
 }
 
+/// The worlds page: one row per world on this page, its name to press and, beside it, where it stands
+/// ("Here now", "Loading...") or what distinguishes it. What a load is doing is in the action notice.
+fn worlds_rows(r: &Reports, page: usize) -> Vec<Node> {
+    let w = r.worlds.clone().unwrap_or_default();
+    let mut rows = vec![];
+    for (i, e) in w.entries.iter().skip(page * ROWS).take(ROWS).enumerate() {
+        let here = e.id == w.current;
+        let loading = e.id == w.loading;
+        let mut b = button(&format!("world.pick.{}", e.id), &e.name);
+        if here {
+            b.value = Value::Bool(true);
+            b.tone = Tone::Live;
+            b.enabled = false;
+            b.disabled_reason = Some("You are already in this world.".into());
+        }
+        if loading {
+            b.tone = Tone::Info;
+        }
+        let (text, tone) = if loading {
+            ("Loading...".to_string(), Tone::Info)
+        } else if here {
+            ("Here now".to_string(), Tone::Live)
+        } else {
+            (e.detail.clone(), Tone::Normal)
+        };
+        rows.push(row(i, vec![(b, 4), (label_node(&format!("world.state.{}", e.id), &text, tone), 3)]));
+    }
+    rows
+}
+
 pub fn view(r: &Reports, ui: &UiState) -> UiTree {
     let ph = phase(r);
     let unavailable = matches!(ph, Phase::Unavailable(_));
     let v = r.voice.clone().unwrap_or_default();
-    let tab = if ui.tab == Tab::Theater && r.watch.is_none() { Tab::Room } else { ui.tab };
+    let tab = match ui.tab {
+        Tab::Theater if r.watch.is_none() => Tab::Room,
+        Tab::Worlds if r.worlds.is_none() => Tab::Room,
+        t => t,
+    };
     let pages = pages_of(tab, r);
     let page = (ui.page as usize).min(pages - 1);
 
@@ -466,6 +501,11 @@ pub fn view(r: &Reports, ui: &UiState) -> UiTree {
         } else {
             (t, tn, action_note.clone(), if action_note.is_empty() { Tone::Normal } else { Tone::Info })
         }
+    } else if tab == Tab::Worlds {
+        // What a load is doing (or why the last one failed) is the one thing this page has to say.
+        let st = r.worlds.as_ref().map(|w| w.status.clone()).unwrap_or_default();
+        let tn = if st.starts_with("Could not") { Tone::Error } else if st.is_empty() { Tone::Normal } else { Tone::Info };
+        (String::new(), Tone::Normal, st, tn)
     } else if tab == Tab::Own || tab == Tab::Volumes {
         (text, tone, action_note.clone(), if action_note.is_empty() { Tone::Normal } else { Tone::Info })
     } else {
@@ -489,6 +529,9 @@ pub fn view(r: &Reports, ui: &UiState) -> UiTree {
     if r.watch.is_some() {
         tab_nodes.push(tab_node("tab.theater", "Theater", Tab::Theater));
     }
+    if r.worlds.as_ref().is_some_and(|w| w.entries.len() > 1) {
+        tab_nodes.push(tab_node("tab.worlds", "Worlds", Tab::Worlds));
+    }
     let tabs = group("voice.tabs", "Tabs", tab_nodes);
 
     // the dev block shared by the volume and device controls
@@ -502,6 +545,7 @@ pub fn view(r: &Reports, ui: &UiState) -> UiTree {
     match tab {
         Tab::Room => rows = room_rows(r, ui, page),
         Tab::Theater => rows = theater_rows(r, ui),
+        Tab::Worlds => rows = worlds_rows(r, page),
         Tab::Own => {
             // mic
             let mic_slot = ui.slot(Control::Mic);
