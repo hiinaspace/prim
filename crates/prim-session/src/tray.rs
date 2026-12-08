@@ -37,6 +37,7 @@ pub fn start(control: Control) {
     }
     // Test hook (like PRIM_SESSION_VOICE_TEST): report a live tray with no bus, so a front
     // end's close-with-tray path can be driven headless. Never set outside tests.
+    #[cfg(target_os = "linux")]
     if std::env::var_os("PRIM_SESSION_TRAY_TEST").is_some() {
         LIVE.store(true, Ordering::SeqCst);
         return;
@@ -232,12 +233,19 @@ mod linux {
         /// visible any more, so the window comes back; keep the service so the icon returns
         /// when the host does.
         fn watcher_offline(&self, _reason: OfflineReason) -> bool {
-            LIVE.store(false, Ordering::SeqCst);
-            later(&self.control, |c| {
-                let _ = c.show_window(None);
-            });
+            lost(&self.control);
             true
         }
+    }
+
+    /// The icon is gone (host left, handle closed, an update failed): whatever window was hidden
+    /// to it must come back. The session refuses a Hide while this is false, so either order
+    /// of "icon lost" and "window hidden" ends with a window the user can see.
+    fn lost(control: &Control) {
+        LIVE.store(false, Ordering::SeqCst);
+        later(control, |c| {
+            let _ = c.show_window(None);
+        });
     }
 
     fn run(control: Control) {
@@ -257,14 +265,14 @@ mod linux {
         let mut first = true;
         loop {
             if handle.is_closed() {
-                LIVE.store(false, Ordering::SeqCst);
+                lost(&control);
                 return;
             }
             let v = View::of(&control.status());
             if first || v != last {
                 let nv = v.clone();
                 if handle.update(move |t| t.view = nv).is_none() {
-                    LIVE.store(false, Ordering::SeqCst);
+                    lost(&control);
                     return;
                 }
                 last = v;

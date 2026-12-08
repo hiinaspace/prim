@@ -124,8 +124,10 @@ impl Bus {
             .stderr(Stdio::null())
             .spawn()
             .unwrap_or_else(|e| panic!("these tests need `dbus-daemon` ({exe}: {e}); the dev shell has it"));
+        // Guard first: a panic while waiting must not leave the daemon behind.
+        let daemon = Reaped(child);
         wait_for(10, "the private bus socket", || sock.exists().then_some(()));
-        Bus { _daemon: Reaped(child), address: format!("unix:path={}", sock.display()) }
+        Bus { _daemon: daemon, address: format!("unix:path={}", sock.display()) }
     }
 }
 
@@ -275,13 +277,17 @@ impl Rig {
     /// A session on `bus` (None: no bus at all), a one-person room, voice on, and a window
     /// client that is a `sleep` (what matters is that it is the session's child).
     fn start(dir: tempfile::TempDir, bus: Option<&Bus>) -> Rig {
+        Rig::start_with(dir, bus, &["--client=sleep", "--client-arg=600"])
+    }
+
+    fn start_with(dir: tempfile::TempDir, bus: Option<&Bus>, client: &[&str]) -> Rig {
         let sock = dir.path().join("run/room.sock");
         std::fs::create_dir_all(sock.parent().unwrap()).unwrap();
         std::fs::create_dir_all(dir.path().join("xdg")).unwrap();
         let mut cmd = Command::new(PRIM);
         cmd.args(["session", "--socket"])
             .arg(&sock)
-            .args(["--client=sleep", "--client-arg=600"])
+            .args(client)
             .env("PRIM_BIN", PRIM)
             .env("PRIM_SESSION_VOICE_TEST", "1")
             .env("PRIM_SESSION_TRAY_PRIVATE_BUS", "1")
@@ -556,4 +562,134 @@ fn killing_the_session_takes_the_window_with_it() {
     for pid in tree {
         wait_for(15, &format!("pid {pid} outlived its session"), || pid_dead(pid).then_some(()));
     }
+}
+
+// ---- review round: the session decides, nothing is left behind ----------------------------------
+
+/// A hide the session cannot honour (no icon is live) is refused: the window stays wanted, and the
+/// reply says there is no tray, which is what makes the window's close a close-with-no-tray.
+#[test]
+fn a_hide_with_no_live_icon_is_refused() {
+    let rig = Rig::start(tmp(), None);
+    rig.show();
+    rig.wait_client();
+    let st = rig.call(SessionRequest::HideWindow);
+    assert!(!st.tray_live);
+    assert!(st.window.want_visible, "a window was marked hidden with no icon to bring it back");
+    assert!(rig.status().window.want_visible);
+}
+
+/// Quit with no tray does not wait on the window's process surviving a slow Leave: one request
+/// answered at once, and the session then ends everything on its own.
+#[test]
+fn leave_quit_is_answered_at_once_and_ends_everything_by_itself() {
+    let mut rig = Rig::start(tmp(), None);
+    rig.show();
+    rig.wait_client();
+    let tree = descendants(rig.pid());
+    let t = Instant::now();
+    rig.call(SessionRequest::LeaveQuit);
+    assert!(t.elapsed() < Duration::from_secs(3), "the request waited for the shutdown");
+    wait_for(30, "the session ends on its own", || rig.session.try_wait().ok().flatten());
+    for pid in tree {
+        wait_for(10, &format!("pid {pid} is gone"), || pid_dead(pid).then_some(()));
+    }
+}
+
+/// The window the session starts serves the session's room socket (`prim open --socket X`).
+#[test]
+fn the_window_is_started_on_the_sessions_own_socket() {
+    let dir = tmp();
+    let out = dir.path().join("sock-seen");
+    let script = format!("echo \"$PRIM_SOCKET\" > {}; exec sleep 600", out.display());
+    let rig = Rig::start_with(dir, None, &["--client=sh", "--client-arg=-c", &format!("--client-arg={script}")]);
+    rig.show();
+    rig.wait_client();
+    let seen = wait_for(10, "the window reports its socket", || std::fs::read_to_string(&out).ok().filter(|s| !s.is_empty()));
+    assert_eq!(seen.trim(), rig.sock.display().to_string());
+}
+
+/// Processes whose command line mentions `needle` (a path unique to one test).
+fn procs_mentioning(needle: &str) -> Vec<u32> {
+    let mut out = vec![];
+    for e in std::fs::read_dir("/proc").unwrap().flatten() {
+        let Some(pid) = e.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else { continue };
+        if pid == std::process::id() {
+            continue;
+        }
+        if let Ok(c) = std::fs::read(format!("/proc/{pid}/cmdline")) {
+            if String::from_utf8_lossy(&c).contains(needle) && !pid_dead(pid) {
+                out.push(pid);
+            }
+        }
+    }
+    out
+}
+
+/// Kills what a test left (by pid, from the processes naming its directory), whatever happens.
+struct Sweep(String);
+impl Drop for Sweep {
+    fn drop(&mut self) {
+        for pid in procs_mentioning(&self.0) {
+            unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+        }
+    }
+}
+
+fn open_cmd(dir: &Path, sock: &Path, with_client: bool) -> Command {
+    let mut c = Command::new(PRIM);
+    c.arg("open").arg("--socket").arg(sock);
+    if with_client {
+        c.args(["--client=sleep", "--client-arg=600"]);
+    }
+    c.env("PRIM_BIN", PRIM)
+        .env("PRIM_SESSION_VOICE_TEST", "1")
+        .env("XDG_STATE_HOME", dir.join("state"))
+        .env("XDG_RUNTIME_DIR", dir.join("xdg"))
+        .env_remove("DBUS_SESSION_BUS_ADDRESS")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    c
+}
+
+/// `prim open` with nothing running and no window program: it fails and leaves no session behind.
+#[test]
+fn a_bare_open_on_a_cold_start_leaves_nothing_running() {
+    let dir = tmp();
+    std::fs::create_dir_all(dir.path().join("xdg")).unwrap();
+    let sock = dir.path().join("run/room.sock");
+    std::fs::create_dir_all(sock.parent().unwrap()).unwrap();
+    let _sweep = Sweep(dir.path().display().to_string());
+    let st = open_cmd(dir.path(), &sock, false).status().unwrap();
+    assert!(!st.success(), "a bare cold open claimed success");
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(procs_mentioning(&dir.path().display().to_string()), Vec::<u32>::new(), "something was left running");
+}
+
+/// Two cold opens at once: one session, one window, and the loser's session process is gone.
+#[test]
+fn racing_cold_opens_make_one_session_and_one_window() {
+    let dir = tmp();
+    std::fs::create_dir_all(dir.path().join("xdg")).unwrap();
+    let sock = dir.path().join("run/room.sock");
+    std::fs::create_dir_all(sock.parent().unwrap()).unwrap();
+    let needle = dir.path().display().to_string();
+    let _sweep = Sweep(needle.clone());
+    let mut a = open_cmd(dir.path(), &sock, true).spawn().unwrap();
+    let mut b = open_cmd(dir.path(), &sock, true).spawn().unwrap();
+    assert!(a.wait().unwrap().success() && b.wait().unwrap().success());
+    // The losing supervisor must be gone promptly: wait for exactly one `prim session` to remain.
+    let sessions = |n: &str| procs_mentioning(n).into_iter().filter(|p| {
+        std::fs::read(format!("/proc/{p}/cmdline")).map(|c| String::from_utf8_lossy(&c).contains("\0session\0")).unwrap_or(false)
+    }).count();
+    wait_for(10, "exactly one session process", || (sessions(&needle) == 1).then_some(()));
+    let c = SessionClient::new(&sock);
+    let st = c.status().expect("the winner answers");
+    let tree = descendants(st.pid);
+    let windows = tree.iter().filter(|p| {
+        std::fs::read(format!("/proc/{p}/cmdline")).map(|c| String::from_utf8_lossy(&c).starts_with("sleep\0600")).unwrap_or(false)
+    }).count();
+    assert_eq!(windows, 1, "expected one window, saw {tree:?}");
+    let _ = c.call(&SessionRequest::Quit);
 }

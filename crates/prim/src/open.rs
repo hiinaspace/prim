@@ -47,11 +47,22 @@ pub fn run(args: Vec<String>) -> Result<ExitCode> {
 /// Start the session if none runs and have it show the window; prints one line about it.
 pub fn open_window(socket: &std::path::Path, launch: Option<ClientLaunch>) -> Result<prim_client::session::SessionStatus> {
     let sc = SessionClient::new(socket);
+    let was_up = sc.alive();
+    if !was_up && launch.is_none() {
+        // A session started with no way to start a window would sit detached with nothing to show.
+        bail!("no Prim session is running, and no window program was given (--client EXE)");
+    }
     let extra = launch.as_ref().map(|l| l.session_args()).unwrap_or_default();
     sc.ensure_running_with(socket, &extra)?;
     let st = match sc.call(&SessionRequest::ShowWindow { launch }) {
         Ok(st) => st,
-        Err(e) => bail!("{e}"),
+        Err(e) => {
+            if !was_up {
+                // We started it and it cannot show anything: leave nothing running.
+                let _ = sc.call(&SessionRequest::Quit);
+            }
+            bail!("{e}")
+        }
     };
     println!(
         "Prim is running (session {}){}.",

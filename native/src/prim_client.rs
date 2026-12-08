@@ -478,6 +478,7 @@ impl PrimClient {
                 "window_visible" => SessionRequest::WindowReport { visible: true },
                 "window_hidden" => SessionRequest::WindowReport { visible: false },
                 "quit" => SessionRequest::Quit,
+                "leave_quit" => SessionRequest::LeaveQuit,
                 other => {
                     let _ = tx.send((id, Err(format!("unknown session op {other:?}"))));
                     return;

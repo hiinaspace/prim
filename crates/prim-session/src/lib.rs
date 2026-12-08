@@ -13,6 +13,14 @@
 //! - Mic and deafen are owned by the voice client; [`Control::set_voice_state`] is the one
 //!   function that changes them, by asking it.
 
+// The mutant-* features break a property on purpose so a test can be seen red. They must not
+// exist in a build anyone runs (the same guard as prim-sys's own mutants).
+#[cfg(all(
+    not(debug_assertions),
+    any(feature = "mutant-tray-quit-noop", feature = "mutant-hide-leaves-room", feature = "mutant-window-death-quits")
+))]
+compile_error!("a mutant-* feature of prim-session is on in a build without debug assertions; these features are for tests only");
+
 mod daemon;
 mod procs;
 pub mod tray;
@@ -183,12 +191,18 @@ impl Control {
     }
 
     /// Ask the client to hide its window. Nothing stops: voice and cowatch audio go on.
+    ///
+    /// Refused (the window stays wanted) while no tray icon is live: a hidden window with no
+    /// icon cannot be got back. The reply says so (`tray_live` false, `want_visible` true), and
+    /// a front end that asked because its window was closed then leaves and quits instead.
     pub fn hide_window(&self) -> SessionStatus {
         if cfg!(feature = "mutant-hide-leaves-room") {
             let _ = self.leave();
         }
         let mut s = self.lock();
-        s.window.hide();
+        if tray::live() {
+            s.window.hide();
+        }
         status_of(&s)
     }
 
@@ -209,6 +223,16 @@ impl Control {
         s.room.stop(&sock);
         s.quit = true;
         status_of(&s)
+    }
+
+    /// Leave and quit on the session's own thread and answer at once: a front end that is about
+    /// to exit (window closed, no tray) must not be what the shutdown waits on.
+    pub fn leave_and_quit_later(&self) -> SessionStatus {
+        let c = self.clone();
+        let _ = std::thread::Builder::new().name("leave-quit".into()).spawn(move || {
+            c.leave_and_quit();
+        });
+        self.status()
     }
 
     /// Leave the room (so friends see it) and then quit: what a person means by Quit.
@@ -286,7 +310,7 @@ pub fn run(opts: Options) -> Result<()> {
         room_socket: opts.room_socket.clone(),
         room,
         voice,
-        window: Window::new(opts.client.clone()),
+        window: Window::new(opts.client.clone(), opts.room_socket.clone()),
         quit: false,
     }));
     let control = Control { state: state.clone() };
@@ -414,5 +438,6 @@ fn handle(c: &Control, req: SessionRequest) -> Result<SessionStatus, String> {
         HideWindow => Ok(c.hide_window()),
         WindowReport { visible } => Ok(c.window_report(visible)),
         Quit => Ok(c.quit()),
+        LeaveQuit => Ok(c.leave_and_quit_later()),
     }
 }

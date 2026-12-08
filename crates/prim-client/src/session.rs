@@ -103,6 +103,8 @@ pub enum SessionRequest {
     },
     /// Ask the client to hide its window (it pauses rendering; voice and cowatch audio go on).
     HideWindow,
+    /// Leave the room and end the session, on the session's own time: answered at once.
+    LeaveQuit,
     /// The client says whether its window is showing, and by asking proves it is alive. The
     /// reply carries `window.want_visible`, which is how a hidden client learns of a Show.
     WindowReport { visible: bool },

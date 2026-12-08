@@ -192,17 +192,33 @@ func close_window() -> void:
 ## visible, so close means leave the room and stop everything; with a tray (or the
 ## override) it only closes Godot.
 func on_close_request() -> void:
-	if tray_live and not get_viewport().use_xr:
-		hide_window()
-	elif tray_live or OS.get_environment("PRIM_CLOSE_KEEPS_SESSION") == "1" \
-			or "--keep-session" in OS.get_cmdline_user_args():
+	if OS.get_environment("PRIM_CLOSE_KEEPS_SESSION") == "1" or "--keep-session" in OS.get_cmdline_user_args():
 		close_window()
+	elif get_viewport().use_xr:
+		if tray_live:
+			close_window()
+		else:
+			leave_and_quit()
 	else:
-		leave_and_quit()
+		hide_window()
 
 
 ## Hide the window to the tray: nothing renders; the session, voice and cowatch audio go on.
+## The session decides (it knows whether an icon is live right now; the cached `tray_live` can be
+## stale): it accepts the hide only with a live icon, and otherwise this is a close with no tray.
 func hide_window() -> void:
+	if hidden:
+		return
+	_request("hide_window", "", [], func(d):
+		var w: Dictionary = d.get("window", {})
+		if d.get("ok", false) and d.get("tray_live", false) and not w.get("want_visible", true):
+			_minimize()
+			_apply_session(d)
+		else:
+			leave_and_quit())
+
+
+func _minimize() -> void:
 	if hidden:
 		return
 	hidden = true
@@ -212,8 +228,6 @@ func hide_window() -> void:
 	get_window().mode = Window.MODE_MINIMIZED
 	RenderingServer.render_loop_enabled = false
 	_report_t = 0.2
-	# The session owns whether the window is wanted: tell it this close is a hide.
-	_request("hide_window", "", [], _apply_session)
 
 
 ## Bring the window back (the tray's Show): no reload, rendering resumes.
@@ -231,7 +245,9 @@ func show_window() -> void:
 func leave_and_quit() -> void:
 	# A session that does not answer must not leave a window nobody can close.
 	get_tree().create_timer(4.0).timeout.connect(func(): get_tree().quit())
-	_request("leave", "", [], func(_d): quit_prim())
+	# One request: the session leaves and quits on its own time, so a slow leave cannot be
+	# outlasted by this process's exit.
+	_request("leave_quit", "", [], func(_d): get_tree().quit())
 
 
 ## Stop everything (voice, the room daemon, the session), then close Godot.
@@ -277,7 +293,7 @@ func _follow_window(w: Dictionary) -> void:
 	if hidden and want:
 		show_window()
 	elif not hidden and not want and tray_live and not get_viewport().use_xr:
-		hide_window()
+		_minimize()
 	elif not hidden and _raise_seen >= 0 and seq != _raise_seen:
 		get_window().grab_focus()
 	_raise_seen = seq

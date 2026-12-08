@@ -71,12 +71,14 @@ pub fn spawn_tied(args: &[String], log: &str) -> std::io::Result<Child> {
 /// Start the room window's client (`exe args` in `cwd`), tied to this session the same way,
 /// with its output in `client.log`. Hard parent-death kill: nothing a window client does
 /// needs a clean stop, and it must never be left holding a window or a device.
-pub fn spawn_client(exe: &std::path::Path, args: &[String], cwd: Option<&std::path::Path>) -> std::io::Result<Child> {
-    let (exe, args, cwd) = (exe.to_path_buf(), args.to_vec(), cwd.map(|c| c.to_path_buf()));
+pub fn spawn_client(exe: &std::path::Path, args: &[String], cwd: Option<&std::path::Path>, room_socket: &std::path::Path) -> std::io::Result<Child> {
+    let (exe, args, cwd, sock) = (exe.to_path_buf(), args.to_vec(), cwd.map(|c| c.to_path_buf()), room_socket.to_path_buf());
     on_spawner(Box::new(move || {
         let mut s = Spawn::new(&exe)
             .args(&args)
             .env("PRIM_SESSION_CLIENT", "1")
+            // The window and this session serve one room socket (`prim open --socket X`).
+            .env("PRIM_SOCKET", &sock)
             .stdout(Io::File(log_file("client.log")?))
             .stderr(Io::File(log_file("client.log")?));
         if let Some(c) = cwd {

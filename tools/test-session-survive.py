@@ -80,9 +80,15 @@ def ctl(sock, *a):
 
 
 def jctl(sock, *a):
-    rc, out, err = ctl(sock, *a)
     try:
-        return json.loads(out)
+        rc, out, err = ctl(sock, *a)
+    except subprocess.TimeoutExpired:
+        return {"_error": "timed out", "_rc": -1}
+    try:
+        d = json.loads(out)
+        if isinstance(d, dict) and "room_socket" in d and isinstance(d.get("pid"), int) and d["pid"] not in mine:
+            mine.append(d["pid"])  # the detached supervisors: cleanup must be able to reach them
+        return d
     except ValueError:
         return {"_error": err or out, "_rc": rc}
 
@@ -112,7 +118,8 @@ def pid_alive(pid):
 
 
 def start_godot(role, log, extra_env=None):
-    env = os.environ | {
+    # Never inherit a desktop bus (or a private-bus override): a test session must not reach a real tray.
+    env = {k: v for k, v in os.environ.items() if k not in ("DBUS_SESSION_BUS_ADDRESS", "PRIM_SESSION_TRAY_PRIVATE_BUS")} | {
         "XDG_DATA_HOME": str(OUT / "godot/data"),
         "XDG_STATE_HOME": str(OUT / "a/state"),
         "XDG_RUNTIME_DIR": str(OUT / "a/run"),
@@ -220,8 +227,13 @@ finally:
     # End only what we started: the session (and through it room + voice), then stragglers by pid.
     try:
         ctl(sock_a, "session", "quit")
-    except Exception:
+    except BaseException:  # a timed-out control call must not skip the kills below
         pass
+    for pid in mine:  # the supervisors first, by recorded pid
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
     for p in (g1, g2, peer):
         if p is not None and p.poll() is None:
             p.terminate()
@@ -233,7 +245,7 @@ finally:
     for pid in mine:
         if pid_alive(pid):
             try:
-                os.kill(pid, signal.SIGTERM)
+                os.kill(pid, signal.SIGKILL)
             except OSError:
                 pass
 

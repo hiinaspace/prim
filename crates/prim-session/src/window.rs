@@ -24,6 +24,8 @@ pub const SEEN_FOR: Duration = Duration::from_secs(3);
 
 pub struct Window {
     launch: Option<ClientLaunch>,
+    /// The room socket this session serves: the window it starts must use the same one.
+    room_socket: std::path::PathBuf,
     child: Option<Child>,
     want_visible: bool,
     visible: bool,
@@ -32,9 +34,9 @@ pub struct Window {
 }
 
 impl Window {
-    pub fn new(launch: Option<ClientLaunch>) -> Window {
+    pub fn new(launch: Option<ClientLaunch>, room_socket: std::path::PathBuf) -> Window {
         // A window is wanted until somebody hides it.
-        Window { launch, child: None, want_visible: true, visible: false, seen: None, raise_seq: 0 }
+        Window { launch, room_socket, child: None, want_visible: true, visible: false, seen: None, raise_seq: 0 }
     }
 
     pub fn client_alive(&self) -> bool {
@@ -81,7 +83,7 @@ impl Window {
         let Some(l) = &self.launch else {
             return Err("no window is running, and this session was not told how to start one (start Prim with `prim play`)".into());
         };
-        let child = procs::spawn_client(&l.exe, &l.args, l.cwd.as_deref()).map_err(|e| format!("could not start the window: {e}"))?;
+        let child = procs::spawn_client(&l.exe, &l.args, l.cwd.as_deref(), &self.room_socket).map_err(|e| format!("could not start the window: {e}"))?;
         self.child = Some(child);
         self.visible = false; // until it says so
         self.seen = None;

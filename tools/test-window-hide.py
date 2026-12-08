@@ -56,9 +56,15 @@ def check(name, ok, detail=None):
 
 
 def jctl(*a):
-    r = subprocess.run([str(prim), "ctl", "--socket", str(sock), *a], capture_output=True, text=True, timeout=30)
     try:
-        return json.loads(r.stdout)
+        r = subprocess.run([str(prim), "ctl", "--socket", str(sock), *a], capture_output=True, text=True, timeout=15)
+    except subprocess.TimeoutExpired:
+        return {"_error": "timed out"}
+    try:
+        d = json.loads(r.stdout)
+        if isinstance(d, dict) and "room_socket" in d and isinstance(d.get("pid"), int) and d["pid"] not in mine:
+            mine.append(d["pid"])  # the detached supervisor: cleanup must be able to reach it
+        return d
     except ValueError:
         return {"_error": r.stderr or r.stdout}
 
@@ -86,7 +92,8 @@ def drop(name):
     return json.loads(f.read_text()) if f.exists() else None
 
 
-env = os.environ | {
+# Never inherit a desktop bus (or a private-bus override): a test session must not reach a real tray.
+env = {k: v for k, v in os.environ.items() if k not in ("DBUS_SESSION_BUS_ADDRESS", "PRIM_SESSION_TRAY_PRIVATE_BUS")} | {
     "XDG_DATA_HOME": str(OUT / "godot/data"), "XDG_STATE_HOME": str(OUT / "a/state"), "XDG_RUNTIME_DIR": str(OUT / "a/run"),
     "PRIM_SOCKET": str(sock), "PRIM_BIN": str(prim), "PRIM_SESSION_VOICE_TEST": "1", "PRIM_SESSION_TRAY_TEST": "1",
     "PRIM_DAEMON_ARGS": f"--relay none --bind 127.0.0.1:0 --state-dir {OUT}/a/room-state",
@@ -139,14 +146,22 @@ try:
 except SystemExit:
     pass
 finally:
-    jctl("session", "quit")
-    if g is not None and g.poll() is None:
-        g.terminate()
+    # By recorded pid, each step guarded: a timed-out control call must not skip the kills.
+    try:
+        jctl("session", "quit")
+    except BaseException:
+        pass
+    for pid in list(mine):
+        for sig in (signal.SIGTERM,):
+            try:
+                os.killpg(pid, sig) if pid == getattr(g, "pid", None) else os.kill(pid, sig)
+            except OSError:
+                pass
     time.sleep(1)
-    for pid in mine:
+    for pid in list(mine):
         if alive(pid):
             try:
-                os.killpg(pid, signal.SIGKILL)
+                os.kill(pid, signal.SIGKILL)
             except OSError:
                 pass
 
