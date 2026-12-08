@@ -179,6 +179,28 @@ class GlibcCheck(unittest.TestCase):
         self.assertTrue(os.access(w, os.X_OK))
         self.assertIn(f"exec {g}/ld-linux-x86-64.so.2 --library-path {g}:{c} --argv0 {exe} {exe}", body)
         self.assertIn('"$@"', body)
+        self.assertNotIn("--preload", body)
+
+    def test_engines_own_vulkan_loader_is_preloaded_so_only_one_loader_runs(self):
+        exe = self.engine(["2.42"])
+        vk = self.tmp / "store/vulkan-loader-1.4.357.0/lib"
+        vk.mkdir(parents=True)
+        (vk / "libvulkan.so").write_text("")
+        # nix store paths have a 32 character hash; the fake keeps the shape the scan looks for
+        fake = f"/nix/store/{'a' * 32}-vulkan-loader-1.4.357.0/lib/libvulkan.so".encode()
+        exe.write_bytes(exe.read_bytes() + b"\0" + fake + b"\0")
+        self.assertIsNone(self.pt.engine_vulkan_loader(exe))  # not on this machine: nothing to preload
+        self.pt.VULKAN_LOADER_RE = __import__("re").compile(
+            __import__("re").escape(str(self.tmp / "store").encode()) + rb"/vulkan-loader-[^/\x00]+/lib/libvulkan\.so(?=\x00)")
+        exe.write_bytes(exe.read_bytes() + b"\0" + str(vk / "libvulkan.so").encode() + b"\0")
+        self.assertEqual(self.pt.engine_vulkan_loader(exe), vk / "libvulkan.so")
+        self.runtime(["2.43"])
+        text, g, c = self.newer_glibc(["2.43"])
+        self.pt.ldd_output = lambda lib: text
+        (self.tmp / "build").mkdir()
+        w = self.pt.write_engine_wrapper(self.tmp / "build", exe, self.pt.xr_loader_plan(exe))
+        self.assertIn(f"--preload {vk}/libvulkan.so --library-path", w.read_text())
+        self.assertIn("own Vulkan loader", self.pt.xr_loader_note(exe))
 
 
 class SessionRuntime(unittest.TestCase):

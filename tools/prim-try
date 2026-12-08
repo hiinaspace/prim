@@ -655,14 +655,37 @@ def xr_loader_plan(engine_exe: Path) -> dict | None:
         return None
     if not provided or max(provided) < max(needs):
         return None
-    return {"ld": ld, "dirs": dirs, "glibc": max(provided), "runtime": lib_path}
+    return {"ld": ld, "dirs": dirs, "glibc": max(provided), "runtime": lib_path,
+            "vulkan": engine_vulkan_loader(engine_exe)}
+
+
+VULKAN_LOADER_RE = re.compile(rb"/nix/store/[0-9a-z]{32}-vulkan-loader-[^/\x00]+/lib/libvulkan\.so(?=\x00)")
+
+
+def engine_vulkan_loader(engine_exe: Path) -> Path | None:
+    """The Vulkan loader a nixpkgs Godot opens by absolute store path (its dlopen of libvulkan.so).
+    The OpenXR runtime and libplacebo (video) pull in the host's libvulkan.so.1 by soname; two
+    different loaders in one process leave libplacebo with null Vulkan entry points and a crash
+    in vk_cmdpool_create, so the engine's own loader is preloaded to be the only one."""
+    import mmap
+    try:
+        with open(engine_exe, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as m:
+            hit = VULKAN_LOADER_RE.search(m)
+            found = hit.group(0).decode() if hit else None
+    except (OSError, ValueError):
+        return None
+    if not found:
+        return None
+    path = Path(found)
+    return path if path.exists() else None
 
 
 def xr_loader_note(engine_exe: Path) -> str | None:
     plan = xr_loader_plan(engine_exe)
     if not plan:
         return None
-    return f"engine will run under the runtime's glibc {fmt_version(plan['glibc'])} ({plan['ld']})"
+    vk = " and its own Vulkan loader" if plan.get("vulkan") else ""
+    return f"engine will run under the runtime's glibc {fmt_version(plan['glibc'])}{vk} ({plan['ld']})"
 
 
 def write_engine_wrapper(build: Path, engine_exe: Path, plan: dict) -> Path:
@@ -671,8 +694,9 @@ def write_engine_wrapper(build: Path, engine_exe: Path, plan: dict) -> Path:
     (and libstdc++) win. --argv0 keeps the engine's own path as its executable path."""
     w = build / ".prim-try-xr-engine"
     libs = ":".join(map(str, plan["dirs"]))
+    pre = f"--preload {shlex.quote(str(plan['vulkan']))} " if plan.get("vulkan") else ""
     w.write_text("#!/bin/sh\n# written by prim-try: the engine on the OpenXR runtime's glibc\n"
-                 f"exec {shlex.quote(str(plan['ld']))} --library-path {shlex.quote(libs)} "
+                 f"exec {shlex.quote(str(plan['ld']))} {pre}--library-path {shlex.quote(libs)} "
                  f"--argv0 {shlex.quote(str(engine_exe))} {shlex.quote(str(engine_exe))} \"$@\"\n")
     w.chmod(0o755)
     return w
