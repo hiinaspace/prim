@@ -281,7 +281,7 @@ let
     '';
   };
 
-  release = { version ? "0.4.0-dev", sourceRev ? (self.rev or self.dirtyRev or "dirty"), shipPkgs ? pkgs, shipMpvPkgs ? mpvPkgs }: rec {
+  release = { version ? "0.4.0-dev", sourceRev ? (self.rev or self.dirtyRev or "dirty"), shipPkgs ? pkgs, shipMpvPkgs ? mpvPkgs, portableEngine ? godot-prim-portable }: rec {
     dev = pieces { p = pkgs; mpv = mpvPkgs; inherit version; };
     ship = pieces { p = shipPkgs; mpv = shipMpvPkgs; inherit version; };
     inherit (dev) godot-prim video prim-native prim;
@@ -315,7 +315,7 @@ let
       mkdir rel
       ln -s ${ship.portable-prim}/bin/prim rel/prim
       ln -s ${ship.portable-prim-native}/lib/libprim_native.so rel/libprim_native.so
-      python3 -I ${toolsSrc}/tools/package-prim.py --layer binaries --release rel --engine ${godot-prim-portable} --portable-engine \
+      python3 -I ${toolsSrc}/tools/package-prim.py --layer binaries --release rel --engine ${portableEngine} --portable-engine \
         --compat-lib ${ship.compat}/lib/libprim-compat.so \
         --mpv ${ship.video}/mpv --video-ext ${ship.video}/bin --version ${version} --out "$TMPDIR/tree"
       cp -r "$TMPDIR/tree" $out
