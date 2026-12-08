@@ -626,12 +626,67 @@ fn procs_mentioning(needle: &str) -> Vec<u32> {
     out
 }
 
-/// Kills what a test left (by pid, from the processes naming its directory), whatever happens.
-struct Sweep(String);
+/// Kernel start time of a process: with the pid, its identity (a reused pid has another).
+fn start_time(pid: u32) -> Option<String> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    Some(stat.rsplit_once(')')?.1.split_whitespace().nth(19)?.to_string())
+}
+
+/// The processes holding the session lock file under `dir`, found without asking them
+/// (`/proc/locks` names the holder by pid and inode).
+fn lock_holders(dir: &Path) -> Vec<u32> {
+    use std::os::unix::fs::MetadataExt;
+    let mut inodes = vec![];
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if p.file_name().is_some_and(|n| n == "session.sock.lock") {
+                inodes.extend(std::fs::metadata(&p).map(|m| m.ino()));
+            }
+        }
+    }
+    let locks = std::fs::read_to_string("/proc/locks").unwrap_or_default();
+    locks
+        .lines()
+        .filter_map(|l| {
+            let w: Vec<&str> = l.split_whitespace().collect();
+            let ino: u64 = w.get(5)?.rsplit(':').next()?.parse().ok()?;
+            inodes.contains(&ino).then(|| w.get(4)?.parse().ok()).flatten()
+        })
+        .collect()
+}
+
+/// Ends the detached sessions a test started, whatever happens: only a pid recorded with its
+/// start time, and only while it is still that process. The session's children die with it.
+struct Sweep {
+    dir: PathBuf,
+    seen: std::cell::RefCell<Vec<(u32, String)>>,
+}
+impl Sweep {
+    fn new(dir: &Path) -> Sweep {
+        Sweep { dir: dir.to_path_buf(), seen: Default::default() }
+    }
+    /// Record what holds a session lock now (call while the session is known to be up).
+    fn note(&self) {
+        for pid in lock_holders(&self.dir) {
+            if let Some(t) = start_time(pid) {
+                if !self.seen.borrow().iter().any(|(p, _)| *p == pid) {
+                    self.seen.borrow_mut().push((pid, t));
+                }
+            }
+        }
+    }
+}
 impl Drop for Sweep {
     fn drop(&mut self) {
-        for pid in procs_mentioning(&self.0) {
-            unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+        self.note();
+        for (pid, t) in self.seen.borrow().iter() {
+            if start_time(*pid).as_deref() == Some(t) {
+                unsafe { libc::kill(*pid as i32, libc::SIGKILL) };
+            }
         }
     }
 }
@@ -660,7 +715,7 @@ fn a_bare_open_on_a_cold_start_leaves_nothing_running() {
     std::fs::create_dir_all(dir.path().join("xdg")).unwrap();
     let sock = dir.path().join("run/room.sock");
     std::fs::create_dir_all(sock.parent().unwrap()).unwrap();
-    let _sweep = Sweep(dir.path().display().to_string());
+    let _sweep = Sweep::new(dir.path());
     let st = open_cmd(dir.path(), &sock, false).status().unwrap();
     assert!(!st.success(), "a bare cold open claimed success");
     std::thread::sleep(Duration::from_secs(1));
@@ -675,10 +730,11 @@ fn racing_cold_opens_make_one_session_and_one_window() {
     let sock = dir.path().join("run/room.sock");
     std::fs::create_dir_all(sock.parent().unwrap()).unwrap();
     let needle = dir.path().display().to_string();
-    let _sweep = Sweep(needle.clone());
+    let sweep = Sweep::new(dir.path());
     let mut a = open_cmd(dir.path(), &sock, true).spawn().unwrap();
     let mut b = open_cmd(dir.path(), &sock, true).spawn().unwrap();
     assert!(a.wait().unwrap().success() && b.wait().unwrap().success());
+    sweep.note();
     // The losing supervisor must be gone promptly: wait for exactly one `prim session` to remain.
     let sessions = |n: &str| procs_mentioning(n).into_iter().filter(|p| {
         std::fs::read(format!("/proc/{p}/cmdline")).map(|c| String::from_utf8_lossy(&c).contains("\0session\0")).unwrap_or(false)
@@ -692,4 +748,45 @@ fn racing_cold_opens_make_one_session_and_one_window() {
     }).count();
     assert_eq!(windows, 1, "expected one window, saw {tree:?}");
     let _ = c.call(&SessionRequest::Quit);
+}
+
+/// A failed `prim open` quits only a session that still has no window: one that another caller
+/// has just given a window to stays up (check and quit are one request inside the session).
+#[test]
+fn quit_if_windowless_spares_a_session_with_a_window_and_ends_one_without() {
+    let mut rig = Rig::start(tmp(), None);
+    rig.show();
+    rig.wait_client();
+    rig.call(SessionRequest::QuitIfWindowless);
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(rig.session.try_wait().unwrap().is_none(), "a session with a window was quit");
+    assert!(SessionClient::new(&rig.sock).status().is_ok());
+    // Without a window it ends.
+    let mut bare = Rig::start_with(tmp(), None, &[]);
+    bare.call(SessionRequest::QuitIfWindowless);
+    wait_for(20, "a windowless session ends", || bare.session.try_wait().ok().flatten());
+}
+
+/// `prim open --socket run/room.sock` (relative) with the window started in another directory:
+/// the window must be told the same socket the supervisor serves.
+#[test]
+fn a_relative_socket_reaches_the_window_as_an_absolute_one() {
+    let dir = tmp();
+    std::fs::create_dir_all(dir.path().join("xdg")).unwrap();
+    std::fs::create_dir_all(dir.path().join("run")).unwrap();
+    std::fs::create_dir_all(dir.path().join("elsewhere")).unwrap();
+    let sweep = Sweep::new(dir.path());
+    let out = dir.path().join("sock-seen");
+    let script = format!("echo \"$PRIM_SOCKET\" > {}; exec sleep 600", out.display());
+    let st = open_cmd(dir.path(), Path::new("run/room.sock"), false)
+        .args(["--client=sh", "--client-arg=-c"])
+        .arg(format!("--client-arg={script}"))
+        .arg(format!("--client-cwd={}", dir.path().join("elsewhere").display()))
+        .current_dir(dir.path())
+        .status()
+        .unwrap();
+    sweep.note();
+    assert!(st.success());
+    let seen = wait_for(10, "the window reports its socket", || std::fs::read_to_string(&out).ok().filter(|s| !s.is_empty()));
+    assert_eq!(seen.trim(), dir.path().join("run/room.sock").display().to_string());
 }

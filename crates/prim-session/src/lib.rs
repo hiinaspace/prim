@@ -217,22 +217,35 @@ impl Control {
     /// not "left" first (see `leave`; the tray does both).
     pub fn quit(&self) -> SessionStatus {
         let mut s = self.lock();
-        let sock = s.room_socket.clone();
-        s.window.stop();
-        { let sock = s.room_socket.clone(); s.voice.stop_at(&sock); }
-        s.room.stop(&sock);
-        s.quit = true;
+        quit_locked(&mut s);
+        status_of(&s)
+    }
+
+    /// Quit only if no window runs or is reported right now. The check and the quit happen
+    /// under one lock, so a caller that failed to start a window cannot end a session another
+    /// caller has just given one.
+    pub fn quit_if_windowless(&self) -> SessionStatus {
+        let mut s = self.lock();
+        s.window.poll();
+        if !s.window.client_alive() {
+            quit_locked(&mut s);
+        }
         status_of(&s)
     }
 
     /// Leave and quit on the session's own thread and answer at once: a front end that is about
     /// to exit (window closed, no tray) must not be what the shutdown waits on.
     pub fn leave_and_quit_later(&self) -> SessionStatus {
+        // The reply is built first: the worker holds the state lock for the whole leave.
+        let st = self.status();
         let c = self.clone();
-        let _ = std::thread::Builder::new().name("leave-quit".into()).spawn(move || {
+        match std::thread::Builder::new().name("leave-quit".into()).spawn(move || {
             c.leave_and_quit();
-        });
-        self.status()
+        }) {
+            Ok(_) => st,
+            // No thread: do it here rather than tell the front end all is well and keep running.
+            Err(_) => self.leave_and_quit(),
+        }
     }
 
     /// Leave the room (so friends see it) and then quit: what a person means by Quit.
@@ -240,6 +253,14 @@ impl Control {
         let _ = self.leave();
         self.quit()
     }
+}
+
+fn quit_locked(s: &mut State) {
+    let sock = s.room_socket.clone();
+    s.window.stop();
+    s.voice.stop_at(&sock);
+    s.room.stop(&sock);
+    s.quit = true;
 }
 
 fn status_of(s: &State) -> SessionStatus {
@@ -439,5 +460,6 @@ fn handle(c: &Control, req: SessionRequest) -> Result<SessionStatus, String> {
         WindowReport { visible } => Ok(c.window_report(visible)),
         Quit => Ok(c.quit()),
         LeaveQuit => Ok(c.leave_and_quit_later()),
+        QuitIfWindowless => Ok(c.quit_if_windowless()),
     }
 }

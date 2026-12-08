@@ -105,6 +105,9 @@ pub enum SessionRequest {
     HideWindow,
     /// Leave the room and end the session, on the session's own time: answered at once.
     LeaveQuit,
+    /// Quit unless a window runs now (one atomic check). For a caller that started the
+    /// session only to show a window and failed.
+    QuitIfWindowless,
     /// The client says whether its window is showing, and by asking proves it is alive. The
     /// reply carries `window.want_visible`, which is how a hidden client learns of a Show.
     WindowReport { visible: bool },

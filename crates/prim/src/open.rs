@@ -32,6 +32,8 @@ pub fn run(args: Vec<String>) -> Result<ExitCode> {
         return Ok(ExitCode::from(2));
     }
     let socket = args.value("socket").map(PathBuf::from).unwrap_or_else(prim_client::paths::room_socket);
+    // The supervisor and the window it starts (maybe in another directory) must name one socket.
+    let socket = std::path::absolute(&socket).unwrap_or(socket);
     let launch = args.value("client").map(|exe| ClientLaunch {
         exe: PathBuf::from(exe),
         args: args.values("client-arg").into_iter().map(str::to_string).collect(),
@@ -58,8 +60,9 @@ pub fn open_window(socket: &std::path::Path, launch: Option<ClientLaunch>) -> Re
         Ok(st) => st,
         Err(e) => {
             if !was_up {
-                // We started it and it cannot show anything: leave nothing running.
-                let _ = sc.call(&SessionRequest::Quit);
+                // We started it and it cannot show anything: leave nothing running, unless
+                // another caller has since given it a window.
+                let _ = sc.call(&SessionRequest::QuitIfWindowless);
             }
             bail!("{e}")
         }

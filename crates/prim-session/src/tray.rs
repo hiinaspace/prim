@@ -250,15 +250,18 @@ mod linux {
 
     fn run(control: Control) {
         let tray = PrimTray { control: control.clone(), view: View::default() };
+        // Live before spawn, so an offline callback (which clears it) can never be overwritten
+        // by a store that runs after it. A failed spawn clears it again.
+        LIVE.store(true, Ordering::SeqCst);
         // Default builder: no host is an error here, not a tray that never appears.
         let handle = match tray.spawn() {
             Ok(h) => h,
             Err(e) => {
                 eprintln!("tray: not showing ({e}); closing the window will quit Prim");
+                lost(&control);
                 return;
             }
         };
-        LIVE.store(true, Ordering::SeqCst);
         HANDLE.get_or_init(|| Mutex::new(None)).lock().unwrap_or_else(|e| e.into_inner()).replace(handle.clone());
         // Keep the icon, tooltip and checks in step with the session.
         let mut last = View::default();

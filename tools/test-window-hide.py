@@ -47,7 +47,7 @@ if not (ROOT / "client/.godot/extension_list.cfg").exists():
     subprocess.run([godot, "--headless", "--path", str(ROOT / "client"), "--import"], capture_output=True, timeout=300)
 
 sock = OUT / "a/room.sock"
-checks, mine = [], []
+checks, mine = [], {}  # mine: pid -> start time (never signal a pid whose start time changed)
 
 
 def check(name, ok, detail=None):
@@ -62,11 +62,49 @@ def jctl(*a):
         return {"_error": "timed out"}
     try:
         d = json.loads(r.stdout)
-        if isinstance(d, dict) and "room_socket" in d and isinstance(d.get("pid"), int) and d["pid"] not in mine:
-            mine.append(d["pid"])  # the detached supervisor: cleanup must be able to reach it
+        if isinstance(d, dict) and "room_socket" in d:
+            remember(d.get("pid"))  # the detached supervisor
         return d
     except ValueError:
         return {"_error": r.stderr or r.stdout}
+
+
+def starttime(pid):
+    """Kernel start time of a process (clock ticks since boot): with the pid, its identity."""
+    try:
+        return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[19]
+    except (OSError, IndexError):
+        return None
+
+
+def remember(pid):
+    """Record a process this run started or found holding its own session lock."""
+    if isinstance(pid, int) and pid not in mine and starttime(pid):
+        mine[pid] = starttime(pid)
+
+
+def mine_alive(pid):
+    """Still the same process we recorded (a reused pid is not ours; never signal it)."""
+    return starttime(pid) is not None and starttime(pid) == mine.get(pid)
+
+
+def learn_supervisors():
+    """The detached supervisors, found without asking them: the pid holding each session lock file
+    under this run's own directory (/proc/locks names the holder by pid and inode)."""
+    inodes = set()
+    for f in OUT.rglob("session.sock.lock"):
+        try:
+            inodes.add(f.stat().st_ino)
+        except OSError:
+            pass
+    try:
+        lines = Path("/proc/locks").read_text().splitlines()
+    except OSError:
+        return
+    for ln in lines:
+        w = ln.split()
+        if len(w) >= 6 and int(w[5].split(":")[-1], 10) in inodes:
+            remember(int(w[4]))
 
 
 def alive(pid):
@@ -106,7 +144,7 @@ try:
                           "--role", "hider", "--test-dir", str(OUT), "--socket", str(sock), "--name", "x"],
                          env=env, stdout=open(OUT / "godot.log", "w"), stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                          start_new_session=True)
-    mine.append(g.pid)
+    remember(g.pid)
     up = wait_for(lambda: drop("hider.json"), 120)
     check("room up, voice running, session reports a live tray", up and up["tray_live"], up)
     if not up:
@@ -146,24 +184,24 @@ try:
 except SystemExit:
     pass
 finally:
-    # By recorded pid, each step guarded: a timed-out control call must not skip the kills.
+    # By recorded pid and start time, each step guarded: a timed-out control call must not skip
+    # the kills, and a pid that now belongs to someone else is never signalled.
+    try:
+        learn_supervisors()
+    except BaseException:
+        pass
     try:
         jctl("session", "quit")
     except BaseException:
         pass
-    for pid in list(mine):
-        for sig in (signal.SIGTERM,):
-            try:
-                os.killpg(pid, sig) if pid == getattr(g, "pid", None) else os.kill(pid, sig)
-            except OSError:
-                pass
-    time.sleep(1)
-    for pid in list(mine):
-        if alive(pid):
-            try:
-                os.kill(pid, signal.SIGKILL)
-            except OSError:
-                pass
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        for pid in list(mine):
+            if mine_alive(pid):
+                try:
+                    os.killpg(pid, sig) if pid == getattr(g, "pid", None) else os.kill(pid, sig)
+                except OSError:
+                    pass
+        time.sleep(1)
 
 bad = [c for c in checks if not c[1]]
 print(f"logs: {OUT}")
