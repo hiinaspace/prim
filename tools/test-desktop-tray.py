@@ -14,6 +14,8 @@ socket, and prints one PASS or FAIL line per property:
                           registered, nothing restarts it), tray_show_starts_engine (a double Show starts one new
                           engine, same session and room), tray_quit_leaves_nothing
   waybar_dies    (labwc)  killing the tray host while the window is closed starts a window again (lost-tray path)
+  no_surface_quits (labwc) closed to the tray, the tray host dies, the recovery window is killed: the session quits
+                          and nothing of ours is left running
   no_minimize    (sway)   the same three checks on a compositor that ignores minimize (it is now the same path)
 
 Nothing is read from a screenshot to pass. The window after Show is saved as a screenshot for a person to look
@@ -114,7 +116,7 @@ class Product:
         self.d.refuse_if_real()
         lf = open(self.d.out / "launcher.log", "wb")
         self.launcher = subprocess.Popen(cmd, cwd=self.build, env=self.env, stdout=lf, stderr=subprocess.STDOUT,
-                                         stdin=subprocess.DEVNULL, start_new_session=True, preexec_fn=rigmod.die_with_parent)
+                                         stdin=subprocess.DEVNULL, start_new_session=True, preexec_fn=rigmod.die_with(os.getpid()))
         self.d.rig.procs.append(self.launcher)
         self.remember("launcher", self.launcher.pid)
 
@@ -195,9 +197,18 @@ def toplevel_state(d: rigmod.Desktop):
 
 def common_start(args, compositor, out: Path, res: Results, waybar=True):
     d = rigmod.Desktop(out, compositor=compositor, waybar=waybar)
-    d.start()
-    prod = Product(d, pick_build(args.build), res)
-    prod.launch()
+    prod = None
+    try:
+        d.start()
+        prod = Product(d, pick_build(args.build), res)
+        prod.launch()
+    except BaseException:
+        # A setup failure must not leave the bus, the compositor or the tray host running into the
+        # next scenario: the caller's try/finally only begins after this returns.
+        try:
+            d.stop(prim=prod.prim if prod else None)
+        finally:
+            raise
     return d, prod
 
 
@@ -390,6 +401,41 @@ def scenario_waybar_dies(args, out: Path, res: Results):
         d.stop(prim=prod.prim if prod else None)
 
 
+def scenario_no_surface_quits(args, out: Path, res: Results):
+    """The session never stays up with nothing to control it: closed to the tray, the tray host dies (the
+    session starts one window again, once), and that window is killed too. No window and no icon: the session
+    leaves the room and quits, and nothing of ours is left running."""
+    name = "no_control_surface_quits"
+    d, prod = common_start(args, "labwc", out, res)
+    prod.break_ = args.break_
+    try:
+        if setup_with_room(args, d, prod, res, (name,)) is None:
+            return
+        d.close_toplevel()
+        if not wait_for(lambda: not prod.mine_alive("engine") and toplevel_state(d)[0] == 0, 25):
+            res.add(name, False, "the engine did not end first")
+            fail_artifacts(d, prod, "never hidden")
+            return
+        pid, stt = d.pids["waybar"]
+        if starttime(pid) == stt:
+            os.kill(pid, signal.SIGKILL)
+        back = wait_for(lambda: toplevel_state(d)[0] >= 1 and (prod.status().get("window") or {}).get("client_pid"), 45)
+        rec = new_engine(prod, "recovery")
+        if not (back and rec and prod.mine_alive("recovery")):
+            res.add(name, False, f"no recovery window came back: {back} {rec}")
+            fail_artifacts(d, prod, "no recovery window")
+            return
+        os.kill(rec, signal.SIGKILL)  # our own recovery window, by pid and start time recorded above
+        gone = wait_for(lambda: not any(prod.mine_alive(k) for k in prod.mine) and not prod.product_pids_by_token(), 30)
+        left = [k for k in prod.mine if prod.mine_alive(k)] + [f"pid{p}" for p in prod.product_pids_by_token()]
+        res.add(name, bool(gone), json.dumps({"recovery_window_started": True, "left_running": left}))
+        if not gone:
+            fail_artifacts(d, prod, "the session stayed up with no window and no tray")
+    finally:
+        collect_logs(d, prod)
+        d.stop(prim=prod.prim if prod else None)
+
+
 def scenario_no_minimize(args, out: Path, res: Results):
     """sway ignores minimize. It no longer matters: closing ends the engine there too, the same path."""
     names = ("no_minimize_close_ends_engine", "no_minimize_show_starts_engine", "no_minimize_quit_leaves_nothing")
@@ -416,7 +462,8 @@ def collect_logs(d, prod):
             pass
 
 
-SCENARIOS = {"hide_show_quit": scenario_hide_show_quit, "waybar_dies": scenario_waybar_dies, "no_minimize": scenario_no_minimize}
+SCENARIOS = {"hide_show_quit": scenario_hide_show_quit, "waybar_dies": scenario_waybar_dies,
+             "no_surface_quits": scenario_no_surface_quits, "no_minimize": scenario_no_minimize}
 
 
 def main():
@@ -429,8 +476,14 @@ def main():
                     help="a deliberate rig-side breakage: the named scenario must FAIL")
     args = ap.parse_args()
     out = Path(args.out or f"/tmp/prim-desktop-tray-{os.getpid()}")
+    marker = ".made-by-test-desktop-tray"
+    if out.exists() and any(out.iterdir()) and not (out / marker).exists():
+        # Only a directory this script created may be emptied.
+        print(f"refusing: --out {out} is not empty and was not created by this script", file=sys.stderr)
+        return 2
     shutil.rmtree(out, ignore_errors=True)
     out.mkdir(parents=True)
+    (out / marker).write_text("")
     res = Results()
     t0 = time.time()
     names = list(SCENARIOS) if args.scenario == "all" else [args.scenario]

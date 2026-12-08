@@ -34,9 +34,18 @@ import harness_teardown as ht  # noqa: E402
 WATCHER = "org.kde.StatusNotifierWatcher"
 
 
-def die_with_parent():
-    """In the child, before exec: the kernel kills it when the calling script dies."""
+def die_with_parent(parent=None):
+    """In the child, before exec: the kernel kills it when the calling script dies. Used as
+    `preexec_fn=die_with_parent` or, with the parent's pid, as `preexec_fn=die_with(os.getpid())`:
+    the parent is checked again after the signal is armed, since one that died between fork and
+    prctl would never signal (the child is then re-parented and exits at once)."""
     ctypes.CDLL(None, use_errno=True).prctl(1, signal.SIGKILL)  # PR_SET_PDEATHSIG
+    if parent is not None and os.getppid() != parent:
+        os._exit(1)
+
+
+def die_with(parent):
+    return lambda: die_with_parent(parent)
 
 
 def starttime(pid):
@@ -172,7 +181,7 @@ class Desktop:
     def spawn(self, name: str, argv, extra_env: dict | None = None, cwd=None) -> subprocess.Popen:
         lf = open(self.out / f"{name}.log", "ab")
         p = subprocess.Popen([str(x) for x in argv], env=self.env(extra_env), stdout=lf, stderr=subprocess.STDOUT,
-                             stdin=subprocess.DEVNULL, start_new_session=True, cwd=cwd, preexec_fn=die_with_parent)
+                             stdin=subprocess.DEVNULL, start_new_session=True, cwd=cwd, preexec_fn=die_with(os.getpid()))
         p.pname = name
         self.rig.procs.append(p)
         self.procs[name] = p
