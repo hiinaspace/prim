@@ -12,17 +12,21 @@ import tempfile
 import unittest
 from pathlib import Path
 
-TOOL = Path(__file__).resolve().parent / "check-glibc-floor.py"
+import os
+TOOL = Path(os.environ.get("CHECK_GLIBC_FLOOR_TOOL") or Path(__file__).resolve().parent / "check-glibc-floor.py")
 
 
-def build_elf(needs, undefined=(), little=True, elf_class=2, dt_needed=None):
-    """A minimal ELF64 shared object with .dynsym/.gnu.version/.gnu.version_r.
+def build_elf(needs, undefined=(), little=True, elf_class=2, dt_needed=None, ptdyn=True, interp=False, end_marker=True):
+    """A minimal ELF64 shared object laid out the way the loader reads it: program headers (one PT_LOAD over the
+    whole file, vaddr = file offset, and a PT_DYNAMIC) and the tables its DT_* entries name. There is no section
+    header table at all, which is what a hostile or stripped file may look like.
 
     needs: list of (soname, [(version name, weak flag)]); the i-th version gets index 2 + i overall.
     undefined: list of (symbol name, version name or None).
-    dt_needed: None for no .dynamic section, else a list of DT_NEEDED sonames.
+    dt_needed: list of DT_NEEDED sonames (None for none).
+    ptdyn: False drops the PT_DYNAMIC program header; interp adds a PT_INTERP.
     """
-    assert little and elf_class == 2
+    assert little
     strtab = bytearray(b"\0")
 
     def s(text):
@@ -43,58 +47,51 @@ def build_elf(needs, undefined=(), little=True, elf_class=2, dt_needed=None):
             anext = 16 if vi < len(versions) - 1 else 0
             verneed += struct.pack("<IHHII", 0, 2 if weak else 0, other, s(vname), anext)
             other += 1
-    dynamic = bytearray()
-    for so in dt_needed or ():
-        dynamic += struct.pack("<qQ", 1, s(so))  # DT_NEEDED
-    dynamic += struct.pack("<qQ", 0, 0)
+    needed_offs = [s(so) for so in (dt_needed or ())]
     dynsym = bytearray(struct.pack("<IBBHQQ", 0, 0, 0, 0, 0, 0))
     versym = bytearray(struct.pack("<H", 0))
     for name, ver in undefined:
         dynsym += struct.pack("<IBBHQQ", s(name), 0x12, 0, 0, 0, 0)  # GLOBAL FUNC, shndx 0 = undefined
         versym += struct.pack("<H", index[ver] if ver else 1)
-    shstr = bytearray(b"\0")
-    names = {}
-    for n in (".dynsym", ".gnu.version", ".gnu.version_r", ".dynstr", ".shstrtab", ".dynamic"):
-        names[n] = len(shstr)
-        shstr += n.encode() + b"\0"
+    nsyms = 1 + len(undefined)
+    hashtab = struct.pack("<II", 1, nsyms) + struct.pack("<I", 0) + struct.pack("<I", 0) * nsyms  # nbucket 1, nchain nsyms
 
+    phnum = 1 + (1 if ptdyn else 0) + (1 if interp else 0)
+    body_start = 64 + 56 * phnum
     body = bytearray()
-    layout = {}
+    where = {}
 
     def place(name, data, align=8):
-        while (0x40 + len(body)) % align:
+        while (body_start + len(body)) % align:
             body.append(0)
-        layout[name] = (0x40 + len(body), len(data))
+        where[name] = body_start + len(body)
         body.extend(data)
 
-    place(".dynstr", strtab, 1)
-    place(".dynsym", dynsym)
-    place(".gnu.version", versym, 2)
-    place(".gnu.version_r", verneed)
-    place(".shstrtab", shstr, 1)
-    if dt_needed is not None:
-        place(".dynamic", dynamic)
-    while (0x40 + len(body)) % 8:
-        body.append(0)
-    shoff = 0x40 + len(body)
-    # section indexes: 0 null, 1 dynstr, 2 dynsym, 3 versym, 4 verneed, 5 shstrtab
-    spec = [
-        (".dynstr", 3, 0, 0, 0, 1, 0),
-        (".dynsym", 11, 1, 1, 24, 8, 8),  # info: first non-local symbol index 1
-        (".gnu.version", 0x6FFFFFFF, 2, 0, 2, 2, 0),
-        (".gnu.version_r", 0x6FFFFFFE, 1, len(needs), 0, 8, 0),
-        (".shstrtab", 3, 0, 0, 0, 1, 0),
-    ]
-    if dt_needed is not None:
-        spec.append((".dynamic", 6, 1, 0, 16, 8, 0))
-    sh = bytearray(64)
-    for name, typ, link, info, entsize, align, _ in spec:
-        off, size = layout[name]
-        sh += struct.pack("<IIQQQQIIQQ", names[name], typ, 2, 0, off, size, link, info, align, entsize)
-    # .dynsym's sh_link is .dynstr (1); .gnu.version links to .dynsym (2)
-    header = bytearray(b"\x7fELF" + bytes([2, 1, 1, 0]) + bytes(8))
-    header += struct.pack("<HHIQQQIHHHHHH", 3, 62, 1, 0, 0, shoff, 0, 64, 0, 0, 64, len(spec) + 1, 5)
-    return bytes(header) + bytes(body) + bytes(sh)
+    place("dynstr", strtab, 1)
+    place("dynsym", dynsym)
+    place("versym", versym, 2)
+    place("verneed", verneed)
+    place("hash", hashtab, 4)
+    ndyn = len(needed_offs) + 8
+    place("dynamic", bytes(16 * ndyn))
+    dynamic = bytearray()
+    for off in needed_offs:
+        dynamic += struct.pack("<qQ", 1, off)
+    for tag, val in ((4, where["hash"]), (5, where["dynstr"]), (10, len(strtab)), (6, where["dynsym"]),
+                     (0x6FFFFFF0, where["versym"]), (0x6FFFFFFE, where["verneed"]), (0x6FFFFFFF, len(needs))):
+        dynamic += struct.pack("<qQ", tag, val)
+    dynamic += struct.pack("<qQ", 0 if end_marker else 0x7FFFFFFF, 0)
+    off = where["dynamic"] - body_start
+    body[off:off + len(dynamic)] = dynamic
+    total = body_start + len(body)
+    phs = struct.pack("<IIQQQQQQ", 1, 5, 0, 0, 0, total, total, 0x1000)  # PT_LOAD, R+X, whole file
+    if ptdyn:
+        phs += struct.pack("<IIQQQQQQ", 2, 6, where["dynamic"], where["dynamic"], where["dynamic"], len(dynamic), len(dynamic), 8)
+    if interp:
+        phs += struct.pack("<IIQQQQQQ", 3, 4, 0, 0, 0, 0, 0, 1)
+    header = bytearray(b"\x7fELF" + bytes([elf_class, 1, 1, 0]) + bytes(8))
+    header += struct.pack("<HHIQQQIHHHHHH", 3, 62, 1, 0, 64, 0, 0, 64, 56, phnum, 64, 0, 0)
+    return bytes(header) + phs + bytes(body)
 
 
 def load_tool():
@@ -253,6 +250,104 @@ class Cli(Fixtures):
         r = run(self.dir, "--floor", "2.34", "--allow-needed", "libc.so.6")
         self.assertEqual(r.returncode, 1)
         self.assertIn("__isoc23_strtol", r.stdout)
+
+
+class FailsClosed(Fixtures):
+    """A file the loader reads but this checker could not may never count as clean."""
+
+    def test_a_file_with_no_section_table_is_still_checked(self):
+        self.write("libprim_native.so", build_elf([("libc.so.6", [("GLIBC_2.38", False)])], [("__isoc23_strtol", "GLIBC_2.38")]))
+        r = run(self.dir, "--floor", "2.34")
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("__isoc23_strtol", r.stdout)
+
+    def test_glibc_private_and_unknown_glibc_names_are_errors(self):
+        self.write("a.so", build_elf([("libc.so.6", [("GLIBC_2.17", False), ("GLIBC_PRIVATE", False)])]))
+        r = run(self.dir, "--floor", "2.34")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("GLIBC_PRIVATE", r.stdout)
+
+    def test_other_libraries_own_version_names_are_listed_not_errors(self):
+        self.write("a.so", build_elf([("libc.so.6", [("GLIBC_2.17", False)]), ("libasound.so.2", [("ALSA_0.9", False)])]))
+        self.assertEqual(run(self.dir, "--floor", "2.34").returncode, 0)
+
+    def test_an_elf32_file_is_an_error_not_a_skip(self):
+        self.write("x32.so", build_elf([("libc.so.6", [("GLIBC_2.17", False)])], elf_class=1))
+        r = run(self.dir, "--floor", "2.34")
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("x32.so", r.stdout)
+
+    def test_a_dynamic_section_without_an_end_marker_is_an_error(self):
+        self.write("a.so", build_elf([("libc.so.6", [("GLIBC_2.17", False)])], end_marker=False))
+        self.assertEqual(run(self.dir, "--floor", "2.34").returncode, 1)
+
+    def test_an_interpreter_without_a_dynamic_segment_is_an_error(self):
+        self.write("a", build_elf([("libc.so.6", [("GLIBC_2.38", False)])], ptdyn=False, interp=True))
+        self.assertEqual(run(self.dir, "--floor", "2.34").returncode, 1)
+
+    def test_a_symlink_that_leaves_the_tree_is_a_finding(self):
+        out = tempfile.TemporaryDirectory()
+        try:
+            real = Path(out.name) / "libbad.so"
+            real.write_bytes(build_elf([("libc.so.6", [("GLIBC_2.38", False)])]))
+            self.write("prim", build_elf([("libc.so.6", [("GLIBC_2.17", False)])]))
+            (self.dir / "libbad.so").symlink_to(real)
+            r = run(self.dir, "--floor", "2.34")
+            self.assertEqual(r.returncode, 1, r.stdout)
+            self.assertIn("libbad.so", r.stdout)
+            self.assertIn("leaves the tree", r.stdout)
+        finally:
+            out.cleanup()
+
+
+class Expect(Fixtures):
+    def good(self):
+        return build_elf([("libc.so.6", [("GLIBC_2.17", False)])], dt_needed=["libc.so.6"])
+
+    def test_expected_files_that_are_present_pass(self):
+        self.write("prim", self.good())
+        self.write("engine/libprim_native.so", self.good())
+        r = run(self.dir, "--floor", "2.34", "--expect", "prim", "--expect", "engine/libprim_native.so")
+        self.assertEqual(r.returncode, 0, r.stdout)
+
+    def test_a_missing_expected_file_fails(self):
+        self.write("prim", self.good())
+        r = run(self.dir, "--floor", "2.34", "--expect", "prim", "--expect", "libprim_native.so")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("libprim_native.so: expected file is missing", r.stdout)
+
+    def test_an_expected_file_that_is_text_fails(self):
+        self.write("prim", self.good())
+        self.write("libprim_native.so", b"not an elf file")
+        r = run(self.dir, "--floor", "2.34", "--expect", "libprim_native.so")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("not an ELF file", r.stdout)
+
+    def test_an_expected_symlink_to_outside_the_tree_fails(self):
+        out = tempfile.TemporaryDirectory()
+        try:
+            real = Path(out.name) / "libprim_native.so"
+            real.write_bytes(self.good())
+            self.write("prim", self.good())
+            (self.dir / "libprim_native.so").symlink_to(real)
+            r = run(self.dir, "--floor", "2.34", "--expect", "libprim_native.so")
+            self.assertEqual(r.returncode, 1)
+            self.assertIn("leaves the tree", r.stdout)
+        finally:
+            out.cleanup()
+
+    def test_an_expected_symlink_inside_the_tree_is_checked_as_its_target(self):
+        self.write("real/libprim_native.so", build_elf([("libc.so.6", [("GLIBC_2.38", False)])]))
+        (self.dir / "libprim_native.so").symlink_to("real/libprim_native.so")
+        r = run(self.dir, "--floor", "2.34", "--expect", "libprim_native.so")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("GLIBC_2.38", r.stdout)
+
+    def test_an_expected_file_that_cannot_be_read_fails_and_says_so(self):
+        self.write("prim", self.good()[:100])
+        r = run(self.dir, "--floor", "2.34", "--expect", "prim")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("could not be checked", r.stdout)
 
 
 if __name__ == "__main__":

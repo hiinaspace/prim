@@ -2,12 +2,20 @@
 """Fail when a packaged tree needs a newer glibc (or libstdc++) than the floor we promise hosts.
 
   tools/check-glibc-floor.py DIR --floor 2.31 [--glibcxx-floor 3.4.28] [--cxxabi-floor 1.3.12]
-                             [--allow-needed LIST] [--allow-weak] [--json] [--quiet]
+                             [--allow-needed LIST] [--expect NAME ...] [--allow-weak] [--json] [--quiet]
 
 Every ELF file under DIR (symlinks are not followed; the target is seen under its own name) is read
-from its section headers, with no external tools: .gnu.version_r gives the versions the file asks of
-GLIBC (libc, libm, ...), GLIBCXX / CXXABI (libstdc++) and others; .dynsym with .gnu.version names the
-undefined symbols that need each one, so a failure points at what to rebuild or shim.
+the way the loader reads it, with no external tools: PT_DYNAMIC and the tables its DT_* entries name
+(section headers are not used, so a file with none is checked the same). DT_VERNEED gives the versions
+the file asks of GLIBC (libc, libm, ...), GLIBCXX / CXXABI (libstdc++) and others; the dynamic symbol
+table with DT_VERSYM names the undefined symbols that need each one, so a failure points at what to
+rebuild or shim.
+
+Fails closed: an ELF file that cannot be read completely, is not ELF64 little-endian, or names a glibc
+version it does not understand (GLIBC_PRIVATE, ...) is a finding, never a skip; so is a symbolic link
+that leaves the tree. --expect NAME (repeatable) says which files must be there: each must exist, be a
+regular file inside the tree (a symlink is followed only while it stays inside) and be an ELF file with a
+dynamic section that was checked, so a gate cannot pass because the file it is about was never looked at.
 
 A requirement above its floor is a finding. That includes a requirement marked WEAK in .gnu.version_r:
 a weak tag lets an old loader start the program but the symbol then fails at first use, so it is
@@ -19,8 +27,7 @@ path such as a /nix/store one never matches a bare name) is a finding. This is t
 GLIBCXX and CXXABI are enforced only when their floor option is given; they are always printed.
 
 Exit 0 clean, 1 on a finding or an unreadable ELF, 2 on a usage problem or when DIR holds no ELF file.
-What is not covered is printed at the end: files of other ELF classes or byte orders, and
-dlopen()ed libraries, whose names are not in the file at all.
+What is not covered is printed at the end: dlopen()ed libraries, whose names are not in the file at all.
 """
 import argparse
 import fnmatch
@@ -32,11 +39,16 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
-SHT_DYNSYM, SHT_VERSYM, SHT_VERNEED, SHT_DYNAMIC = 11, 0x6FFFFFFF, 0x6FFFFFFE, 6
-DT_NEEDED = 1
+PT_LOAD, PT_DYNAMIC, PT_INTERP = 1, 2, 3
+DT_NULL, DT_NEEDED, DT_HASH, DT_STRTAB, DT_SYMTAB, DT_STRSZ = 0, 1, 4, 5, 6, 10
+DT_VERNEED, DT_VERNEEDNUM, DT_VERSYM, DT_GNU_HASH = 0x6FFFFFFE, 0x6FFFFFFF, 0x6FFFFFF0, 0x6FFFFEF5
 VER_FLG_WEAK = 2
 FAMILY = re.compile(r"^(GLIBCXX|GLIBC|CXXABI|GCC)_(\d+(?:\.\d+)*)$")
 ABI_TAGS = {"GLIBC_ABI_DT_RELR": ("GLIBC", (2, 36))}
+# A version name from these libraries that is not in a family we understand (GLIBC_PRIVATE, a new tag) is an error,
+# not something to skip: the loader enforces it either way. Other libraries (ALSA_0.9, ...) use their own names.
+GLIBC_FILES = re.compile(r"^(libc\.so\.\d+|libm\.so\.\d+|libdl\.so\.\d+|libpthread\.so\.\d+|librt\.so\.\d+|libutil\.so\.\d+|libresolv\.so\.\d+|ld-linux.*\.so\.\d+)$")
+OWN_PREFIX = re.compile(r"^(GLIBCXX|GLIBC|CXXABI|GCC)")
 Version = tuple
 
 
@@ -48,9 +60,9 @@ class Info:
     weak: set = field(default_factory=set)        # {(family, version)} marked weak in verneed
     symbols: dict = field(default_factory=dict)   # (family, version) -> [undefined symbol names]
     libs: set = field(default_factory=set)        # sonames the file depends on (DT_NEEDED, and the file names of its version needs)
-    unknown: list = field(default_factory=list)   # version names that are not in a known family
+    other: list = field(default_factory=list)     # version names of non-glibc libraries (listed, not enforced)
+    dynamic: bool = False                         # the file has a PT_DYNAMIC that was read to the end
     error: str = ""
-    skipped: str = ""
 
 
 def fmt(v: Version) -> str:
@@ -71,15 +83,16 @@ def classify(name: str):
 
 
 def analyze(path: Path):
-    """Info for an ELF file, or None when it is not an ELF file."""
+    """Info for an ELF file, or None when it is not an ELF file. Anything that is an ELF file and cannot be read
+    completely comes back with `error` set: it never counts as clean."""
     try:
         with open(path, "rb") as fh:
             head = fh.read(64)
             if head[:4] != b"\x7fELF":
                 return None
             info = Info(path)
-            if head[4] != 2 or head[5] != 1:
-                info.skipped = "not ELF64 little-endian"
+            if len(head) < 64 or head[4] != 2 or head[5] != 1:
+                info.error = "not ELF64 little-endian: not checked"
                 return info
             try:
                 return _analyze64(fh, head, info)
@@ -93,49 +106,89 @@ def analyze(path: Path):
 
 
 def _analyze64(fh, head, info: Info) -> Info:
-    if len(head) < 64:
-        raise ValueError("short ELF header")
-    shoff, = struct.unpack_from("<Q", head, 0x28)
-    shentsize, shnum = struct.unpack_from("<HH", head, 0x3A)
-    if shoff == 0 or shnum == 0:
-        return info  # no section headers (stripped of them): nothing recorded to read
-    if shentsize != 64:
-        raise ValueError("odd section header size")
-    fh.seek(shoff)
-    raw = fh.read(shentsize * shnum)
-    if len(raw) != shentsize * shnum:
-        raise ValueError("section headers cut off")
-    secs = [struct.unpack_from("<IIQQQQIIQQ", raw, i * shentsize) for i in range(shnum)]
+    """Read what the loader reads: the program headers, PT_DYNAMIC and the tables its DT_* entries point at
+    (section headers are not used, so a file with none is checked the same)."""
+    phoff, = struct.unpack_from("<Q", head, 0x20)
+    phentsize, phnum = struct.unpack_from("<HH", head, 0x36)
+    if phnum == 0:
+        return info  # relocatable or static object without program headers: nothing the loader resolves
+    if phentsize != 56:
+        raise ValueError("odd program header size")
+    fh.seek(phoff)
+    raw = fh.read(phentsize * phnum)
+    if len(raw) != phentsize * phnum:
+        raise ValueError("program headers cut off")
+    phs = [struct.unpack_from("<IIQQQQQQ", raw, i * phentsize) for i in range(phnum)]  # type flags off vaddr paddr filesz memsz align
+    loads = [p for p in phs if p[0] == PT_LOAD]
+    dyn = [p for p in phs if p[0] == PT_DYNAMIC]
+    if not dyn:
+        if any(p[0] == PT_INTERP for p in phs):
+            raise ValueError("an executable with an interpreter but no PT_DYNAMIC")
+        return info  # static
+    if len(dyn) != 1:
+        raise ValueError("more than one PT_DYNAMIC")
 
-    def data(sec):
-        _n, _t, _f, _a, off, size, *_ = sec
-        fh.seek(off)
-        blob = fh.read(size)
-        if len(blob) != size:
-            raise ValueError("section cut off")
-        return blob
+    def read_at(vaddr, size):
+        for _t, _f, off, va, _pa, filesz, _ms, _al in loads:
+            if va <= vaddr and vaddr + size <= va + filesz:
+                fh.seek(off + vaddr - va)
+                blob = fh.read(size)
+                if len(blob) != size:
+                    raise ValueError("table cut off")
+                return blob
+        raise ValueError(f"address {vaddr:#x} is not in a loaded segment")
 
-    def cstr(strs: bytes, off: int) -> str:
-        end = strs.index(0, off)
-        return strs[off:end].decode("ascii", "replace")
+    _t, _f, doff, _va, _pa, dfilesz, _ms, _al = dyn[0]
+    fh.seek(doff)
+    dblob = fh.read(dfilesz)
+    if len(dblob) != dfilesz:
+        raise ValueError("PT_DYNAMIC cut off")
+    tags, needed, terminated = {}, [], False
+    for i in range(len(dblob) // 16):
+        tag, val = struct.unpack_from("<qQ", dblob, i * 16)
+        if tag == DT_NULL:
+            terminated = True
+            break
+        if tag == DT_NEEDED:
+            needed.append(val)
+        else:
+            tags.setdefault(tag, val)
+    if not terminated:
+        raise ValueError("the dynamic section has no end marker")
+    if DT_STRTAB not in tags or DT_STRSZ not in tags:
+        raise ValueError("no string table in the dynamic section")
+    strs = read_at(tags[DT_STRTAB], tags[DT_STRSZ])
 
-    by_index = {}  # version index -> (family, version, name, weak)
-    for sec in secs:
-        if sec[1] != SHT_VERNEED:
-            continue
-        blob, strs = data(sec), data(secs[sec[6]])
+    def cstr(off: int) -> str:
+        if off >= len(strs):
+            raise ValueError("string offset out of range")
+        return strs[off:strs.index(0, off)].decode("ascii", "replace")
+
+    info.dynamic = True
+    for off in needed:
+        info.libs.add(cstr(off))
+
+    by_index = {}  # version index -> (family, version)
+    nverneed = tags.get(DT_VERNEEDNUM, 0)
+    if nverneed:
+        if DT_VERNEED not in tags:
+            raise ValueError("DT_VERNEEDNUM without DT_VERNEED")
+        vaddr = tags[DT_VERNEED]
         pos = 0
-        for _ in range(sec[7]):
-            _v, cnt, vfile, aux, nxt = struct.unpack_from("<HHIII", blob, pos)
-            info.libs.add(cstr(strs, vfile))
+        for _ in range(nverneed):
+            _v, cnt, vfile, aux, nxt = struct.unpack("<HHIII", read_at(vaddr + pos, 16))
+            vfile_name = cstr(vfile)
+            info.libs.add(vfile_name)
             ap = pos + aux
             for _ in range(cnt):
-                _h, flags, other, name, anext = struct.unpack_from("<IHHII", blob, ap)
-                vname = cstr(strs, name)
+                _h, flags, other, name, anext = struct.unpack("<IHHII", read_at(vaddr + ap, 16))
+                vname = cstr(name)
                 cls = classify(vname)
                 if cls is None:
-                    if vname not in info.unknown:
-                        info.unknown.append(vname)
+                    if GLIBC_FILES.match(vfile_name) or OWN_PREFIX.match(vname):
+                        raise ValueError(f"version name {vname} (from {vfile_name}) is not one this checker understands")
+                    if vname not in info.other:
+                        info.other.append(vname)
                 else:
                     fam, ver = cls
                     info.needs.setdefault((fam, ver), set()).add(vname)
@@ -151,39 +204,60 @@ def _analyze64(fh, head, info: Info) -> Info:
             if not nxt:
                 break
 
-    for sec in secs:
-        if sec[1] != SHT_DYNAMIC:
-            continue
-        blob, strs = data(sec), data(secs[sec[6]])
-        for i in range(len(blob) // 16):
-            tag, val = struct.unpack_from("<qQ", blob, i * 16)
-            if tag == 0:
-                break
-            if tag == DT_NEEDED:
-                info.libs.add(cstr(strs, val))
-
-    versym = next((s for s in secs if s[1] == SHT_VERSYM), None)
-    dynsym = next((s for s in secs if s[1] == SHT_DYNSYM), None)
-    if by_index and versym and dynsym:
-        syms, strs, vs = data(dynsym), data(secs[dynsym[6]]), data(versym)
-        for i in range(len(syms) // 24):
-            name_off, _info, _other, shndx, _val, _size = struct.unpack_from("<IBBHQQ", syms, i * 24)
-            if shndx != 0 or i == 0 or 2 * i + 2 > len(vs):
-                continue  # defined here, or the null symbol, or no version slot
-            idx, = struct.unpack_from("<H", vs, 2 * i)
-            key = by_index.get(idx & 0x7FFF)
-            if key:
-                info.symbols.setdefault(key, []).append(cstr(strs, name_off))
+    # Symbol names, to point a failure at what to rebuild. Best effort: the floor does not depend on it.
+    try:
+        if by_index and DT_VERSYM in tags and DT_SYMTAB in tags:
+            nsyms = 0
+            if DT_HASH in tags:
+                nsyms = struct.unpack("<II", read_at(tags[DT_HASH], 8))[1]
+            elif DT_GNU_HASH in tags:
+                g = tags[DT_GNU_HASH]
+                nb, symoff, bloom, _sh = struct.unpack("<IIII", read_at(g, 16))
+                buckets = struct.unpack(f"<{nb}I", read_at(g + 16 + bloom * 8, nb * 4))
+                last = max(buckets, default=0)
+                if last >= symoff:
+                    chain = g + 16 + bloom * 8 + nb * 4
+                    while True:
+                        if struct.unpack("<I", read_at(chain + (last - symoff) * 4, 4))[0] & 1:
+                            break
+                        last += 1
+                    nsyms = last + 1
+                else:
+                    nsyms = symoff
+            syms = read_at(tags[DT_SYMTAB], nsyms * 24)
+            vs = read_at(tags[DT_VERSYM], nsyms * 2)
+            for i in range(1, nsyms):
+                name_off, _i, _o, shndx, _v, _s = struct.unpack_from("<IBBHQQ", syms, i * 24)
+                if shndx != 0:
+                    continue
+                idx, = struct.unpack_from("<H", vs, 2 * i)
+                key = by_index.get(idx & 0x7FFF)
+                if key:
+                    info.symbols.setdefault(key, []).append(cstr(name_off))
+    except (struct.error, ValueError, IndexError):
+        pass
     return info
 
 
 def find_files(root: Path):
-    for dirpath, _dirs, names in os.walk(root, followlinks=False):
+    """Regular files under root. Symlinks are not followed (the target is seen under its own name); a symlink that
+    leaves the tree is reported through `outside` because whatever it points at ships unchecked."""
+    outside = []
+    files = []
+    base = root.resolve()
+    for dirpath, dirs, names in os.walk(root, followlinks=False):
+        for n in sorted(dirs + names):
+            p = Path(dirpath) / n
+            if p.is_symlink():
+                tgt = Path(os.path.realpath(p))
+                if tgt != base and base not in tgt.parents:
+                    outside.append(p)
         for n in sorted(names):
             p = Path(dirpath) / n
             if p.is_symlink() or not p.is_file():
                 continue
-            yield p
+            files.append(p)
+    return files, outside
 
 
 def main(argv=None) -> int:
@@ -194,6 +268,8 @@ def main(argv=None) -> int:
     ap.add_argument("--cxxabi-floor", help="enforce CXXABI, e.g. 1.3.12 (omit to only report)")
     ap.add_argument("--allow-needed", help="comma-separated sonames/patterns a file may depend on; anything else is a finding")
     ap.add_argument("--allow-weak", action="store_true", help="do not fail on weak-tagged requirements above the floor")
+    ap.add_argument("--expect", action="append", default=[], metavar="NAME",
+                    help="a file (path inside DIR) that must exist, be a regular file inside the tree and be an ELF file that was read completely; repeatable")
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--quiet", action="store_true", help="print findings only")
     a = ap.parse_args(argv)
@@ -213,7 +289,8 @@ def main(argv=None) -> int:
 
     allow = [x.strip() for x in a.allow_needed.split(",") if x.strip()] if a.allow_needed is not None else None
     infos = []
-    for p in find_files(root):
+    files, outside = find_files(root)
+    for p in files:
         info = analyze(p)
         if info is not None:
             info.path = p.relative_to(root)
@@ -223,10 +300,29 @@ def main(argv=None) -> int:
         return 2
 
     findings, rows = [], []
+    for p in outside:
+        findings.append(f"{p.relative_to(root)}: a symbolic link that leaves the tree (what it points at ships unchecked)")
+    base = root.resolve()
+    for name in a.expect:
+        q = root / name
+        real = Path(os.path.realpath(q))
+        if not q.exists() and not q.is_symlink():
+            findings.append(f"{name}: expected file is missing")
+        elif q.is_symlink() and base not in real.parents:
+            findings.append(f"{name}: expected file is a symbolic link that leaves the tree")
+        elif not real.is_file():
+            findings.append(f"{name}: expected file is not a regular file")
+        else:
+            rel = str(real.relative_to(base))
+            hit = next((i for i in infos if str(i.path) == rel), None)
+            if hit is None:
+                findings.append(f"{name}: expected file is not an ELF file")
+            elif hit.error:
+                findings.append(f"{name}: expected file could not be checked ({hit.error})")
+            elif not hit.dynamic:
+                findings.append(f"{name}: expected file has no dynamic section, so there is nothing to check")
     for info in infos:
         row = {"path": str(info.path), "max": {k: fmt(v) for k, v in sorted(info.max.items())}}
-        if info.skipped:
-            row["skipped"] = info.skipped
         if info.error:
             row["error"] = info.error
             findings.append(f"{info.path}: {info.error}")
@@ -259,7 +355,7 @@ def main(argv=None) -> int:
         rows.append(row)
 
     ok = not findings
-    skipped = [str(i.path) for i in infos if i.skipped]
+    skipped = []
     if a.json:
         print(json.dumps({"floor": a.floor, "ok": ok, "files": rows, "findings": findings, "not_covered": skipped}, indent=1))
         return 0 if ok else 1
@@ -277,7 +373,7 @@ def main(argv=None) -> int:
     print(f"{len(infos)} ELF files; highest " + (", ".join(f"{k} {fmt(v)}" for k, v in sorted(overall.items())) or "none")
           + f"; floor GLIBC {a.floor}: " + ("PASS" if ok else f"FAIL ({len(findings)} findings)"))
     print("Not covered: libraries opened with dlopen() at run time (their names are not in the file)"
-          + (f"; skipped, not ELF64 little-endian: {', '.join(skipped)}" if skipped else "") + ".")
+          + ".")
     return 0 if ok else 1
 
 
