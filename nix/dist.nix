@@ -247,6 +247,10 @@ let
       postUnpack = rustCommon.postUnpack + ''
         export RUSTFLAGS="$RUSTFLAGS -C link-arg=-Wl,--allow-shlib-undefined"
         export ZIG_GLOBAL_CACHE_DIR="$TMPDIR/zig-global" ZIG_LOCAL_CACHE_DIR="$TMPDIR/zig-local" HOME="$TMPDIR"
+        # The bundled opus is C, compiled by `zig cc` through the cc/cmake crates: zig does not read the nix
+        # wrapper's NIX_CFLAGS_COMPILE, so its __FILE__ strings need the remap in CFLAGS (the builder directory,
+        # and its resolved name, would otherwise be compiled into prim and libprim_native.so; check-no-nix fails on it).
+        export CFLAGS="''${CFLAGS:-} -ffile-prefix-map=$NIX_BUILD_TOP=/build -ffile-prefix-map=$(realpath "$NIX_BUILD_TOP")=/build"
       '';
     };
     zigBuild = pkgsArg: "cargo zigbuild --release --locked --target ${zigTarget} ${pkgsArg}";
