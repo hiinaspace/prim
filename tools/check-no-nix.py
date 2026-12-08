@@ -27,11 +27,13 @@ import sys
 import zipfile
 from pathlib import Path
 
-# "/nix/" anywhere, or a bare "/nix" that ends a path or that a script completes at run time: followed by NUL,
-# whitespace, a quote, a list separator, or one of $ { ( * \ (shell expansion: /nix${p:-/profiles}/bin is
-# /nix/profiles/bin once run). Any other byte after "/nix" is only data that happens to spell it (a compressed
-# table, or a word such as /nixos in prose).
-PAT = re.compile(rb"/nix(?:/|(?=[\x00\s\"'`:;,)\]>}${(*\\]|$))")
+# "/nix/" anywhere, or a bare "/nix" followed by anything that is not a word character: the end of a path, a
+# quote, whitespace, `&`, `$`, `{`, `*`, `.`, `-` and so on (/nix${p:-/profiles}/bin is /nix/profiles/bin once run;
+# `mountpoint -q /nix&&exit 1` passes /nix itself). This is the union of the pattern main had (/nix then / or a word
+# boundary) and the shell cases added since. Only a word character or a high (non-ASCII) byte right after "/nix"
+# (/nixos; random binary data such as a compressed table) is data that merely spells it; main's pattern also hit a
+# high byte there, which was a false positive on real binaries and is the one deliberate difference.
+PAT = re.compile(rb"/nix(?:/|(?![A-Za-z0-9_\x80-\xff]))")
 HOME = re.compile(rb"/(?:home|Users)/[A-Za-z0-9_.-]+/")
 # the one literal exempted: a comment in mpv's bundled Lua, not a path. Only this exact string is removed
 # before counting, so any other path under the same directory is still a finding.
