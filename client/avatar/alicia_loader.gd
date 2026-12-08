@@ -16,6 +16,8 @@ extends RefCounted
 ##    reparent here; this note is where AV2 should look if it moves to SpringBoneSimulator3D.
 
 const MAX_BYTES := 100 * 1024 * 1024 # the design's hard cap for a received avatar (decision 5)
+const Guard := preload("res://avatar/avatar_guard.gd")
+const TestHook := preload("res://avatar/test_hook.gd")
 const ALICIA := "res://avatar/models/alicia.vrm"
 const REQUIRED := ["Hips", "Spine", "Head", "LeftUpperArm", "LeftLowerArm", "LeftHand", "RightUpperArm",
 	"RightLowerArm", "RightHand", "LeftUpperLeg", "LeftLowerLeg", "LeftFoot", "RightUpperLeg", "RightLowerLeg", "RightFoot"]
@@ -54,11 +56,11 @@ static func _load(path: String, opts: Dictionary = {}) -> Node3D:
 	var rotate_off: bool = opts.get("skip_rotate", skip_rotate)
 	var file := FileAccess.open(path, FileAccess.READ)
 	if file == null:
-		last_error = "cannot open %s" % path
+		last_error = "the avatar file cannot be opened"
 		return null
 	var size := file.get_length()
 	if size < 28 or size > MAX_BYTES:
-		last_error = "avatar file size %d outside 28..%d" % [size, MAX_BYTES]
+		last_error = "the avatar file size is outside the allowed range (28 bytes to %d MiB)" % (MAX_BYTES >> 20)
 		return null
 	var bytes := file.get_buffer(size)
 	if bytes.size() != size or bytes.decode_u32(0) != 0x46546c67 or bytes.decode_u32(4) != 2 or bytes.decode_u32(8) != size:
@@ -101,7 +103,7 @@ static func _load(path: String, opts: Dictionary = {}) -> Node3D:
 	for plugin in plugins:
 		GLTFDocument.unregister_gltf_document_extension(plugin)
 	if model == null:
-		last_error = "the VRM importer could not load %s" % path
+		last_error = "the VRM importer could not load the avatar"
 		return null
 	var sk := find_skeleton(model)
 	if sk == null:
@@ -115,25 +117,40 @@ static func _load(path: String, opts: Dictionary = {}) -> Node3D:
 			return null
 	if opts.has("scramble"): # test only: give the humanoid bones foreign orientations (rig_normalize.scramble)
 		preload("res://avatar/rig_normalize.gd").scramble(model, sk, int(opts["scramble"]), 60.0)
-	if (rotate_off or opts.get("normalize", false)) and OS.get_environment("PRIM_FAULT") != "no-normalize":
+	if (rotate_off or opts.get("normalize", false)) and TestHook.get_hook("PRIM_FAULT") != "no-normalize":
 		# An exporter-made rig keeps its own bone orientations; bring the humanoid ones to what the IK expects.
 		var rep: Dictionary = preload("res://avatar/rig_normalize.gd").normalize(model, sk)
 		model.set_meta("prim_normalize", rep)
 	var sidecar_path: String = opts.get("sidecar", "")
 	if sidecar_path != "":
-		var j: Variant = JSON.parse_string(FileAccess.get_file_as_string(sidecar_path))
-		if j is Dictionary and (j as Dictionary).get("materials") is Array:
-			var sm = preload("res://avatar/sidecar_materials.gd").new(j, sidecar_path.get_base_dir())
-			var n: int = sm.apply(model)
-			model.set_meta("prim_materials", {"replaced": n, "report": sm.report})
-			var av: Variant = (j as Dictionary).get("avatar")
-			if av is Dictionary and (av as Dictionary).has("view_position_root_local") and (av as Dictionary).has("head_bone_world"):
-				var v: Array = av["view_position_root_local"]
-				var h: Array = av["head_bone_world"]
-				model.set_meta("prim_view_offset", Vector3(v[0] - h[0], v[1] - h[1], v[2] - h[2]))
-				model.set_meta("prim_view_source", "sidecar")
-		else:
-			push_warning("avatar: the sidecar %s could not be read; using the VRM's own materials" % sidecar_path.get_file())
-	if OS.get_environment("PRIM_FAULT") == "bad-eye": # oracle fault: the eye point is 12 cm off
+		var why := Guard.file_problem(sidecar_path, Guard.MAX_SIDECAR_BYTES)
+		var j: Variant = null
+		if why == "":
+			var sf := FileAccess.open(sidecar_path, FileAccess.READ)
+			var sbytes := sf.get_buffer(Guard.MAX_SIDECAR_BYTES + 1) if sf != null else PackedByteArray()
+			if sbytes.size() <= Guard.MAX_SIDECAR_BYTES:
+				j = JSON.parse_string(sbytes.get_string_from_utf8())
+		var bad := Guard.sidecar_problem(j)
+		if why != "" or bad != "":
+			model.free()
+			last_error = "the avatar's material sidecar is unusable (%s)" % (("it is " + why) if why != "" else bad)
+			return null
+		var sm = preload("res://avatar/sidecar_materials.gd").new(j, sidecar_path.get_base_dir())
+		var n: int = sm.apply(model)
+		model.set_meta("prim_materials", {"replaced": n, "report": sm.report})
+		var av: Variant = (j as Dictionary).get("avatar")
+		if av is Dictionary and (av as Dictionary).has("view_position_root_local") and (av as Dictionary).has("head_bone_world"):
+			var v: Array = av["view_position_root_local"]
+			var h: Array = av["head_bone_world"]
+			model.set_meta("prim_view_offset", Vector3(v[0] - h[0], v[1] - h[1], v[2] - h[2]))
+			model.set_meta("prim_view_source", "sidecar")
+	if TestHook.get_hook("PRIM_FAULT") == "bad-eye": # oracle fault: the eye point is 12 cm off
 		model.set_meta("prim_view_offset", (model.get_meta("prim_view_offset", Vector3(0, 0.023, -0.015)) as Vector3) + Vector3(0, 0.12, 0))
+	# Validate once, before any IK runs. Eye offset: the sidecar's, the fault's, or (no sidecar, VRM's own eye bones) 0 here;
+	# Body.setup checks the eye-bone case again once it has computed it.
+	var rig_why := Guard.rig_problem(sk, REQUIRED, model.get_meta("prim_view_offset", Vector3.ZERO))
+	if rig_why != "":
+		model.free()
+		last_error = rig_why
+		return null
 	return model

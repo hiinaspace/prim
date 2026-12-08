@@ -20,7 +20,7 @@ the in-tree test matrix on the sample avatar (Alicia, DWANGO sample, in the tree
 Exit 0 only when the must-pass cases pass and the must-fail cases fail. With --avatar PATH (a local avatar, never
 committed) it runs that one avatar, and the faults on request, and exits with the probe's status.
 """
-import argparse, json, os, shutil, subprocess, sys
+import argparse, ctypes, json, os, shutil, signal, subprocess, sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -33,9 +33,26 @@ ap.add_argument("--bundle", default=str(ROOT))
 ap.add_argument("--out", default=None)
 a = ap.parse_args()
 OUT = Path(a.out or f"/tmp/prim-avatar-rig-{os.getuid()}").resolve()
-shutil.rmtree(OUT, ignore_errors=True)
-OUT.mkdir(parents=True)
-(OUT / "CACHEDIR.TAG").write_text("Signature: 8a477f597d28d172789f06886806bc55\n")
+MARK = "CACHEDIR.TAG"
+TAG = "Signature: 8a477f597d28d172789f06886806bc55\n# prim-avatar-rig: owned by tools/test-avatar-rig.py\n"
+if OUT.exists():
+    # Only a directory this tool made (its own tag file) or an empty one is reused; anything else is somebody's files.
+    mine = (OUT / MARK).is_file() and "prim-avatar-rig" in (OUT / MARK).read_text()
+    if any(OUT.iterdir()) and not mine:
+        sys.exit(f"refusing --out: {OUT} exists, is not empty and was not created by this tool")
+    if mine:
+        for child in OUT.iterdir():
+            shutil.rmtree(child, ignore_errors=True) if child.is_dir() and not child.is_symlink() else child.unlink()
+OUT.mkdir(parents=True, exist_ok=True)
+(OUT / MARK).write_text(TAG)
+_TEST_PID = os.getpid()
+
+
+def die_with_parent():
+    """In the child, before exec: the kernel kills it when this script dies."""
+    ctypes.CDLL(None, use_errno=True).prctl(1, signal.SIGKILL)  # PR_SET_PDEATHSIG
+    if os.getppid() != _TEST_PID:  # the parent died between fork and the prctl: its signal will never come
+        os._exit(1)
 
 
 def godot_bin():
@@ -62,7 +79,7 @@ def run(label, avatar=None, scramble=None, fault=""):
     if scramble:
         cmd += ["--scramble", str(scramble)]
     env = dict(os.environ, PRIM_FAULT=fault)
-    p = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=600, stdin=subprocess.DEVNULL)
+    p = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=600, stdin=subprocess.DEVNULL, preexec_fn=die_with_parent)
     (OUT / f"{label}.log").write_text(p.stdout + p.stderr)
     if not out.exists():
         print(f"[{label}] FAIL no report (rc={p.returncode}); see {OUT}/{label}.log")

@@ -10,12 +10,15 @@ extends RefCounted
 ## Without a sidecar the VRM's own materials are used. Anything wrong (missing, not a VRM, too big, no humanoid)
 ## is explained in plain words in `notice` and the sample avatar is worn instead; nothing here stops the client.
 ##
-## Who sees it: only the owner, unless PRIM_AVATAR_REMOTE=same, which draws every OTHER member with the same
-## file too (two windows on one machine, one avatar; there is no avatar transfer until AV3, so a friend's client
-## without the file shows Alicia for you, and you show as Alicia on theirs).
+## Who sees it: only the owner, unless PRIM_AVATAR_REMOTE=same (a debug build only, see test_hook.gd), which draws
+## every OTHER member with the same file too (two windows on one machine, one avatar; there is no avatar transfer
+## until AV3, so a friend's client without the file shows Alicia for you, and you show as Alicia on theirs).
+## Notices never name the folder, a file or a material from the owner's disk (they reach logs and diagnostics).
 
 const Loader := preload("res://avatar/alicia_loader.gd")
 const BodyScript := preload("res://avatar/body.gd")
+const Guard := preload("res://avatar/avatar_guard.gd")
+const TestHook := preload("res://avatar/test_hook.gd")
 
 static var _choice: Dictionary = {}
 static var _resolved := false
@@ -46,7 +49,7 @@ static func _settings_path() -> String:
 
 static func resolve(env_path: String, setting_path: String) -> Dictionary:
 	var asked := env_path if env_path != "" else setting_path
-	var out := {"ok": false, "path": "", "sidecar": "", "name": "", "remote": OS.get_environment("PRIM_AVATAR_REMOTE") == "same"}
+	var out := {"ok": false, "path": "", "sidecar": "", "name": "", "remote": TestHook.get_hook("PRIM_AVATAR_REMOTE") == "same"}
 	notice = ""
 	if asked == "":
 		return out
@@ -55,26 +58,30 @@ static func resolve(env_path: String, setting_path: String) -> Dictionary:
 	var vrm := asked
 	if DirAccess.dir_exists_absolute(asked):
 		var found := PackedStringArray()
-		var others := PackedStringArray()
+		var others := 0
 		for f in DirAccess.get_files_at(asked):
 			if f.get_extension().to_lower() == "vrm":
-				found.append(f)
+				if not Guard.is_link(asked.path_join(f)):
+					found.append(f)
 			elif f.get_extension().to_lower() in ["glb", "gltf", "fbx", "unitypackage", "blend", "pmx"]:
-				others.append(f)
+				others += 1
 		found.sort()
 		if found.is_empty():
-			notice = "No .vrm file in %s%s. Showing the sample avatar." % [asked,
-				(" (found %s: Prim needs a VRM export of the avatar)" % ", ".join(others)) if not others.is_empty() else ""]
+			notice = "The selected avatar folder has no .vrm file%s. Showing the sample avatar." % (
+				(" (it has %d other model file(s); Prim needs a VRM export of the avatar)" % others) if others > 0 else "")
 			return out
 		vrm = asked.path_join(found[0])
 	elif not FileAccess.file_exists(asked):
-		notice = "Your avatar was not found at %s. Check the path (PRIM_AVATAR or local_avatar.json). Showing the sample avatar." % asked
+		notice = "Your avatar was not found at the configured path. Check PRIM_AVATAR or the saved avatar setting. Showing the sample avatar."
 		return out
 	if vrm.get_extension().to_lower() != "vrm":
-		notice = "%s is not a VRM file (.vrm), which is the only avatar format Prim loads for now. Showing the sample avatar." % vrm.get_file()
+		notice = "The selected avatar file is not a VRM (.vrm), which is the only avatar format Prim loads for now. Showing the sample avatar."
+		return out
+	if Guard.is_link(vrm):
+		notice = "The selected avatar file is a symbolic link; Prim only wears a regular file. Showing the sample avatar."
 		return out
 	out["path"] = vrm
-	out["name"] = vrm.get_file().get_basename()
+	out["name"] = "avatar"
 	out["sidecar"] = _find_sidecar(vrm)
 	out["ok"] = true
 	return out
@@ -84,12 +91,12 @@ static func _find_sidecar(vrm: String) -> String:
 	var dir := vrm.get_base_dir()
 	var stem := vrm.get_file().get_basename()
 	for c in [stem + ".prim.json", "prim.json"]:
-		if FileAccess.file_exists(dir.path_join(c)):
+		if FileAccess.file_exists(dir.path_join(c)) and not Guard.is_link(dir.path_join(c)):
 			return dir.path_join(c)
 	var files := Array(DirAccess.get_files_at(dir))
 	files.sort()
 	for f in files:
-		if (f as String).ends_with(".prim.json") or (f as String).ends_with("_prim.json"):
+		if ((f as String).ends_with(".prim.json") or (f as String).ends_with("_prim.json")) and not Guard.is_link(dir.path_join(f)):
 			return dir.path_join(f)
 	return ""
 
@@ -108,7 +115,7 @@ static func body_for(local: bool, height: float, chosen: bool) -> Node3D:
 	if chosen and c["ok"]:
 		if b.setup(local, height, c["path"], load_options(c)):
 			return b
-		notice = "Could not wear %s: %s. Showing the sample avatar." % [c["name"], Loader.last_error]
+		notice = "Could not wear your avatar: %s. Showing the sample avatar." % Loader.last_error
 		push_warning("avatar: " + notice)
 		print("avatar: " + notice)
 		b.free()

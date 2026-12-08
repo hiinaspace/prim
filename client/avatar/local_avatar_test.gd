@@ -1,0 +1,288 @@
+extends SceneTree
+## AV2 hardening oracle: a local avatar folder is the owner's disk, not trusted. Headless, no window, no network.
+##
+##   godot --headless --path client -s res://avatar/local_avatar_test.gd -- --dir <empty scratch dir> --out FILE
+##   (tools/test-avatar-local.py drives it)
+##
+## Fixtures are generated here: the in-tree sample avatar copied under a scratch folder, sidecars and images written
+## byte by byte, rigs mutated in code. No real avatar is read.
+
+const Loader := preload("res://avatar/alicia_loader.gd")
+const LocalAvatar := preload("res://avatar/local_avatar.gd")
+const Guard := preload("res://avatar/avatar_guard.gd")
+const Body := preload("res://avatar/body.gd")
+const Limb := preload("res://addons/renik/renik_limb.gd")
+const TestHook := preload("res://avatar/test_hook.gd")
+const SidecarMaterials := preload("res://avatar/sidecar_materials.gd")
+
+var checks: Array = []
+var args := {}
+var dir := ""
+
+
+func _check(n: String, ok: bool, detail := {}) -> void:
+	checks.append({"name": n, "pass": ok, "detail": detail})
+	print("avatar-local: %s %s %s" % ["PASS" if ok else "FAIL", n, JSON.stringify(detail) if not ok else ""])
+
+
+func _initialize() -> void:
+	var a := OS.get_cmdline_user_args()
+	var i := 0
+	while i < a.size():
+		args[a[i].substr(2)] = a[i + 1] if i + 1 < a.size() else ""
+		i += 2
+	dir = str(args.get("dir", ""))
+	_run.call_deferred()
+
+
+func _folder(name: String) -> String:
+	var d := dir.path_join(name)
+	DirAccess.make_dir_recursive_absolute(d)
+	return d
+
+
+func _write(path: String, bytes: PackedByteArray) -> void:
+	var f := FileAccess.open(path, FileAccess.WRITE)
+	f.store_buffer(bytes)
+	f.close()
+
+
+func _sample_in(d: String, file := "a.vrm") -> void:
+	_write(d.path_join(file), FileAccess.get_file_as_bytes(Loader.ALICIA))
+
+
+func _sidecar(mats: Array, extra := {}) -> PackedByteArray:
+	var j := {"materials": mats}
+	j.merge(extra)
+	return JSON.stringify(j).to_utf8_buffer()
+
+
+func _mat(key: String, tex_file: String) -> Dictionary:
+	return {"key": key, "shader": "Hidden/lilToon", "floats": {}, "colors": {}, "vectors": {},
+		"textures": {"_MainTex": {"scale": [1, 1], "offset": [0, 0], "texture": {"file": tex_file}}}}
+
+
+func _png(w: int, h: int) -> PackedByteArray:
+	var img := Image.create(w, h, false, Image.FORMAT_RGBA8)
+	return img.save_png_to_buffer()
+
+
+## A choice as the client would resolve it, then the body the client would build for it.
+func _wear(d: String) -> Dictionary:
+	LocalAvatar.reset()
+	var c := LocalAvatar.resolve(d, "")
+	LocalAvatar._choice = c
+	LocalAvatar._resolved = true
+	var b := LocalAvatar.body_for(true, 1.6, true)
+	var notice := LocalAvatar.notice
+	var have := b != null
+	if have:
+		b.free()
+	return {"body": have, "notice": notice, "resolved_ok": c["ok"]}
+
+
+func _run() -> void:
+	if dir == "":
+		_check("a scratch dir was given", false)
+		_finish()
+		return
+	var priv := "PrivateCostume"
+	# ---- fallback and privacy of notices
+	var d1 := _folder("only-fbx")
+	_write(d1.path_join(priv + ".fbx"), PackedByteArray([1, 2, 3]))
+	var r := _wear(d1)
+	_check("a folder without a .vrm: falls back to the default with a notice", r["body"] and not r["resolved_ok"] and r["notice"] != "", r)
+	_check("notice names neither the folder nor the file", not (r["notice"] as String).contains(priv) and not (r["notice"] as String).contains(dir) and not (r["notice"] as String).contains("only-fbx"), r)
+	r = _wear(dir.path_join("does-not-exist-xyz"))
+	_check("a missing path: default with a notice that does not echo the path", r["body"] and r["notice"] != "" and not (r["notice"] as String).contains("does-not-exist-xyz"), r)
+
+	var good := _folder("good")
+	_sample_in(good, "Secret Name.vrm")
+	r = _wear(good)
+	_check("a plain folder with a .vrm loads (no notice)", r["body"] and r["resolved_ok"] and r["notice"] == "", r)
+
+	# ---- sidecar bounds and validity: all fall back with a notice, none crash or hang
+	var cases := {
+		"huge sidecar": PackedByteArray(),
+		"invalid json": "{ not json".to_utf8_buffer(),
+		"wrong shape": "[1,2,3]".to_utf8_buffer(),
+		"bad material": _sidecar([{"key": "SecretMatKey", "shader": 5}]),
+		"bad color": _sidecar([{"key": "SecretMatKey", "shader": "x", "floats": {}, "colors": {"_Color": [1]}, "vectors": {}, "textures": {}}]),
+	}
+	var huge := PackedByteArray()
+	huge.resize(Guard.MAX_SIDECAR_BYTES + 1)
+	huge.fill(0x20)
+	cases["huge sidecar"] = huge
+	for label in cases:
+		var d := _folder("sc-" + str(label).replace(" ", "-"))
+		_sample_in(d)
+		_write(d.path_join("prim.json"), cases[label])
+		r = _wear(d)
+		var n: String = r["notice"]
+		_check("sidecar: %s -> default avatar with a notice" % label, r["body"] and n != "" and n.contains("sidecar"), r)
+		_check("sidecar: %s -> notice leaks no names" % label, not n.contains("SecretMatKey") and not n.contains(dir), {"notice": n})
+
+	# a sidecar that is a symlink, and a .vrm that is a symlink (skipped when the platform cannot make one)
+	var dl := _folder("link-sidecar")
+	_sample_in(dl)
+	_write(dir.path_join("real-sidecar.json"), _sidecar([]))
+	if OS.execute("ln", ["-s", dir.path_join("real-sidecar.json"), dl.path_join("prim.json")]) == 0:
+		var c := LocalAvatar.resolve(dl, "")
+		_check("a symlinked sidecar is not used", c["ok"] and c["sidecar"] == "", {"sidecar": c["sidecar"] != ""})
+		var dv := _folder("link-vrm")
+		if OS.execute("ln", ["-s", good.path_join("Secret Name.vrm"), dv.path_join("x.vrm")]) == 0:
+			var c2 := LocalAvatar.resolve(dv, "")
+			_check("a symlinked .vrm is refused with a notice", not c2["ok"] and LocalAvatar.notice != "", {"notice": LocalAvatar.notice})
+
+	# ---- eye height that makes the fit divisor zero (sidecar) and a degenerate rig: default avatar, notice
+	var m0 := Loader.instantiate()
+	var sk0 := Loader.find_skeleton(m0)
+	var head_y := sk0.get_bone_global_rest(sk0.find_bone("Head")).origin.y
+	m0.free()
+	var de := _folder("eye-zero")
+	_sample_in(de)
+	_write(de.path_join("prim.json"), _sidecar([], {"avatar": {"view_position_root_local": [0, 0, 0], "head_bone_world": [0, head_y, 0]}}))
+	r = _wear(de)
+	_check("a sidecar eye offset that zeroes the eye height -> default avatar with a notice", r["body"] and r["notice"] != "", r)
+
+	var mut := Loader.instantiate()
+	var msk := Loader.find_skeleton(mut)
+	_check("the default avatar's rig validates", Guard.rig_problem(msk, Loader.REQUIRED, Body.VIEW_OFFSET) == "")
+	var lower := msk.find_bone("LeftLowerArm")
+	var saved := msk.get_bone_rest(lower)
+	msk.set_bone_rest(lower, Transform3D(saved.basis, Vector3.ZERO))
+	_check("a zero-length upper arm is rejected", Guard.rig_problem(msk, Loader.REQUIRED, Body.VIEW_OFFSET) != "")
+	msk.set_bone_rest(lower, saved)
+	var foot := msk.find_bone("RightFoot")
+	var fsaved := msk.get_bone_rest(foot)
+	msk.set_bone_rest(foot, Transform3D(Basis.from_scale(Vector3(1, 0, 1)), fsaved.origin))
+	_check("a singular rest basis is rejected", Guard.rig_problem(msk, Loader.REQUIRED, Body.VIEW_OFFSET) != "")
+	msk.set_bone_rest(foot, Transform3D(fsaved.basis, Vector3(NAN, 0, 0)))
+	_check("a non-finite rest transform is rejected", Guard.rig_problem(msk, Loader.REQUIRED, Body.VIEW_OFFSET) != "")
+	msk.set_bone_rest(foot, fsaved)
+	var kn := msk.find_bone("RightLowerLeg")
+	var ksaved := msk.get_bone_rest(kn)
+	msk.set_bone_rest(kn, Transform3D(ksaved.basis, Vector3.ZERO))
+	_check("a zero-length thigh (coincident hip and knee) is rejected", Guard.rig_problem(msk, Loader.REQUIRED, Body.VIEW_OFFSET) != "")
+	msk.set_bone_rest(kn, ksaved)
+	_check("an eye offset cancelling the head height is rejected", Guard.rig_problem(msk, Loader.REQUIRED, Vector3(0, -head_y, 0)) != "")
+	var bb := Body.new()
+	var vo := Vector3(0, -head_y, 0)
+	mut.set_meta("prim_view_offset", vo)
+	var ok: bool = bb.adopt_model(mut, true, 1.6, false)
+	_check("Body.adopt_model refuses a zero eye-height divisor (no NaN scale)", not ok, {"error": Loader.last_error})
+	bb.free()
+	# bypass: the divisions themselves stay finite
+	var limb := Limb.new()
+	var t := limb.trig_angles(Vector3.ZERO, Vector3(0, 0.3, 0), Vector3(0, 0.3, 0))
+	var t2 := limb.trig_angles(Vector3(0, 0.3, 0), Vector3(0, 0.3, 0), Vector3.ZERO)
+	_check("the limb solve gives finite angles for zero-length segments or target", is_finite(t.x) and is_finite(t.y) and is_finite(t2.x) and is_finite(t2.y), {"t": [t.x, t.y], "t2": [t2.x, t2.y]})
+	limb.free()
+	var rb := Body.new()
+	var rm := Loader.instantiate()
+	rb.adopt_model(rm, true, 1.6, true)
+	var before := rb.model_scale
+	rb.fit_ref = 1.0
+	rb.refit(NAN)
+	rb.refit(-1.0)
+	_check("refit ignores a non-finite or non-positive height", rb.model_scale == before, {"scale": rb.model_scale})
+	rb.free()
+
+	# ---- textures: containment, size, dimensions, aggregate
+	var td := _folder("tex")
+	DirAccess.make_dir_recursive_absolute(td.path_join("tex"))
+	_write(td.path_join("tex/ok.png"), _png(4, 4))
+	_write(dir.path_join("outside.png"), _png(4, 4))
+	var big_dims := _png(4, 4)
+	for k in 4:
+		big_dims[16 + k] = [0, 0, 0xEA, 0x60][k]
+		big_dims[20 + k] = [0, 0, 0xEA, 0x60][k]
+	_write(td.path_join("tex/huge-dims.png"), big_dims)
+	var fat := PackedByteArray()
+	fat.resize(Guard.MAX_TEXTURE_FILE_BYTES + 1)
+	_write(td.path_join("tex/fat.png"), fat)
+	_write(td.path_join("tex/garbage.png"), "not an image".to_utf8_buffer())
+	var linked := false
+	if OS.execute("ln", ["-s", dir.path_join("outside.png"), td.path_join("tex/link.png")]) == 0:
+		linked = true
+	var sm := SidecarMaterials.new({"materials": []}, td)
+	_check("a texture inside the folder loads", sm._load_tex("tex/ok.png") != null)
+	_check("'..' out of the folder is refused", sm._load_tex("../outside.png") == null)
+	_check("'tex/../../outside.png' is refused", sm._load_tex("tex/../../outside.png") == null)
+	_check("an absolute path is refused", sm._load_tex(dir.path_join("outside.png")) == null)
+	_check("a backslash escape is refused", sm._load_tex("..\\outside.png") == null)
+	if linked:
+		_check("a symlink to a file outside is refused", sm._load_tex("tex/link.png") == null)
+	_check("a PNG declaring 60000x60000 is refused before decoding", sm._load_tex("tex/huge-dims.png") == null)
+	_check("a file over the size cap is refused", sm._load_tex("tex/fat.png") == null)
+	_check("an undecodable file is skipped", sm._load_tex("tex/garbage.png") == null)
+	var sm2 := SidecarMaterials.new({"materials": []}, td)
+	sm2.decoded_total = Guard.MAX_DECODED_TOTAL - 10
+	_check("the aggregate decoded-size cap stops further textures", sm2._load_tex("tex/ok.png") == null)
+	var sm3 := SidecarMaterials.new({"materials": []}, td)
+	for k in Guard.MAX_TEXTURES:
+		sm3.tex_cache["n%d" % k] = null
+	_check("the texture count cap stops further textures", sm3._load_tex("tex/ok.png") == null)
+	_check("the skip warnings carry counts, not names", sm.report["skipped_textures"] >= 6)
+
+	# a whole load with hostile texture names still wears the avatar (the textures are skipped)
+	var dh := _folder("hostile-tex")
+	_sample_in(dh)
+	_write(dir.path_join("outside2.png"), _png(4, 4))
+	_write(dh.path_join("prim.json"), _sidecar([_mat("Body", "../outside2.png")]))
+	r = _wear(dh)
+	_check("a sidecar naming a texture outside the folder still loads the avatar", r["body"] and r["resolved_ok"], r)
+
+	# ---- what peers receive: rig-independent (two rigs of different rest height)
+	var a := Body.new()
+	a.adopt_model(Loader.instantiate(), true, 1.6, true)
+	var tall_m := Loader.instantiate()
+	var tsk := Loader.find_skeleton(tall_m)
+	for bi in tsk.get_bone_count():
+		var rest := tsk.get_bone_rest(bi)
+		tsk.set_bone_rest(bi, Transform3D(rest.basis, rest.origin * 2.0))
+		tsk.set_bone_pose_position(bi, rest.origin * 2.0)
+	var tall := Body.new()
+	var tall_ok: bool = tall.adopt_model(tall_m, true, 1.6, false)
+	_check("a rig of twice the rest height fits", tall_ok)
+	root.add_child(a)
+	root.add_child(tall)
+	var sa := a.read_snapshot(1)
+	var st := tall.read_snapshot(1)
+	_check("the tall rig's own scale is about half (the old wire value)", absf(tall.model_scale / a.model_scale - 0.5) < 0.05, {"ratio": tall.model_scale / a.model_scale})
+	_check("sent scale is the default rig's for the same eye height, whatever the sender's rig", absf(st["scale"] - sa["scale"]) < 1e-5, {"a": sa["scale"], "tall": st["scale"]})
+	_check("sent hips offset is in the default rig's units for both rigs", (st["hips_pos"] - sa["hips_pos"]).length() < 0.02, {"a": sa["hips_pos"], "tall": st["hips_pos"]})
+	var recv := Body.new()
+	recv.adopt_model(Loader.instantiate(), false, 1.6, true)
+	recv.apply_snapshot(st)
+	_check("a default-avatar receiver draws a tall-rig sender at the right size", absf(recv.model_scale - a.model_scale) < 1e-5, {"scale": recv.model_scale, "want": a.model_scale})
+	var recv_tall := Body.new()
+	tall_m = Loader.instantiate()
+	tsk = Loader.find_skeleton(tall_m)
+	for bi in tsk.get_bone_count():
+		var rest2 := tsk.get_bone_rest(bi)
+		tsk.set_bone_rest(bi, Transform3D(rest2.basis, rest2.origin * 2.0))
+	recv_tall.adopt_model(tall_m, false, 1.6, false)
+	recv_tall.apply_snapshot(sa)
+	_check("a same-rig receiver converts back to its own scale", absf(recv_tall.model_scale - tall.model_scale) < 1e-5, {"scale": recv_tall.model_scale, "want": tall.model_scale})
+	recv.apply_snapshot({"scale": NAN, "root_rot": Quaternion.IDENTITY, "root_pos": Vector3.ZERO, "rots": sa["rots"], "hips_pos": Vector3.ZERO})
+	_check("a non-finite received scale is ignored", is_finite(recv.model_scale) and absf(recv.model_scale - a.model_scale) < 1e-5)
+	for n in [a, tall, recv, recv_tall]:
+		n.free()
+
+	# ---- switches are inert outside a debug build
+	_check("a test switch reads as empty when the build is not a debug build", TestHook.get_hook("PATH", false) == "")
+	_check("and is honoured in a debug build", TestHook.get_hook("PATH", true) != "")
+	_finish()
+
+
+func _finish() -> void:
+	var fails := 0
+	for c in checks:
+		if not c["pass"]:
+			fails += 1
+	var f := FileAccess.open(args.get("out", "/tmp/avatar-local.json"), FileAccess.WRITE)
+	f.store_string(JSON.stringify({"checks": checks, "failures": fails}, "\t"))
+	f.close()
+	print("avatar-local: %d checks, %d failed" % [checks.size(), fails])
+	quit(1 if fails > 0 else 0)

@@ -19,6 +19,7 @@ extends Node3D
 ## variant (head-less / complete) on LOCAL_FIRST / LOCAL_THIRD; a remote copy is complete on REMOTE.
 
 const Wire := preload("res://avatar/body_wire.gd")
+const Guard := preload("res://avatar/avatar_guard.gd")
 const Loader := preload("res://avatar/alicia_loader.gd")
 const Spine := preload("res://addons/renik/renik_spine.gd")
 const Limb := preload("res://addons/renik/renik_limb.gd")
@@ -66,6 +67,8 @@ var is_local := false
 var model_scale := 1.0
 var view_offset := VIEW_OFFSET # head bone to eye, in the model's own frame at scale 1 (per avatar; Alicia's by default)
 var eye_height := 1.6
+var fit_ref := 1.0 # head bone height plus eye offset of THIS rig at scale 1: model_scale = eye_height / fit_ref
+static var _alicia_ref := 0.0
 var bone_idx := PackedInt32Array() # per Wire.BONES; -1 when this model lacks it
 var head_target: Node3D
 var hips_target: Node3D
@@ -95,9 +98,18 @@ var rest_curls := PackedFloat32Array([0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
 func setup(local: bool, height: float, path: String = Loader.ALICIA, opts: Dictionary = {}) -> bool:
 	is_local = local
 	eye_height = height
-	model = Loader.instantiate(path, opts)
-	if model == null:
+	var m := Loader.instantiate(path, opts)
+	if m == null:
 		return false
+	return adopt_model(m, local, height, path == Loader.ALICIA)
+
+
+## The rest of setup, for a model already instantiated (tests hand in rigs built in code). Takes ownership: frees
+## the model and returns false (Loader.last_error says why) when the rig cannot be fitted.
+func adopt_model(m: Node3D, local: bool, height: float, is_alicia: bool) -> bool:
+	is_local = local
+	eye_height = height
+	model = m
 	skeleton = Loader.find_skeleton(model)
 	if skeleton == null:
 		model.free()
@@ -106,7 +118,7 @@ func setup(local: bool, height: float, path: String = Loader.ALICIA, opts: Dicti
 	# The normalised VRM humanoid faces +Z; the room's forward is -Z.
 	model.rotation.y = PI
 	view_offset = model.get_meta("prim_view_offset", VIEW_OFFSET)
-	if path != Loader.ALICIA and not model.has_meta("prim_view_offset"):
+	if not is_alicia and not model.has_meta("prim_view_offset"):
 		# a local avatar without a sidecar: the midpoint of its own eye bones (Alicia's constant is hers alone)
 		var le := skeleton.find_bone("LeftEye")
 		var re := skeleton.find_bone("RightEye")
@@ -115,7 +127,17 @@ func setup(local: bool, height: float, path: String = Loader.ALICIA, opts: Dicti
 			var mid := (skeleton.get_bone_global_rest(le).origin + skeleton.get_bone_global_rest(re).origin) * 0.5
 			view_offset = mid - skeleton.get_bone_global_rest(hd).origin
 	var head_rest := skeleton.get_bone_global_rest(skeleton.find_bone("Head"))
-	model_scale = height / (head_rest.origin.y + view_offset.y)
+	var why := Guard.eye_problem(head_rest.origin.y + view_offset.y)
+	if why == "" and (not is_finite(height) or height <= 0.0):
+		why = "the eye height is not usable"
+	if why != "":
+		Loader.last_error = why
+		model.free()
+		model = null
+		skeleton = null
+		return false
+	fit_ref = head_rest.origin.y + view_offset.y
+	model_scale = height / fit_ref
 	model.scale = Vector3.ONE * model_scale
 	_prepare_meshes(model)
 	add_child(model)
@@ -333,9 +355,25 @@ func read_snapshot(seq: int) -> Dictionary:
 		var b := bone_idx[i]
 		rots[i] = _lpose(b).basis.get_rotation_quaternion() if b >= 0 else Quaternion.IDENTITY
 	var hips := bone_idx[0]
-	return {"seq": seq, "scale": model_scale, "root_pos": global_position,
+	# What goes on the wire is what the DEFAULT avatar needs for the same tracked eye height (a receiver draws Alicia
+	# for anyone): her scale, and the hips offset in her units. For Alicia herself both ratios are exactly 1.
+	var a_scale := eye_height / alicia_ref()
+	var hp := (_lpose(hips).origin * (model_scale / a_scale)) if hips >= 0 else Vector3.ZERO
+	if not hp.is_finite():
+		hp = Vector3.ZERO
+	return {"seq": seq, "scale": a_scale, "root_pos": global_position,
 		"root_rot": global_transform.basis.get_rotation_quaternion(),
-		"hips_pos": _lpose(hips).origin if hips >= 0 else Vector3.ZERO, "rots": rots}
+		"hips_pos": hp, "rots": rots}
+
+
+## Head bone height plus eye offset of the default avatar (Alicia) at scale 1.
+static func alicia_ref() -> float:
+	if _alicia_ref <= 0.0:
+		var m := Loader.instantiate()
+		var sk := Loader.find_skeleton(m)
+		_alicia_ref = sk.get_bone_global_rest(sk.find_bone("Head")).origin.y + VIEW_OFFSET.y
+		m.free()
+	return _alicia_ref
 
 
 ## SNAPSHOT mode: put the bones where the sender solved them.
@@ -344,7 +382,12 @@ func apply_snapshot(s: Dictionary, reset: bool = false) -> void:
 		return
 	if mode != Mode.SNAPSHOT:
 		set_mode(Mode.SNAPSHOT)
-	model_scale = s["scale"]
+	var in_scale: float = s["scale"]
+	if not is_finite(in_scale) or in_scale <= 0.0 or in_scale > 100.0:
+		return
+	# the sender's scale and hips are in the default avatar's terms; this rig converts to its own
+	var own_scale := in_scale * alicia_ref() / fit_ref
+	model_scale = own_scale
 	model.scale = Vector3.ONE * model_scale
 	global_transform = Transform3D(Basis(s["root_rot"] as Quaternion), s["root_pos"])
 	var rots: Array = s["rots"]
@@ -354,7 +397,7 @@ func apply_snapshot(s: Dictionary, reset: bool = false) -> void:
 			skeleton.set_bone_pose_rotation(b, rots[i])
 	var hips := bone_idx[0]
 	if hips >= 0:
-		skeleton.set_bone_pose_position(hips, s["hips_pos"])
+		skeleton.set_bone_pose_position(hips, (s["hips_pos"] as Vector3) * (in_scale / own_scale))
 	if reset:
 		reset_springs()
 	ready_pose = true
@@ -388,7 +431,11 @@ func bone_global(bone: String) -> Transform3D:
 ## Refit the model to a different eye height (the person's own): scale only; IK targets follow.
 func refit(height: float) -> void:
 	var head_rest := skeleton.get_bone_global_rest(skeleton.find_bone("Head"))
+	var ref := head_rest.origin.y + view_offset.y
+	if Guard.eye_problem(ref) != "" or not is_finite(height) or height <= 0.0:
+		return # keep the fit we have
 	eye_height = height
-	model_scale = height / (head_rest.origin.y + view_offset.y)
+	fit_ref = ref
+	model_scale = height / ref
 	model.scale = Vector3.ONE * model_scale
 	reset_pending = true

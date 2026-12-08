@@ -268,9 +268,13 @@ func trig_angles(side1: Vector3, side2: Vector3, side3: Vector3) -> Vector2:
 	var length1: float = sqrt(length1Squared) * 2
 	var length2: float = sqrt(length2Squared)
 	var length3: float = sqrt(length3Squared) # multiply by 2 here to save on having to multiply by 2 twice later
+	if length1 < 1e-6 or length2 < 1e-6 or length3 < 1e-6: # a zero-length segment or target at the root: no triangle, no NaN
+		return Vector2(0.0, PI)
 	var angle1: float = renik_helper.safe_acos(
 			(length1Squared + length3Squared - length2Squared) / (length1 * length3))
 	var angle2: float = PI - renik_helper.safe_acos((length1Squared + length2Squared - length3Squared) / (length1 * length2))
+	if is_nan(angle1) or is_nan(angle2):
+		return Vector2(0.0, PI)
 	return Vector2(angle1, angle2)
 
 

@@ -49,7 +49,7 @@ func _frames(n: int) -> void:
 
 
 func _run() -> void:
-	var report := {"avatar": args.get("avatar", "alicia"), "fault": OS.get_environment("PRIM_FAULT"), "scramble": args.get("scramble", "")}
+	var report := {"avatar": "alicia" if args.get("avatar", "alicia") == "alicia" else "local", "fault": OS.get_environment("PRIM_FAULT"), "scramble": args.get("scramble", "")}
 	var path := Loader.ALICIA
 	var opts := {}
 	var sidecar := ""
@@ -225,7 +225,8 @@ func _run() -> void:
 				var mat := (mi as MeshInstance3D).get_surface_override_material(si)
 				if mat is ShaderMaterial and (mat as ShaderMaterial).has_meta("liltoon_variant"):
 					toon += 1
-		report["materials"] = {"surfaces": surfaces, "toon": toon, "unmatched": unmatched, "missing_tex": missing_tex}
+		# counts only: material and texture names come from the owner's files and stay out of the report and the log
+		report["materials"] = {"surfaces": surfaces, "toon": toon, "unmatched": unmatched.size(), "missing_tex": missing_tex.size()}
 		_check("materials: every surface has a toon material, none unmatched, no texture file missing", toon == surfaces and surfaces > 0 and unmatched.is_empty() and missing_tex.is_empty(), report["materials"])
 	_finish(report)
 
