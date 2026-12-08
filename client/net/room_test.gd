@@ -187,6 +187,7 @@ func _hider() -> void:
 	session.set_mic(true)
 	await _wait(func(): return session.voice.get("mic", false) and session.tray_live, 30.0)
 	_drop("hider.json", {"tray_live": session.tray_live, "me": session.me, "room": session.room_name})
+	await get_tree().create_timer(3.0).timeout # the driver reads this window's pid from the session first
 	session.on_close_request()
 	await get_tree().create_timer(30.0).timeout
 

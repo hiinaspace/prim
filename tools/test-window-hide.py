@@ -249,8 +249,10 @@ try:
           mid.get("pid") == b["pid"] and alive(b["pid"]) and mid.get("room_pid") == room_pid and alive(room_pid)
           and (mid.get("voice") or {}).get("pid") == b["voice"]["pid"] and (mid.get("voice") or {}).get("starts") == b["voice"]["starts"]
           and (mid.get("voice") or {}).get("running"), {"voice": mid.get("voice")})
-    check("the session expects it: no window, none wanted, nothing restarted it",
-          not (mid.get("window") or {}).get("client_alive", True) and (mid.get("window") or {}).get("want_visible") is False, mid.get("window"))
+    # (the session notices a child's exit on its next 250 ms tick)
+    seen = wait_for(lambda: (lambda w: w if not w.get("client_alive", True) and w.get("want_visible") is False else None)(
+        jctl("session", "status").get("window") or {}), 5)
+    check("the session expects it: no window, none wanted, nothing restarted it", seen is not None, seen or mid.get("window"))
     time.sleep(3)
     check("still no engine 3 s later", not engines() and window_pid() is None, engines())
     sent1 = (jctl("status", "--json").get("rt") or {}).get("sent") or 0
