@@ -168,6 +168,7 @@ def compat(p: Path, shim: str) -> list[str]:
     """Lower a library's glibc floor: bind the too-new symbol versions to whatever the host has."""
     done = []
     for name in too_new(p):
+        p.chmod(p.stat().st_mode | 0o200)  # copied out of the nix store: read-only
         run("patchelf", "--clear-symbol-version", name, p)
         if name in SHIMMED:
             run("patchelf", "--add-needed", shim, p)
@@ -278,6 +279,9 @@ def main() -> None:
         shim = scratch / "libprim-compat.so"
         run("cc", "-shared", "-fPIC", "-O2", "-o", shim, ROOT / "tools/compat/prim-compat.c")
     shutil.copy2(shim, dest / "engine/lib/libprim-compat.so")
+    for f in dest.rglob("*"):  # everything staged was copied out of the nix store (read-only); the rewrites below need to write
+        if f.is_file() and not f.is_symlink():
+            f.chmod(f.stat().st_mode | 0o200)
     lowered = []
     top = [dest / "prim", dest / "engine/prim-engine", dest / "engine/libprim_native.so"] + sorted(dest.glob("engine/libmpv_zero.*.so"))
     for f in sorted((dest / "engine/lib").iterdir()) + sorted((dest / "engine/bin/linux").iterdir()) + top:
