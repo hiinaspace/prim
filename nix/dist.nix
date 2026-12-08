@@ -306,6 +306,27 @@ let
       cp -r "$TMPDIR/tree" $out
     '';
 
+    # The package with the portable pieces (R3 of the baseline plan): Rust linked at glibc 2.34 (zig), the
+    # SDK-built engine; the video runtime is still the nixpkgs one until the video round. Same assembly
+    # tool and the same finish step as `package`. Not yet the shipped output.
+    binaries-portable = pkgs.runCommand "prim-binaries-portable-${version}" {
+      nativeBuildInputs = with pkgs; [ python3 patchelf binutils glibc.bin ];
+    } ''
+      mkdir rel
+      ln -s ${ship.portable-prim}/bin/prim rel/prim
+      ln -s ${ship.portable-prim-native}/lib/libprim_native.so rel/libprim_native.so
+      python3 -I ${toolsSrc}/tools/package-prim.py --layer binaries --release rel --engine ${godot-prim-portable} --portable-engine \
+        --compat-lib ${ship.compat}/lib/libprim-compat.so \
+        --mpv ${ship.video}/mpv --video-ext ${ship.video}/bin --version ${version} --out "$TMPDIR/tree"
+      cp -r "$TMPDIR/tree" $out
+    '';
+    package-portable = pkgs.runCommand "prim-linux-portable-${version}" {
+      nativeBuildInputs = with pkgs; [ python3 binutils patchelf glibc.bin ];
+    } ''
+      python3 -I -c 'from compression import zstd'
+      python3 -I ${finishSrc}/tools/package-finish.py ${binaries-portable} $out --pck ${content}/prim.pck
+    '';
+
     # check-no-nix must be able to decode every packed member: this python has compression.zstd.
     package = pkgs.runCommand "prim-linux-${version}" {
       nativeBuildInputs = with pkgs; [ python3 binutils patchelf glibc.bin ];
@@ -323,6 +344,7 @@ let
 in {
   packages.${system} = {
     inherit godot-sdk sdk-hello-check godot-prim-portable godot-prim-portable-nolto engine-floor-check;
+    inherit (default) binaries-portable package-portable;
     inherit (default) godot-prim video prim prim-native content binaries package package-stamped portable-prim portable-prim-native portable-floor-check;
   };
   lib.${system}.release = release;

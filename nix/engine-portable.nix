@@ -46,11 +46,11 @@ in pkgs.stdenvNoCC.mkDerivation {
     perl -pi -e '{ $r += s:(env = Environment\(.*):\1\nenv["ENV"] = os.environ: } END { exit ($r != 1) }' SConstruct
   '';
   preBuild = ''
-    # `gcc-ar`/`gcc-ranlib` are looked up by name for LTO archives; give them the SDK's
+    # scons looks `ar`/`ranlib` (no LTO) and `gcc-ar`/`gcc-ranlib` (LTO) up by name: give them the SDK's
     mkdir -p $TMPDIR/tc
-    for t in ar ranlib; do
-      printf '#!/bin/sh\nexec ${sdk}/bin/${triple}-gcc-%s "$@"\n' $t > $TMPDIR/tc/gcc-$t
-      chmod +x $TMPDIR/tc/gcc-$t
+    for t in ar ranlib gcc-ar gcc-ranlib; do
+      printf '#!/bin/sh\nexec ${sdk}/bin/${triple}-%s "$@"\n' $t > $TMPDIR/tc/$t
+      chmod +x $TMPDIR/tc/$t
     done
     export PATH=$TMPDIR/tc:$PATH
   '';

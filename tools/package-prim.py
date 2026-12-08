@@ -229,6 +229,8 @@ def main() -> None:
     ap.add_argument("--keep-scratch", action="store_true")
     ap.add_argument("--compat-lib", help="a prebuilt libprim-compat.so (tools/compat/prim-compat.c); default: compile it with the host cc")
     ap.add_argument("--pck", help="use this prebuilt client pack (the flake's `content` output) instead of exporting one")
+    ap.add_argument("--portable-engine", action="store_true",
+                    help="the engine is the SDK build (nix/engine-portable.nix): it dlopens libvulkan.so.1 by name, so it must hold no vulkan-loader store path to rewrite")
     ap.add_argument("--layer", choices=["all", "binaries"], default="all",
                     help="binaries: everything but client/prim.pck and the source revision (the layer that does not change when only client/ does; tools/package-finish.py completes it)")
     ap.add_argument("--source-client-out", help="also leave the imported client source tree (extensions staged, sample avatar out) here, for tools/test-package.py --src-client; not part of the package")
@@ -315,9 +317,13 @@ def main() -> None:
     blob = eng.read_bytes()
     pat = re.compile(rb"/nix/store/[a-z0-9]{32}-vulkan-loader-[^\0]*/lib/libvulkan\.so\0")
     hits = pat.findall(blob)
-    if len(hits) != 1:
+    if a.portable_engine:
+        if hits:
+            sys.exit(f"the portable engine must not name a store vulkan loader, found {len(hits)} such paths")
+    elif len(hits) != 1:
         sys.exit(f"expected one vulkan-loader path in the engine, found {len(hits)}")
-    eng.write_bytes(pat.sub(lambda m: b"libvulkan.so.1".ljust(len(m.group(0)), b"\0"), blob))
+    else:
+        eng.write_bytes(pat.sub(lambda m: b"libvulkan.so.1".ljust(len(m.group(0)), b"\0"), blob))
     for f in sorted(dest.rglob("*")):
         if f.is_file() and not f.is_symlink() and f.stat().st_size > 4:
             with f.open("rb") as fh:
