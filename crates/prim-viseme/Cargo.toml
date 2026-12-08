@@ -1,0 +1,17 @@
+[package]
+name = "prim-viseme"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+description = "Hand-written Rust evaluator for the OpenLipSync streaming TCN (viseme logits from one 80-bin dB mel frame per step). No ML crate, no ONNX Runtime."
+
+[features]
+# Test-only mutants: each breaks one thing the oracle tests must catch. Never enabled in a build that ships.
+mutant-wrong-dilation = []
+mutant-wrong-cache-shift = []
+
+[dependencies]
+serde_json = "1"
+
+[dev-dependencies]
