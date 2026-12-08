@@ -214,6 +214,9 @@ mod linux {
                     label: "Quit Prim".into(),
                     activate: Box::new(|t: &mut PrimTray| {
                         later(&t.control, |c| {
+                            if cfg!(feature = "mutant-tray-quit-noop") {
+                                return;
+                            }
                             c.leave_and_quit();
                         })
                     }),

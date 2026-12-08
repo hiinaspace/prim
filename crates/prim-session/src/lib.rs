@@ -184,6 +184,9 @@ impl Control {
 
     /// Ask the client to hide its window. Nothing stops: voice and cowatch audio go on.
     pub fn hide_window(&self) -> SessionStatus {
+        if cfg!(feature = "mutant-hide-leaves-room") {
+            let _ = self.leave();
+        }
         let mut s = self.lock();
         s.window.hide();
         status_of(&s)
@@ -237,7 +240,10 @@ pub(crate) fn tick(s: &mut State) {
     s.room.poll(&sock);
     let room_up = s.room.phase() == "up";
     s.voice.poll(room_up, &sock);
-    s.window.poll();
+    let died = s.window.poll();
+    if cfg!(feature = "mutant-window-death-quits") && died {
+        std::process::exit(0);
+    }
 }
 
 /// Run the supervisor until `Quit`. If another session already answers on the socket,

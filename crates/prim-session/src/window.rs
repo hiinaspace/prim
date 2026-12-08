@@ -53,14 +53,17 @@ impl Window {
     }
 
     /// Notice a client child that exited (crashed, was killed, or was closed from outside).
-    pub fn poll(&mut self) {
+    /// True when the window's process was found to have ended just now.
+    pub fn poll(&mut self) -> bool {
         if let Some(c) = &mut self.child {
             if matches!(c.try_wait(), Ok(Some(_)) | Err(_)) {
                 self.child = None;
                 self.visible = false;
                 self.seen = None;
+                return true;
             }
         }
+        false
     }
 
     /// Show the window: start the client if none runs, else ask it to come back (or to the
