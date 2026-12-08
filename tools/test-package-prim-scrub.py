@@ -47,6 +47,16 @@ class Scrub(unittest.TestCase):
         data = b"\0x" + CERT + b"\0"
         self.assertEqual(pp.scrub_nix_paths("libcrypto.so.3", data), (data, 0))
 
+    def test_a_label_in_front_of_the_literal_blocks_it(self):
+        # only the start of the file or a NUL byte may precede the literal; anything else stays and fails check-no-nix
+        data = b"\0label=" + CERT + b"example\0"
+        self.assertEqual(pp.scrub_nix_paths("libcrypto.so.3", data), (data, 0))
+
+    def test_the_literal_at_the_very_start_of_the_file_is_neutralised(self):
+        out, n = pp.scrub_nix_paths("libcrypto.so.3", CERT + b"\0")
+        self.assertEqual(n, 1)
+        self.assertNotIn(b"/nix", out)
+
 
 if __name__ == "__main__":
     unittest.main()

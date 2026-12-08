@@ -53,7 +53,7 @@ def scrub_nix_paths(name: str, data: bytes) -> tuple[bytes, int]:
     for fname, lit, repl in KNOWN_NIX_LITERALS:
         assert len(lit) == len(repl)
         if fname.match(name):
-            pat = re.compile(rb"(?<![A-Za-z0-9_./~-])" + re.escape(lit))
+            pat = re.compile(rb"(?:^|(?<=\x00))" + re.escape(lit))
             data, k = pat.subn(lambda m: repl, data)
             n += k
     return data, n
