@@ -411,7 +411,7 @@ impl PrimClient {
     // ---- the session supervisor (`prim session`) -----------------------------------
 
     /// Ask the session to do something, off the main thread: returns an id; the answer
-    /// comes as `session_reply(id, data)`. `op`: ensure (start one if none runs), status,
+    /// comes as `session_reply(id, data)`. `op`: attach (the running session; never starts one), ensure (dev only: start one if none runs), status,
     /// create (arg = room name), join (arg = invite), resume (arg = room id), leave,
     /// cancel, voice_on, voice_off, mic_on, mic_off, deafen_on, deafen_off, show_window, hide_window,
     /// window_visible / window_hidden (the window reports its own state), quit.
@@ -427,8 +427,17 @@ impl PrimClient {
             .clone()
             .unwrap_or_else(prim_client::paths::room_socket);
         std::thread::spawn(move || {
-            let sc = SessionClient::new(&sock);
+            let mut sc = SessionClient::new(&sock);
+            // A window the session started talks to that session only (refused before a byte is
+            // sent when the socket belongs to another process).
+            sc.expect_pid = std::env::var("PRIM_SESSION_PID").ok().and_then(|p| p.parse().ok());
             let req = match op.as_str() {
+                // Attach to the running session; never start one.
+                "attach" => {
+                    let _ = tx.send((id, sc.status().map_err(|e| e.to_string())));
+                    return;
+                }
+                // Dev only (`PRIM_DEV_ENSURE_SESSION`, see room_session.gd): start one if none runs.
                 "ensure" => {
                     let _ = tx.send((id, sc.ensure_running(&sock).map_err(|e| e.to_string())));
                     return;

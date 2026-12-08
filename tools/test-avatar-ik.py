@@ -17,6 +17,7 @@ cameras that differ only in cull mask: the owner's (head must not be drawn) and 
 A faulted run must exit non-zero (red before green). Outputs: OUT/ik.report.json, stills, logs.
 """
 import argparse, glob, json, os, shutil, signal, subprocess, sys, time
+import os as _os; _os.environ.setdefault("PRIM_DEV_ENSURE_SESSION", "1")  # dev harness: the engine may start the session it attaches to
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]

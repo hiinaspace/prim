@@ -840,6 +840,9 @@ def client_cmd(build: Path, env: dict, xr: bool, rest: list[str]) -> list[str]:
     would otherwise open its own session on the headset's runtime, and under `--pair --xr` that
     second session can take the headset's focus from the VR client. stage() and env_for() already
     did what run-client does before it starts the engine."""
+    # A directly started engine (VR, --pair, commits from before `prim open`) is a dev run: it may
+    # start the session it attaches to. The desktop product goes through `prim open`.
+    env["PRIM_DEV_ENSURE_SESSION"] = "1"
     runner = build / "tools/run-client"
     if xr and runner.exists():
         return [str(runner), "--xr", "--", *rest]

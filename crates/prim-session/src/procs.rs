@@ -77,6 +77,8 @@ pub fn spawn_client(exe: &std::path::Path, args: &[String], cwd: Option<&std::pa
         let mut s = Spawn::new(&exe)
             .args(&args)
             .env("PRIM_SESSION_CLIENT", "1")
+            // The window attaches to this session and no other, and never starts one.
+            .env("PRIM_SESSION_PID", std::process::id().to_string())
             // The window and this session serve one room socket (`prim open --socket X`).
             .env("PRIM_SOCKET", &sock)
             .stdout(Io::File(log_file("client.log")?))

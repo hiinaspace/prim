@@ -56,7 +56,9 @@ var _pending_name := ""
 var _last := ""
 var _cancelling := false
 var _starting := false
-var _reviving := false
+## Started by a session (`prim open`): that session is this window's parent and the only one it talks to.
+var session_owned := OS.get_environment("PRIM_SESSION_CLIENT") == "1"
+var _lost_n := 0 # consecutive failed replies from the session
 var _quitting := false # this window is ending (asked to, or the session said it is quitting): never start another session
 var _prev_fps := 0
 var _session_room := "none"
@@ -88,12 +90,35 @@ func setup(c: PrimClient, sock: String, default_name: String) -> void:
 	client.member_event.connect(_on_member_event)
 	client.removed.connect(_on_removed)
 	client.connect_to(socket)
-	# No session running: start one. One running: adopt it (nothing is restarted).
-	_request("ensure", "", [], func(d):
+	# The window never starts a session: `prim open` starts the product and then this window.
+	# Only a dev run (see `_may_start_session`) may start one, and only here at startup.
+	_request("ensure" if _may_start_session() else "attach", "", [], func(d):
 		session_ready = d.get("ok", false)
 		if not session_ready:
-			_session_error = "Could not start the Prim session: %s" % d.get("error", "unknown error")
+			_session_error = "No Prim session to attach to: %s" % d.get("error", "unknown error")
+			_gone(_session_error + "\nStart Prim with `prim open` (or tools/prim-try); this window does not start a session itself.")
+			return
 		_apply_session(d))
+
+
+## A directly started engine (`godot --path client`, no session behind it) may start a session
+## only when asked to, explicitly: PRIM_DEV_ENSURE_SESSION=1, `--ensure-session`, or a test role.
+func _may_start_session() -> bool:
+	if session_owned:
+		return false
+	var a := OS.get_cmdline_user_args()
+	return OS.get_environment("PRIM_DEV_ENSURE_SESSION") == "1" or "--ensure-session" in a or "--role" in a or "--verify" in a
+
+
+## The session is gone and there is nothing to bring it back: say so and end this window.
+func _gone(msg: String) -> void:
+	if _quitting:
+		return
+	_quitting = true
+	printerr("prim: ", msg)
+	if DisplayServer.get_name() != "headless":
+		OS.alert(msg, "Prim")
+	get_tree().quit(2)
 
 
 func short(key: String) -> String:
@@ -197,6 +222,10 @@ func close_window() -> void:
 func on_close_request() -> void:
 	if OS.get_environment("PRIM_CLOSE_KEEPS_SESSION") == "1" or "--keep-session" in OS.get_cmdline_user_args():
 		close_window()
+	elif not session_owned:
+		# A directly started engine (dev): no session of ours stands behind the window, so close
+		# means quit and nothing is ever hidden.
+		leave_and_quit()
 	elif hidden:
 		# Closed again while "hidden": the window is evidently still on screen (a compositor
 		# that ignores minimize), so a second close is the way out.
@@ -318,7 +347,7 @@ func _follow_window(w: Dictionary) -> void:
 	var seq := int(w.get("raise_seq", 0))
 	if hidden and want:
 		show_window()
-	elif not hidden and not want and tray_live and not get_viewport().use_xr:
+	elif not hidden and not want and tray_live and session_owned and not get_viewport().use_xr:
 		_minimize()
 	elif not hidden and _raise_seen >= 0 and seq != _raise_seen:
 		get_window().grab_focus()
@@ -390,20 +419,16 @@ func _apply_session(d: Dictionary) -> void:
 	if not d.get("ok", false):
 		if _quitting:
 			return
-		# The session went away (killed, crashed): bring one back. Its room daemon and voice
-		# died with it, so the call is over; the next session starts clean.
-		# What it last said about voice is stale now; do not keep showing live controls.
+		# The session went away (quit, killed, crashed). Its room daemon and voice died with it,
+		# so the call is over. A window never starts another session: it ends, saying why. A few
+		# failures in a row, not one slow reply.
 		voice = {}
 		_emit()
-		if session_ready and not _reviving:
-			session_ready = false
-			_reviving = true
-			_request("ensure", "", [], func(r):
-				_reviving = false
-				session_ready = r.get("ok", false)
-				if session_ready:
-					_apply_session(r))
+		_lost_n += 1
+		if session_ready and _lost_n >= 4:
+			_gone("the Prim session ended (%s); closing this window." % str(d.get("error", "no answer")))
 		return
+	_lost_n = 0
 	if d.get("window", {}).get("quitting", false):
 		# Prim is quitting (the tray's Quit, `prim ctl session quit`): this window is part of it,
 		# whoever started it, and must not bring a session back.

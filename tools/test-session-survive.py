@@ -24,7 +24,7 @@ Faults, each of which must turn the run red (--fault NAME):
 Tests use private tone/null audio only; nothing touches real microphones or speakers.
 Pass an output directory as the first positional argument (default /tmp/prim-session-survive).
 """
-import argparse, json, os, shutil, signal, socket, subprocess, sys, time
+import argparse, importlib.machinery, importlib.util, json, os, shutil, signal, socket, subprocess, sys, time
 from pathlib import Path
 
 ap = argparse.ArgumentParser()
@@ -155,7 +155,21 @@ def pid_alive(pid):
         return False
 
 
+_l = importlib.machinery.SourceFileLoader("prim_try", str(ROOT / "tools/prim-try"))
+prim_try = importlib.util.module_from_spec(importlib.util.spec_from_loader("prim_try", _l))
+_l.exec_module(prim_try)
+_launches = [0]
+
+
+def window_pid():
+    return (jctl(sock_a, "session", "status").get("window") or {}).get("client_pid")
+
+
 def start_godot(role, log, extra_env=None):
+    """Launch the window the way a friend's build does: `prim open --client ENGINE ...` (the command
+    prim-try builds). The first launch starts the session; the window is the session's child and
+    attaches to that session only. Per-launch settings go into a wrapper around the engine, because
+    the window inherits the session's environment, not the launcher's. Returns the launcher."""
     # Never inherit a desktop bus (or a private-bus override): a test session must not reach a real tray.
     env = {k: v for k, v in os.environ.items() if k not in ("DBUS_SESSION_BUS_ADDRESS", "PRIM_SESSION_TRAY_PRIVATE_BUS")} | {
         "XDG_DATA_HOME": str(OUT / "godot/data"),
@@ -165,11 +179,17 @@ def start_godot(role, log, extra_env=None):
         "PRIM_BIN": str(prim),
         "PRIM_SESSION_VOICE_TEST": "1",
         "PRIM_DAEMON_ARGS": f"--relay none --bind 127.0.0.1:{pa} --state-dir {OUT}/a/room-state",
-        "ROOM_TEST_FAULT": args.fault if args.fault == "restart-on-attach" else "",
-    } | (extra_env or {})
-    cmd = [godot, "--headless", "--path", str(ROOT / "client"), "--xr-mode", "off", "--", "--desktop", "--role", role,
-           "--test-dir", str(OUT), "--socket", str(sock_a), "--name", "Godot-default"]
-    p = subprocess.Popen(cmd, env=env, stdout=open(OUT / log, "w"), stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
+    }
+    per_launch = {"ROOM_TEST_FAULT": args.fault if args.fault == "restart-on-attach" else ""} | (extra_env or {})
+    _launches[0] += 1
+    wrapper = OUT / f"engine-{_launches[0]}.sh"
+    wrapper.write_text("#!/bin/sh\n" + "".join(f"export {k}='{v}'\n" for k, v in per_launch.items()) + f'exec "{godot}" --headless "$@"\n')
+    wrapper.chmod(0o755)
+    env["PRIM_GODOT"] = str(wrapper)
+    rest = ["--role", role, "--test-dir", str(OUT), "--socket", str(sock_a), "--name", "Godot-default"]
+    cmd = prim_try.session_open_cmd(ROOT, env, rest)
+    assert cmd, "prim open is missing"
+    p = subprocess.Popen(cmd, cwd=ROOT, env=env, stdout=open(OUT / log, "w"), stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
     remember(p.pid)
     return p
 
@@ -194,6 +214,7 @@ try:
     info = wait_file(OUT / "reattach1.json", 120, g1)
     if not check("first client hosted, named itself and unmuted", info is not None, None if info else "see godot1.log"):
         raise SystemExit
+    learn_supervisors()
     # The friend: a second daemon joins A's room.
     penv = os.environ | {"XDG_STATE_HOME": str(OUT / "b/state")}
     peer = subprocess.Popen(
@@ -213,8 +234,12 @@ try:
     before = snapshot()
 
     # --- the property: kill the client mid-call -------------------------------------------
-    os.killpg(g1.pid, signal.SIGKILL)  # Godot's whole process group, as closing a terminal would
-    g1.wait()
+    w1 = window_pid()
+    remember(w1)
+    os.kill(w1, signal.SIGKILL)  # the window, hard; the session that started it carries on
+    wait_for_dead = time.time() + 10
+    while pid_alive(w1) and time.time() < wait_for_dead:
+        time.sleep(0.1)
     if args.fault == "quit-on-close":
         ctl(sock_a, "session", "quit")
     time.sleep(4.0)
@@ -239,6 +264,13 @@ try:
           after["voice"]["pid"] == before["voice"]["pid"] and after["voice"]["starts"] == before["voice"]["starts"], {"before": before["voice"], "after": after["voice"]})
     check("relaunch: same voice incarnation", after["incarnation"] == before["incarnation"] and bool(after["incarnation"]), {"before": before["incarnation"], "after": after["incarnation"]})
     check("relaunch: both members still in the room", after["members"] == before["members"], after["members"])
+    w2 = window_pid()
+    if w2:
+        remember(w2)
+        os.kill(w2, signal.SIGKILL)  # the reattached window goes; the closers below launch their own
+        t_end = time.time() + 10
+        while pid_alive(w2) and time.time() < t_end:
+            time.sleep(0.1)
     if g2 is not None and g2.poll() is None:
         g2.terminate()
     # Window close with no tray (tray_live is false until round T1): leave + quit, so no

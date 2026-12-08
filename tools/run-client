@@ -18,7 +18,8 @@
 # On the desktop the window is the session's child (`prim open`): the session shows a tray
 # icon, closing the window hides it, Quit in the tray ends everything, and with no tray host
 # closing quits as before. --own-window (and --xr) start the engine directly instead, as
-# before the tray round; the session then only adopts it.
+# before the tray round; that is a dev run (PRIM_DEV_ENSURE_SESSION=1: the engine may start the
+# session), closing it quits, and nothing is hidden. The product is `prim open`.
 # GPU work stays short on purpose: the iGPU also drives the desktop (long compute
 # submissions reset the ring), so this never adds headless render loops or capture.
 set -euo pipefail
@@ -84,6 +85,8 @@ if [[ -z ${DISPLAY:-} && -z ${WAYLAND_DISPLAY:-} && -S /tmp/.X11-unix/X0 ]]; the
 mode=(--desktop)
 (( xr )) && mode=(--require-xr) # asked for VR: failing to start OpenXR is an error, not a desktop window
 if (( xr || own )); then
+    # A direct start is a dev run: it may start the session it attaches to (the VR path still does).
+    export PRIM_DEV_ENSURE_SESSION=1
     exec "$godot" --path client -- "${mode[@]}" "${godot_args[@]}"
 fi
 # The session starts the engine and holds the run until Quit (a terminal that ran this stays).

@@ -19,6 +19,7 @@ audio goes to a private null sink that this script records with parec. Phases:
 Faults (red first): swap -> facing fails; freeze -> turned fails; invert -> the 90 degree phases fail.
 """
 import argparse, fcntl, importlib.util, json, os, signal, subprocess, sys, time
+import os as _os; _os.environ.setdefault("PRIM_DEV_ENSURE_SESSION", "1")  # dev harness: the engine may start the session it attaches to
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
