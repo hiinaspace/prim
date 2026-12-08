@@ -301,10 +301,15 @@ impl Owner {
                 self.done.notify_all();
                 continue;
             }
+            // The session owns the tray, so it is the mute authority (see prim-voice
+            // `--tray-live`): voice is told on every exchange, so a window that ends (closed to
+            // the tray) and drops its tracking lease does not mute a live microphone. With no tray
+            // the lease loss mutes, as before.
+            let tray = Some(crate::tray::live());
             let answer = if push {
-                client.voice_control(Some(want_mic), Some(want_deaf), None)
+                client.voice_control(Some(want_mic), Some(want_deaf), tray)
             } else {
-                client.voice_control(None, None, None)
+                client.voice_control(None, None, tray)
             };
             let mut g = self.lock();
             let mut failed = false;

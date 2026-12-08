@@ -169,23 +169,29 @@ func _closer() -> void:
 	await get_tree().create_timer(30.0).timeout
 
 
-## Round T1: with a tray live, the window's close hides it. The driver then asks for it back.
+## Round T1: with a tray live, the window's close ends this engine (the session and voice stay).
+## The driver's Show then starts a new engine with this same role: it finds the room already up,
+## says so, and then closes on command (`close-now` once, `close-twice` twice in the same frame).
 func _hider() -> void:
-	await _wait(func(): return session.phase == "choose", 20.0)
+	await _wait(func(): return session.phase == "choose" or session.phase == "in_room", 20.0)
+	if session.phase == "in_room":
+		await _wait(func(): return session.me != "", 20.0)
+		await get_tree().create_timer(1.5).timeout
+		_drop("shown.json", {"phase": session.phase, "me": session.me, "room": session.room_name, "tray_live": session.tray_live})
+		await _wait_close_commands()
+		return
 	menu.name_edit.text = "Hider"
 	menu.host_button.pressed.emit()
 	await _wait(func(): return session.phase == "in_room" and session.me != "", 40.0)
 	await _wait(func(): return session.voice.get("running", false), 30.0)
 	session.set_mic(true)
 	await _wait(func(): return session.voice.get("mic", false) and session.tray_live, 30.0)
-	_drop("hider.json", {"tray_live": session.tray_live})
+	_drop("hider.json", {"tray_live": session.tray_live, "me": session.me, "room": session.room_name})
 	session.on_close_request()
-	await _wait(func(): return session.hidden, 5.0)
-	_drop("hidden.json", {"hidden": session.hidden})
-	await _wait(func(): return not session.hidden, 40.0) # the driver's `prim ctl session show`
-	_drop("shown.json", {"hidden": session.hidden})
-	# The driver has the window closed (what a click on its X does): `close-now` once, `close-twice`
-	# twice in the same frame (a fast double click). Each is taken once, in any order, for 60 s.
+	await get_tree().create_timer(30.0).timeout
+
+
+func _wait_close_commands() -> void:
 	var until := Time.get_ticks_msec() + 60000
 	while Time.get_ticks_msec() < until and is_inside_tree():
 		if FileAccess.file_exists(_file("close-twice")):

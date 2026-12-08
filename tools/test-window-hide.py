@@ -1,27 +1,27 @@
 #!/usr/bin/env python3
-"""Round T1 oracle: closing the window with a tray live hides it and the call goes on.
+"""Round T1 oracle: closing the window with a tray live ends the engine; the call goes on.
 
 The product is launched the way a friend's build and `prim-try` launch it: the command is
 built by prim-try's own `session_open_cmd` (`prim open --client ENGINE ...`), so a session is
 started, the session starts the window, and the window attaches to that session only. One
 headless Godot (role `hider`) hosts a room with a private tone/null voice; the session reports a
-live tray (PRIM_SESSION_TRAY_TEST, no bus needed). Godot is asked to close its window, as the X
-would. Checked from outside, per --scenario:
+live tray (PRIM_SESSION_TRAY_TEST, no bus needed). The role closes its window, as the X would.
+S, 2026-12-08: that ends the engine process; the session, room daemon and voice stay; the tray's
+Show starts a new engine that rejoins the same room. Checked from outside, per --scenario:
 
-  kill    close hides the window (session sees it hidden, Godot alive); same session and voice,
-          the stream grows; `prim ctl session show` (the tray's Show) brings the same window back;
-          a hidden window does not spin a core; SIGKILL of Godot leaves the session and voice up.
-  quit    after one close and a Show, the tray's Quit ends everything: the window, the session,
+  kill    close ends the engine (session and voice the same, stream grows); a double Show starts
+          exactly one new engine, back in the same room with no join prompt; a second close and
+          Show; SIGKILL of an engine leaves the session and voice up and a Show starts another.
+  quit    after a close and a Show, the tray's Quit ends everything: the window, the session,
           the room daemon, voice and the launcher; nothing is left and nothing starts again.
   direct  an engine started by hand (`godot --path client`, no session behind it) starts no
           session: it exits at once with a message, and nothing of Prim is left running.
   orphan  the launcher (`prim open --wait`) is killed hard, as a dying terminal or test would: the
           session, room, voice and window go with it; nothing is left orphaned.
-  rapid   two closes in the same frame (a fast double click), before the hide is answered:
-          the second must not be swallowed; everything quits.
-  lost    the hidden window loses contact with a session that is still alive but not answering
-          (stopped): the window exits by itself, with no dialog to wait on.
-  close2  a second close while "hidden" (a compositor that ignored minimize) quits everything.
+  rapid   two closes in the same frame (a fast double click): the engine ends once and the
+          session stays.
+  lost    a close while the session is alive but not answering (stopped): the window exits by
+          itself, with no dialog to wait on.
 
 The closer role of test-session-survive.py covers close with no tray (everything quits).
 
@@ -32,7 +32,7 @@ from pathlib import Path
 
 ap = argparse.ArgumentParser()
 ap.add_argument("out", nargs="?", default="/tmp/prim-window-hide")
-ap.add_argument("--scenario", choices=["kill", "quit", "close2", "rapid", "lost", "direct", "orphan"], default="kill",
+ap.add_argument("--scenario", choices=["kill", "quit", "rapid", "lost", "direct", "orphan"], default="kill",
                 help="see the module docstring")
 args = ap.parse_args()
 
@@ -219,97 +219,97 @@ try:
     godot_pid = (before.get("window") or {}).get("client_pid")
     remember(godot_pid)
     learn_supervisors()
-    everything = [p for p in (godot_pid, before.get("pid"), (before.get("voice") or {}).get("pid"), before.get("room_pid")) if p]
-    check("the window is the session's child (started by `prim open`, not by hand)", bool(godot_pid) and alive(godot_pid), {"pids": everything})
+    voice_pid, room_pid = (before.get("voice") or {}).get("pid"), before.get("room_pid")
+    everything = [p for p in (godot_pid, before.get("pid"), voice_pid, room_pid) if p]
+    check("the window is the session's child (started by `prim open`, not by hand)", bool(godot_pid), {"pids": everything})
     b = {"pid": before.get("pid"), "voice": {k: (before.get("voice") or {}).get(k) for k in ("pid", "starts", "running")}}
     st0 = jctl("status", "--json")
     sent0 = (st0.get("rt") or {}).get("sent") or 0
 
-    hid = wait_for(lambda: (lambda s: s if (s.get("window") or {}).get("client_alive") and not s["window"]["visible"] else None)(jctl("session", "status")), 10)
-    check("closing the window hid it (session sees it hidden, Godot still running)", hid is not None and alive(godot_pid),
-          (hid or {}).get("window"))
-    time.sleep(3)
+    def engines():
+        """The session's children that are neither voice nor the room daemon: the window engines."""
+        sp = b["pid"]
+        kids = []
+        for d in Path("/proc").iterdir():
+            if d.name.isdigit():
+                try:
+                    f = (d / "stat").read_text().rsplit(")", 1)[1].split()
+                except OSError:
+                    continue
+                if int(f[1]) == sp and int(d.name) not in (voice_pid, room_pid) and f[0] != "Z":
+                    kids.append(int(d.name))
+        return kids
+
+    # The role closes its window once the room is up with a live tray, as the X would. S, 2026-12-08:
+    # that ends the engine; the session, room and voice stay.
+    gone = wait_for(lambda: not alive(godot_pid), 20)
+    check("closing the window with a tray ended the engine process", bool(gone), godot_pid)
     mid = jctl("session", "status")
-    check("still hidden after 3 s, same session, voice not restarted",
-          mid.get("pid") == b["pid"] and (mid.get("voice") or {}).get("pid") == b["voice"]["pid"]
-          and (mid.get("voice") or {}).get("starts") == b["voice"]["starts"] and (mid.get("voice") or {}).get("running")
-          and not (mid.get("window") or {}).get("visible", True), mid.get("window"))
+    check("same session, same room daemon, voice not restarted and still running",
+          mid.get("pid") == b["pid"] and alive(b["pid"]) and mid.get("room_pid") == room_pid and alive(room_pid)
+          and (mid.get("voice") or {}).get("pid") == b["voice"]["pid"] and (mid.get("voice") or {}).get("starts") == b["voice"]["starts"]
+          and (mid.get("voice") or {}).get("running"), {"voice": mid.get("voice")})
+    check("the session expects it: no window, none wanted, nothing restarted it",
+          not (mid.get("window") or {}).get("client_alive", True) and (mid.get("window") or {}).get("want_visible") is False, mid.get("window"))
+    time.sleep(3)
+    check("still no engine 3 s later", not engines() and window_pid() is None, engines())
     sent1 = (jctl("status", "--json").get("rt") or {}).get("sent") or 0
-    check("the audio stream kept flowing while hidden (rt.sent grew)", sent1 > sent0, {"before": sent0, "after": sent1})
+    check("the audio stream kept flowing with no window (rt.sent grew)", sent1 > sent0, {"before": sent0, "after": sent1})
 
-    jctl("session", "show")  # what the tray's Show sends
-    shown = wait_for(lambda: drop("shown.json"), 10)
-    back = wait_for(lambda: (lambda s: s if (s.get("window") or {}).get("visible") else None)(jctl("session", "status")), 10)
-    check("Show brings the same window back, no new Godot", shown is not None and not shown["hidden"] 
-          and back is not None and alive(godot_pid), shown)
-
-    # The window here was started directly and the session ensured by it (the way an older
-    # prim-try starts it): everything below must work for it as for a session-owned window.
-    def cpu_s(pid):
-        f = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
-        return (int(f[11]) + int(f[12])) / os.sysconf("SC_CLK_TCK")
-
-    close_window()
-    wait_for(lambda: (lambda s: s if (s.get("window") or {}).get("client_alive") and not s["window"]["visible"] else None)(jctl("session", "status")), 10)
-    time.sleep(1.5)
-    c0 = cpu_s(godot_pid)
-    time.sleep(4)
-    busy = (cpu_s(godot_pid) - c0) / 4
-    check("a hidden window does not spin a core (under 50% of one)", busy < 0.5, {"cpu_fraction": round(busy, 2)})
+    # Two Shows at once (the tray's Show, and a second `prim open`): one engine, not two.
+    s1 = subprocess.Popen([str(prim), "ctl", "--socket", str(sock), "session", "show"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, preexec_fn=die_with_parent)
     jctl("session", "show")
-    wait_for(lambda: (lambda s: s if (s.get("window") or {}).get("visible") else None)(jctl("session", "status")), 10)
-
-    if args.scenario == "close2":
-        # Hidden, but the window is still on screen (a compositor that ignores minimize): the
-        # user's next close must be a way out, not a no-op.
-        close_window()
-        wait_for(lambda: (lambda s: s if (s.get("window") or {}).get("client_alive") and not s["window"]["visible"] else None)(jctl("session", "status")), 10)
-        close_window()  # the role closes its window once more
-        gone = wait_for(lambda: not alive(godot_pid), 12)
-        check("a second close while hidden quits the window", bool(gone), godot_pid)
-        time.sleep(6)
-        left = [p for p in everything if alive(p)]
-        check("and nothing of Prim is left running (window, session, room, voice)", not left and "_error" in jctl("session", "status"), left)
-        raise SystemExit
+    s1.wait(timeout=20)
+    shown = wait_for(lambda: drop("shown.json"), 60)
+    second = window_pid()
+    remember(second)
+    check("Show started a new engine that came back into the same room with no join prompt",
+          shown is not None and second not in (None, godot_pid) and shown.get("phase") == "in_room"
+          and shown.get("me") == up.get("me") and shown.get("room") == up.get("room") and up.get("me"), {"first": up, "second": shown})
+    time.sleep(2)
+    check("a double Show started exactly one engine", len(engines()) == 1 and engines()[0] == second, engines())
+    check("and the session, room and voice are still the same",
+          (jctl("session", "status").get("pid"), jctl("session", "status").get("room_pid")) == (b["pid"], room_pid), None)
 
     if args.scenario == "rapid":
-        (OUT / "close-twice").write_text("1")  # both closes in one frame: no waiting for the hide
-        gone = wait_for(lambda: not alive(godot_pid), 15)
-        check("two rapid closes quit the window (the second is not swallowed by the pending hide)", bool(gone), godot_pid)
-        time.sleep(6)
-        left = [p for p in everything if alive(p)]
-        check("and nothing of Prim is left running", not left and "_error" in jctl("session", "status"), left)
+        (OUT / "close-twice").write_text("1")  # both closes in one frame: the second is the same click
+        gone = wait_for(lambda: not alive(second), 15)
+        check("two rapid closes end the engine once", bool(gone), second)
+        time.sleep(2)
+        check("and the session, room and voice stay", alive(b["pid"]) and alive(room_pid) and alive(voice_pid), None)
         raise SystemExit
 
     if args.scenario == "lost":
-        close_window()
-        wait_for(lambda: (lambda s: s if (s.get("window") or {}).get("client_alive") and not s["window"]["visible"] else None)(jctl("session", "status")), 10)
-        sp = before.get("pid")
+        # The session is alive but not answering: a close must still end the window (no dialog,
+        # nothing to wait on forever).
+        sp = b["pid"]
         if mine_alive(sp):
-            os.kill(sp, signal.SIGSTOP)  # alive, not answering
+            os.kill(sp, signal.SIGSTOP)
         try:
-            gone = wait_for(lambda: not alive(godot_pid), 60)
+            (OUT / "close-now").write_text("1")
+            gone = wait_for(lambda: not alive(second), 60)
         finally:
             if mine_alive(sp):
                 os.kill(sp, signal.SIGCONT)
-        check("a hidden window that loses contact with a living session exits by itself", bool(gone), godot_pid)
+        check("a close while the session does not answer ends the window by itself", bool(gone), second)
         raise SystemExit
 
     if args.scenario == "orphan":
         if mine_alive(g.pid):
             os.kill(g.pid, signal.SIGKILL)  # the launcher only (not its group): the tie must do the rest
         g.wait()
+        everything = [p for p in everything if p != godot_pid] + [second]
         gone = wait_for(lambda: not any(alive(p) for p in everything), 15)
         left = [p for p in everything if alive(p)]
         check("killing the launcher takes the session, room, voice and window with it", bool(gone) and not left, left)
         raise SystemExit
 
     if args.scenario == "quit":
-        # What the tray's Quit does to a window the session did not start: it ends, and nothing
-        # brings a session back.
+        # What the tray's Quit does with a window up: it ends, and nothing brings a session back.
+        everything = [p for p in everything if p != godot_pid] + [second]
         jctl("session", "quit")
-        gone = wait_for(lambda: not alive(godot_pid), 12)
-        check("tray Quit ends the window", bool(gone), godot_pid)
+        gone = wait_for(lambda: not alive(second), 12)
+        check("tray Quit ends the window", bool(gone), second)
         ended = wait_for(lambda: g.poll() is not None, 12)
         check("the launcher (`prim open --wait`) returns", ended is not None, g.poll())
         time.sleep(6)
@@ -318,6 +318,16 @@ try:
         check("nothing of Prim is left, and nothing started again", not left and "_error" in after, {"left": left, "status": after.get("pid")})
         raise SystemExit
 
+    # A second close, then Show, then the engine killed hard: the session and voice go on.
+    close_window()
+    gone = wait_for(lambda: not alive(second), 15)
+    check("a second close ends the second engine too", bool(gone), second)
+    (OUT / "shown.json").unlink(missing_ok=True)
+    jctl("session", "show")
+    third = wait_for(lambda: (lambda w: w if w not in (None, second, godot_pid) else None)(window_pid()), 40)
+    check("a later Show starts a third engine", third is not None, third)
+    remember(third)
+    godot_pid = third
     # Godot killed hard: the session and the voice go on.
     if mine_alive(godot_pid):
         os.kill(godot_pid, signal.SIGKILL)
@@ -327,6 +337,9 @@ try:
           end.get("pid") == b["pid"] and alive(b["pid"]) and (end.get("voice") or {}).get("pid") == b["voice"]["pid"]
           and (end.get("voice") or {}).get("starts") == b["voice"]["starts"], {"voice": end.get("voice")})
     check("the session now sees no window", not (end.get("window") or {}).get("client_alive", True), end.get("window"))
+    jctl("session", "show")
+    fourth = wait_for(lambda: (lambda w: w if w not in (None, third) else None)(window_pid()), 40)
+    check("and a Show after a crash starts a new engine", fourth is not None, fourth)
 except SystemExit:
     pass
 finally:

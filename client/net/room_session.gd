@@ -10,17 +10,19 @@ extends Node
 ##
 ## phase: connecting -> choose (no room; see `error`) | pending (starting, or joining
 ##        and nobody has answered yet) | in_room | removed (the room removed me)
-## Closing the window with a tray live (`tray_live`) hides it (no rendering; voice and cowatch
-## audio go on) and the session's tray Show brings it back; with no tray it leaves the room and
-## quits. PRIM_CLOSE_KEEPS_SESSION=1 / --keep-session close Godot alone instead. Killing Godot
-## never touches the session. `quit_prim()` ends everything. The session owns the window's
-## wanted state (`window.want_visible`); this node follows it and reports its own.
+## Closing the window of a session-started engine with a tray live (`tray_live`) tells the
+## session and ends this engine (S, 2026-12-08: hide = end the engine); the session, room and
+## voice go on, and the tray's Show (or a second `prim open`) starts a new engine that attaches
+## to the same session. With no tray it leaves the room and quits. PRIM_CLOSE_KEEPS_SESSION=1 /
+## --keep-session close Godot alone instead. Killing Godot never touches the session.
+## `quit_prim()` ends everything. The session owns what the window should be doing (see
+## prim-session `lifecycle`); this node reports that it is alive and raises itself when asked.
 
 signal changed
 
 const POLL_S := 0.15
 const SESSION_POLL_S := 0.5
-const HIDDEN_FPS := 10 # a hidden window still answers events, but does not spin a core
+const HIDE_ANSWER_S := 5.0 # a session that does not answer a close for this long: close means quit
 const CONNECT_WAIT_S := 3.0
 const INTENT_WAIT_MS := 3000
 ## A session snapshot older than this is not shown as current (the session may be stalled).
@@ -45,9 +47,7 @@ var starting_kind := ""
 var voice := {} # last session voice state: running, wanted, mic, deaf, state, detail, pid, starts, audio_open, audio_error
 var session_ready := false
 var tray_live := false # the session has a tray icon (round T1); false until then
-var hidden := false # the window is hidden to the tray (not rendering)
 var _raise_seen := -1
-var _prev_mode := Window.MODE_WINDOWED
 var _report_t := 0.0
 var _t := 0.0
 var _poll := 0.0
@@ -59,9 +59,8 @@ var _starting := false
 ## Started by a session (`prim open`): that session is this window's parent and the only one it talks to.
 var session_owned := OS.get_environment("PRIM_SESSION_CLIENT") == "1"
 var _lost_n := 0 # consecutive failed replies from the session
-var _hiding := false # a hide request is in flight: a close that arrives now is the second one
+var _hiding := false # a hide request is in flight: a close that arrives now is the same click
 var _quitting := false # this window is ending (asked to, or the session said it is quitting): never start another session
-var _prev_fps := 0
 var _session_room := "none"
 var _session_error := ""
 var _calls := {} # session request id -> [Callable(data), request number]
@@ -225,12 +224,7 @@ func on_close_request() -> void:
 		close_window()
 	elif not session_owned:
 		# A directly started engine (dev): no session of ours stands behind the window, so close
-		# means quit and nothing is ever hidden.
-		leave_and_quit()
-	elif hidden or _hiding:
-		# Closed again while "hidden" (or before the hide was answered): the window is evidently
-		# still on screen (a compositor that ignores minimize, or a fast second click), so a
-		# second close is the way out.
+		# means quit.
 		leave_and_quit()
 	elif get_viewport().use_xr:
 		if tray_live:
@@ -241,66 +235,29 @@ func on_close_request() -> void:
 		hide_window()
 
 
-## Hide the window to the tray: nothing renders; the session, voice and cowatch audio go on.
-## The session decides (it knows whether an icon is live right now; the cached `tray_live` can be
-## stale): it accepts the hide only with a live icon, and otherwise this is a close with no tray.
+## Close to the tray: tell the session and end this engine. Nothing of the session stops (voice,
+## cowatch audio, the room); the tray's Show starts a new engine. The session decides (it knows
+## whether an icon is live right now; the cached `tray_live` can be stale): only an ok reply
+## that says the hide is in effect lets this engine go; anything else (no tray, a refusal, no
+## answer) is a close with no tray.
 func hide_window() -> void:
-	if hidden or _hiding:
+	if _hiding or _quitting:
 		return
 	_hiding = true
+	get_tree().create_timer(HIDE_ANSWER_S).timeout.connect(func():
+		if _hiding and not _quitting:
+			printerr("prim: the session did not answer the close; quitting")
+			leave_and_quit())
 	_request("hide_window", "", [], func(d):
 		_hiding = false
 		var w: Dictionary = d.get("window", {})
 		if _quitting:
 			return
-		# Only an ok reply (the session answers anyone else with an error) that says the hide is
-		# in effect counts; anything else is a close with no tray.
 		if d.get("ok", false) == true and d.get("tray_live", false) == true and w.get("want_visible", true) == false:
-			_minimize()
-			_apply_session(d)
+			_quitting = true # no session request from this engine after this
+			get_tree().quit()
 		else:
 			leave_and_quit())
-
-
-func _minimize() -> void:
-	if hidden:
-		return
-	hidden = true
-	# Godot cannot unmap its main window ("can't change visibility of main window"), so
-	# "hidden" is minimized and not rendering.
-	_prev_mode = get_window().mode
-	get_window().mode = Window.MODE_MINIMIZED
-	_report_t = 0.2
-	_settle_hidden()
-
-
-## Rendering stops and the loop slows down only once the window is really gone. A compositor
-## that ignores minimize (tiling ones) leaves the window up and focused; freezing it then would
-## leave a window that looks hung, so there closing quits, as it does with no tray.
-func _settle_hidden() -> void:
-	if DisplayServer.get_name() != "headless":
-		await get_tree().create_timer(0.7).timeout
-		if not hidden:
-			return
-		if DisplayServer.window_is_focused():
-			printerr("prim: compositor ignored minimize (the window is still focused); close quits")
-			leave_and_quit()
-			return
-	_prev_fps = Engine.max_fps
-	Engine.max_fps = HIDDEN_FPS
-	RenderingServer.render_loop_enabled = false
-
-
-## Bring the window back (the tray's Show): no reload, rendering resumes.
-func show_window() -> void:
-	if not hidden:
-		return
-	hidden = false
-	RenderingServer.render_loop_enabled = true
-	Engine.max_fps = _prev_fps
-	get_window().mode = _prev_mode if _prev_mode != Window.MODE_MINIMIZED else Window.MODE_WINDOWED
-	get_window().grab_focus()
-	_request("window_visible", "", [], _apply_session)
 
 
 ## Leave the room (so friends see it), then stop the session, room daemon and voice.
@@ -347,18 +304,13 @@ func _start(op: String, arg: String, kind: String) -> void:
 		_apply_session(d))
 
 
-## The session says whether the window should be shown (its tray's Show, `prim open`, a tray
-## host that went away); follow it. A new `raise_seq` raises a window that is already open.
+## A new `raise_seq` (a Show that found this window up: the tray's Show, a second `prim open`)
+## raises the window.
 func _follow_window(w: Dictionary) -> void:
 	if w.is_empty():
 		return
-	var want: bool = w.get("want_visible", true)
 	var seq := int(w.get("raise_seq", 0))
-	if hidden and want:
-		show_window()
-	elif not hidden and not want and tray_live and session_owned and not get_viewport().use_xr:
-		_minimize()
-	elif not hidden and _raise_seen >= 0 and seq != _raise_seen:
+	if _raise_seen >= 0 and seq != _raise_seen:
 		get_window().grab_focus()
 	_raise_seen = seq
 
@@ -497,8 +449,8 @@ func _process(dt: float) -> void:
 	# The session counts these reports as "the window is alive and this is its state".
 	_report_t -= dt
 	if _report_t <= 0.0 and session_ready:
-		_report_t = 0.2 if hidden else 1.0
-		_request("window_hidden" if hidden else "window_visible", "", [], _apply_session)
+		_report_t = 1.0
+		_request("window_visible", "", [], _apply_session)
 	_poll -= dt
 	if _poll <= 0.0:
 		_poll = POLL_S

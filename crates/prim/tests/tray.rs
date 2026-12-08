@@ -411,10 +411,11 @@ fn tray_quit_leaves_no_prim_process() {
     assert!(!rig.sock.with_file_name("session.sock").exists(), "the session socket is left behind");
 }
 
-/// Closing the window with a tray: the window is hidden, not closed, and voice runs on
-/// untouched (same process, same stream, no restart).
+/// Closing the window with a tray ends the engine (S, 2026-12-08); voice runs on untouched (same
+/// process, same stream, no restart), the session and room stay, and nothing starts a window again
+/// by itself.
 #[test]
-fn hiding_the_window_leaves_voice_and_the_window_process_running() {
+fn closing_the_window_with_a_tray_ends_the_engine_and_leaves_voice_running() {
     let dir = tmp();
     let bus = Bus::start(dir.path());
     let _desk = Desktop::start(&bus);
@@ -424,22 +425,26 @@ fn hiding_the_window_leaves_voice_and_the_window_process_running() {
     let client = rig.wait_client();
     let v = rig.status().voice;
     let (vp, starts) = (v.pid.unwrap(), v.starts);
+    let room_pid = rig.status().room_pid;
     rig.call(SessionRequest::WindowReport { visible: true });
-    // What the window does when it is closed with a tray: say it is hiding, then report hidden.
-    rig.call(SessionRequest::HideWindow);
-    let st = rig.call(SessionRequest::WindowReport { visible: false });
-    assert!(!st.window.want_visible && !st.window.visible);
-    assert!(st.window.client_alive, "the window process must stay");
-    std::thread::sleep(Duration::from_secs(2));
-    assert!(!pid_dead(client), "the window process was ended by hiding");
+    // What the window does when it is closed with a tray: it tells the session (the stub here does
+    // not exit by itself, so the session ends it after its grace).
+    let st = rig.call(SessionRequest::HideWindow);
+    assert!(st.tray_live && !st.window.want_visible, "the hide is not in effect: {st:?}");
+    wait_for(20, "the window process is ended", || pid_dead(client).then_some(()));
+    let st = rig.status();
+    assert!(!st.window.want_visible && !st.window.client_alive && st.window.client_pid.is_none(), "{:?}", st.window);
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(rig.status().window.client_pid.is_none(), "a window was started without anyone asking");
+    assert_eq!((rig.status().pid, rig.status().room_pid, rig.status().room.as_str()), (rig.pid(), room_pid, "up"));
     rig.voice_stream_is_up(vp, starts);
     assert!(rig.status().voice.mic_level.is_some(), "the microphone stream stopped delivering");
 }
 
-/// Show (menu entry, or a click on the icon) asks a hidden window to come back; with the window
-/// process gone it starts a new one.
+/// Show (menu entry, or a click on the icon) starts a new window when none runs, raises the one
+/// that runs, and never starts two.
 #[test]
-fn tray_show_brings_the_window_back_or_starts_one() {
+fn tray_show_starts_a_window_when_none_runs_and_never_two() {
     let dir = tmp();
     let bus = Bus::start(dir.path());
     let desk = Desktop::start(&bus);
@@ -449,16 +454,35 @@ fn tray_show_brings_the_window_back_or_starts_one() {
     rig.show();
     let first = rig.wait_client();
     rig.call(SessionRequest::HideWindow);
-    rig.call(SessionRequest::WindowReport { visible: false });
+    wait_for(20, "the first window is ended", || pid_dead(first).then_some(()));
     desk.click(&item, "Show Prim");
-    wait_for(10, "Show asks for the window", || rig.status().window.want_visible.then_some(()));
-    assert_eq!(rig.status().window.client_pid, Some(first), "a hidden window comes back, it is not restarted");
-    // The window process dies; a click on the icon starts a new one.
-    unsafe { libc::kill(first as i32, libc::SIGKILL) };
+    let second = wait_for(10, "Show starts a new window", || rig.status().window.client_pid);
+    assert_ne!(first, second);
+    assert!(rig.status().window.want_visible);
+    // A second Show while one runs raises it: same process, a new raise count.
+    let seq = rig.status().window.raise_seq;
+    desk.click(&item, "Show Prim");
+    wait_for(10, "the running window is asked to raise", || (rig.status().window.raise_seq > seq).then_some(()));
+    assert_eq!(rig.status().window.client_pid, Some(second), "a Show on a running window started another");
+    // Two Shows at once start one window.
+    rig.call(SessionRequest::HideWindow);
+    wait_for(20, "the second window is ended", || pid_dead(second).then_some(()));
+    let (a, b) = (rig.client(), rig.client());
+    let t1 = std::thread::spawn(move || a.call(&SessionRequest::ShowWindow { launch: None }));
+    let t2 = std::thread::spawn(move || b.call(&SessionRequest::ShowWindow { launch: None }));
+    let _ = (t1.join(), t2.join());
+    let third = rig.wait_client();
+    assert_ne!(third, second);
+    assert_eq!(descendants(rig.pid()).iter().filter(|p| **p == third).count(), 1);
+    let kids = descendants(rig.pid());
+    let sleeps: Vec<_> = kids.iter().filter(|p| std::fs::read_to_string(format!("/proc/{p}/cmdline")).is_ok_and(|c| c.starts_with("sleep"))).collect();
+    assert_eq!(sleeps.len(), 1, "two windows are running: {sleeps:?}");
+    // The window process dies on its own; a click on the icon starts a new one.
+    unsafe { libc::kill(third as i32, libc::SIGKILL) };
     wait_for(10, "the session notices the window is gone", || rig.status().window.client_pid.is_none().then_some(()));
     desk.activate(&item);
-    let second = wait_for(10, "a click starts a new window", || rig.status().window.client_pid);
-    assert_ne!(first, second);
+    let fourth = wait_for(10, "a click starts a new window", || rig.status().window.client_pid);
+    assert_ne!(third, fourth);
 }
 
 /// The tray's Mute and Deafen are the same switches the window has.
@@ -512,20 +536,23 @@ fn with_no_session_bus_there_is_no_tray() {
 /// The bar goes away while the window is hidden: nothing is left to click, so the window comes
 /// back by itself, and `tray_live` goes false so a close then quits.
 #[test]
-fn when_the_tray_host_goes_away_the_hidden_window_is_asked_back() {
+fn when_the_tray_host_goes_away_the_hidden_window_is_started_again() {
     let dir = tmp();
     let bus = Bus::start(dir.path());
     let mut desk = Desktop::start(&bus);
     let rig = Rig::start(dir, Some(&bus));
     rig.wait_tray(true);
     rig.show();
-    rig.wait_client();
+    let first = rig.wait_client();
     rig.call(SessionRequest::HideWindow);
-    rig.call(SessionRequest::WindowReport { visible: false });
+    wait_for(20, "the window is ended", || pid_dead(first).then_some(()));
     assert!(!rig.status().window.want_visible);
     desk.kill_watcher();
     wait_for(15, "tray_live goes false", || (!rig.status().tray_live).then_some(()));
-    wait_for(10, "the window is asked back", || rig.status().window.want_visible.then_some(()));
+    // Nothing is left to click, so a window is started again (the lost-tray rule: show, not quit).
+    let back = wait_for(10, "a window is started again", || rig.status().window.client_pid);
+    assert_ne!(back, first);
+    assert!(rig.status().window.want_visible);
     // And the icon returns with the bar.
     desk.bring_up_watcher();
     rig.wait_tray(true);
@@ -577,17 +604,21 @@ fn killing_the_session_takes_the_window_with_it() {
 
 // ---- review round: the session decides, nothing is left behind ----------------------------------
 
-/// A hide the session cannot honour (no icon is live) is refused: the window stays wanted, and the
-/// reply says there is no tray, which is what makes the window's close a close-with-no-tray.
+/// A close the session cannot hide (no icon is live) is a quit: the reply says there is no tray
+/// (the window's close then quits as well), and the session leaves the room and ends everything.
 #[test]
-fn a_hide_with_no_live_icon_is_refused() {
-    let rig = Rig::start(tmp(), None);
+fn a_close_with_no_live_icon_quits_everything() {
+    let mut rig = Rig::start(tmp(), None);
     rig.show();
     rig.wait_client();
+    let tree = descendants(rig.pid());
     let st = rig.call(SessionRequest::HideWindow);
     assert!(!st.tray_live);
     assert!(st.window.want_visible, "a window was marked hidden with no icon to bring it back");
-    assert!(rig.status().window.want_visible);
+    wait_for(30, "the session ends on its own", || rig.session.try_wait().ok().flatten());
+    for pid in tree {
+        wait_for(10, &format!("pid {pid} is gone"), || pid_dead(pid).then_some(()));
+    }
 }
 
 /// Quit with no tray does not wait on the window's process surviving a slow Leave: one request
@@ -849,6 +880,10 @@ fn hide_is_accepted_from_the_window_the_session_started() {
     rig.wait_tray(true);
     rig.show();
     wait_for(15, "the window process asked to hide and was heard", || (!rig.status().window.want_visible).then_some(()));
+    // It exited by itself after asking: expected, so nothing starts another.
+    std::thread::sleep(Duration::from_secs(3));
+    let w = rig.status().window;
+    assert!(w.client_pid.is_none() && !w.want_visible, "{w:?}");
 }
 
 /// `prim open --wait` starts the session as its own child. If that session dies before the window

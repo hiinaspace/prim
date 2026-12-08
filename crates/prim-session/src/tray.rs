@@ -9,7 +9,7 @@
 //! our item is registered with it. Godot reads that as `tray_live` in the session status; with
 //! no tray, closing the window quits everything (a live mic with nothing visible is never left
 //! behind). If the watcher goes away while the window is hidden (a bar restarting, an
-//! extension disabled), the window is shown again at once, so there is always something to
+//! extension disabled), a window is started again at once, so there is always something to
 //! click. When the watcher returns the icon comes back with it.
 //!
 //! Other platforms: no tray yet, `live()` stays false.
@@ -40,6 +40,7 @@ pub fn start(control: Control) {
     #[cfg(target_os = "linux")]
     if crate::test_hook("PRIM_SESSION_TRAY_TEST").is_some() {
         LIVE.store(true, Ordering::SeqCst);
+        control.tray_changed();
         return;
     }
     #[cfg(target_os = "linux")]
@@ -228,6 +229,7 @@ mod linux {
         }
         fn watcher_online(&self) {
             LIVE.store(true, Ordering::SeqCst);
+            later(&self.control, |c| c.tray_changed());
         }
         /// The host went away (a bar restarting, an extension turned off). Nothing is
         /// visible any more, so the window comes back; keep the service so the icon returns
@@ -238,14 +240,13 @@ mod linux {
         }
     }
 
-    /// The icon is gone (host left, handle closed, an update failed): whatever window was hidden
-    /// to it must come back. The session refuses a Hide while this is false, so either order
-    /// of "icon lost" and "window hidden" ends with a window the user can see.
+    /// The icon is gone (host left, handle closed, an update failed): the session's lifecycle is
+    /// told, and a window that was closed to the tray is started again (the session refuses a
+    /// close-to-tray while this is false, so either order of "icon lost" and "window closed" ends
+    /// with a window the user can see, or with Prim quit).
     fn lost(control: &Control) {
         LIVE.store(false, Ordering::SeqCst);
-        later(control, |c| {
-            let _ = c.show_window(None);
-        });
+        later(control, |c| c.tray_changed());
     }
 
     fn run(control: Control) {

@@ -34,6 +34,7 @@ pub fn test_hook(name: &str) -> Option<std::ffi::OsString> {
 }
 
 mod daemon;
+mod lifecycle;
 mod procs;
 pub mod tray;
 mod voice;
@@ -53,7 +54,8 @@ use prim_client::session::{
 use daemon::{Room, RoomKind};
 use voice::Voice;
 pub use prim_client::session::ClientLaunch;
-use window::Window;
+use lifecycle::{Effect, Event};
+use window::{Applied, Window};
 
 pub struct Options {
     pub room_socket: PathBuf,
@@ -195,24 +197,27 @@ impl Control {
         Ok(self.status())
     }
 
-    /// Show the room window (start the client when none runs and the session knows how).
+    /// Show the room window: start the client when none runs and the session knows how, else
+    /// raise the one that is up. A second Show while one is starting does not start another.
     pub fn show_window(&self, launch: Option<ClientLaunch>) -> Result<SessionStatus, String> {
         let mut s = self.lock();
-        s.window.show(launch)?;
-        Ok(status_of(&s))
+        s.window.set_launch(launch);
+        let can_launch = s.window.can_launch();
+        let out = s.window.apply(Event::Show { can_launch });
+        finish(&mut s, out)
     }
 
-    /// Ask the client to hide its window. Nothing stops: voice and cowatch audio go on.
-    ///
-    /// Refused (the window stays wanted) while no tray icon is live: a hidden window with no
-    /// icon cannot be got back. The reply says so (`tray_live` false, `want_visible` true), and
-    /// a front end that asked because its window was closed then leaves and quits instead.
+    /// The window's own close request (the engine's `hide_window`). With a live tray the engine
+    /// is going to exit and the session keeps everything else (S, 2026-12-08: hide ends the
+    /// engine; Show starts a new one that rejoins). With no tray this is a quit: the room is left
+    /// first, on the session's own thread, so the closing window is not what the shutdown waits on.
     ///
     /// Only the window process this session started may ask: the caller is identified by the
     /// kernel (the peer of the socket), not by anything it says or inherited. A second engine
     /// that copied a session window's environment is therefore not a hideable window; its close
-    /// quits. `PRIM_SESSION_HIDE_FROM_ANY=1` (tests of the session alone, debug builds only) lifts the check.
-    /// A refused caller gets an error reply.
+    /// quits. `PRIM_SESSION_HIDE_FROM_ANY=1` (tests of the session alone, debug builds only) lifts
+    /// the check. A refused caller gets an error reply. The reply says whether the hide is in
+    /// effect (`tray_live`, `want_visible` false); a front end that sees anything else quits.
     pub fn hide_window(&self, peer: Option<u32>) -> Result<SessionStatus, String> {
         if cfg!(feature = "mutant-hide-leaves-room") {
             let _ = self.leave();
@@ -226,16 +231,42 @@ impl Control {
             // anything in the reply as permission to hide.
             return Err("hide refused: only the window process this session started may hide itself".into());
         }
-        if tray::live() {
-            s.window.hide();
+        let live = tray::live();
+        s.window.sync_tray(live);
+        let out = s.window.apply(Event::Close);
+        if out.rest.contains(&Effect::LeaveRoom) {
+            // A close with no tray: say so now, finish on our own thread.
+            let st = status_of(&s);
+            println!("window closed with no tray; leaving the room and quitting");
+            drop(s);
+            self.later_perform(out.rest);
+            return Ok(st);
         }
-        Ok(status_of(&s))
+        finish(&mut s, out)
+    }
+
+    /// Perform effects that include leaving the room on a thread of the session's own.
+    fn later_perform(&self, rest: Vec<Effect>) {
+        let c = self.clone();
+        let rest2 = rest.clone();
+        if std::thread::Builder::new().name("leave-quit".into()).spawn(move || perform(&mut c.lock(), &rest)).is_err() {
+            perform(&mut self.lock(), &rest2);
+        }
+    }
+
+    /// The tray appeared or went: the lifecycle follows at once (it would at the next tick).
+    pub fn tray_changed(&self) {
+        let live = tray::live();
+        let mut s = self.lock();
+        let out = s.window.sync_tray(live);
+        perform(&mut s, &out.rest);
     }
 
     /// The client's report of its own window (see `window`).
-    pub fn window_report(&self, visible: bool) -> SessionStatus {
+    pub fn window_report(&self, visible: bool, peer: Option<u32>) -> SessionStatus {
         let mut s = self.lock();
-        s.window.report(visible);
+        let out = s.window.report(visible, peer);
+        perform(&mut s, &out.rest);
         status_of(&s)
     }
 
@@ -243,7 +274,8 @@ impl Control {
     /// not "left" first (see `leave`; the tray does both).
     pub fn quit(&self) -> SessionStatus {
         let mut s = self.lock();
-        quit_locked(&mut s);
+        let out = s.window.apply(Event::Quit);
+        perform(&mut s, &out.rest);
         status_of(&s)
     }
 
@@ -252,9 +284,10 @@ impl Control {
     /// caller has just given one.
     pub fn quit_if_windowless(&self) -> SessionStatus {
         let mut s = self.lock();
-        s.window.poll();
+        tick_window(&mut s);
         if !s.window.client_alive() {
-            quit_locked(&mut s);
+            let out = s.window.apply(Event::Quit);
+            perform(&mut s, &out.rest);
         }
         status_of(&s)
     }
@@ -264,12 +297,7 @@ impl Control {
     pub fn leave_and_quit_later(&self) -> SessionStatus {
         // The reply is built first: the worker holds the state lock for the whole leave.
         let st = self.status();
-        // One line for the log: a window that asks to quit while it is "hidden" is a compositor that
-        // ignored minimize (or a second close); with the window shown it is an ordinary close.
-        println!(
-            "window asked to leave and quit ({}); quitting",
-            if st.window.want_visible { "close with no tray, or the window's own quit" } else { "window was hidden: compositor ignored minimize, or a second close" }
-        );
+        println!("window or tray asked to leave and quit");
         let c = self.clone();
         match std::thread::Builder::new().name("leave-quit".into()).spawn(move || {
             c.leave_and_quit();
@@ -282,13 +310,41 @@ impl Control {
 
     /// Leave the room (so friends see it) and then quit: what a person means by Quit.
     pub fn leave_and_quit(&self) -> SessionStatus {
-        let _ = self.leave();
-        self.quit()
+        let mut s = self.lock();
+        let out = s.window.apply(Event::LeaveQuit);
+        perform(&mut s, &out.rest);
+        status_of(&s)
     }
 }
 
 /// How long a quitting session keeps answering so every client sees `window.quitting`.
 const QUIT_LINGER: Duration = Duration::from_millis(2500);
+
+/// The reply to a request that fed the lifecycle: perform what is left, then the status, or the
+/// reason the request was refused.
+fn finish(s: &mut State, out: Applied) -> Result<SessionStatus, String> {
+    perform(s, &out.rest);
+    match out.error {
+        Some(e) => Err(e),
+        None => Ok(status_of(s)),
+    }
+}
+
+/// Do what a lifecycle step asked of the session itself, in order.
+fn perform(s: &mut State, effects: &[Effect]) {
+    for e in effects {
+        match e {
+            Effect::LeaveRoom => {
+                let sock = s.room_socket.clone();
+                s.room.leave_and_stop(&sock);
+                s.voice.stop_at(&sock);
+            }
+            Effect::StopAll => quit_locked(s),
+            // The window's own effects are performed by `Window::apply`.
+            Effect::SpawnWindow | Effect::KillWindow | Effect::ArmHideGrace | Effect::Reject(_) => {}
+        }
+    }
+}
 
 fn quit_locked(s: &mut State) {
     let sock = s.room_socket.clone();
@@ -323,10 +379,17 @@ pub(crate) fn tick(s: &mut State) {
     s.room.poll(&sock);
     let room_up = s.room.phase() == "up";
     s.voice.poll(room_up, &sock);
-    let died = s.window.poll();
+    let died = tick_window(s);
     if cfg!(feature = "mutant-window-death-quits") && died {
         std::process::exit(0);
     }
+}
+
+/// Let the window notice its process, its clocks and the tray. True when its process ended.
+fn tick_window(s: &mut State) -> bool {
+    let (died, out) = s.window.poll(tray::live());
+    perform(s, &out.rest);
+    died
 }
 
 /// Run the supervisor until `Quit`. If another session already answers on the socket,
@@ -503,7 +566,7 @@ fn handle(c: &Control, req: SessionRequest, peer: Option<u32>) -> Result<Session
         VoiceSetting { what, id, key, cdb } => c.voice_setting(&what, id, key, cdb),
         ShowWindow { launch } => c.show_window(launch),
         HideWindow => c.hide_window(peer),
-        WindowReport { visible } => Ok(c.window_report(visible)),
+        WindowReport { visible } => Ok(c.window_report(visible, peer)),
         Quit => Ok(c.quit()),
         LeaveQuit => Ok(c.leave_and_quit_later()),
         QuitIfWindowless => Ok(c.quit_if_windowless()),

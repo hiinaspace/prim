@@ -93,7 +93,7 @@ pub enum SessionRequest {
         cdb: Option<i32>,
     },
     /// Show the room window: the session starts the client (when it was told how, see
-    /// `prim session --client`) if none is running, or asks a hidden one to come back.
+    /// `prim session --client`) if none is running, or asks the one that runs to raise itself.
     /// This is what the tray's Show does and what `prim play` / `prim-try` send.
     ShowWindow {
         /// How to start the client if none runs and the session does not know yet. A session
@@ -101,7 +101,9 @@ pub enum SessionRequest {
         #[serde(default)]
         launch: Option<ClientLaunch>,
     },
-    /// Ask the client to hide its window (it pauses rendering; voice and cowatch audio go on).
+    /// The window's own close request, from the process the session started: with a live tray the
+    /// session expects that client to exit (it keeps the room and voice; Show starts a new one),
+    /// with none it leaves the room and quits. The reply says which (`tray_live`, `want_visible`).
     HideWindow,
     /// Leave the room and end the session, on the session's own time: answered at once.
     LeaveQuit,
@@ -109,7 +111,7 @@ pub enum SessionRequest {
     /// session only to show a window and failed.
     QuitIfWindowless,
     /// The client says whether its window is showing, and by asking proves it is alive. The
-    /// reply carries `window.want_visible`, which is how a hidden client learns of a Show.
+    /// reply carries `window.raise_seq`, which is how a running client learns of a Show.
     WindowReport { visible: bool },
     /// Stop voice, the room daemon, the client and the session itself.
     Quit,
@@ -140,7 +142,8 @@ impl ClientLaunch {
 /// The room window as the session sees it (the client is Godot).
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
 pub struct WindowStatus {
-    /// What the session wants: set by Show, cleared by Hide and by the client's own hide.
+    /// False while the window is closed to the tray (no client runs, Show starts one); true
+    /// otherwise, also before the first Show and after a crash.
     pub want_visible: bool,
     /// What the client last reported.
     pub visible: bool,
