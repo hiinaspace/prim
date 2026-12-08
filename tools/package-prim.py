@@ -36,6 +36,29 @@ PRIVATE_SONAMES = ["libmpg123.so.0"]
 INTERP = "/lib64/ld-linux-x86-64.so.2"
 
 
+# Known nix-only paths compiled into libraries we ship, besides the store prefix. Each entry: the file name it comes from,
+# the literal, and what replaces it (same length). The literal must start at a byte that cannot continue a path
+# (NUL or the start of the file), so a URL or a longer path that merely contains it is not touched. Anything else that
+# names /nix stays in the file on purpose: tools/check-no-nix.py fails on it and a person decides.
+#   libcrypto.so.*   openssl's fallback certificate directory, the nix profile (a profile that does not exist on a host)
+KNOWN_NIX_LITERALS = [
+    (re.compile(r"^libcrypto\.so(\..*)?$"), b"/nix/var/nix/profiles/default/", b"/var/empty///profiles/default/"),
+]
+
+
+def scrub_nix_paths(name: str, data: bytes) -> tuple[bytes, int]:
+    """The store prefix everywhere (as the package always did), plus the known literals above. Returns (data, count)."""
+    n = data.count(b"/nix/store/")
+    data = data.replace(b"/nix/store/", b"/var/empty/")
+    for fname, lit, repl in KNOWN_NIX_LITERALS:
+        assert len(lit) == len(repl)
+        if fname.match(name):
+            pat = re.compile(rb"(?<![A-Za-z0-9_./~-])" + re.escape(lit))
+            data, k = pat.subn(lambda m: repl, data)
+            n += k
+    return data, n
+
+
 def run(*a, **k):
     return subprocess.run([str(x) for x in a], check=True, text=True, **k)
 
@@ -334,13 +357,10 @@ def main() -> None:
                 if fh.read(4) != b"\x7fELF":
                     continue
             data = f.read_bytes()
-            n = data.count(b"/nix/store/")
-            # other nix-only directories (openssl's fallback certificate directory is /nix/profiles/default/...):
-            # same length, so nothing refers to /nix and the lookup finds nothing
-            m = data.replace(b"/nix/store/", b"/var/empty/").count(b"/nix/")
-            if n or m:
-                f.write_bytes(data.replace(b"/nix/store/", b"/var/empty/").replace(b"/nix/", b"/var/"))
-                scrubbed[str(f.relative_to(dest))] = n + m
+            new, n = scrub_nix_paths(f.name, data)
+            if n:
+                f.write_bytes(new)
+                scrubbed[str(f.relative_to(dest))] = n
     # --- the client pack (tools/client_pack.py); a binaries-layer build leaves it to the content layer
     if a.pck:
         shutil.copy2(a.pck, dest / "client/prim.pck")
