@@ -33,13 +33,10 @@ let
   hostLibs = "${glibcLibs},libasound.so.2";
   # The engine's other shipped property, used by the standalone gate and by package-portable on the packaged
   # binary: no exported libstdc++/cxxabi symbol (they would interpose on the host libstdc++).
+  # The check reads the dynamic symbols with the same fail-closed reader as the floor gate (not nm: an empty nm
+  # listing passed); an engine that yields no defined symbols fails.
   engineExportCheck = bin: report: ''
-    nm -D --defined-only ${bin} | awk '{print $3}' > exported.txt
-    wc -l < exported.txt | sed 's/^/exported dynamic symbols: /' | tee -a ${report}
-    if grep -E '^_Z(St|NSt|NKSt|N9__gnu_cxx|Sd|Ss|SaIc|Sa|So|Si)|^__cxa_|^_ZTVN10__cxxabiv|^_ZTISt|^_ZTSSt' exported.txt > bad.txt; then
-      echo "FAIL: exported libstdc++ symbols (they would interpose on the host libstdc++):"; head -20 bad.txt; exit 1
-    fi
-    echo "no exported libstdc++/cxxabi symbols" | tee -a ${report}
+    python3 -I ${portableFloorSrc}/tools/check-portable-package.py --export-check ${bin} | tee -a ${report}
   '';
 
   # ---- Godot's build SDK (nix/sdk.nix) and its gate: a C and a C++ program built inside the sandbox
@@ -80,7 +77,7 @@ let
   # Same engine without link-time optimisation: a quick way (minutes, little memory) to see that the
   # SDK toolchain and the flags work, for iterating on a build host. Not shipped.
   godot-prim-portable-nolto = import ./engine-portable.nix { inherit pkgs; sdk = godot-sdk; extraFlags = [ "lto=none" ]; };
-  engine-floor-check = pkgs.runCommand "godot-prim-portable-floor-check" { nativeBuildInputs = [ pkgs.python3 pkgs.binutils ]; } ''
+  engine-floor-check = pkgs.runCommand "godot-prim-portable-floor-check" { nativeBuildInputs = [ pkgs.python3 ]; } ''
     mkdir -p tree $out
     cp ${godot-prim-portable}/libexec/${godot-prim-portable.binary} tree/
     python3 -I ${floorSrc}/tools/check-glibc-floor.py tree --floor ${glibcFloor} --glibcxx-floor 0 --cxxabi-floor 0 \
@@ -345,8 +342,7 @@ let
     } ''
       python3 -I -c 'from compression import zstd'
       python3 -I ${finishSrc}/tools/package-finish.py ${binaries-portable} $out --pck ${content}/prim.pck
-      python3 -I ${portableFloorSrc}/tools/check-portable-package.py $out --floor ${glibcFloor} --host-libs ${hostLibs} --engine-libs ${engineLibs}
-      ${engineExportCheck "$out/engine/prim-engine" "/dev/null"}
+      python3 -I ${portableFloorSrc}/tools/check-portable-package.py $out --floor ${glibcFloor} --host-libs ${hostLibs} --engine-libs ${engineLibs}  # floor, host libraries and engine exports, on the finished tree
     '';
 
     # check-no-nix must be able to decode every packed member: this python has compression.zstd.

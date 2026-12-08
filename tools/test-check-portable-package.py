@@ -41,14 +41,36 @@ class Package(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def put(self, name, needs, dt):
+    def put(self, name, needs, dt, defined=("godot_main",)):
         p = self.dir / name
         p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_bytes(build_elf(needs, dt_needed=dt))
+        p.write_bytes(build_elf(needs, dt_needed=dt, defined=defined))
 
     def test_a_good_package_passes_and_ignores_the_video_runtime(self):
         r = run(self.dir)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_an_engine_with_no_readable_exports_fails(self):
+        self.put("engine/prim-engine", OK, ["libc.so.6"], defined=())
+        r = run(self.dir)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("no defined dynamic symbols", r.stdout)
+
+    def test_an_engine_exporting_libstdcxx_symbols_fails(self):
+        for sym in ("__cxa_throw", "_ZNSt6vectorIiSaIiEE9push_backEOi", "_ZTVN10__cxxabiv117__class_type_infoE"):
+            with self.subTest(sym=sym):
+                self.put("engine/prim-engine", OK, ["libc.so.6"], defined=("godot_main", sym))
+                r = run(self.dir)
+                self.assertEqual(r.returncode, 1)
+                self.assertIn(sym, r.stdout)
+
+    def test_export_check_alone(self):
+        self.put("e", OK, ["libc.so.6"], defined=())
+        r = subprocess.run([sys.executable, "-I", str(TOOL), "--export-check", str(self.dir / "e")], text=True, capture_output=True)
+        self.assertEqual(r.returncode, 1)
+        self.put("e", OK, ["libc.so.6"], defined=("a",))
+        r = subprocess.run([sys.executable, "-I", str(TOOL), "--export-check", str(self.dir / "e")], text=True, capture_output=True)
+        self.assertEqual(r.returncode, 0, r.stdout)
 
     def test_an_engine_over_the_floor_fails(self):
         self.put("engine/prim-engine", BAD, ["libc.so.6"])
