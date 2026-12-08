@@ -1,0 +1,76 @@
+//! `prim open`: ask the session to show the room window, starting the session first if none
+//! runs. The session is the app root (S, 2026-12-06): it owns the tray, and the window client
+//! is its child, so this is the same thing as clicking Show in the tray, and what `prim play`
+//! and `prim-try` do instead of starting the engine themselves.
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::time::{Duration, Instant};
+
+use anyhow::{bail, Result};
+use prim_client::session::{ClientLaunch, SessionClient, SessionRequest};
+
+use crate::Args;
+
+const HELP: &str = "\
+prim open [--socket PATH] [--client EXE [--client-arg A]... [--client-cwd DIR]] [--wait]
+
+Shows the room window. If no session is running, starts one (detached; it lives until Quit in
+its tray, or until the window is closed on a desktop with no tray) and has it start the window.
+A running session shows its hidden window, or brings the open one to the front, or starts a
+window if it has none and is told how with --client.
+
+  --client EXE     the window's program (the Godot engine) and its arguments, for a session
+                   that does not know yet; --client-arg A is repeatable
+  --wait           stay until the session ends (a terminal that should hold the run)
+";
+
+pub fn run(args: Vec<String>) -> Result<ExitCode> {
+    let args = Args::parse(args, &["socket", "client", "client-arg", "client-cwd"])?;
+    if args.has("help") {
+        eprint!("{HELP}");
+        return Ok(ExitCode::from(2));
+    }
+    let socket = args.value("socket").map(PathBuf::from).unwrap_or_else(prim_client::paths::room_socket);
+    let launch = args.value("client").map(|exe| ClientLaunch {
+        exe: PathBuf::from(exe),
+        args: args.values("client-arg").into_iter().map(str::to_string).collect(),
+        cwd: args.value("client-cwd").map(PathBuf::from),
+    });
+    open_window(&socket, launch)?;
+    if args.has("wait") {
+        wait_for_end(&socket);
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Start the session if none runs and have it show the window; prints one line about it.
+pub fn open_window(socket: &std::path::Path, launch: Option<ClientLaunch>) -> Result<prim_client::session::SessionStatus> {
+    let sc = SessionClient::new(socket);
+    let extra = launch.as_ref().map(|l| l.session_args()).unwrap_or_default();
+    sc.ensure_running_with(socket, &extra)?;
+    let st = match sc.call(&SessionRequest::ShowWindow { launch }) {
+        Ok(st) => st,
+        Err(e) => bail!("{e}"),
+    };
+    println!(
+        "Prim is running (session {}){}.",
+        st.pid,
+        if st.tray_live { "; it stays in the tray when you close the window, Quit is in the tray menu" } else { "; closing the window quits it" }
+    );
+    Ok(st)
+}
+
+/// Block until no session answers on `socket` (for two seconds running).
+pub fn wait_for_end(socket: &std::path::Path) {
+    let sc = SessionClient::new(socket);
+    let mut gone = Instant::now();
+    loop {
+        std::thread::sleep(Duration::from_millis(500));
+        if sc.alive() {
+            gone = Instant::now();
+        } else if gone.elapsed() > Duration::from_secs(2) {
+            return;
+        }
+    }
+}

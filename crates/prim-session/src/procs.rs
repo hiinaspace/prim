@@ -54,7 +54,7 @@ pub fn last_run_log(name: &str) -> String {
     }
 }
 
-type Job = (Vec<String>, String, std::sync::mpsc::Sender<std::io::Result<Child>>);
+type Job = (Box<dyn FnOnce() -> std::io::Result<Child> + Send>, std::sync::mpsc::Sender<std::io::Result<Child>>);
 
 /// Run `prim <args>` with output to `log`, as a child that dies with this session: the
 /// room daemon and the voice client are the session's, never anyone else's (Linux
@@ -64,6 +64,29 @@ type Job = (Vec<String>, String, std::sync::mpsc::Sender<std::io::Result<Child>>
 /// owner. The Linux signal fires when the *thread* that forked exits, so the fork is done by
 /// one thread that lives as long as the process (the Job Object has no such rule).
 pub fn spawn_tied(args: &[String], log: &str) -> std::io::Result<Child> {
+    let (args, log) = (args.to_vec(), log.to_string());
+    on_spawner(Box::new(move || spawn_with(&args, &log)))
+}
+
+/// Start the room window's client (`exe args` in `cwd`), tied to this session the same way,
+/// with its output in `client.log`. Hard parent-death kill: nothing a window client does
+/// needs a clean stop, and it must never be left holding a window or a device.
+pub fn spawn_client(exe: &std::path::Path, args: &[String], cwd: Option<&std::path::Path>) -> std::io::Result<Child> {
+    let (exe, args, cwd) = (exe.to_path_buf(), args.to_vec(), cwd.map(|c| c.to_path_buf()));
+    on_spawner(Box::new(move || {
+        let mut s = Spawn::new(&exe)
+            .args(&args)
+            .env("PRIM_SESSION_CLIENT", "1")
+            .stdout(Io::File(log_file("client.log")?))
+            .stderr(Io::File(log_file("client.log")?));
+        if let Some(c) = cwd {
+            s = s.current_dir(c);
+        }
+        proc::spawn_tied(s)
+    }))
+}
+
+fn on_spawner(job: Box<dyn FnOnce() -> std::io::Result<Child> + Send>) -> std::io::Result<Child> {
     use std::sync::{mpsc, Mutex, OnceLock};
     static TX: OnceLock<Mutex<mpsc::Sender<Job>>> = OnceLock::new();
     let tx = TX.get_or_init(|| {
@@ -71,8 +94,8 @@ pub fn spawn_tied(args: &[String], log: &str) -> std::io::Result<Child> {
         std::thread::Builder::new()
             .name("spawner".into())
             .spawn(move || {
-                for (args, log, reply) in rx {
-                    let _ = reply.send(spawn_with(&args, &log));
+                for (job, reply) in rx {
+                    let _ = reply.send(job());
                 }
             })
             .expect("spawn the spawner thread");
@@ -81,7 +104,7 @@ pub fn spawn_tied(args: &[String], log: &str) -> std::io::Result<Child> {
     let (rtx, rrx) = mpsc::channel();
     tx.lock()
         .unwrap_or_else(|e| e.into_inner())
-        .send((args.to_vec(), log.to_string(), rtx))
+        .send((job, rtx))
         .map_err(|_| std::io::Error::other("the spawner thread is gone"))?;
     rrx.recv().map_err(|_| std::io::Error::other("the spawner thread is gone"))?
 }

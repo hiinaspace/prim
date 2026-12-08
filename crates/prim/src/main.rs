@@ -12,6 +12,7 @@ mod update;
 /// The package version as an exact, NUL-terminated marker the packers look for in the binary.
 #[used]
 static VERSION_MARKER: &str = concat!(env!("PRIM_VERSION_MARKER"), "\0");
+mod open;
 mod room;
 mod session;
 mod voice;
@@ -28,6 +29,7 @@ fn usage() -> ExitCode {
          prim voice [track] [options]\n       \
          prim watch [URL-or-file]   cowatch a video in mpv\n\
          prim session [--socket PATH] [--no-voice]   the supervisor: keeps the room daemon and voice running\n\
+         prim open [--client EXE ...]   show the room window (starting the session if needed)
          prim play [--xr] [--profile NAME] [--no-update] [-- client args]   start the room client from an installed copy\n\
          prim update [--check]      look for a newer version of this install and apply it\n\
          prim --version\n\
@@ -80,6 +82,7 @@ fn main() -> ExitCode {
         "voice" => voice::run(rest),
         "watch" => watch::run(rest),
         "session" => session::run(rest),
+        "open" => open::run(rest),
         #[cfg(unix)]
         "play" => play::run(rest),
         #[cfg(unix)]

@@ -7,9 +7,9 @@
 //!
 //! - A second `prim session` finds the socket answering and just prints the first one's
 //!   status (single instance), so "start one if none is running" is safe from anywhere.
-//! - The room daemon gets its own process group and outlives the session (quitting Godot
-//!   or killing the session leaves the room running; a new session finds it on
-//!   `room.sock`). The voice client does not: it dies with the session.
+//! - The session is the app root: the room daemon, voice and the window client (Godot, when
+//!   the session started it, see `window`) are its children and die with it. It owns the tray
+//!   (`tray`); Quit, from the tray or the socket, ends all of them.
 //! - Mic and deafen are owned by the voice client; [`Control::set_voice_state`] is the one
 //!   function that changes them, by asking it.
 
@@ -17,6 +17,7 @@ mod daemon;
 mod procs;
 pub mod tray;
 mod voice;
+mod window;
 
 use prim_sys::ipc::{Listener, Stream};
 use std::path::{Path, PathBuf};
@@ -31,17 +32,24 @@ use prim_client::session::{
 
 use daemon::{Room, RoomKind};
 use voice::Voice;
+pub use prim_client::session::ClientLaunch;
+use window::Window;
 
 pub struct Options {
     pub room_socket: PathBuf,
     /// Start voice automatically once there is a room (muted). Off for headless boxes.
     pub voice: bool,
+    /// How to start the room window's client (Godot). With it, Show can start one and the
+    /// client is this session's child; without it a window is only ever one that started
+    /// itself and reports in.
+    pub client: Option<ClientLaunch>,
 }
 
 pub(crate) struct State {
     pub room_socket: PathBuf,
     pub room: Room,
     pub voice: Voice,
+    pub window: Window,
     pub quit: bool,
 }
 
@@ -167,13 +175,43 @@ impl Control {
         Ok(self.status())
     }
 
+    /// Show the room window (start the client when none runs and the session knows how).
+    pub fn show_window(&self, launch: Option<ClientLaunch>) -> Result<SessionStatus, String> {
+        let mut s = self.lock();
+        s.window.show(launch)?;
+        Ok(status_of(&s))
+    }
+
+    /// Ask the client to hide its window. Nothing stops: voice and cowatch audio go on.
+    pub fn hide_window(&self) -> SessionStatus {
+        let mut s = self.lock();
+        s.window.hide();
+        status_of(&s)
+    }
+
+    /// The client's report of its own window (see `window`).
+    pub fn window_report(&self, visible: bool) -> SessionStatus {
+        let mut s = self.lock();
+        s.window.report(visible);
+        status_of(&s)
+    }
+
+    /// Stop everything: the client, voice, the room daemon, then the session ends. The room is
+    /// not "left" first (see `leave`; the tray does both).
     pub fn quit(&self) -> SessionStatus {
         let mut s = self.lock();
         let sock = s.room_socket.clone();
+        s.window.stop();
         { let sock = s.room_socket.clone(); s.voice.stop_at(&sock); }
         s.room.stop(&sock);
         s.quit = true;
         status_of(&s)
+    }
+
+    /// Leave the room (so friends see it) and then quit: what a person means by Quit.
+    pub fn leave_and_quit(&self) -> SessionStatus {
+        let _ = self.leave();
+        self.quit()
     }
 }
 
@@ -188,6 +226,7 @@ fn status_of(s: &State) -> SessionStatus {
         room_socket: s.room_socket.display().to_string(),
         voice: s.voice.view(),
         tray_live: tray::live(),
+        window: s.window.status(),
         version: prim_client::PACKAGE_VERSION.to_string(),
     }
 }
@@ -198,6 +237,7 @@ pub(crate) fn tick(s: &mut State) {
     s.room.poll(&sock);
     let room_up = s.room.phase() == "up";
     s.voice.poll(room_up, &sock);
+    s.window.poll();
 }
 
 /// Run the supervisor until `Quit`. If another session already answers on the socket,
@@ -240,6 +280,7 @@ pub fn run(opts: Options) -> Result<()> {
         room_socket: opts.room_socket.clone(),
         room,
         voice,
+        window: Window::new(opts.client.clone()),
         quit: false,
     }));
     let control = Control { state: state.clone() };
@@ -275,6 +316,7 @@ pub fn run(opts: Options) -> Result<()> {
             Err(_) => std::thread::sleep(Duration::from_millis(100)),
         }
     }
+    tray::stop();
     let _ = prim_sys::ipc::unlink(&ctl_path);
     Ok(())
 }
@@ -362,6 +404,9 @@ fn handle(c: &Control, req: SessionRequest) -> Result<SessionStatus, String> {
             c.voice_audio(None, Some(if cancel { "cancel" } else { "start" }), Some(seconds))
         }
         VoiceSetting { what, id, key, cdb } => c.voice_setting(&what, id, key, cdb),
+        ShowWindow { launch } => c.show_window(launch),
+        HideWindow => Ok(c.hide_window()),
+        WindowReport { visible } => Ok(c.window_report(visible)),
         Quit => Ok(c.quit()),
     }
 }

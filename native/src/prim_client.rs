@@ -413,7 +413,8 @@ impl PrimClient {
     /// Ask the session to do something, off the main thread: returns an id; the answer
     /// comes as `session_reply(id, data)`. `op`: ensure (start one if none runs), status,
     /// create (arg = room name), join (arg = invite), resume (arg = room id), leave,
-    /// cancel, voice_on, voice_off, mic_on, mic_off, deafen_on, deafen_off, quit.
+    /// cancel, voice_on, voice_off, mic_on, mic_off, deafen_on, deafen_off, show_window, hide_window,
+    /// window_visible / window_hidden (the window reports its own state), quit.
     #[func]
     fn session_request(&mut self, op: GString, arg: GString, extra: PackedStringArray) -> i64 {
         let id = self.next_session_req;
@@ -471,6 +472,11 @@ impl PrimClient {
                         cdb: Some(cdb),
                     }
                 }
+                "show_window" => SessionRequest::ShowWindow { launch: None },
+                "hide_window" => SessionRequest::HideWindow,
+                // The window's own state, sent about 5 times a second while it is hidden.
+                "window_visible" => SessionRequest::WindowReport { visible: true },
+                "window_hidden" => SessionRequest::WindowReport { visible: false },
                 "quit" => SessionRequest::Quit,
                 other => {
                     let _ = tx.send((id, Err(format!("unknown session op {other:?}"))));

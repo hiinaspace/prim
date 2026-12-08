@@ -68,7 +68,9 @@
       packages = with pkgs; [ cargo rustWithTools rustfmt clippy pkg-config cmake ninja
         (python3.withPackages (ps: [ ps.jinja2 ps.mako ])) scons clang lld patchelf binutils ffmpeg mpv yt-dlp libpulseaudio pulseaudio meson zstd nasm vulkan-headers
         # Test runner for CI: one process per test, binaries in parallel (.config/nextest.toml).
-        cargo-nextest ];
+        cargo-nextest
+        # The tray tests (crates/prim/tests/tray.rs) run a private D-Bus session bus of their own.
+        dbus.out nss_wrapper ];
       buildInputs = with pkgs; [ opus openssl alsa-lib ];
       LIBCLANG_PATH = "${pkgs.libclang.lib}/lib";
       # winit and glow dlopen these at run time (`prim ui`); NixOS has no global

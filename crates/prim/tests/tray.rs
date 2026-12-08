@@ -1,0 +1,555 @@
+//! Round T1: the session owns the tray and the room window, checked from the outside with real
+//! processes and a private D-Bus session. Nothing here opens a window or touches the desktop:
+//! the bus is a `dbus-daemon` of its own, the StatusNotifierWatcher and the "tray host" that
+//! clicks the menu are played by this test (zbus), the window client is a `sleep`, and voice is
+//! the private tone source into a null sink.
+//!
+//! What S judges by: Quit in the tray ends every Prim process; closing the window with a tray
+//! leaves voice running; with no tray there is nothing to hide into; killing the window does not
+//! end the call, and killing the session takes the window with it.
+
+#![cfg(target_os = "linux")]
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use prim_client::session::{SessionClient, SessionRequest, SessionStatus};
+use zbus::zvariant::{OwnedValue, Value};
+
+const PRIM: &str = env!("CARGO_BIN_EXE_prim");
+
+fn wait_for<T>(secs: u64, what: &str, mut f: impl FnMut() -> Option<T>) -> T {
+    let end = Instant::now() + Duration::from_secs(secs);
+    loop {
+        if let Some(v) = f() {
+            return v;
+        }
+        if Instant::now() > end {
+            panic!("timed out after {secs} s: {what}");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn pid_dead(pid: u32) -> bool {
+    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Err(_) => true,
+        Ok(s) => s.rsplit(')').next().is_some_and(|t| t.trim_start().starts_with('Z')),
+    }
+}
+
+/// Every descendant of `root` (children, their children ...), from `/proc`.
+fn descendants(root: u32) -> Vec<u32> {
+    let mut parent: HashMap<u32, u32> = HashMap::new();
+    for e in std::fs::read_dir("/proc").unwrap().flatten() {
+        let Some(pid) = e.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else { continue };
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else { continue };
+        let Some(rest) = stat.rsplit(')').next() else { continue };
+        if let Some(ppid) = rest.split_whitespace().nth(1).and_then(|p| p.parse().ok()) {
+            parent.insert(pid, ppid);
+        }
+    }
+    let mut out = vec![];
+    let mut frontier = vec![root];
+    while let Some(p) = frontier.pop() {
+        for (&c, &pp) in &parent {
+            if pp == p && !out.contains(&c) {
+                out.push(c);
+                frontier.push(c);
+            }
+        }
+    }
+    out
+}
+
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+}
+
+/// A process this test started: killed and reaped when the test ends, however it ends.
+struct Reaped(Child);
+impl Drop for Reaped {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// A `dbus-daemon` of our own: a private session bus, never the desktop's.
+struct Bus {
+    _daemon: Reaped,
+    address: String,
+}
+
+impl Bus {
+    fn start(dir: &Path) -> Bus {
+        let sock = dir.join("bus.sock");
+        let conf = dir.join("bus.conf");
+        std::fs::write(
+            &conf,
+            format!(
+                "<busconfig><type>session</type><listen>unix:path={}</listen><auth>EXTERNAL</auth>\
+                 <policy context=\"default\"><allow send_destination=\"*\" eavesdrop=\"true\"/>\
+                 <allow eavesdrop=\"true\"/><allow own=\"*\"/></policy></busconfig>",
+                sock.display()
+            ),
+        )
+        .unwrap();
+        let exe = std::env::var("PRIM_TEST_DBUS_DAEMON").unwrap_or_else(|_| "dbus-daemon".into());
+        let mut cmd = Command::new(&exe);
+        // A bare container has no /etc/passwd and dbus-daemon refuses to run without its user.
+        if !Path::new("/etc/passwd").exists() {
+            // The dev shell has libnss_wrapper next to its bin (a bare container has no /etc/passwd:
+            // dbus-daemon refuses to run without its user, so hand it a passwd of our own).
+            let lib = std::env::var_os("PATH").and_then(|p| {
+                std::env::split_paths(&p).map(|d| d.join("../lib/libnss_wrapper.so")).find(|f| f.exists())
+            });
+            if let Some(lib) = lib {
+                let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
+                std::fs::write(dir.join("passwd"), format!("prim:x:{uid}:{gid}::{}:/bin/sh\n", dir.display())).unwrap();
+                std::fs::write(dir.join("group"), format!("prim:x:{gid}:\n")).unwrap();
+                cmd.env("LD_PRELOAD", lib)
+                    .env("NSS_WRAPPER_PASSWD", dir.join("passwd"))
+                    .env("NSS_WRAPPER_GROUP", dir.join("group"));
+            }
+        }
+        let child = cmd
+            .arg(format!("--config-file={}", conf.display()))
+            .arg("--nofork")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap_or_else(|e| panic!("these tests need `dbus-daemon` ({exe}: {e}); the dev shell has it"));
+        wait_for(10, "the private bus socket", || sock.exists().then_some(()));
+        Bus { _daemon: Reaped(child), address: format!("unix:path={}", sock.display()) }
+    }
+}
+
+// ---- a StatusNotifierWatcher and a tray host, played by the test -----------------------------
+
+struct Watcher {
+    items: Arc<Mutex<Vec<String>>>,
+}
+
+#[zbus::interface(name = "org.kde.StatusNotifierWatcher")]
+impl Watcher {
+    async fn register_status_notifier_item(&self, service: &str) {
+        self.items.lock().unwrap().push(service.to_string());
+    }
+    async fn register_status_notifier_host(&self, _service: &str) {}
+    #[zbus(property)]
+    fn is_status_notifier_host_registered(&self) -> bool {
+        true
+    }
+    #[zbus(property)]
+    fn protocol_version(&self) -> i32 {
+        0
+    }
+    #[zbus(property)]
+    fn registered_status_notifier_items(&self) -> Vec<String> {
+        self.items.lock().unwrap().clone()
+    }
+}
+
+/// The desktop's tray, as far as Prim can tell: a watcher that records who registered, and a
+/// host that reads the item's menu and clicks it.
+struct Desktop {
+    rt: tokio::runtime::Runtime,
+    conn: Option<zbus::Connection>,
+    items: Arc<Mutex<Vec<String>>>,
+    address: String,
+}
+
+impl Desktop {
+    fn start(bus: &Bus) -> Desktop {
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let items = Arc::new(Mutex::new(vec![]));
+        let mut d = Desktop { rt, conn: None, items, address: bus.address.clone() };
+        d.bring_up_watcher();
+        d
+    }
+
+    fn bring_up_watcher(&mut self) {
+        let items = self.items.clone();
+        let addr = self.address.clone();
+        self.conn = Some(self.rt.block_on(async move {
+            zbus::connection::Builder::address(addr.as_str())
+                .unwrap()
+                .name("org.kde.StatusNotifierWatcher")
+                .unwrap()
+                .serve_at("/StatusNotifierWatcher", Watcher { items })
+                .unwrap()
+                .build()
+                .await
+                .expect("the fake watcher connects")
+        }));
+    }
+
+    /// The desktop's bar goes away (or crashes): the watcher's name is gone.
+    fn kill_watcher(&mut self) {
+        let c = self.conn.take();
+        self.items.lock().unwrap().clear();
+        drop(c);
+    }
+
+    fn registered(&self) -> Vec<String> {
+        self.items.lock().unwrap().clone()
+    }
+
+    /// The labels and ids of the item's menu.
+    fn menu(&self, item: &str) -> Vec<(i32, String)> {
+        let conn = self.conn.clone().expect("a watcher");
+        let (bus_name, _) = split_item(item);
+        self.rt.block_on(async move {
+            let p = zbus::Proxy::new(&conn, bus_name, "/MenuBar", "com.canonical.dbusmenu").await.unwrap();
+            let props: Vec<(i32, HashMap<String, OwnedValue>)> =
+                p.call("GetGroupProperties", &(Vec::<i32>::new(), Vec::<String>::new())).await.expect("the menu answers");
+            props
+                .into_iter()
+                .filter_map(|(id, m)| {
+                    let l: String = m.get("label")?.try_clone().ok()?.try_into().ok()?;
+                    Some((id, l))
+                })
+                .collect()
+        })
+    }
+
+    /// Click the menu entry with this label, as a bar does.
+    fn click(&self, item: &str, label: &str) {
+        let id = self.menu(item).into_iter().find(|(_, l)| l == label).unwrap_or_else(|| panic!("no menu entry {label:?}")).0;
+        let conn = self.conn.clone().unwrap();
+        let (bus_name, _) = split_item(item);
+        self.rt.block_on(async move {
+            let p = zbus::Proxy::new(&conn, bus_name, "/MenuBar", "com.canonical.dbusmenu").await.unwrap();
+            let _: () = p.call("Event", &(id, "clicked", Value::from(0i32), 0u32)).await.expect("the click is taken");
+        });
+    }
+
+    /// A left click on the icon itself.
+    fn activate(&self, item: &str) {
+        let conn = self.conn.clone().unwrap();
+        let (bus_name, _) = split_item(item);
+        self.rt.block_on(async move {
+            let p = zbus::Proxy::new(&conn, bus_name, "/StatusNotifierItem", "org.kde.StatusNotifierItem").await.unwrap();
+            let _: () = p.call("Activate", &(0i32, 0i32)).await.expect("the activate is taken");
+        });
+    }
+}
+
+fn split_item(item: &str) -> (String, String) {
+    match item.split_once('/') {
+        Some((n, p)) if !n.is_empty() => (n.to_string(), format!("/{p}")),
+        _ => (item.to_string(), "/StatusNotifierItem".into()),
+    }
+}
+
+// ---- the session ------------------------------------------------------------------------------
+
+struct Rig {
+    dir: tempfile::TempDir,
+    sock: PathBuf,
+    session: Child,
+}
+
+impl Drop for Rig {
+    fn drop(&mut self) {
+        if matches!(self.session.try_wait(), Ok(None)) {
+            let _ = self.client().call(&SessionRequest::Quit);
+            for _ in 0..50 {
+                if matches!(self.session.try_wait(), Ok(Some(_))) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            let _ = self.session.kill();
+            let _ = self.session.wait();
+        }
+    }
+}
+
+impl Rig {
+    /// A session on `bus` (None: no bus at all), a one-person room, voice on, and a window
+    /// client that is a `sleep` (what matters is that it is the session's child).
+    fn start(dir: tempfile::TempDir, bus: Option<&Bus>) -> Rig {
+        let sock = dir.path().join("run/room.sock");
+        std::fs::create_dir_all(sock.parent().unwrap()).unwrap();
+        let mut cmd = Command::new(PRIM);
+        cmd.args(["session", "--socket"])
+            .arg(&sock)
+            .args(["--client=sleep", "--client-arg=600"])
+            .env("PRIM_BIN", PRIM)
+            .env("PRIM_SESSION_VOICE_TEST", "1")
+            .env("XDG_STATE_HOME", dir.path().join("state"))
+            .env_remove("DBUS_SESSION_BUS_ADDRESS")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        if let Some(b) = bus {
+            cmd.env("DBUS_SESSION_BUS_ADDRESS", &b.address);
+        }
+        let session = cmd.spawn().unwrap();
+        let rig = Rig { dir, sock, session };
+        wait_for(15, "the session answers", || rig.client().status().ok());
+        let port = free_port();
+        let st = rig
+            .client()
+            .call(&SessionRequest::Create {
+                name: "tray".into(),
+                args: vec![
+                    "--relay=none".into(),
+                    format!("--bind=127.0.0.1:{port}"),
+                    format!("--state-dir={}", rig.dir.path().join("room-state").display()),
+                ],
+            })
+            .expect("a room is created");
+        assert_eq!(st.room, "up");
+        rig.client().call(&SessionRequest::Voice { on: true }).unwrap();
+        wait_for(30, "voice is running with its audio open", || {
+            let v = rig.client().status().ok()?.voice;
+            (v.running && v.audio_open && v.state == "running").then_some(())
+        });
+        rig
+    }
+
+    fn client(&self) -> SessionClient {
+        let mut c = SessionClient::new(&self.sock);
+        c.timeout = Duration::from_secs(8);
+        c
+    }
+    fn status(&self) -> SessionStatus {
+        self.client().status().expect("session status")
+    }
+    fn call(&self, r: SessionRequest) -> SessionStatus {
+        self.client().call(&r).expect("session call")
+    }
+    fn pid(&self) -> u32 {
+        self.session.id()
+    }
+    fn wait_tray(&self, live: bool) {
+        wait_for(15, "the tray state", || (self.status().tray_live == live).then_some(()));
+    }
+    fn show(&self) -> SessionStatus {
+        self.client().call(&SessionRequest::ShowWindow { launch: None }).expect("show")
+    }
+    /// The window client this session started, once there is one.
+    fn wait_client(&self) -> u32 {
+        wait_for(15, "the session starts its window client", || self.status().window.client_pid)
+    }
+    fn voice_stream_is_up(&self, voice_pid: u32, starts: u32) {
+        let v = self.status().voice;
+        assert!(v.running && v.audio_open, "voice stopped: {v:?}");
+        assert_eq!(v.pid, Some(voice_pid), "voice was replaced");
+        assert_eq!(v.starts, starts, "voice was restarted");
+        assert_eq!(v.state, "running");
+    }
+}
+
+fn tmp() -> tempfile::TempDir {
+    tempfile::tempdir().unwrap()
+}
+
+/// The tray shows up and offers Show, Mute, Deafen and Quit.
+#[test]
+fn the_session_puts_a_tray_icon_on_the_bus_with_show_mute_deafen_and_quit() {
+    let dir = tmp();
+    let bus = Bus::start(dir.path());
+    let desk = Desktop::start(&bus);
+    let rig = Rig::start(dir, Some(&bus));
+    rig.wait_tray(true);
+    let item = wait_for(10, "the item registers with the watcher", || desk.registered().into_iter().next());
+    let labels: Vec<String> = desk.menu(&item).into_iter().map(|(_, l)| l).collect();
+    for want in ["Show Prim", "Mute", "Deafen", "Quit Prim"] {
+        assert!(labels.iter().any(|l| l == want), "{want:?} missing from {labels:?}");
+    }
+}
+
+/// Quit from the tray menu ends every Prim process: the session, the room daemon, voice and the
+/// window client (a process-tree assertion, taken before the click).
+#[test]
+fn tray_quit_leaves_no_prim_process() {
+    let dir = tmp();
+    let bus = Bus::start(dir.path());
+    let desk = Desktop::start(&bus);
+    let rig = Rig::start(dir, Some(&bus));
+    rig.wait_tray(true);
+    rig.show(); // starts the window client
+    rig.wait_client();
+    let item = wait_for(10, "the item registers", || desk.registered().into_iter().next());
+    let tree = descendants(rig.pid());
+    assert!(tree.len() >= 3, "expected the room daemon, voice and the window under the session, saw {tree:?}");
+    desk.click(&item, "Quit Prim");
+    let mut rig = rig;
+    wait_for(20, "the session exits after Quit", || rig.session.try_wait().ok().flatten());
+    for pid in tree {
+        wait_for(10, &format!("pid {pid} (a Prim process) is gone after Quit"), || pid_dead(pid).then_some(()));
+    }
+    assert!(!rig.sock.with_file_name("session.sock").exists(), "the session socket is left behind");
+}
+
+/// Closing the window with a tray: the window is hidden, not closed, and voice runs on
+/// untouched (same process, same stream, no restart).
+#[test]
+fn hiding_the_window_leaves_voice_and_the_window_process_running() {
+    let dir = tmp();
+    let bus = Bus::start(dir.path());
+    let _desk = Desktop::start(&bus);
+    let rig = Rig::start(dir, Some(&bus));
+    rig.wait_tray(true);
+    rig.show();
+    let client = rig.wait_client();
+    let v = rig.status().voice;
+    let (vp, starts) = (v.pid.unwrap(), v.starts);
+    rig.call(SessionRequest::WindowReport { visible: true });
+    // What the window does when it is closed with a tray: say it is hiding, then report hidden.
+    rig.call(SessionRequest::HideWindow);
+    let st = rig.call(SessionRequest::WindowReport { visible: false });
+    assert!(!st.window.want_visible && !st.window.visible);
+    assert!(st.window.client_alive, "the window process must stay");
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(!pid_dead(client), "the window process was ended by hiding");
+    rig.voice_stream_is_up(vp, starts);
+    assert!(rig.status().voice.mic_level.is_some(), "the microphone stream stopped delivering");
+}
+
+/// Show (menu entry, or a click on the icon) asks a hidden window to come back; with the window
+/// process gone it starts a new one.
+#[test]
+fn tray_show_brings_the_window_back_or_starts_one() {
+    let dir = tmp();
+    let bus = Bus::start(dir.path());
+    let desk = Desktop::start(&bus);
+    let rig = Rig::start(dir, Some(&bus));
+    rig.wait_tray(true);
+    let item = wait_for(10, "the item registers", || desk.registered().into_iter().next());
+    rig.show();
+    let first = rig.wait_client();
+    rig.call(SessionRequest::HideWindow);
+    rig.call(SessionRequest::WindowReport { visible: false });
+    desk.click(&item, "Show Prim");
+    wait_for(10, "Show asks for the window", || rig.status().window.want_visible.then_some(()));
+    assert_eq!(rig.status().window.client_pid, Some(first), "a hidden window comes back, it is not restarted");
+    // The window process dies; a click on the icon starts a new one.
+    unsafe { libc::kill(first as i32, libc::SIGKILL) };
+    wait_for(10, "the session notices the window is gone", || rig.status().window.client_pid.is_none().then_some(()));
+    desk.activate(&item);
+    let second = wait_for(10, "a click starts a new window", || rig.status().window.client_pid);
+    assert_ne!(first, second);
+}
+
+/// The tray's Mute and Deafen are the same switches the window has.
+#[test]
+fn tray_mute_and_deafen_change_the_voice_state() {
+    let dir = tmp();
+    let bus = Bus::start(dir.path());
+    let desk = Desktop::start(&bus);
+    let rig = Rig::start(dir, Some(&bus));
+    rig.wait_tray(true);
+    let item = wait_for(10, "the item registers", || desk.registered().into_iter().next());
+    rig.call(SessionRequest::SetMic { on: true });
+    wait_for(10, "mic live", || rig.status().voice.mic.then_some(()));
+    // The tray learns the state from the session within a moment; Mute is a toggle.
+    std::thread::sleep(Duration::from_secs(1));
+    desk.click(&item, "Mute");
+    wait_for(10, "the tray muted the mic", || (!rig.status().voice.mic).then_some(()));
+    std::thread::sleep(Duration::from_secs(1));
+    desk.click(&item, "Deafen");
+    wait_for(10, "the tray deafened", || rig.status().voice.deaf.then_some(()));
+}
+
+/// No tray host on the desktop: the session says so, which is what makes closing the window quit.
+/// The quit itself is the window's `Leave` then `Quit`; it ends everything.
+#[test]
+fn with_no_tray_host_the_session_says_so_and_leave_then_quit_ends_everything() {
+    let dir = tmp();
+    let bus = Bus::start(dir.path()); // a bus, but nobody serves the watcher
+    let mut rig = Rig::start(dir, Some(&bus));
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(!rig.status().tray_live, "a tray is live with no watcher");
+    rig.show();
+    rig.wait_client();
+    let tree = descendants(rig.pid());
+    rig.call(SessionRequest::Leave);
+    rig.call(SessionRequest::Quit);
+    wait_for(20, "the session exits", || rig.session.try_wait().ok().flatten());
+    for pid in tree {
+        wait_for(10, &format!("pid {pid} is gone"), || pid_dead(pid).then_some(()));
+    }
+}
+
+/// No bus at all (a bare VT, an ssh login): same answer, and nothing hangs.
+#[test]
+fn with_no_session_bus_there_is_no_tray() {
+    let rig = Rig::start(tmp(), None);
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(!rig.status().tray_live);
+}
+
+/// The bar goes away while the window is hidden: nothing is left to click, so the window comes
+/// back by itself, and `tray_live` goes false so a close then quits.
+#[test]
+fn when_the_tray_host_goes_away_the_hidden_window_is_asked_back() {
+    let dir = tmp();
+    let bus = Bus::start(dir.path());
+    let mut desk = Desktop::start(&bus);
+    let rig = Rig::start(dir, Some(&bus));
+    rig.wait_tray(true);
+    rig.show();
+    rig.wait_client();
+    rig.call(SessionRequest::HideWindow);
+    rig.call(SessionRequest::WindowReport { visible: false });
+    assert!(!rig.status().window.want_visible);
+    desk.kill_watcher();
+    wait_for(15, "tray_live goes false", || (!rig.status().tray_live).then_some(()));
+    wait_for(10, "the window is asked back", || rig.status().window.want_visible.then_some(()));
+    // And the icon returns with the bar.
+    desk.bring_up_watcher();
+    rig.wait_tray(true);
+}
+
+/// Godot (the window) killed hard: the call goes on. The session, the room daemon and voice
+/// are the same processes with the stream still up, and a Show starts a fresh window.
+#[test]
+fn killing_the_window_hard_leaves_the_session_and_voice_running() {
+    let dir = tmp();
+    let bus = Bus::start(dir.path());
+    let _desk = Desktop::start(&bus);
+    let rig = Rig::start(dir, Some(&bus));
+    rig.wait_tray(true);
+    rig.show();
+    let client = rig.wait_client();
+    let before = rig.status();
+    let (vp, starts, room_pid) = (before.voice.pid.unwrap(), before.voice.starts, before.room_pid);
+    unsafe { libc::kill(client as i32, libc::SIGKILL) };
+    wait_for(10, "the window is gone", || pid_dead(client).then_some(()));
+    std::thread::sleep(Duration::from_secs(2));
+    let after = rig.status();
+    assert_eq!(after.pid, rig.pid());
+    assert_eq!(after.room, "up");
+    assert_eq!(after.room_pid, room_pid, "the room daemon was replaced");
+    rig.voice_stream_is_up(vp, starts);
+    assert!(!after.window.client_alive);
+    rig.show();
+    assert_ne!(rig.wait_client(), client);
+}
+
+/// The session killed hard takes the window client with it (and, as before, voice and the room).
+#[test]
+fn killing_the_session_takes_the_window_with_it() {
+    let dir = tmp();
+    let bus = Bus::start(dir.path());
+    let _desk = Desktop::start(&bus);
+    let mut rig = Rig::start(dir, Some(&bus));
+    rig.show();
+    rig.wait_client();
+    let tree = descendants(rig.pid());
+    assert!(tree.len() >= 3, "{tree:?}");
+    rig.session.kill().unwrap();
+    let _ = rig.session.wait();
+    for pid in tree {
+        wait_for(15, &format!("pid {pid} outlived its session"), || pid_dead(pid).then_some(()));
+    }
+}

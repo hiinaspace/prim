@@ -17,10 +17,13 @@ create/join/leave/voice requests on session.sock (beside the room socket). A sec
   --socket PATH   the room daemon's local socket (default $PRIM_SOCKET, else
                   $XDG_RUNTIME_DIR/prim/room.sock)
   --no-voice      do not start voice by itself when a room comes up
+  --client EXE    the room window's program (Godot). With it the session starts the window
+                  when asked to show it, and the window is its child: it ends with the session.
+  --client-arg A  an argument for it (repeat); --client-cwd DIR runs it there
 ";
 
 pub fn run(args: Vec<String>) -> Result<ExitCode> {
-    let args = Args::parse(args, &["socket"])?;
+    let args = Args::parse(args, &["socket", "client", "client-arg", "client-cwd"])?;
     if args.has("help") {
         eprint!("{HELP}");
         return Ok(ExitCode::from(2));
@@ -31,6 +34,11 @@ pub fn run(args: Vec<String>) -> Result<ExitCode> {
             .map(PathBuf::from)
             .unwrap_or_else(prim_client::paths::room_socket),
         voice: !args.has("no-voice"),
+        client: args.value("client").map(|exe| prim_client::session::ClientLaunch {
+            exe: PathBuf::from(exe),
+            args: args.values("client-arg").into_iter().map(str::to_string).collect(),
+            cwd: args.value("client-cwd").map(PathBuf::from),
+        }),
     })?;
     Ok(ExitCode::SUCCESS)
 }
