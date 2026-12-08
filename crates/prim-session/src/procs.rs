@@ -65,7 +65,14 @@ type Job = (Box<dyn FnOnce() -> std::io::Result<Child> + Send>, std::sync::mpsc:
 /// one thread that lives as long as the process (the Job Object has no such rule).
 pub fn spawn_tied(args: &[String], log: &str) -> std::io::Result<Child> {
     let (args, log) = (args.to_vec(), log.to_string());
-    on_spawner(Box::new(move || spawn_with(&args, &log)))
+    on_spawner(Box::new(move || spawn_with(&args, &log, false)))
+}
+
+/// The same, with the child's stdin a pipe whose write end only this session holds
+/// (`Child::stdin`): the one way the voice client learns the tray is live.
+pub fn spawn_tied_with_pipe(args: &[String], log: &str) -> std::io::Result<Child> {
+    let (args, log) = (args.to_vec(), log.to_string());
+    on_spawner(Box::new(move || spawn_with(&args, &log, true)))
 }
 
 /// Start the room window's client (`exe args` in `cwd`), tied to this session the same way,
@@ -116,12 +123,13 @@ fn on_spawner(job: Box<dyn FnOnce() -> std::io::Result<Child> + Send>) -> std::i
     rrx.recv().map_err(|_| std::io::Error::other("the spawner thread is gone"))?
 }
 
-fn spawn_with(args: &[String], log: &str) -> std::io::Result<Child> {
+fn spawn_with(args: &[String], log: &str, stdin_pipe: bool) -> std::io::Result<Child> {
     // Own session/console, so nothing that happens to the launcher (its terminal, scope or
     // process group) reaches this process; tied to the session, so nothing outlives it.
     proc::spawn_tied(
         Spawn::new(paths::prim_exe())
             .args(args)
+            .stdin(if stdin_pipe { Io::PipeIn } else { Io::Null })
             .stdout(Io::File(log_file(log)?))
             .stderr(Io::File(log_file(log)?))
             .soft()

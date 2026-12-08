@@ -69,6 +69,28 @@ fn free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
 }
 
+/// Make `cmd`'s child die with this test process, even when the runner is killed and no destructor
+/// runs (a timeout, a SIGKILL): a parent-death SIGKILL, with a re-check that the parent is still
+/// the one that started it (it may have died before the signal was armed). `Drop` below still
+/// does the orderly part.
+fn die_with_parent(cmd: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: getpid is async-signal-safe.
+    let parent = unsafe { libc::getpid() };
+    // SAFETY: only async-signal-safe calls (prctl, getppid, _exit) between fork and exec.
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::getppid() != parent {
+                libc::_exit(1);
+            }
+            Ok(())
+        });
+    }
+}
+
 /// A process this test started: killed and reaped when the test ends, however it ends.
 struct Reaped(Child);
 impl Drop for Reaped {
@@ -116,6 +138,7 @@ impl Bus {
                     .env("NSS_WRAPPER_GROUP", dir.join("group"));
             }
         }
+        die_with_parent(&mut cmd);
         let child = cmd
             .arg(format!("--config-file={}", conf.display()))
             .arg("--nofork")
@@ -312,6 +335,7 @@ impl Rig {
         if let Some(b) = bus {
             cmd.env("DBUS_SESSION_BUS_ADDRESS", &b.address);
         }
+        die_with_parent(&mut cmd);
         let session = cmd.spawn().unwrap();
         let rig = Rig { dir, sock, session };
         wait_for(15, "the session answers", || rig.client().status().ok());

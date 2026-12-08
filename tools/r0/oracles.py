@@ -59,12 +59,26 @@ for _s in (signal.SIGTERM, signal.SIGHUP):
     signal.signal(_s, lambda *a: sys.exit(130))
 
 
+def die_with(parent):
+    """preexec_fn: the child dies (SIGKILL) when this script dies, SIGKILL included, so nothing a run
+    started outlives it however it ends. The parent is re-checked after arming: a parent that died
+    before the signal was armed would never signal."""
+    def arm():
+        import ctypes
+        if ctypes.CDLL(None, use_errno=True).prctl(1, signal.SIGKILL) != 0:  # PR_SET_PDEATHSIG
+            os._exit(1)
+        if os.getppid() != parent:
+            os._exit(1)
+    return arm
+
+
 class Proc:
     def __init__(self, name, argv, logpath, env=None, stdout=None):
         self.name, self.argv = name, argv
         self.logf = open(logpath, "ab")
         self.p = subprocess.Popen(argv, stdout=stdout or self.logf, stderr=self.logf,
-                                  stdin=subprocess.DEVNULL, env=env, start_new_session=True)
+                                  stdin=subprocess.DEVNULL, env=env, start_new_session=True,
+                                  preexec_fn=die_with(os.getpid()))
         PROCS.append(self)
 
     @property
@@ -2842,20 +2856,15 @@ def vc_takeover_checks(o, what):
              "exit %s, reconnects %s, attempts %s" % (t["exit"], c.get("reconnects"), c.get("reconnect_attempts")))]
 
 
-def vc_safety_run(args, res, audio, label, t_extra=(), ctl_tray=False, kill=True):
+def vc_safety_run(args, res, audio, label, t_extra=(), kill=True):
     """T1 sends a tone with a tracking source on its daemon; the tracker is killed. What happens to T1's mic?"""
     run = os.path.join(res.run, "vc")
     os.makedirs(run, exist_ok=True)
     cl = vc_cluster(run, args, audio, "vc-safety-" + label)
     out = {"label": label}
-    tray_file = os.path.join(run, "tray-%s" % label)
     try:
         L, T1 = cl.L, cl.T[0]
         wav = os.path.join(run, "safety-%s.wav" % label)
-        if ctl_tray:
-            with open(tray_file, "w") as f:
-                f.write("0")
-            t_extra = list(t_extra) + ["--tray-file=" + tray_file]
         vc_start_pair(cl, t_extra=t_extra, l_wav=wav)
         tracker = Proc("track", [args.prim, "voice", "track", "--rt-socket", T1.rt, "--rate", "60", "--yaw", "0"], os.path.join(cl.logdir, "track.log"))
         cl.helpers.append(tracker)
@@ -2863,11 +2872,6 @@ def vc_safety_run(args, res, audio, label, t_extra=(), ctl_tray=False, kill=True
         time.sleep(1.5)
         v0 = vc_wait_running(T1)
         out["before"] = v0
-        if ctl_tray:
-            # The tray state reaches voice only through the supervising session's file
-            # (`--tray-file`); the room socket refuses `tray_live`.
-            with open(tray_file, "w") as f:
-                f.write("1")
         time.sleep(0.5)
         t_kill = mono()
         if kill:
@@ -3012,10 +3016,8 @@ def scen_vc(args, res, audio):
     vc_record(res, scen, vc_safety_checks(sa))
     sh_ = vc_safety_run(args, res, audio, "flag", t_extra=["--tray-live"])
     vc_record(res, scen, vc_safety_hold_checks(sh_))
-    sc = vc_safety_run(args, res, audio, "ctl", ctl_tray=True)
-    rows = vc_safety_hold_checks(sc)
-    rows[0] = (rows[0][0] + "-ctl",) + rows[0][1:]
-    vc_record(res, scen, rows)
+    # (The session's own pipe is the only other way a tray state reaches voice, and the room socket
+    # refuses `tray_live`; both are covered by the session's tests, not by a hand-made file.)
     # proofs: the default-rule check run against the tray_live run must fail
     pf = [r for r in vc_safety_checks(sh_) if r[0] == "vc-4a"]
     res.oracle(scen, "vc-4a-proof-tray-live", "(proof) with the safety rule off (--tray-live) the vc-4a check fails", all(r[2] is False for r in pf), pf[0][3])

@@ -36,6 +36,9 @@ const CONFIRM: Duration = Duration::from_millis(1500);
 /// A run this long counts as healthy: the next failure starts the back-off over.
 const STABLE: Duration = Duration::from_secs(30);
 const BACKOFF_MAX: Duration = Duration::from_secs(60);
+/// How often the session repeats the surface byte when nothing changed. Voice counts it current for
+/// 3 s (`prim_voice::control::TRAY_FRESH_US`), so this is three beats.
+const SURFACE_BEAT: Duration = Duration::from_secs(1);
 
 struct Inner {
     want_mic: bool,
@@ -262,7 +265,6 @@ impl Owner {
     /// The link thread: keep asking voice, and keep telling it what is wanted until it
     /// agrees. Runs for the life of the session.
     pub fn run_link(self: Arc<Self>, sock: PathBuf) {
-        let sock_path = sock.clone();
         let client = prim_client::Client::start(prim_client::transport::LocalTransport::new(sock));
         loop {
             let (pid, incarnation, epoch, gen, want_mic, want_deaf, push) = {
@@ -302,11 +304,6 @@ impl Owner {
                 self.done.notify_all();
                 continue;
             }
-            // The session owns the tray, so it is the mute authority: voice learns the tray state
-            // from a file only this session writes (`publish_tray`), kept current on every
-            // exchange, so a window that ends (closed to the tray) and drops its tracking lease
-            // does not mute a live microphone, and a tray that goes away mutes one nothing holds.
-            publish_tray(&paths::voice_tray_state(&sock_path), crate::tray::live());
             let answer = if push {
                 client.voice_control(Some(want_mic), Some(want_deaf), None)
             } else {
@@ -382,6 +379,14 @@ pub struct Voice {
     retry_takeover: bool,
     /// Where voice publishes its device lists and gains (set when it is started).
     audio_state: Option<PathBuf>,
+    /// The write end of voice's stdin: the one way it learns a control surface (a live tray, or a
+    /// window process) exists. Only this session holds it. None: voice runs with no surface signal
+    /// and so needs a held tracking lease to keep a microphone open.
+    surface_pipe: Option<std::fs::File>,
+    /// What the session last said through it, and when.
+    surface_sent: Option<(bool, Instant)>,
+    /// What the session wants said now (set under the state lock from the lifecycle's own state).
+    surface: bool,
 }
 
 impl Voice {
@@ -393,13 +398,16 @@ impl Voice {
             state: "off",
             detail: String::new(),
             starts: 0,
-            test: std::env::var_os("PRIM_SESSION_VOICE_TEST").is_some()
-                || std::env::var_os("PRIM_UI_VOICE_TEST").is_some(),
+            // Test audio (a tone and a null sink): never in a release build, whatever the environment says.
+            test: crate::test_hook("PRIM_SESSION_VOICE_TEST").is_some() || crate::test_hook("PRIM_UI_VOICE_TEST").is_some(),
             started_at: Instant::now(),
             backoff: Duration::ZERO,
             retry_at: None,
             retry_takeover: false,
             audio_state: None,
+            surface_pipe: None,
+            surface_sent: None,
+            surface: false,
         }
     }
 
@@ -482,7 +490,7 @@ impl Voice {
             format!("--room-socket={}", sock.display()),
             format!("--levels={}", paths::voice_levels(sock).display()),
             format!("--audio-state={}", paths::voice_audio_state(sock).display()),
-            format!("--tray-file={}", paths::voice_tray_state(sock).display()),
+            "--tray-stdin".to_string(),
             format!("--capture={capture}"),
             format!("--output={output}"),
         ];
@@ -502,11 +510,14 @@ impl Voice {
             return;
         }
         self.audio_state = Some(paths::voice_audio_state(sock));
-        publish_tray(&paths::voice_tray_state(sock), crate::tray::live());
         let incarnation = random_incarnation();
         let args = self.args(sock, takeover, incarnation);
-        match procs::spawn_tied(&args, "voice.log") {
-            Ok(c) => {
+        match procs::spawn_tied_with_pipe(&args, "voice.log") {
+            Ok(mut c) => {
+                self.surface_pipe = c.stdin.take();
+                self.surface_sent = None;
+                set_nonblocking(self.surface_pipe.as_ref());
+                self.beat();
                 self.owner.spawned(c.id() as i32, incarnation);
                 self.child = Some(c);
                 self.state = "running";
@@ -528,7 +539,36 @@ impl Voice {
         self.retry_takeover = takeover;
     }
 
+    /// Say whether a control surface exists (a live tray, or a window process). Written the moment
+    /// it changes and repeated about once a second: voice counts it only while the last byte was
+    /// live and recent, so a session that stalls or dies leaves the microphone to the lease alone.
+    pub fn set_surface(&mut self, surface: bool) {
+        self.surface = surface;
+        self.beat();
+    }
+
+    fn beat(&mut self) {
+        use std::io::Write;
+        let Some(pipe) = self.surface_pipe.as_mut() else { return };
+        let due = match self.surface_sent {
+            Some((was, at)) => was != self.surface || at.elapsed() >= SURFACE_BEAT,
+            None => true,
+        };
+        if !due {
+            return;
+        }
+        match pipe.write(&[u8::from(self.surface)]) {
+            Ok(1) => self.surface_sent = Some((self.surface, Instant::now())),
+            // A full pipe: voice is not reading; it will count us not live. Try again next time.
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            // Voice is gone: its exit is handled by `poll`.
+            Err(_) => self.surface_pipe = None,
+            Ok(_) => {}
+        }
+    }
+
     fn kill_running(&mut self) {
+        self.surface_pipe = None;
         if let Some(mut c) = self.child.take() {
             procs::terminate(c.id() as i32);
             std::thread::spawn(move || {
@@ -578,6 +618,7 @@ impl Voice {
         if let Some(c) = &mut self.child {
             if let Ok(Some(st)) = c.try_wait() {
                 self.child = None;
+                self.surface_pipe = None;
                 self.owner.gone();
                 if self.started_at.elapsed() >= STABLE {
                     self.backoff = Duration::ZERO;
@@ -822,11 +863,20 @@ Error: opening the output stream (48 kHz stereo f32)\n\nCaused by:\n    ALSA fun
     }
 }
 
-/// Tell the voice client whether the tray is live: a `1` or a `0` in `path`, replaced whole.
-/// Only the session writes it.
-pub fn publish_tray(path: &Path, live: bool) {
-    let tmp = path.with_extension("tray.tmp");
-    if std::fs::write(&tmp, if live { "1" } else { "0" }).is_ok() {
-        let _ = std::fs::rename(&tmp, path);
+/// Make our end of the pipe non-blocking: a voice that stops reading must not stall the session.
+#[cfg(unix)]
+fn set_nonblocking(f: Option<&std::fs::File>) {
+    use std::os::fd::AsRawFd;
+    if let Some(f) = f {
+        // SAFETY: plain fcntl calls on a descriptor we own.
+        unsafe {
+            let fl = libc::fcntl(f.as_raw_fd(), libc::F_GETFL);
+            if fl >= 0 {
+                libc::fcntl(f.as_raw_fd(), libc::F_SETFL, fl | libc::O_NONBLOCK);
+            }
+        }
     }
 }
+
+#[cfg(not(unix))]
+fn set_nonblocking(_: Option<&std::fs::File>) {}

@@ -9,7 +9,7 @@
 use std::path::Path;
 
 /// Names that are read raw on purpose: they only add logging or a pause, or suppress something.
-const ALLOWED: &[&str] = &["PRIM_SESSION_VOICE_TEST", "PRIM_UI_VOICE_TEST", "PRIM_DAEMON_TEST_SLEEP", "PRIM_WINDOWS_TEST_DIR"];
+const ALLOWED: &[&str] = &["PRIM_DAEMON_TEST_SLEEP", "PRIM_WINDOWS_TEST_DIR"];
 
 fn scan(dir: &Path, bad: &mut Vec<String>) {
     for e in std::fs::read_dir(dir).unwrap().flatten() {
@@ -42,6 +42,32 @@ fn no_test_hook_is_read_raw() {
     scan(&root.join("prim-session/src"), &mut bad);
     scan(&root.join("prim/src"), &mut bad);
     assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+/// Every `mutant-*` feature in Cargo.toml is in the release compile guard in `lib.rs`, so a new
+/// mutant cannot be forgotten there (`mutant-hide-from-anyone` once was).
+#[test]
+fn every_mutant_feature_is_in_the_release_guard() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let toml = std::fs::read_to_string(dir.join("Cargo.toml")).unwrap();
+    let lib = std::fs::read_to_string(dir.join("src/lib.rs")).unwrap();
+    let guard_end = lib.find("compile_error!").expect("the release guard");
+    let guard = &lib[..guard_end];
+    let mut found = 0;
+    let mut in_features = false;
+    for line in toml.lines() {
+        let t = line.trim();
+        if t.starts_with('[') {
+            in_features = t == "[features]";
+            continue;
+        }
+        if in_features && t.starts_with("mutant-") {
+            let name = t.split('=').next().unwrap().trim();
+            assert!(guard.contains(&format!("feature = \"{name}\"")), "{name} is not in the release compile guard in src/lib.rs");
+            found += 1;
+        }
+    }
+    assert!(found >= 4, "read the mutant features from Cargo.toml ({found})");
 }
 
 #[test]

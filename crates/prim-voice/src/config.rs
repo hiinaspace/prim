@@ -43,7 +43,6 @@ pub const VALUED_FLAGS: &[&str] = &[
     "seconds",
     "yaw",
     "audio-state",
-    "tray-file",
 ];
 
 pub const HELP: &str = "\
@@ -81,9 +80,12 @@ options:
   --supervised          a supervisor (`prim session`) owns the user's mute: start muted whatever else
                         is given, and mute when no controller has spoken for 3 s
   --start-deaf          start deafened (nothing is rendered; the outgoing stream is unaffected)
-  --tray-file PATH      the supervising session publishes whether its tray is live there (a 1 or a 0);
-                        voice follows it. It is the only way a tray state reaches voice after start
-  --tray-live           the tracking process is the mute authority: do not mute when it goes away
+  --tray-stdin          the supervising session wrote this process's stdin as a pipe nobody else can
+                        write: a byte 1 about once a second means its tray or window is live. Voice
+                        counts it live only while the last byte was a 1 and arrived within 3 s; end
+                        of file, an error, any other byte or silence means not live (the microphone
+                        then needs a held tracking lease)
+  --tray-live           (debug builds, tests only) count the tray as live without a pipe
   --input-device ID     microphone to use instead of the saved choice or the system default
   --output-device ID    speakers, likewise
   --gain-db N           microphone gain before the encoder and the meter
@@ -175,7 +177,7 @@ pub struct Config {
     /// A supervisor owns the user's mute: the microphone starts muted whatever else is
     /// given, and a controller that goes quiet for [`crate::control::LINK_GRACE_US`] mutes it.
     pub supervised: bool,
-    /// The tracking process (the tray) is the mute authority: losing it does not mute.
+    /// Test-only (debug builds): count the control surface as live without a pipe.
     pub tray_live: bool,
     /// The daemon's rt socket, so the reader can connect again after a lost lease.
     /// None (library tests with a socket pair): a lost lease ends the client.
@@ -184,8 +186,8 @@ pub struct Config {
     pub audio: Option<Arc<crate::audio::Audio>>,
     /// Where to publish the device lists and gains for the session (`audio-state.json`).
     pub audio_state: Option<PathBuf>,
-    /// The supervising session publishes `1` / `0` (its tray is live or not) there.
-    pub tray_file: Option<PathBuf>,
+    /// The supervising session's pipe is this process's stdin (`--tray-stdin`).
+    pub tray_stdin: bool,
 }
 
 impl Default for Config {
@@ -219,7 +221,7 @@ impl Default for Config {
             rt_socket: None,
             audio: None,
             audio_state: None,
-            tray_file: None,
+            tray_stdin: false,
         }
     }
 }
@@ -317,7 +319,7 @@ impl Config {
         c.test_seat_shift = f.has("test-seat-shift");
         c.stats_path = f.value("stats").map(PathBuf::from);
         c.audio_state = f.value("audio-state").map(PathBuf::from);
-        c.tray_file = f.value("tray-file").map(PathBuf::from);
+        c.tray_stdin = f.has("tray-stdin");
         c.stats_tone = f.has("stats-tone");
         c.dtx = !f.has("no-dtx");
         if let Some(v) = f.value("incarnation") {
@@ -348,6 +350,9 @@ impl Config {
         c.start_deaf = f.has("start-deaf");
         c.supervised = f.has("supervised");
         c.tray_live = f.has("tray-live");
+        if c.tray_live && !cfg!(debug_assertions) {
+            bail!("--tray-live is for tests and is not available in this build");
+        }
         if let Some(v) = f.value("min-delay-ms") {
             c.min_delay_ms = Some(v.parse().with_context(|| format!("--min-delay-ms {v:?}"))?);
         }

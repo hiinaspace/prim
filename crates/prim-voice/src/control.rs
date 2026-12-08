@@ -29,6 +29,17 @@ pub const REANNOUNCE_US: u64 = 250_000;
 /// mutes itself (the session asks every 0.5 s, so this is several missed questions).
 pub const LINK_GRACE_US: u64 = 3_000_000;
 
+/// How long a byte from the session's tray pipe counts as current. The session writes about once a
+/// second, so this is several missed beats; past it the tray is not live (fail closed).
+pub const TRAY_FRESH_US: u64 = 3_000_000;
+
+/// The microphone rule, as a level: a supervised client's microphone may be live only when it is
+/// wanted and a control surface exists right now, a held tracking lease or a fresh live tray
+/// signal from the session. Pure, and evaluated wherever the link deadline is.
+pub fn mic_allowed(mic_wanted: bool, lease_held: bool, tray_fresh: bool) -> bool {
+    mic_wanted && (lease_held || tray_fresh)
+}
+
 /// How long a microphone-monitor request keeps the capture stream open while muted. The
 /// meter's owner renews it about once a second; if it goes away the microphone closes by
 /// itself, so a watcher that dies cannot leave a muted microphone open.
@@ -52,8 +63,12 @@ pub struct Control {
     /// Target: the microphone is live (not muted).
     pub mic_live: AtomicBool,
     pub deaf: AtomicBool,
-    /// The user's tray (the tracking process) is the mute authority: do not mute on its loss.
+    /// The last byte the session's tray pipe carried said live (see [`Control::tray_fresh`]).
     pub tray_live: AtomicBool,
+    /// When (`mono_us`) that byte arrived; 0: none yet.
+    pub tray_rx_us: AtomicU64,
+    /// Test-only (debug builds): the tray counts as live with no pipe.
+    tray_forced: bool,
     pub tracking_held: AtomicBool,
     /// Bumped after every change of the targets.
     pub version: AtomicU64,
@@ -85,7 +100,9 @@ impl Control {
             // applies what the person wants once it can talk to us.
             mic_live: AtomicBool::new(!cfg.start_muted && !cfg.supervised),
             deaf: AtomicBool::new(cfg.start_deaf),
-            tray_live: AtomicBool::new(cfg.tray_live),
+            tray_live: AtomicBool::new(false),
+            tray_rx_us: AtomicU64::new(0),
+            tray_forced: cfg.tray_live && cfg!(debug_assertions),
             tracking_held: AtomicBool::new(false),
             version: AtomicU64::new(0),
             enc_seen: AtomicU64::new(0),
@@ -106,9 +123,47 @@ impl Control {
     /// message would renew it (the reader), so a stall (SIGSTOP, a starved host) cannot end
     /// with the process transmitting first and noticing afterwards. True when this call muted.
     pub fn enforce_deadline(&self) -> bool {
-        self.supervised
+        // Both rules run every time: neither may hide behind the other's result.
+        let surface = self.enforce_surface();
+        let link = self.supervised
             && mono_us().saturating_sub(self.last_ctl_us.load(Ordering::SeqCst)) > LINK_GRACE_US
-            && self.mic_live.swap(false, Ordering::SeqCst)
+            && self.mic_live.swap(false, Ordering::SeqCst);
+        surface || link
+    }
+
+    /// The session's tray pipe carried a byte: 1 is live, anything else is not.
+    pub fn tray_byte(&self, live: bool) {
+        self.tray_live.store(live, Ordering::SeqCst);
+        self.tray_rx_us.store(mono_us(), Ordering::SeqCst);
+    }
+
+    /// The pipe ended or failed: the tray is not live, and nothing can make it so again.
+    pub fn tray_link_lost(&self) {
+        self.tray_live.store(false, Ordering::SeqCst);
+    }
+
+    /// The session says its tray (or window) is live, and said so recently.
+    pub fn tray_fresh(&self) -> bool {
+        self.tray_fresh_at(mono_us())
+    }
+
+    fn tray_fresh_at(&self, now: u64) -> bool {
+        let rx = self.tray_rx_us.load(Ordering::SeqCst);
+        self.tray_forced || (self.tray_live.load(Ordering::SeqCst) && rx != 0 && now.saturating_sub(rx) <= TRAY_FRESH_US)
+    }
+
+    /// A supervised client's live microphone with no control surface is muted: the level rule
+    /// [`mic_allowed`] judged from the state now, not from the edge that last changed it. True
+    /// when this call muted.
+    pub fn enforce_surface(&self) -> bool {
+        self.surface_missing() && self.mic_live.swap(false, Ordering::SeqCst)
+    }
+
+    /// A supervised client's microphone is live with no control surface (read only).
+    pub fn surface_missing(&self) -> bool {
+        self.supervised
+            && self.mic_live.load(Ordering::SeqCst)
+            && !mic_allowed(true, self.tracking_held.load(Ordering::SeqCst), self.tray_fresh())
     }
 
     /// A meter or loopback request arrived. It is not the controller: it never renews the
@@ -187,7 +242,7 @@ impl Control {
     /// an open microphone with nobody watching it is muted. Evaluated when the command
     /// reaches the front of the control queue, so it sees the effect of every earlier one.
     pub fn on_tracking_lost(&self) -> Option<Cmd> {
-        if !self.tray_live.load(Ordering::SeqCst) && self.mic_live.load(Ordering::SeqCst) {
+        if !self.tray_fresh() && self.mic_live.load(Ordering::SeqCst) {
             Some(Cmd::Apply {
                 req: 0,
                 mic: Some(false),
@@ -199,29 +254,17 @@ impl Control {
         }
     }
 
-    /// Take new targets. The tray state is applied first and the control-surface check last, so
-    /// a request that unmutes while the tray goes away does not leave the microphone open: the
-    /// microphone may be live only while a control surface exists (a live tray, or a window that
-    /// holds the tracking lease), judged from the state now, not from the edge that last changed it.
-    pub fn set_targets(&self, mic: Option<bool>, deaf: Option<bool>, tray_live: Option<bool>) {
-        let tray_dropped = tray_live.is_some_and(|v| self.tray_live.swap(v, Ordering::SeqCst) && !v);
+    /// Take new targets, then judge the microphone by the level rule ([`Control::enforce_surface`]).
+    /// `tray_live` is not a way to say the tray is live: the daemon refuses it, and voice takes the
+    /// tray only from the session's pipe, so it is ignored here.
+    pub fn set_targets(&self, mic: Option<bool>, deaf: Option<bool>, _tray_live: Option<bool>) {
         if let Some(v) = mic {
             self.mic_live.store(v, Ordering::SeqCst);
         }
         if let Some(v) = deaf {
             self.deaf.store(v, Ordering::SeqCst);
         }
-        if tray_dropped {
-            self.mute_if_unwatched();
-        }
-    }
-
-    /// Mute an open microphone when neither control surface exists (no live tray, no tracking
-    /// lease). True when it muted.
-    pub fn mute_if_unwatched(&self) -> bool {
-        !self.tray_live.load(Ordering::SeqCst)
-            && !self.tracking_held.load(Ordering::SeqCst)
-            && self.mic_live.swap(false, Ordering::SeqCst)
+        self.enforce_surface();
     }
 
     /// `report_bits` for the current targets.
@@ -233,7 +276,7 @@ impl Control {
         if self.deaf.load(Ordering::SeqCst) {
             s |= report_bits::DEAF;
         }
-        if self.tray_live.load(Ordering::SeqCst) {
+        if self.tray_fresh() {
             s |= report_bits::TRAY_LIVE;
         }
         match self.audio() {
@@ -303,13 +346,11 @@ pub fn spawn(sh: Arc<Shared>, rx: Receiver<Cmd>) -> std::thread::JoinHandle<()> 
         .spawn(move || {
             let mut pending = false;
             let mut last_try = 0u64;
-            let mut tray_seen = (0u64, None);
+            if sh.cfg.tray_stdin {
+                spawn_tray_reader(sh.clone());
+            }
             while !sh.is_shutdown() {
                 sh.loopback_tick();
-                if let Some(live) = poll_tray_file(&sh, &mut tray_seen) {
-                    pending = !apply(&sh, 0, None, None, Some(live));
-                    last_try = mono_us();
-                }
                 match rx.recv_timeout(Duration::from_millis(50)) {
                     Ok(Cmd::Apply {
                         req,
@@ -349,6 +390,13 @@ pub fn spawn(sh: Arc<Shared>, rx: Receiver<Cmd>) -> std::thread::JoinHandle<()> 
                         }
                     }
                     Err(RecvTimeoutError::Timeout) => {
+                        // The control surface went (the tray pipe fell silent or ended, the lease
+                        // dropped): the level rule mutes, whatever else is or is not arriving.
+                        if sh.ctl.surface_missing() {
+                            sh.stats.bump("tray_safety_mutes");
+                            pending = !apply(&sh, 0, Some(false), None, None);
+                            last_try = mono_us();
+                        }
                         // A supervised client whose controller has gone quiet does not stay
                         // live: muting is the safe direction, and the controller (if it comes
                         // back) sees the report and follows it.
@@ -376,31 +424,28 @@ pub fn spawn(sh: Arc<Shared>, rx: Receiver<Cmd>) -> std::thread::JoinHandle<()> 
         .expect("spawn control")
 }
 
-/// The session's tray state, from its own file (`--tray-file`): `Some(live)` when it changed since
-/// the last look. Read about every 100 ms. Nothing else sets the tray state after start: the room
-/// socket's `tray_live` is not honoured.
-fn poll_tray_file(sh: &Shared, seen: &mut (u64, Option<bool>)) -> Option<bool> {
-    let path = sh.cfg.tray_file.as_ref()?;
-    let now = mono_us();
-    if now.saturating_sub(seen.0) < 100_000 {
-        return None;
-    }
-    seen.0 = now;
-    let live = match std::fs::read_to_string(path).ok()?.trim() {
-        "1" => true,
-        "0" => false,
-        _ => return None,
-    };
-    if seen.1 == Some(live) {
-        return None;
-    }
-    let first = seen.1.is_none();
-    seen.1 = Some(live);
-    // The first read says nothing new when it agrees with the start flag.
-    if first && live == sh.ctl.tray_live.load(Ordering::SeqCst) {
-        return None;
-    }
-    Some(live)
+/// Read the session's tray pipe (our stdin, `--tray-stdin`) on a thread of its own: a byte 1 is
+/// live, any other byte is not, and the end of the pipe or an error is not live for good. Only the
+/// session holds the write end.
+fn spawn_tray_reader(sh: Arc<Shared>) {
+    let _ = std::thread::Builder::new().name("tray-pipe".into()).spawn(move || {
+        use std::io::Read;
+        let mut buf = [0u8; 64];
+        let mut stdin = std::io::stdin();
+        loop {
+            match stdin.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    for b in &buf[..n] {
+                        sh.ctl.tray_byte(*b == 1);
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => break,
+            }
+        }
+        sh.ctl.tray_link_lost();
+    });
 }
 
 /// `true` when the report went out.
@@ -698,52 +743,151 @@ mod tests {
             Some(Cmd::Apply { mic: Some(false), .. }) => {}
             other => panic!("expected a mute, got {other:?}"),
         }
-        // The tray as mute authority keeps the mic as it is.
-        c.tray_live.store(true, Ordering::SeqCst);
+        // A live tray signal keeps the mic as it is.
+        tray(&c, true, 0);
         assert!(c.on_tracking_lost().is_none());
     }
 
-    /// Unmute, close to the tray (the lease drops, the tray keeps the mic), then the tray goes with
-    /// no new lease event: the microphone is muted by the tray state alone.
+    fn supervised() -> Control {
+        Control::new(&Config { supervised: true, start_muted: true, ..Config::default() })
+    }
+
+    /// Make the tray look fresh (`age_us` old) or live-but-stale.
+    fn tray(c: &Control, live: bool, age_us: u64) {
+        c.tray_live.store(live, Ordering::SeqCst);
+        c.tray_rx_us.store(mono_us().saturating_sub(age_us).max(1), Ordering::SeqCst);
+    }
+
     #[test]
-    fn a_tray_lost_after_the_lease_dropped_mutes_without_a_new_lease_event() {
-        let c = Control::new(&Config { start_muted: true, ..Config::default() });
-        c.set_targets(None, None, Some(true));
+    fn the_mic_rule_over_every_input() {
+        for wanted in [false, true] {
+            for lease in [false, true] {
+                for fresh in [false, true] {
+                    assert_eq!(mic_allowed(wanted, lease, fresh), wanted && (lease || fresh), "{wanted} {lease} {fresh}");
+                }
+            }
+        }
+        assert!(!mic_allowed(true, false, false), "no surface: never");
+        assert!(!mic_allowed(false, true, true), "not wanted: never");
+    }
+
+    #[test]
+    fn an_ordinary_unmute_with_no_surface_is_muted_before_any_tray_event() {
+        let c = supervised();
         c.set_targets(Some(true), None, None);
-        c.tracking_held.store(true, Ordering::SeqCst);
-        c.tracking_held.store(false, Ordering::SeqCst);
-        assert!(c.on_tracking_lost().is_none(), "the tray keeps it live");
-        assert!(c.mic_live.load(Ordering::SeqCst));
-        c.set_targets(None, None, Some(false));
-        assert!(!c.mic_live.load(Ordering::SeqCst), "no lease and no tray: muted at once");
-    }
-
-    #[test]
-    fn a_tray_lost_while_a_window_holds_the_lease_keeps_the_mic_until_the_lease_drops() {
-        let c = Control::new(&Config { start_muted: true, tray_live: true, ..Config::default() });
-        c.set_targets(Some(true), None, None);
-        c.tracking_held.store(true, Ordering::SeqCst);
-        c.set_targets(None, None, Some(false));
-        assert!(c.mic_live.load(Ordering::SeqCst), "a window holds the lease: a surface exists");
-        c.tracking_held.store(false, Ordering::SeqCst);
-        assert!(matches!(c.on_tracking_lost(), Some(Cmd::Apply { mic: Some(false), .. })), "then the lease loss mutes");
-    }
-
-    #[test]
-    fn an_unmute_that_arrives_with_the_tray_going_is_muted() {
-        let c = Control::new(&Config { start_muted: true, tray_live: true, ..Config::default() });
-        c.set_targets(Some(true), None, Some(false));
-        assert!(!c.mic_live.load(Ordering::SeqCst));
-    }
-
-    #[test]
-    fn a_tray_that_goes_while_muted_or_a_tray_that_stays_changes_nothing() {
-        let c = Control::new(&Config { start_muted: true, tray_live: true, ..Config::default() });
-        c.set_targets(None, None, Some(false));
-        assert!(!c.mic_live.load(Ordering::SeqCst));
-        let c = Control::new(&Config { start_muted: true, tray_live: true, ..Config::default() });
+        assert!(!c.mic_live.load(Ordering::SeqCst), "no pipe byte, no lease");
+        // A stale 1 proves nothing, and neither does a tray_live the caller claims.
+        tray(&c, true, TRAY_FRESH_US + 1_000_000);
         c.set_targets(Some(true), None, Some(true));
-        assert!(c.mic_live.load(Ordering::SeqCst), "the tray stays: the mic stays");
+        assert!(!c.mic_live.load(Ordering::SeqCst), "a stale byte is not live; the wire flag is ignored");
+        tray(&c, true, 0);
+        c.set_targets(Some(true), None, None);
+        assert!(c.mic_live.load(Ordering::SeqCst), "a fresh live byte allows it");
+    }
+
+    #[test]
+    fn a_tray_that_goes_silent_or_ends_mutes_a_live_mic_with_no_lease() {
+        let c = supervised();
+        tray(&c, true, 0);
+        c.set_targets(Some(true), None, None);
+        assert!(c.mic_live.load(Ordering::SeqCst));
+        tray(&c, true, TRAY_FRESH_US + 1_000_000);
+        assert!(c.enforce_deadline(), "silence past the freshness window: the next pass mutes");
+        assert!(!c.mic_live.load(Ordering::SeqCst));
+        tray(&c, true, 0);
+        c.set_targets(Some(true), None, None);
+        c.tray_link_lost();
+        assert!(c.enforce_deadline() && !c.mic_live.load(Ordering::SeqCst), "end of file is not live");
+        tray(&c, true, 0);
+        c.set_targets(Some(true), None, None);
+        c.tray_byte(false);
+        assert!(c.enforce_deadline() && !c.mic_live.load(Ordering::SeqCst), "a not-live byte mutes at once");
+    }
+
+    #[test]
+    fn a_held_lease_is_a_surface_without_the_tray() {
+        let c = supervised();
+        c.tracking_held.store(true, Ordering::SeqCst);
+        c.set_targets(Some(true), None, None);
+        assert!(c.mic_live.load(Ordering::SeqCst));
+        c.tracking_held.store(false, Ordering::SeqCst);
+        assert!(matches!(c.on_tracking_lost(), Some(Cmd::Apply { mic: Some(false), .. })));
+        assert!(c.enforce_deadline() && !c.mic_live.load(Ordering::SeqCst), "and the level rule agrees");
+    }
+
+    #[test]
+    fn the_forced_tray_is_a_debug_only_test_override() {
+        let c = Control::new(&Config { supervised: true, start_muted: true, tray_live: true, ..Config::default() });
+        c.set_targets(Some(true), None, None);
+        assert_eq!(c.mic_live.load(Ordering::SeqCst), cfg!(debug_assertions));
+    }
+
+    /// Whatever happens, in whatever order (up to six steps of every kind), a supervised client's
+    /// live microphone always has a lease or a fresh live tray behind it once the step's own
+    /// enforcement ran (a control message or an encoder pass).
+    #[test]
+    fn a_live_mic_always_has_a_surface_over_every_short_sequence() {
+        #[derive(Clone, Copy, Debug)]
+        enum Op {
+            Unmute,
+            Mute,
+            Lease(bool),
+            Byte(bool),
+            Stale,
+            Closed,
+            Pass,
+        }
+        const OPS: [Op; 8] = [Op::Unmute, Op::Mute, Op::Lease(true), Op::Lease(false), Op::Byte(true), Op::Byte(false), Op::Stale, Op::Closed];
+        let all: Vec<Op> = OPS.iter().copied().chain([Op::Pass]).collect();
+        let mut n = 0usize;
+        fn run(depth: usize, all: &[Op], trail: &mut Vec<Op>, n: &mut usize) {
+            if depth == 0 {
+                return;
+            }
+            for &op in all {
+                // Each branch is rebuilt by replaying its trail.
+                trail.push(op);
+                let c2 = replay(trail);
+                assert!(
+                    !c2.mic_live.load(Ordering::SeqCst) || c2.tracking_held.load(Ordering::SeqCst) || c2.tray_fresh(),
+                    "a live mic with no surface after {trail:?}"
+                );
+                *n += 1;
+                run(depth - 1, all, trail, n);
+                trail.pop();
+            }
+        }
+        fn replay(trail: &[Op]) -> Control {
+            let c = supervised();
+            for op in trail {
+                match *op {
+                    Op::Unmute => c.set_targets(Some(true), None, None),
+                    Op::Mute => c.set_targets(Some(false), None, None),
+                    Op::Lease(h) => {
+                        c.tracking_held.store(h, Ordering::SeqCst);
+                        // A dropped lease is judged on the control thread, in queue order.
+                        if !h {
+                            if let Some(Cmd::Apply { mic, deaf, tray_live, .. }) = c.on_tracking_lost() {
+                                c.set_targets(mic, deaf, tray_live);
+                            }
+                        }
+                    }
+                    Op::Byte(live) => c.tray_byte(live),
+                    Op::Stale => c.tray_rx_us.store(1, Ordering::SeqCst),
+                    Op::Closed => c.tray_link_lost(),
+                    Op::Pass => {
+                        c.enforce_deadline();
+                    }
+                }
+                // Every control message and every encoder pass ends in the level rule; a plain
+                // `Byte`/`Stale`/`Lease` is followed by the pass or the control loop's next turn.
+                c.enforce_deadline();
+            }
+            c
+        }
+        let mut trail = Vec::new();
+        run(5, &all, &mut trail, &mut n);
+        assert!(n > 10_000, "the sequences were enumerated ({n})");
     }
 
     #[test]
@@ -793,10 +937,8 @@ mod tests {
             ..Config::default()
         };
         let c = Control::new(&cfg);
-        assert_eq!(
-            c.report_state(),
-            report_bits::MUTED | report_bits::DEAF | report_bits::TRAY_LIVE | report_bits::AUDIO_OPEN
-        );
+        let tray = if cfg!(debug_assertions) { report_bits::TRAY_LIVE } else { 0 };
+        assert_eq!(c.report_state(), report_bits::MUTED | report_bits::DEAF | tray | report_bits::AUDIO_OPEN);
         assert_eq!(Control::new(&Config::default()).report_state(), report_bits::AUDIO_OPEN);
     }
 }

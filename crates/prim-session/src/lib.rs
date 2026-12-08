@@ -14,10 +14,16 @@
 //!   function that changes them, by asking it.
 
 // The mutant-* features break a property on purpose so a test can be seen red. They must not
-// exist in a build anyone runs (the same guard as prim-sys's own mutants).
+// exist in a build anyone runs (the same guard as prim-sys's own mutants). Every `mutant-*` feature
+// of Cargo.toml must be listed here: `tests/test_hooks.rs` reads both and fails on a gap.
 #[cfg(all(
     not(debug_assertions),
-    any(feature = "mutant-tray-quit-noop", feature = "mutant-hide-leaves-room", feature = "mutant-window-death-quits")
+    any(
+        feature = "mutant-tray-quit-noop",
+        feature = "mutant-hide-leaves-room",
+        feature = "mutant-window-death-quits",
+        feature = "mutant-hide-from-anyone"
+    )
 ))]
 compile_error!("a mutant-* feature of prim-session is on in a build without debug assertions; these features are for tests only");
 
@@ -135,6 +141,7 @@ impl Control {
     pub fn set_voice_wanted(&self, on: bool) -> Result<SessionStatus, String> {
         let mut s = self.lock();
         let (room_up, sock) = (s.room.phase() == "up", s.room_socket.clone());
+        sync_surface(&mut s);
         if on {
             s.voice.turn_on(room_up, &sock);
         } else {
@@ -155,6 +162,7 @@ impl Control {
             }
             let room_up = s.room.phase() == "up";
             let sock = s.room_socket.clone();
+            sync_surface(&mut s);
             s.voice.ensure_running(room_up, &sock);
             s.voice.owner.clone()
         };
@@ -205,7 +213,7 @@ impl Control {
         s.window.set_launch(launch);
         let can_launch = s.window.can_launch();
         // Reap first: a window process that has already ended is replaced, never "raised".
-        let (_, mut out) = s.window.poll(tray::live());
+        let (_, mut out) = s.window.poll();
         out.merge(s.window.apply(Event::Show { can_launch }));
         finish(&mut s, out)
     }
@@ -227,22 +235,21 @@ impl Control {
             let _ = self.leave();
         }
         let mut s = self.lock();
-        // A platform that cannot name the caller (Windows pipes) has no tray either: its window's
-        // close is a quit, and the one session-owned window is the only caller to expect.
-        let unnamed = peer.is_none() && cfg!(windows) && s.window.client_alive();
+        // A caller the platform cannot name (Windows pipes give no peer) is not a window this
+        // session can recognise: refused, never guessed at. Its engine just exits, the session sees
+        // its child end with no tray, and the quit follows by the same rule as any window that ends.
         let allowed = test_hook("PRIM_SESSION_HIDE_FROM_ANY").is_some_and(|v| v == "1")
             || cfg!(feature = "mutant-hide-from-anyone")
-            || unnamed
             || peer.is_some_and(|p| s.window.is_child(p));
         if !allowed {
             // An error, not a status: a caller that is not the window must not be able to read
             // anything in the reply as permission to hide.
             return Err("hide refused: only the window process this session started may hide itself".into());
         }
-        let live = tray::live();
         sync_room_hint(&mut s);
-        s.window.sync_tray(live);
+        // The tray's pending reports are applied before the close, inside `apply`.
         let out = s.window.apply(Event::Close);
+        sync_surface(&mut s);
         if out.rest.contains(&Effect::LeaveRoom) {
             // A close with no tray: say so now, finish on our own thread.
             let st = status_of(&s);
@@ -263,14 +270,19 @@ impl Control {
         }
     }
 
-    /// The tray appeared or went: the lifecycle follows at once (it would at the next tick).
+    /// The tray reported something (or the session wants to look): the lifecycle applies what the
+    /// tray reported, in order, and voice is told the surface at once.
     pub fn tray_changed(&self) {
-        let live = tray::live();
         let mut s = self.lock();
-        voice::publish_tray(&prim_client::paths::voice_tray_state(&s.room_socket), live);
         sync_room_hint(&mut s);
-        let out = s.window.sync_tray(live);
+        let out = s.window.apply_pending();
         perform(&mut s, &out.rest);
+        sync_surface(&mut s);
+    }
+
+    /// Where the tray reports its events (see `tray::push`).
+    pub fn tray_queue(&self) -> tray::TrayQueue {
+        self.lock().window.tray_queue()
     }
 
     /// The client's report of its own window (see `window`).
@@ -375,7 +387,7 @@ fn status_of(s: &State) -> SessionStatus {
         error: s.room.error().to_string(),
         room_socket: s.room_socket.display().to_string(),
         voice: s.voice.view(),
-        tray_live: tray::live(),
+        tray_live: s.window.life().tray,
         window: WindowStatus { quitting: s.quit, ..s.window.status() },
         version: prim_client::PACKAGE_VERSION.to_string(),
     }
@@ -389,6 +401,7 @@ pub(crate) fn tick(s: &mut State) {
     let sock = s.room_socket.clone();
     s.room.poll(&sock);
     let room_up = s.room.phase() == "up";
+    sync_surface(s);
     s.voice.poll(room_up, &sock);
     let died = tick_window(s);
     if cfg!(feature = "mutant-window-death-quits") && died {
@@ -405,9 +418,17 @@ fn sync_room_hint(s: &mut State) {
 
 fn tick_window(s: &mut State) -> bool {
     sync_room_hint(s);
-    let (died, out) = s.window.poll(tray::live());
+    let (died, out) = s.window.poll();
     perform(s, &out.rest);
+    sync_surface(s);
     died
+}
+
+/// Tell voice whether a control surface exists. Judged from the lifecycle's own state under the
+/// state lock, the only place the tray's liveness lives.
+fn sync_surface(s: &mut State) {
+    let surface = s.window.surface() && !s.quit;
+    s.voice.set_surface(surface);
 }
 
 /// Run the supervisor until `Quit`. If another session already answers on the socket,
@@ -450,7 +471,9 @@ pub fn run(opts: Options) -> Result<()> {
         room_socket: opts.room_socket.clone(),
         room,
         voice,
-        window: Window::new(opts.client.clone(), opts.room_socket.clone()),
+        // A session started with a window program owns its windows; one started without is
+        // serving windows that come from elsewhere (`prim play`, run-client, pair, tests).
+        window: Window::new(opts.client.clone(), opts.room_socket.clone(), opts.client.is_none()),
         quit: false,
     }));
     let control = Control { state: state.clone() };

@@ -13,6 +13,7 @@
 //!   call goes on, nothing starts by itself, and Show starts a new one;
 //! - a client it did not start that has not reported for [`SEEN_FOR`] is gone too.
 
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 pub use prim_client::session::ClientLaunch;
@@ -21,9 +22,16 @@ use prim_sys::proc::Child;
 
 use crate::lifecycle::{step, Effect, Event, Life, Proc, Want};
 use crate::procs;
+use crate::tray::{self, TrayQueue};
 
 /// How long after its last report a client we did not start still counts as running.
 pub const SEEN_FOR: Duration = Duration::from_secs(3);
+
+/// How long a session may run with no window process, no live tray and no say from a foreign
+/// client before it quits (Rule 1 at startup). A product launch (`prim open`) starts its window in
+/// the same breath as the session, and a cold engine takes seconds to load, not tens: this is a
+/// generous margin over that, so only a session whose launcher died before asking for a window ends.
+pub const STARTUP_DEADLINE: Duration = Duration::from_secs(30);
 
 /// How long a window that asked to hide may take to exit by itself before the session ends it.
 pub const HIDE_GRACE: Duration = Duration::from_secs(5);
@@ -40,11 +48,44 @@ pub struct Window {
     hide_at: Option<(Instant, u32)>,
     /// A room is up or starting in this session (told to the window it starts).
     room_up: bool,
+    /// What the tray reported, in order; applied here and nowhere else.
+    tray_q: TrayQueue,
+    /// The newest tray report already applied (older ones are stale).
+    tray_hw: u64,
+    born: Instant,
+    startup_done: bool,
 }
 
 impl Window {
-    pub fn new(launch: Option<ClientLaunch>, room_socket: std::path::PathBuf) -> Window {
-        Window { launch, room_socket, child: None, life: Life::new(), visible: false, seen: None, hide_at: None, room_up: false }
+    /// `foreign_ok`: the launch mode says windows are not this session's to keep (see `lifecycle`).
+    pub fn new(launch: Option<ClientLaunch>, room_socket: std::path::PathBuf, foreign_ok: bool) -> Window {
+        Window {
+            launch,
+            room_socket,
+            child: None,
+            life: Life { foreign_ok, ..Life::new() },
+            visible: false,
+            seen: None,
+            hide_at: None,
+            room_up: false,
+            tray_q: Default::default(),
+            tray_hw: 0,
+            born: Instant::now(),
+            startup_done: false,
+        }
+    }
+
+    /// Where the tray reports to.
+    pub fn tray_queue(&self) -> TrayQueue {
+        self.tray_q.clone()
+    }
+
+    /// Is there a control surface right now: a live tray, or a window process. What voice is told.
+    /// A session whose launch mode says its windows and its operator are elsewhere (`foreign_ok`:
+    /// started with no window program, for `prim play`, run-client, pair, tests and scripts) has
+    /// its surface outside by that same choice: the mode, never a report, is what says so.
+    pub fn surface(&self) -> bool {
+        self.life.tray || self.life.proc != Proc::Gone || self.child.is_some() || self.life.foreign_ok
     }
 
     /// Is `pid` the window process this session started?
@@ -93,10 +134,31 @@ impl Window {
 
     /// Feed one event through the transition function and perform the window's own effects.
     /// What is left (leave the room, stop everything, an error for the caller) is for the caller.
+    /// The tray's pending reports are applied first, in order, so no event is ever judged against
+    /// a tray state that is already known to be out of date. Every effect of every step ends up
+    /// either performed here or in the result (which cannot be ignored).
     pub fn apply(&mut self, ev: Event) -> Applied {
+        self.run(Some(ev))
+    }
+
+    /// Apply what the tray reported, with no other event.
+    pub fn apply_pending(&mut self) -> Applied {
+        self.run(None)
+    }
+
+    #[must_use]
+    fn run(&mut self, ev: Option<Event>) -> Applied {
         let mut out = Applied::default();
-        let mut queue = vec![ev];
-        while let Some(ev) = queue.pop() {
+        let mut queue: VecDeque<Event> = VecDeque::new();
+        for (seq, live) in tray::take(&self.tray_q) {
+            if seq <= self.tray_hw {
+                continue;
+            }
+            self.tray_hw = seq;
+            queue.push_back(if live { Event::TrayUp } else { Event::TrayLost });
+        }
+        queue.extend(ev);
+        while let Some(ev) = queue.pop_front() {
             let (life, effects) = step(self.life, ev);
             self.life = life;
             for fx in effects {
@@ -104,7 +166,8 @@ impl Window {
                     Effect::SpawnWindow => {
                         if let Err(e) = self.spawn() {
                             out.error = Some(e);
-                            queue.push(Event::SpawnFailed { unreachable: ev == Event::TrayLost });
+                            // The failure is the very next thing the lifecycle hears.
+                            queue.push_front(Event::SpawnFailed { unreachable: ev == Event::TrayLost });
                         }
                     }
                     Effect::KillWindow => self.kill(),
@@ -142,11 +205,13 @@ impl Window {
         self.visible = false;
     }
 
-    /// Notice what happened to the window without being told: the process ended, a foreign client
-    /// went quiet, the grace after a hide ran out, the tray appeared or went. The bool is true when
-    /// the window's process was found to have ended just now (a crash, or the exit after a hide).
-    pub fn poll(&mut self, tray_live: bool) -> (bool, Applied) {
-        let mut out = Applied::default();
+    /// Notice what happened to the window without being told: the tray appeared or went (applied
+    /// first, so a process exit is judged against the tray as it is now), the process ended, a
+    /// foreign client went quiet, the grace after a hide ran out, the startup deadline passed. The
+    /// bool is true when the window's process was found to have ended just now (a crash, or the exit
+    /// after a hide).
+    pub fn poll(&mut self) -> (bool, Applied) {
+        let mut out = self.run(None);
         let mut died = false;
         if let Some(c) = &mut self.child {
             if matches!(c.try_wait(), Ok(Some(_)) | Err(_)) {
@@ -164,16 +229,11 @@ impl Window {
         if self.life.want == Want::Hidden && self.child.is_some() && self.hide_at.is_some_and(|(t, _)| t.elapsed() > HIDE_GRACE) {
             out.merge(self.apply(Event::HideGrace));
         }
-        out.merge(self.sync_tray(tray_live));
-        (died, out)
-    }
-
-    /// Make the lifecycle's idea of the tray match the real one.
-    pub fn sync_tray(&mut self, live: bool) -> Applied {
-        if live == self.life.tray {
-            return Applied::default();
+        if !self.startup_done && self.born.elapsed() >= STARTUP_DEADLINE {
+            self.startup_done = true;
+            out.merge(self.apply(Event::StartupDeadline));
         }
-        self.apply(if live { Event::TrayUp } else { Event::TrayLost })
+        (died, out)
     }
 
     /// A client's report (and proof of life). `peer` is the process that sent it, when known.
@@ -194,7 +254,9 @@ impl Window {
     }
 }
 
-/// What is left of a lifecycle step for the session itself to do.
+/// What is left of a lifecycle step for the session itself to do. Dropping it unread would lose a
+/// leave or a stop, so it must be used.
+#[must_use]
 #[derive(Default)]
 pub struct Applied {
     pub rest: Vec<Effect>,
@@ -207,5 +269,103 @@ impl Applied {
         if self.error.is_none() {
             self.error = o.error;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lifecycle::{Life, Proc, Want};
+
+    fn window(launch: Option<ClientLaunch>) -> Window {
+        Window::new(launch, std::path::PathBuf::from("/nonexistent/room.sock"), false)
+    }
+
+    /// A launch that cannot start (there is no such program).
+    fn broken() -> Option<ClientLaunch> {
+        Some(ClientLaunch { exe: "/nonexistent/prim-window".into(), args: vec![], cwd: None })
+    }
+
+    /// The close arrives with the tray up and hides the window; the tray is then found lost, so the
+    /// recovery window is wanted; it cannot start. The leave and the stop must come out of the call
+    /// that saw it, not be dropped (they once were, in `hide_window`'s tray sync).
+    #[test]
+    fn a_tray_lost_during_a_hide_whose_recovery_cannot_start_still_leaves_and_stops() {
+        let mut w = window(broken());
+        w.life = Life { tray: true, want: Want::Shown, proc: Proc::Mine, ..Life::new() };
+        let first = w.apply(Event::Close);
+        assert!(first.rest.is_empty(), "a hide with a live tray touches nothing else");
+        assert_eq!(w.life.want, Want::Hidden);
+        // The tray goes while hidden; the repeated close is what finds it.
+        tray::push(&w.tray_q, tray::next_seq(), false);
+        let out = w.apply(Event::Close);
+        assert!(out.rest.contains(&Effect::LeaveRoom), "the room is left: {:?}", out.rest);
+        assert!(out.rest.contains(&Effect::StopAll), "everything is stopped: {:?}", out.rest);
+        assert!(w.life.quit);
+    }
+
+    #[test]
+    fn an_exit_is_judged_against_the_tray_as_it_is_now() {
+        let mut w = window(broken());
+        w.life = Life { tray: false, want: Want::Shown, proc: Proc::Mine, ..Life::new() };
+        // The window ended, and the tray came up first (its report is still queued): a hide, not a quit.
+        tray::push(&w.tray_q, tray::next_seq(), true);
+        let out = w.apply(Event::Exited);
+        assert!(w.life.tray, "the queued tray report was applied before the exit");
+        assert!(!w.life.quit && out.rest.is_empty(), "{:?}", out.rest);
+    }
+
+    #[test]
+    fn a_tray_report_older_than_one_already_applied_is_ignored() {
+        let mut w = window(None);
+        let (old, new) = (tray::next_seq(), tray::next_seq());
+        // The newer report (lost) is pushed first and applied; the older one (up) arrives late.
+        tray::push(&w.tray_q, new, false);
+        let _ = w.apply_pending();
+        tray::push(&w.tray_q, old, true);
+        let _ = w.apply_pending();
+        assert!(!w.life.tray, "a stale up cannot revive a tray that was reported lost later");
+    }
+
+    #[test]
+    fn a_tray_up_reported_only_after_registration_loses_to_an_offline_during_it() {
+        let mut w = window(None);
+        let n0 = tray::next_seq();
+        tray::push(&w.tray_q, tray::next_seq(), false); // the offline callback, during spawn
+        tray::push(&w.tray_q, n0, true); // spawn returned Ok afterwards
+        let _ = w.apply_pending();
+        assert!(!w.life.tray);
+    }
+
+    /// What voice is told: a product session has a surface only while a tray or a window process
+    /// exists; a session whose launch mode puts its windows elsewhere has it by that mode alone.
+    #[test]
+    fn the_surface_is_a_tray_or_a_window_process_or_a_foreign_launch_mode() {
+        let mut w = window(broken());
+        assert!(!w.surface(), "a product session with nothing up has none");
+        w.life.tray = true;
+        assert!(w.surface());
+        w.life = Life { proc: Proc::Mine, ..Life::new() };
+        assert!(w.surface());
+        w.life = Life { proc: Proc::Foreign, ..Life::new() };
+        assert!(w.surface());
+        assert!(Window::new(None, "/nonexistent/room.sock".into(), true).surface());
+        // A client's report cannot make a launch mode: reporting changes the process, not `foreign_ok`.
+        let mut r = window(None);
+        let _ = r.report(true, None);
+        assert!(!r.life.foreign_ok);
+    }
+
+    #[test]
+    fn the_startup_deadline_ends_a_session_that_never_had_a_surface() {
+        let mut w = window(broken());
+        w.born -= STARTUP_DEADLINE + Duration::from_secs(1);
+        let (_, out) = w.poll();
+        assert!(out.rest.contains(&Effect::StopAll), "{:?}", out.rest);
+        // A foreign launch mode is exempt.
+        let mut f = Window::new(None, "/nonexistent/room.sock".into(), true);
+        f.born -= STARTUP_DEADLINE + Duration::from_secs(1);
+        let (_, out) = f.poll();
+        assert!(out.rest.is_empty() && !f.life.quit);
     }
 }

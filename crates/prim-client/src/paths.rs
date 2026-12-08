@@ -26,12 +26,6 @@ pub fn voice_levels(room_sock: &Path) -> PathBuf {
     room_sock.with_file_name("voice.levels")
 }
 
-/// Where the session publishes whether its tray is live (`1` / `0`) for the voice client it
-/// supervises. The only channel by which a tray state reaches voice after it starts.
-pub fn voice_tray_state(room_sock: &Path) -> PathBuf {
-    room_sock.with_file_name("voice.tray")
-}
-
 /// Where `prim voice` publishes the device lists, selection and gains for the menu.
 pub fn voice_audio_state(room_sock: &Path) -> PathBuf {
     room_sock.with_file_name("voice.audio.json")

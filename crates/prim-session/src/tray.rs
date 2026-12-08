@@ -5,23 +5,44 @@
 //! beyond what it last drew.
 //!
 //! Linux: a StatusNotifierItem (`ksni`, pure D-Bus). Whether a host is there decides what
-//! closing the window means: `live()` is true only while a StatusNotifierWatcher answers and
-//! our item is registered with it. Godot reads that as `tray_live` in the session status; with
+//! closing the window means: the tray is live only while a StatusNotifierWatcher answers and
+//! our item is registered with it. That is `Life::tray` in the session's lifecycle, which is the one
+//! place anything reads it (Godot sees it as `tray_live` in the session status; voice sees it as
+//! the surface byte on its pipe). This module only reports what happened, as ordered events
+//! ([`push`]); the lifecycle applies them in order. With
 //! no tray, closing the window quits everything (a live mic with nothing visible is never left
 //! behind). If the watcher goes away while the window is hidden (a bar restarting, an
 //! extension disabled), a window is started again at once, so there is always something to
 //! click. When the watcher returns the icon comes back with it.
 //!
-//! Other platforms: no tray yet, `live()` stays false.
+//! Other platforms: no tray yet, no event is ever pushed.
 
 use crate::Control;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
-static LIVE: AtomicBool = AtomicBool::new(false);
+/// Where the tray reports: one queue per session's [`crate::window::Window`], which drains it.
+pub type TrayQueue = Arc<Mutex<Vec<(u64, bool)>>>;
 
-/// True while a tray icon is showing (reported as `tray_live` in the session status).
-pub fn live() -> bool {
-    LIVE.load(Ordering::SeqCst)
+static SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// The next ordering number. Take one *before* starting something whose success is reported later
+/// (the tray's registration), so a callback that fires during it sorts after the report.
+pub fn next_seq() -> u64 {
+    SEQ.fetch_add(1, Ordering::SeqCst)
+}
+
+/// Report that the tray is live (`true`) or gone, as event number `seq`. Callbacks only do this and
+/// poke the session; they decide nothing.
+pub fn push(q: &TrayQueue, seq: u64, live: bool) {
+    q.lock().unwrap_or_else(|e| e.into_inner()).push((seq, live));
+}
+
+/// Everything reported since the last call, in order.
+pub fn take(q: &TrayQueue) -> Vec<(u64, bool)> {
+    let mut v = std::mem::take(&mut *q.lock().unwrap_or_else(|e| e.into_inner()));
+    v.sort_by_key(|e| e.0);
+    v
 }
 
 /// Called once by `prim session` after the control socket is up. Returns at once; the tray
@@ -29,7 +50,7 @@ pub fn live() -> bool {
 pub fn start(control: Control) {
     // A session running test audio must never put an icon on the desktop it was started
     // from. Tests that run their own private bus say so (PRIM_SESSION_TRAY_PRIVATE_BUS=1).
-    if std::env::var_os("PRIM_SESSION_VOICE_TEST").is_some()
+    if crate::test_hook("PRIM_SESSION_VOICE_TEST").is_some()
         && crate::test_hook("PRIM_SESSION_TRAY_PRIVATE_BUS").is_none()
         && crate::test_hook("PRIM_SESSION_TRAY_TEST").is_none()
     {
@@ -39,7 +60,7 @@ pub fn start(control: Control) {
     // end's close-with-tray path can be driven headless. Never set outside tests.
     #[cfg(target_os = "linux")]
     if crate::test_hook("PRIM_SESSION_TRAY_TEST").is_some() {
-        LIVE.store(true, Ordering::SeqCst);
+        push(&control.tray_queue(), next_seq(), true);
         control.tray_changed();
         return;
     }
@@ -127,7 +148,6 @@ mod linux {
     static HANDLE: OnceLock<Mutex<Option<Handle<PrimTray>>>> = OnceLock::new();
 
     pub fn stop() {
-        LIVE.store(false, Ordering::SeqCst);
         if let Some(m) = HANDLE.get() {
             if let Some(h) = m.lock().unwrap_or_else(|e| e.into_inner()).take() {
                 h.shutdown().wait();
@@ -147,6 +167,7 @@ mod linux {
 
     struct PrimTray {
         control: Control,
+        q: TrayQueue,
         view: View,
     }
 
@@ -228,14 +249,14 @@ mod linux {
             ]
         }
         fn watcher_online(&self) {
-            LIVE.store(true, Ordering::SeqCst);
+            push(&self.q, next_seq(), true);
             later(&self.control, |c| c.tray_changed());
         }
         /// The host went away (a bar restarting, an extension turned off). Nothing is
         /// visible any more, so the window comes back; keep the service so the icon returns
         /// when the host does.
         fn watcher_offline(&self, _reason: OfflineReason) -> bool {
-            lost(&self.control);
+            lost(&self.control, &self.q);
             true
         }
     }
@@ -244,39 +265,43 @@ mod linux {
     /// told, and a window that was closed to the tray is started again (the session refuses a
     /// close-to-tray while this is false, so either order of "icon lost" and "window closed" ends
     /// with a window the user can see, or with Prim quit).
-    fn lost(control: &Control) {
-        LIVE.store(false, Ordering::SeqCst);
+    fn lost(control: &Control, q: &TrayQueue) {
+        push(q, next_seq(), false);
         later(control, |c| c.tray_changed());
     }
 
     fn run(control: Control) {
-        let tray = PrimTray { control: control.clone(), view: View::default() };
-        // Live before spawn, so an offline callback (which clears it) can never be overwritten
-        // by a store that runs after it. A failed spawn clears it again.
-        LIVE.store(true, Ordering::SeqCst);
+        let q = control.tray_queue();
+        let tray = PrimTray { control: control.clone(), q: q.clone(), view: View::default() };
+        // The number is taken before spawn and `up` is reported only once spawn returned Ok, so a
+        // tray that never registered is never reported live, and an offline callback that fires
+        // while spawn is still returning has a later number and wins.
+        let n0 = next_seq();
         // Default builder: no host is an error here, not a tray that never appears.
         let handle = match tray.spawn() {
             Ok(h) => h,
             Err(e) => {
                 eprintln!("tray: not showing ({e}); closing the window will quit Prim");
-                lost(&control);
+                lost(&control, &q);
                 return;
             }
         };
+        push(&q, n0, true);
+        later(&control, |c| c.tray_changed());
         HANDLE.get_or_init(|| Mutex::new(None)).lock().unwrap_or_else(|e| e.into_inner()).replace(handle.clone());
         // Keep the icon, tooltip and checks in step with the session.
         let mut last = View::default();
         let mut first = true;
         loop {
             if handle.is_closed() {
-                lost(&control);
+                lost(&control, &q);
                 return;
             }
             let v = View::of(&control.status());
             if first || v != last {
                 let nv = v.clone();
                 if handle.update(move |t| t.view = nv).is_none() {
-                    lost(&control);
+                    lost(&control, &q);
                     return;
                 }
                 last = v;
