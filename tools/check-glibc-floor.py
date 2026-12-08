@@ -2,7 +2,7 @@
 """Fail when a packaged tree needs a newer glibc (or libstdc++) than the floor we promise hosts.
 
   tools/check-glibc-floor.py DIR --floor 2.31 [--glibcxx-floor 3.4.28] [--cxxabi-floor 1.3.12]
-                             [--allow-needed LIST] [--expect NAME ...] [--allow-weak] [--json] [--quiet]
+                             [--allow-needed LIST] [--expect NAME ...] [--only-expected] [--allow-weak] [--json] [--quiet]
 
 Every ELF file under DIR (symlinks are not followed; the target is seen under its own name) is read
 the way the loader reads it, with no external tools: PT_DYNAMIC and the tables its DT_* entries name
@@ -16,6 +16,7 @@ version it does not understand (GLIBC_PRIVATE, ...) is a finding, never a skip; 
 that leaves the tree. --expect NAME (repeatable) says which files must be there: each must exist, be a
 regular file inside the tree (a symlink is followed only while it stays inside) and be an ELF file with a
 dynamic section that was checked, so a gate cannot pass because the file it is about was never looked at.
+--only-expected limits the check to those files (for a tree that also holds libraries held to another floor).
 
 A requirement above its floor is a finding. That includes a requirement marked WEAK in .gnu.version_r:
 a weak tag lets an old loader start the program but the symbol then fails at first use, so it is
@@ -270,6 +271,8 @@ def main(argv=None) -> int:
     ap.add_argument("--allow-weak", action="store_true", help="do not fail on weak-tagged requirements above the floor")
     ap.add_argument("--expect", action="append", default=[], metavar="NAME",
                     help="a file (path inside DIR) that must exist, be a regular file inside the tree and be an ELF file that was read completely; repeatable")
+    ap.add_argument("--only-expected", action="store_true",
+                    help="check only the --expect files (the rest of DIR, such as bundled libraries held to another floor, is out of scope)")
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--quiet", action="store_true", help="print findings only")
     a = ap.parse_args(argv)
@@ -287,15 +290,22 @@ def main(argv=None) -> int:
         print("floors look like 2.31 or 3.4.28", file=sys.stderr)
         return 2
 
+    if a.only_expected and not a.expect:
+        print("--only-expected needs at least one --expect", file=sys.stderr)
+        return 2
     allow = [x.strip() for x in a.allow_needed.split(",") if x.strip()] if a.allow_needed is not None else None
     infos = []
     files, outside = find_files(root)
+    if a.only_expected:
+        want = {os.path.realpath(root / n) for n in a.expect}
+        files = [f for f in files if os.path.realpath(f) in want]
+        outside = []
     for p in files:
         info = analyze(p)
         if info is not None:
             info.path = p.relative_to(root)
             infos.append(info)
-    if not infos:
+    if not infos and not a.expect:
         print(f"{root}: no ELF files found", file=sys.stderr)
         return 2
 

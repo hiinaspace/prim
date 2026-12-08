@@ -343,6 +343,25 @@ class Expect(Fixtures):
         self.assertEqual(r.returncode, 1)
         self.assertIn("GLIBC_2.38", r.stdout)
 
+    def test_only_expected_leaves_other_files_out_of_scope(self):
+        self.write("prim", self.good())
+        self.write("video/libbig.so", build_elf([("libc.so.6", [("GLIBC_2.44", True)])]))
+        self.assertEqual(run(self.dir, "--floor", "2.34", "--expect", "prim").returncode, 1)  # the whole tree is checked
+        r = run(self.dir, "--floor", "2.34", "--expect", "prim", "--only-expected")
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertIn("1 ELF files", r.stdout)
+        self.assertEqual(run(self.dir, "--floor", "2.34", "--only-expected").returncode, 2)  # nothing named: a usage error
+
+    def test_only_expected_with_a_missing_file_names_it(self):
+        self.write("other.so", self.good())
+        r = run(self.dir, "--floor", "2.34", "--expect", "prim", "--only-expected")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("prim: expected file is missing", r.stdout)
+
+    def test_only_expected_still_fails_a_named_file_over_the_floor(self):
+        self.write("prim", build_elf([("libc.so.6", [("GLIBC_2.38", False)])]))
+        self.assertEqual(run(self.dir, "--floor", "2.34", "--expect", "prim", "--only-expected").returncode, 1)
+
     def test_an_expected_file_that_cannot_be_read_fails_and_says_so(self):
         self.write("prim", self.good()[:100])
         r = run(self.dir, "--floor", "2.34", "--expect", "prim")

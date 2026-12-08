@@ -25,8 +25,22 @@ let
   # libraries a shipped file may expect the host to supply (the glibc family, ALSA, libstdc++/libgcc for
   # prebuilt Steam Audio). Everything else is bundled or linked statically.
   glibcFloor = "2.34";
-  engineLibs = "libc.so.6,libm.so.6,libdl.so.2,libpthread.so.0,librt.so.1,ld-linux-x86-64.so.2";
-  hostLibs = "libc.so.6,libm.so.6,libdl.so.2,libpthread.so.0,librt.so.1,ld-linux-x86-64.so.2,libasound.so.2";
+  # One list, two uses: the glibc family is what both gates allow. The Rust binaries also link libasound
+  # (voice capture and playback through cpal); the engine does not link it (it dlopens what it needs), so a
+  # libasound dependency appearing on the engine is a finding. The table is in docs/PACKAGING.md.
+  glibcLibs = "libc.so.6,libm.so.6,libdl.so.2,libpthread.so.0,librt.so.1,ld-linux-x86-64.so.2";
+  engineLibs = glibcLibs;
+  hostLibs = "${glibcLibs},libasound.so.2";
+  # The engine's other shipped property, used by the standalone gate and by package-portable on the packaged
+  # binary: no exported libstdc++/cxxabi symbol (they would interpose on the host libstdc++).
+  engineExportCheck = bin: report: ''
+    nm -D --defined-only ${bin} | awk '{print $3}' > exported.txt
+    wc -l < exported.txt | sed 's/^/exported dynamic symbols: /' | tee -a ${report}
+    if grep -E '^_Z(St|NSt|NKSt|N9__gnu_cxx|Sd|Ss|SaIc|Sa|So|Si)|^__cxa_|^_ZTVN10__cxxabiv|^_ZTISt|^_ZTSSt' exported.txt > bad.txt; then
+      echo "FAIL: exported libstdc++ symbols (they would interpose on the host libstdc++):"; head -20 bad.txt; exit 1
+    fi
+    echo "no exported libstdc++/cxxabi symbols" | tee -a ${report}
+  '';
 
   # ---- Godot's build SDK (nix/sdk.nix) and its gate: a C and a C++ program built inside the sandbox
   # with it ask for glibc 2.34 at most, have no libstdc++ dependency (it is static), and the checker
@@ -54,7 +68,8 @@ let
     EOT
     ${godot-sdk}/bin/${godot-sdk.triple}-gcc -O2 -o tree/hello-c hello.c -ldl -lm
     ${godot-sdk}/bin/${godot-sdk.triple}-g++ -O2 -static-libgcc -static-libstdc++ -o tree/hello-cxx hello.cc -pthread
-    python3 -I ${floorSrc}/tools/check-glibc-floor.py tree --floor ${glibcFloor} --glibcxx-floor 0 --cxxabi-floor 0 --allow-needed ${hostLibs} | tee $out/report.txt
+    python3 -I ${floorSrc}/tools/check-glibc-floor.py tree --floor ${glibcFloor} --glibcxx-floor 0 --cxxabi-floor 0 --allow-needed ${hostLibs} \
+      --expect hello-c --expect hello-cxx | tee $out/report.txt
   '';
 
   # ---- the portable engine (nix/engine-portable.nix) and its gate: the editor binary asks the
@@ -69,13 +84,8 @@ let
     mkdir -p tree $out
     cp ${godot-prim-portable}/libexec/${godot-prim-portable.binary} tree/
     python3 -I ${floorSrc}/tools/check-glibc-floor.py tree --floor ${glibcFloor} --glibcxx-floor 0 --cxxabi-floor 0 \
-      --allow-needed ${engineLibs} | tee $out/report.txt
-    nm -D --defined-only tree/${godot-prim-portable.binary} | awk '{print $3}' > exported.txt
-    wc -l < exported.txt | sed 's/^/exported dynamic symbols: /' | tee -a $out/report.txt
-    if grep -E '^_Z(St|NSt|NKSt|N9__gnu_cxx|Sd|Ss|SaIc|Sa|So|Si)|^__cxa_|^_ZTVN10__cxxabiv|^_ZTISt|^_ZTSSt' exported.txt > bad.txt; then
-      echo "FAIL: exported libstdc++ symbols (they would interpose on the host libstdc++):"; head -20 bad.txt; exit 1
-    fi
-    echo "no exported libstdc++/cxxabi symbols" | tee -a $out/report.txt
+      --allow-needed ${engineLibs} --expect ${godot-prim-portable.binary} | tee $out/report.txt
+    ${engineExportCheck "tree/${godot-prim-portable.binary}" "$out/report.txt"}
   '';
 
   # ---- sources
@@ -123,6 +133,7 @@ let
   };
   # The last step (pack, revision, check-no-nix) has its own tools: editing them leaves `binaries` alone.
   floorSrc = fs.toSource { root = ./..; fileset = ../tools/check-glibc-floor.py; };
+  portableFloorSrc = fs.toSource { root = ./..; fileset = fs.unions [ ../tools/check-glibc-floor.py ../tools/check-portable-package.py ]; };
   stampSrc = fs.toSource { root = ./..; fileset = ../tools/package-stamp.py; };
   finishSrc = fs.toSource { root = ./..; fileset = fs.unions [ ../tools/package-finish.py ../tools/check-no-nix.py ]; };
 
@@ -277,7 +288,8 @@ let
       mkdir -p tree $out
       cp ${portable-prim}/bin/prim tree/prim
       cp ${portable-prim-native}/lib/libprim_native.so tree/libprim_native.so
-      python3 -I ${floorSrc}/tools/check-glibc-floor.py tree --floor ${glibcFloor} --allow-needed ${hostLibs} | tee $out/report.txt
+      python3 -I ${floorSrc}/tools/check-glibc-floor.py tree --floor ${glibcFloor} --allow-needed ${hostLibs} \
+        --expect prim --expect libprim_native.so | tee $out/report.txt
     '';
   };
 
@@ -320,11 +332,17 @@ let
         --mpv ${ship.video}/mpv --video-ext ${ship.video}/bin --version ${version} --out "$TMPDIR/tree"
       cp -r "$TMPDIR/tree" $out
     '';
+    # The floor is checked on what ships: the Rust binaries and the engine as they sit in the finished package
+    # (after the interpreter and RUNPATH were rewritten), so a package cannot exist without having passed, and
+    # a `portableEngine` override is checked in place of the default. The video runtime in the same tree is held
+    # to its own floor in a later round, which is why only these three files are in scope.
     package-portable = pkgs.runCommand "prim-linux-portable-${version}" {
       nativeBuildInputs = with pkgs; [ python3 binutils patchelf glibc.bin ];
     } ''
       python3 -I -c 'from compression import zstd'
       python3 -I ${finishSrc}/tools/package-finish.py ${binaries-portable} $out --pck ${content}/prim.pck
+      python3 -I ${portableFloorSrc}/tools/check-portable-package.py $out --floor ${glibcFloor} --host-libs ${hostLibs} --engine-libs ${engineLibs}
+      ${engineExportCheck "$out/engine/prim-engine" "/dev/null"}
     '';
 
     # check-no-nix must be able to decode every packed member: this python has compression.zstd.
