@@ -1,0 +1,331 @@
+extends SceneTree
+## Fit tools probe: no headset, no window, no daemon. A rig of the same shape main.gd builds (an XROrigin3D with a
+## head camera and two XRController3D hand nodes), controllers scripted through XRControllerTrackers added to the
+## XRServer (the way a runtime delivers poses), the real LocalBody solving the bundled avatar, and the FitDebug
+## tools on top. Never a user's avatar: PRIM_AVATAR must be unset and the profile directory is the caller's.
+##
+##   godot --headless --fixed-fps 60 --path client -s res://avatar/fit_test.gd -- --fit-report FILE   (tools/test-fit.py drives it)
+##
+## FILE gets, per wrist source, the report numbers: position error (cm) and rotation error (degrees) between the
+## wrist target and the solved hand bone for each hand, the eye point against the tracked head, and the wrist
+## target itself. Checks (the scripted poses and the expected transforms are restated here):
+##   default    nothing changes for anyone who does not touch it: the hand nodes keep pose "default" and drive today's target
+##   source     grip / aim / palm each move the wrist target to wrist_of(that pose), live, and by the expected transform
+##   errors     finite; with a reachable pose the hand bone is within 5 cm of its target
+##   untracked  a hand with no pose reports untracked and zeros, never NaN
+##   mirror     off until asked; then a quad on its own layer facing the player, 1.5 m ahead and upright; a camera behind
+##              it that draws the third-person body and not the first-person one nor the quad; a flipped U;
+##              the avatar's right hand lands on the right of the mirror; the whole body is in frame; off again
+##   overlay    off until asked; nine triads on the local layers at the pose nodes and the avatar bones
+##   probe      off by default (no log); the flag file is written and removed; with trackers scripted the log says
+##              what the tracker says
+## Fault (PRIM_FAULT=ik-off): the body never follows its targets, so the reach check must fail.
+
+const LocalBody := preload("res://avatar/local_body.gd")
+const LocalAvatar := preload("res://avatar/local_avatar.gd")
+const Body := preload("res://avatar/body.gd")
+const FitDebug := preload("res://avatar/fit_debug.gd")
+
+class Rig extends Node3D:
+	var camera: Camera3D
+	var xr_active := true
+	var hand_nodes := {}
+
+var args := {}
+var checks: Array = []
+var rig: Rig
+var origin: XROrigin3D
+var lb
+var fit
+var trackers := {}
+var scripted := {} # side -> {pose name -> origin-local Transform3D}
+var conf := {"left": XRPose.XR_TRACKING_CONFIDENCE_HIGH, "right": XRPose.XR_TRACKING_CONFIDENCE_HIGH}
+var origin_tf := Transform3D(Basis(Vector3.UP, deg_to_rad(30.0)), Vector3(0.5, 0.0, -1.0))
+var d_aim := Transform3D(Basis(Vector3.RIGHT, deg_to_rad(-40.0)), Vector3(0.0, 0.01, -0.05))
+var d_palm := Transform3D(Basis(Vector3.RIGHT, deg_to_rad(10.0)), Vector3(0.0, 0.02, 0.03))
+
+
+func _check(n: String, ok: bool, detail := {}) -> void:
+	checks.append({"name": n, "pass": ok, "detail": detail})
+	print("fit-test: %s %s %s" % ["PASS" if ok else "FAIL", n, JSON.stringify(detail) if not ok else ""])
+
+
+func _initialize() -> void:
+	var a := OS.get_cmdline_user_args()
+	var i := 0
+	while i < a.size():
+		args[a[i].substr(2)] = a[i + 1] if i + 1 < a.size() else ""
+		i += 2
+	_run.call_deferred()
+
+
+func _frames(n: int) -> void:
+	for _i in n:
+		_publish()
+		await physics_frame
+		await process_frame
+
+
+## What the runtime does each frame: every pose of every controller, in the origin's own frame.
+func _publish() -> void:
+	for side in trackers:
+		for p in scripted[side]:
+			trackers[side].set_pose(StringName(p), scripted[side][p], Vector3.ZERO, Vector3.ZERO, conf[side])
+
+
+func _script_hand(side: String, grip: Transform3D) -> void:
+	scripted[side] = {"grip": grip, "aim": grip * d_aim, "palm": grip * d_palm, "default": grip * d_aim} # the action map binds default to aim
+
+
+func _tracker(side: String) -> void:
+	var t := XRControllerTracker.new()
+	t.name = &"%s_hand" % side
+	t.hand = XRPositionalTracker.TRACKER_HAND_LEFT if side == "left" else XRPositionalTracker.TRACKER_HAND_RIGHT
+	XRServer.add_tracker(t)
+	trackers[side] = t
+	var c := XRController3D.new()
+	c.tracker = t.name
+	origin.add_child(c)
+	rig.hand_nodes[side] = c
+
+
+func _finite(v) -> bool:
+	if v is Array:
+		for x in v:
+			if not _finite(x):
+				return false
+		return true
+	return v is float and is_finite(v) or v is int
+
+
+func _run() -> void:
+	var report := {"fault": OS.get_environment("PRIM_FAULT"), "sources": {}}
+	if OS.get_environment("PRIM_AVATAR") != "":
+		print("fit-test: PRIM_AVATAR is set; refusing to run with anything but the bundled avatar")
+		quit(2)
+		return
+	LocalAvatar.reset()
+	_check("the bundled avatar is the one worn (no local avatar chosen)", not LocalAvatar.choice()["ok"], {})
+	var floor_body := StaticBody3D.new()
+	floor_body.collision_layer = 2
+	var shape := CollisionShape3D.new()
+	var box := BoxShape3D.new()
+	box.size = Vector3(200, 0.2, 200)
+	shape.shape = box
+	shape.position = Vector3(0, -0.1, 0)
+	floor_body.add_child(shape)
+	root.add_child(floor_body)
+	rig = Rig.new()
+	rig.name = "Rig"
+	root.add_child(rig)
+	origin = XROrigin3D.new()
+	origin.transform = origin_tf
+	rig.add_child(origin)
+	var cam := Camera3D.new()
+	cam.cull_mask = 0xFFFFF & ~(1 << 18) # as main.gd's player camera
+	cam.position = Vector3(0, 1.6, 0)
+	origin.add_child(cam)
+	rig.camera = cam
+	_tracker("left")
+	_tracker("right")
+	_script_hand("left", Transform3D(Basis(Vector3.RIGHT, deg_to_rad(-20.0)), Vector3(-0.30, 1.15, -0.35)))
+	_script_hand("right", Transform3D(Basis(Vector3.RIGHT, deg_to_rad(-20.0)), Vector3(0.30, 1.15, -0.35)))
+	lb = LocalBody.new()
+	root.add_child(lb)
+	lb.setup(rig, null, null, func(): return false)
+	fit = FitDebug.new()
+	root.add_child(fit)
+	fit.override_path = args.get("flag-file", "/tmp/fit-test-override.cfg")
+	fit.setup(rig, lb)
+	await _frames(60)
+	_check("the local body is wearing the avatar and posed", lb.body != null and lb.body.ready_pose, {})
+	if lb.body == null:
+		_finish(report)
+		return
+
+	# default: nothing changed
+	var left_default: Transform3D = origin_tf * scripted["left"]["default"]
+	_check("default: the hand nodes keep the pose they always had", (rig.hand_nodes["left"] as XRController3D).pose == &"default" and fit.source == "default",
+		{"pose": str(rig.hand_nodes["left"].pose)})
+	_check("default: the wrist target is today's (wrist_of the default pose)", _near(lb.body.hand_targets[0].global_transform, Body.wrist_of(left_default, true)), {})
+
+	# each source
+	var prev := {}
+	for src in ["default", "grip", "aim", "palm"]:
+		fit.set_source(src)
+		await _frames(45)
+		var r: Dictionary = fit.report()
+		report["sources"][src] = r
+		for side in ["left", "right"]:
+			var want: Transform3D = Body.wrist_of(origin_tf * scripted[side][src], side == "left")
+			var got: Transform3D = lb.body.hand_targets[0 if side == "left" else 1].global_transform
+			_check("source %s: the %s wrist target is wrist_of(%s pose)" % [src, side, src], _near(got, want), {"got": got.origin, "want": want.origin})
+			var h: Dictionary = r["hands"][side]
+			_check("source %s: %s numbers are finite and tracked" % [src, side], h["tracked"] and _finite(h["pos_cm"]) and _finite(h["rot_deg"]) and _finite(h["target"]) and _finite(h["bone"]), h)
+			_check("source %s: %s hand bone within 5 cm of its target (reach)" % [src, side], h["pos_cm"] <= 5.0, {"pos_cm": h["pos_cm"], "rot_deg": h["rot_deg"]})
+			if prev.has(side) and src != "default":
+				var moved: float = (got.origin - (prev[side] as Transform3D).origin).length()
+				var expect: float = (Body.wrist_of(origin_tf * scripted[side][src], side == "left").origin - Body.wrist_of(origin_tf * scripted[side][prev[side + "_src"]], side == "left").origin).length()
+				_check("source %s: switching moved the %s wrist target by the expected amount" % [src, side], absf(moved - expect) < 0.002 and moved > 0.005, {"moved": moved, "expect": expect})
+			prev[side] = got
+			prev[side + "_src"] = src
+		var e: Dictionary = r["eye"]
+		_check("source %s: the eye numbers are finite and the eye point is near the head (5 cm)" % src, _finite(e["error_cm"]) and _finite(e["avatar_m"]) and e["error_cm"] <= 5.0, e)
+	var info: Dictionary = fit.info()
+	_check("info: the menu's shape carries the source and both hands", info["source"] == "palm" and info["left"]["tracked"] and info["right"]["tracked"], info)
+
+	# untracked hand
+	conf["right"] = XRPose.XR_TRACKING_CONFIDENCE_NONE
+	await _frames(10)
+	var ru: Dictionary = fit.report()
+	var hr: Dictionary = ru["hands"]["right"]
+	_check("untracked: the right hand reports untracked with zeros, never NaN", not hr["tracked"] and hr["pos_cm"] == 0.0 and hr["rot_deg"] == 0.0 and _finite(hr["pos_cm"]), hr)
+	conf["right"] = XRPose.XR_TRACKING_CONFIDENCE_HIGH
+	fit.set_source("default")
+	await _frames(20)
+
+	await _mirror_checks()
+	await _overlay_checks()
+	await _probe_checks()
+	_finish(report)
+
+
+func _near(a: Transform3D, b: Transform3D) -> bool:
+	return a.origin.distance_to(b.origin) < 0.001 and (a.basis.orthonormalized().inverse() * b.basis.orthonormalized()).get_rotation_quaternion().get_angle() < 0.01
+
+
+func _mirror_checks() -> void:
+	_check("mirror: off by default and nothing built", not fit.mirror_on and fit.mirror_root == null and not fit.info()["mirror"], {})
+	var head: Transform3D = rig.camera.global_transform
+	var fwd := -head.basis.z
+	fwd.y = 0.0
+	fwd = fwd.normalized()
+	var stand := Vector3(head.origin.x, 0.0, head.origin.z)
+	fit.set_mirror(true)
+	await _frames(3)
+	_check("mirror: on", fit.mirror_on and fit.mirror_root != null and fit.mirror_root.visible and fit.info()["mirror"], {})
+	var q: MeshInstance3D = fit.mirror_quad
+	var c: Camera3D = fit.mirror_camera
+	var vp: SubViewport = fit.mirror_viewport
+	_check("mirror: the quad is on its own layer, which the player's camera draws and the mirror camera does not",
+		q.layers == FitDebug.FIT_MIRROR and (rig.camera.cull_mask & FitDebug.FIT_MIRROR) != 0 and (c.cull_mask & FitDebug.FIT_MIRROR) == 0, {"layers": q.layers, "cam": c.cull_mask})
+	_check("mirror: that layer is none of the body's, the room's or other people's",
+		(FitDebug.FIT_MIRROR & (Body.LOCAL_FIRST | Body.LOCAL_THIRD | Body.REMOTE | 1)) == 0, {})
+	_check("mirror: the camera draws the whole third-person body and the room, not the first-person variant",
+		(c.cull_mask & Body.LOCAL_THIRD) != 0 and (c.cull_mask & Body.LOCAL_FIRST) == 0 and (c.cull_mask & 1) != 0, {"mask": c.cull_mask})
+	var want_pos := stand + fwd * FitDebug.MIRROR_DIST + Vector3(0, FitDebug.MIRROR_CENTER_Y, 0)
+	_check("mirror: the quad is 1.5 m ahead of where the player stood, at a sensible height", q.global_position.distance_to(want_pos) < 0.001, {"pos": q.global_position, "want": want_pos})
+	_check("mirror: the quad is upright and faces the player", q.global_transform.basis.z.dot(-fwd) > 0.999 and q.global_transform.basis.y.dot(Vector3.UP) > 0.999, {})
+	_check("mirror: the camera is behind the glass looking back at the player", (-c.global_transform.basis.z).dot(-fwd) > 0.999 and (c.global_position - want_pos).dot(fwd) > 1.0, {})
+	_check("mirror: a fixed, modest viewport that renders while on", vp.size == FitDebug.MIRROR_RES and vp.render_target_update_mode == SubViewport.UPDATE_ALWAYS and vp.size.x * vp.size.y <= 600 * 800, {"size": vp.size})
+	var sh: String = (q.material_override as ShaderMaterial).shader.code
+	_check("mirror: the picture is flipped left to right", sh.contains("1.0 - UV.x"), {})
+	# the avatar's right hand is on the player's right: in the camera's image it is left of the head, and the flip puts that on the quad's right
+	var rh: Vector3 = lb.body.bone_global("RightHand").origin
+	var hd: Vector3 = lb.body.bone_global("Head").origin
+	var feet: Vector3 = stand
+	var p_rh := c.unproject_position(rh)
+	var p_hd := c.unproject_position(hd)
+	var p_ft := c.unproject_position(feet)
+	var w: float = vp.size.x
+	var u_rh := 1.0 - p_rh.x / w
+	var u_hd := 1.0 - p_hd.x / w
+	_check("mirror: my right hand shows on the right of the mirror (as a mirror would)", u_rh > u_hd, {"u_rh": u_rh, "u_head": u_hd})
+	_check("mirror: head, hand and feet are all inside the picture", _in(p_rh, vp.size) and _in(p_hd, vp.size) and _in(p_ft, vp.size), {"hand": p_rh, "head": p_hd, "feet": p_ft})
+	fit.set_mirror(false)
+	_check("mirror: off again: hidden and not rendering", not fit.mirror_root.visible and vp.render_target_update_mode == SubViewport.UPDATE_DISABLED and not fit.info()["mirror"], {})
+	# the player walked away and turned: switching it on again puts it in front of them where they are now
+	origin.transform = Transform3D(Basis(Vector3.UP, deg_to_rad(-70.0)), Vector3(2.0, 0.0, 1.0))
+	await _frames(5)
+	head = rig.camera.global_transform
+	fwd = -head.basis.z
+	fwd.y = 0.0
+	fwd = fwd.normalized()
+	fit.set_mirror(true)
+	await _frames(2)
+	_check("mirror: on again, it is placed in front of the player where they now stand", q.global_position.distance_to(Vector3(head.origin.x, 0, head.origin.z) + fwd * 1.5 + Vector3(0, 1.0, 0)) < 0.001, {})
+	fit.set_mirror(false)
+	origin.transform = origin_tf
+	await _frames(5)
+
+
+func _in(p: Vector2, size: Vector2i) -> bool:
+	return p.x > 0.0 and p.y > 0.0 and p.x < size.x and p.y < size.y
+
+
+func _overlay_checks() -> void:
+	_check("overlay: off by default and nothing built", not fit.overlay_on and fit.overlay_root == null, {})
+	fit.set_overlay(true)
+	await _frames(3)
+	var n := fit.overlay_root.get_child_count()
+	_check("overlay: on, nine triads (grip, aim, palm per hand; head and two hands of the avatar)", fit.overlay_root.visible and n == 9 and fit.info()["status"].begins_with("Triads:"), {"n": n})
+	var ok := true
+	var worst := 0.0
+	for side in ["left", "right"]:
+		for p in ["grip", "aim", "palm"]:
+			var t: Node3D = fit.overlay_root.get_node("Triad_%s_%s" % [side, p])
+			var want: Transform3D = origin_tf * scripted[side][p]
+			worst = maxf(worst, t.global_position.distance_to(want.origin))
+			ok = ok and t.visible
+	_check("overlay: each controller triad sits at its pose", ok and worst < 0.001, {"worst": worst})
+	var bw := 0.0
+	for pair in [["left_hand", "LeftHand"], ["right_hand", "RightHand"], ["head", "Head"]]:
+		var t: Node3D = fit.overlay_root.get_node("Triad_" + pair[0])
+		bw = maxf(bw, t.global_position.distance_to(lb.body.bone_global(pair[1]).origin))
+	_check("overlay: each bone triad sits on its avatar bone", bw < 0.001, {"worst": bw})
+	var layers_ok := true
+	for t in fit.overlay_root.get_children():
+		for m in t.get_children():
+			layers_ok = layers_ok and (m as MeshInstance3D).layers == FitDebug.OVERLAY_LAYERS
+	_check("overlay: drawn on the local layers only", layers_ok and (FitDebug.OVERLAY_LAYERS & Body.REMOTE) == 0, {})
+	fit.set_overlay(false)
+	_check("overlay: off again", not fit.overlay_root.visible and not fit.info()["overlay"], {})
+
+
+func _probe_checks() -> void:
+	fit.probe_log.clear()
+	await _frames(90)
+	_check("probe: off by default: nothing is logged", fit.probe_log.is_empty() and not fit.info()["probe_now"], {})
+	_check("probe: the next-start flag is off", not fit.probe_next() and not FileAccess.file_exists(fit.override_path), {})
+	_check("probe: switching it on writes the flag file the engine reads at start", fit.set_probe_next(true) and fit.probe_next() and fit.info()["probe_next"] and FileAccess.file_exists(fit.override_path), {})
+	var cf := ConfigFile.new()
+	cf.load(fit.override_path)
+	_check("probe: that file requests hand tracking and the controller data source",
+		cf.get_value("xr", "openxr/extensions/hand_tracking", false) == true and cf.get_value("xr", "openxr/extensions/hand_tracking_controller_data_source", false) == true, {})
+	_check("probe: switching it off removes the file", fit.set_probe_next(false) and not fit.probe_next() and not FileAccess.file_exists(fit.override_path), {})
+	var l := XRHandTracker.new()
+	l.name = &"/user/hand_tracker/left"
+	l.hand = XRPositionalTracker.TRACKER_HAND_LEFT
+	l.hand_tracking_source = XRHandTracker.HAND_TRACKING_SOURCE_CONTROLLER
+	l.has_tracking_data = true
+	for j in XRHandTracker.HAND_JOINT_MAX:
+		l.set_hand_joint_flags(j, XRHandTracker.HAND_JOINT_FLAG_POSITION_VALID | XRHandTracker.HAND_JOINT_FLAG_ORIENTATION_VALID)
+	XRServer.add_tracker(l)
+	var r := XRHandTracker.new()
+	r.name = &"/user/hand_tracker/right"
+	r.hand = XRPositionalTracker.TRACKER_HAND_RIGHT
+	r.hand_tracking_source = XRHandTracker.HAND_TRACKING_SOURCE_NOT_TRACKED
+	XRServer.add_tracker(r)
+	fit.probe_forced = true
+	fit._wake()
+	await _frames(90)
+	var last: String = fit.probe_log.back() if not fit.probe_log.is_empty() else ""
+	_check("probe: once a second it logs the source and valid joints per hand", fit.probe_log.size() >= 1 and fit.probe_log.size() <= 3 and last.contains("left=[controller, 26 joints]") and last.contains("right=[not tracked, 0 joints, no data]"), {"log": fit.probe_log})
+	var inf: Dictionary = fit.info()
+	_check("probe: the page gets the same text", inf["probe_now"] and inf["left"]["probe"] == "controller, 26 joints" and inf["right"]["probe"] == "not tracked, 0 joints, no data", inf)
+	XRServer.remove_tracker(l)
+	XRServer.remove_tracker(r)
+	fit.probe_forced = false
+
+
+func _finish(report: Dictionary) -> void:
+	var bad := checks.filter(func(c): return not c["pass"])
+	report["checks"] = checks
+	report["failures"] = bad.size()
+	if args.has("fit-report"):
+		var f := FileAccess.open(args["fit-report"], FileAccess.WRITE)
+		if f != null:
+			f.store_string(JSON.stringify(report, "  "))
+			f.close()
+	print("fit-test: %d checks, %d failed" % [checks.size(), bad.size()])
+	quit(1 if bad.size() > 0 else 0)

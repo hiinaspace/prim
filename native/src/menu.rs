@@ -142,6 +142,12 @@ impl PrimMenu {
         self.reports.watch = if watch_json.is_empty() { None } else { Some(parse("watch", &watch_json)) };
     }
 
+    /// The client's avatar fit tools (`fit_json` is prim-view's `FitInfo`; empty: none, the Fit page is absent).
+    #[func]
+    fn sync_fit(&mut self, fit_json: GString) {
+        self.reports.fit = if fit_json.is_empty() { None } else { Some(parse("fit", &fit_json)) };
+    }
+
     /// Replace every report at once and freeze the clock at the reports' own time: the headless
     /// tests' way to show one fixture state.
     #[func]

@@ -93,6 +93,7 @@ fn activate(ui: &mut UiState, r: &Reports, id: &str, out: &mut Vec<Intent>) {
     match id {
         "tab.room" => return go_tab(ui, Tab::Room),
         "tab.theater" => return go_tab(ui, Tab::Theater),
+        "tab.fit" => return go_tab(ui, Tab::Fit),
         "tab.own" => return go_tab(ui, Tab::Own),
         "tab.volumes" => return go_tab(ui, Tab::Volumes),
         "pager.prev" | "pager.next" => {
@@ -156,6 +157,10 @@ fn activate(ui: &mut UiState, r: &Reports, id: &str, out: &mut Vec<Intent>) {
         "theater.fwd30" => out.push(Intent::WatchSeek { secs: 30.0 }),
         "theater.play" => out.push(Intent::WatchToggle),
         "theater.spatial" => out.push(Intent::WatchSpatial { on: !r.watch.as_ref().is_some_and(|w| w.spatial) }),
+        "fit.mirror" => out.push(Intent::FitMirror { on: !r.fit.as_ref().is_some_and(|f| f.mirror) }),
+        "fit.overlay" => out.push(Intent::FitOverlay { on: !r.fit.as_ref().is_some_and(|f| f.overlay) }),
+        "fit.probe" => out.push(Intent::FitProbe { on: !r.fit.as_ref().is_some_and(|f| f.probe_next) }),
+        _ if id.starts_with("fit.source.") => out.push(Intent::FitSource { source: id["fit.source.".len()..].to_string() }),
         _ => {
             if let Some(pid) = id.strip_prefix("person.").and_then(|s| s.strip_suffix(".mute")) {
                 let e = ui.settings.people.entry(pid.to_string()).or_insert(PersonVol { vol: 100.0, premute: None });

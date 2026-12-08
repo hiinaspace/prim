@@ -48,6 +48,7 @@ pub fn ready() -> Reports {
         unwired: vec![],
         room: RoomInfo::default(),
         watch: None,
+        fit: None,
         people: vec![
             Person { id: "a".into(), name: "Ana".into(), speaking: false },
             Person { id: "b".into(), name: "Bo".into(), speaking: true },

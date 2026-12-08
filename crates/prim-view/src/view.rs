@@ -303,6 +303,7 @@ pub fn pages_of(tab: Tab, r: &Reports) -> usize {
         Tab::Own => 1,
         Tab::Volumes => volume_pages(r.people.len()),
         Tab::Theater => 1,
+        Tab::Fit => 1,
         Tab::Room => {
             if r.room.phase == "in_room" && !r.room.members.is_empty() && rule!(room_pages) {
                 1 + r.room.members.len().div_ceil(MEMBERS_PER_PAGE)
@@ -428,11 +429,75 @@ fn theater_rows(r: &Reports, ui: &UiState) -> Vec<Node> {
     rows
 }
 
+/// The wrist-source choices, in the order they are offered: id suffix and label.
+pub const FIT_SOURCES: [(&str, &str); 4] = [("default", "Today's"), ("grip", "Grip"), ("aim", "Aim"), ("palm", "Palm")];
+
+fn on_off(id: &str, label: &str, on: bool, tone_on: Tone) -> Node {
+    let mut n = Node::new(id, Role::Toggle, label);
+    n.actions = vec![Action::Activate];
+    n.label = label.into();
+    n.value = Value::Bool(on);
+    n.text = format!("{label}: {}", if on { "on" } else { "off" });
+    if on {
+        n.tone = tone_on;
+    }
+    n
+}
+
+fn hand_line(h: &FitHand, name: &str) -> (String, Tone) {
+    if !h.tracked {
+        return (format!("{name}: no controller pose"), Tone::Warn);
+    }
+    let tone = if h.pos_cm > 5.0 || h.rot_deg > 25.0 { Tone::Warn } else { Tone::Normal };
+    (format!("{name}: {:.1} cm off, {:.0} deg", h.pos_cm, h.rot_deg), tone)
+}
+
+/// The Fit page: the mirror and the triads, which pose drives the wrists, how far each avatar hand
+/// is from it, the eye height, and the hand-data probe.
+fn fit_rows(r: &Reports) -> Vec<Node> {
+    let f = r.fit.clone().unwrap_or_default();
+    let mut rows = vec![];
+    rows.push(row(0, vec![(on_off("fit.mirror", "Mirror", f.mirror, Tone::Live), 1), (on_off("fit.overlay", "Pose triads", f.overlay, Tone::Live), 1)]));
+    let mut srcs = vec![];
+    for (id, label) in FIT_SOURCES {
+        let mut b = button(&format!("fit.source.{id}"), label);
+        let cur = f.source == id || (f.source.is_empty() && id == "default");
+        b.value = Value::Bool(cur);
+        if cur {
+            b.tone = Tone::Live;
+        }
+        srcs.push((b, 1));
+    }
+    rows.push(row(1, srcs));
+    let (l, lt) = hand_line(&f.left, "Left hand");
+    let (rt_text, rt) = hand_line(&f.right, "Right hand");
+    rows.push(row(2, vec![(label_node("fit.left", &l, lt), 1), (label_node("fit.right", &rt_text, rt), 1)]));
+    let eye = match (f.eye_tracked_m, f.eye_avatar_m) {
+        (Some(t), Some(a)) => (format!("Eye height: you {:.2} m, avatar {:.2} m ({:+.1} cm)", t, a, (a - t) * 100.0), if (a - t).abs() > 0.05 { Tone::Warn } else { Tone::Normal }),
+        _ => ("Eye height: no head yet".to_string(), Tone::Normal),
+    };
+    rows.push(row(3, vec![(label_node("fit.eye", &eye.0, eye.1), 1)]));
+    let probe_text = if f.probe_now {
+        format!("Probe L: {}   R: {}", if f.left.probe.is_empty() { "-" } else { &f.left.probe }, if f.right.probe.is_empty() { "-" } else { &f.right.probe })
+    } else if f.probe_next {
+        "Hand-data probe starts at the next launch".to_string()
+    } else {
+        "Hand-data probe off".to_string()
+    };
+    rows.push(row(4, vec![(on_off("fit.probe", "Hand probe (next start)", f.probe_next, Tone::Info), 1)]));
+    rows.push(row(5, vec![(label_node("fit.probe.state", &probe_text, if f.probe_now { Tone::Info } else { Tone::Normal }), 1)]));
+    rows
+}
+
 pub fn view(r: &Reports, ui: &UiState) -> UiTree {
     let ph = phase(r);
     let unavailable = matches!(ph, Phase::Unavailable(_));
     let v = r.voice.clone().unwrap_or_default();
-    let tab = if ui.tab == Tab::Theater && r.watch.is_none() { Tab::Room } else { ui.tab };
+    let tab = match ui.tab {
+        Tab::Theater if r.watch.is_none() => Tab::Room,
+        Tab::Fit if r.fit.is_none() => Tab::Room,
+        t => t,
+    };
     let pages = pages_of(tab, r);
     let page = (ui.page as usize).min(pages - 1);
 
@@ -466,6 +531,11 @@ pub fn view(r: &Reports, ui: &UiState) -> UiTree {
         } else {
             (t, tn, action_note.clone(), if action_note.is_empty() { Tone::Normal } else { Tone::Info })
         }
+    } else if tab == Tab::Fit {
+        // The one line this page has to say: what the triads mean, or why a switch did not take.
+        let st = r.fit.as_ref().map(|f| f.status.clone()).unwrap_or_default();
+        let tn = if st.starts_with("Could not") { Tone::Error } else if st.is_empty() { Tone::Normal } else { Tone::Info };
+        (String::new(), Tone::Normal, st, tn)
     } else if tab == Tab::Own || tab == Tab::Volumes {
         (text, tone, action_note.clone(), if action_note.is_empty() { Tone::Normal } else { Tone::Info })
     } else {
@@ -489,6 +559,9 @@ pub fn view(r: &Reports, ui: &UiState) -> UiTree {
     if r.watch.is_some() {
         tab_nodes.push(tab_node("tab.theater", "Theater", Tab::Theater));
     }
+    if r.fit.is_some() {
+        tab_nodes.push(tab_node("tab.fit", "Fit", Tab::Fit));
+    }
     let tabs = group("voice.tabs", "Tabs", tab_nodes);
 
     // the dev block shared by the volume and device controls
@@ -502,6 +575,7 @@ pub fn view(r: &Reports, ui: &UiState) -> UiTree {
     match tab {
         Tab::Room => rows = room_rows(r, ui, page),
         Tab::Theater => rows = theater_rows(r, ui),
+        Tab::Fit => rows = fit_rows(r),
         Tab::Own => {
             // mic
             let mic_slot = ui.slot(Control::Mic);
