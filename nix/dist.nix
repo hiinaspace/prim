@@ -25,6 +25,7 @@ let
   # libraries a shipped file may expect the host to supply (the glibc family, ALSA, libstdc++/libgcc for
   # prebuilt Steam Audio). Everything else is bundled or linked statically.
   glibcFloor = "2.34";
+  engineLibs = "libc.so.6,libm.so.6,libdl.so.2,libpthread.so.0,librt.so.1,ld-linux-x86-64.so.2";
   hostLibs = "libc.so.6,libm.so.6,libdl.so.2,libpthread.so.0,librt.so.1,ld-linux-x86-64.so.2,libasound.so.2";
 
   # ---- Godot's build SDK (nix/sdk.nix) and its gate: a C and a C++ program built inside the sandbox
@@ -54,6 +55,27 @@ let
     ${godot-sdk}/bin/${godot-sdk.triple}-gcc -O2 -o tree/hello-c hello.c -ldl -lm
     ${godot-sdk}/bin/${godot-sdk.triple}-g++ -O2 -static-libgcc -static-libstdc++ -o tree/hello-cxx hello.cc -pthread
     python3 -I ${floorSrc}/tools/check-glibc-floor.py tree --floor ${glibcFloor} --glibcxx-floor 0 --cxxabi-floor 0 --allow-needed ${hostLibs} | tee $out/report.txt
+  '';
+
+  # ---- the portable engine (nix/engine-portable.nix) and its gate: the editor binary asks the
+  # host for glibc 2.34 at most, depends on the glibc family only (every other library is dlopen'd),
+  # carries no libstdc++ version tags and exports no libstdc++ symbol (the prebuilt Steam Audio library
+  # loads the host's libstdc++.so.6, and a static copy exporting the same names would interpose on it).
+  godot-prim-portable = import ./engine-portable.nix { inherit pkgs; sdk = godot-sdk; };
+  # Same engine without link-time optimisation: a quick way (minutes, little memory) to see that the
+  # SDK toolchain and the flags work, for iterating on a build host. Not shipped.
+  godot-prim-portable-nolto = import ./engine-portable.nix { inherit pkgs; sdk = godot-sdk; extraFlags = [ "lto=none" ]; };
+  engine-floor-check = pkgs.runCommand "godot-prim-portable-floor-check" { nativeBuildInputs = [ pkgs.python3 pkgs.binutils ]; } ''
+    mkdir -p tree $out
+    cp ${godot-prim-portable}/libexec/${godot-prim-portable.binary} tree/
+    python3 -I ${floorSrc}/tools/check-glibc-floor.py tree --floor ${glibcFloor} --glibcxx-floor 0 --cxxabi-floor 0 \
+      --allow-needed ${engineLibs} | tee $out/report.txt
+    nm -D --defined-only tree/${godot-prim-portable.binary} | awk '{print $3}' > exported.txt
+    wc -l < exported.txt | sed 's/^/exported dynamic symbols: /' | tee -a $out/report.txt
+    if grep -E '^_Z(St|NSt|NKSt|N9__gnu_cxx|Sd|Ss|SaIc|Sa|So|Si)|^__cxa_|^_ZTVN10__cxxabiv|^_ZTISt|^_ZTSSt' exported.txt > bad.txt; then
+      echo "FAIL: exported libstdc++ symbols (they would interpose on the host libstdc++):"; head -20 bad.txt; exit 1
+    fi
+    echo "no exported libstdc++/cxxabi symbols" | tee -a $out/report.txt
   '';
 
   # ---- sources
@@ -300,7 +322,7 @@ let
   default = release { };
 in {
   packages.${system} = {
-    inherit godot-sdk sdk-hello-check;
+    inherit godot-sdk sdk-hello-check godot-prim-portable godot-prim-portable-nolto engine-floor-check;
     inherit (default) godot-prim video prim prim-native content binaries package package-stamped portable-prim portable-prim-native portable-floor-check;
   };
   lib.${system}.release = release;
