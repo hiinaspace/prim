@@ -27,9 +27,11 @@ import sys
 import zipfile
 from pathlib import Path
 
-# "/nix/" anywhere, or a bare "/nix" that ends a path: followed by NUL, whitespace, a quote or a list
-# separator. Any other byte after "/nix" is only data that happens to spell it (a compressed table).
-PAT = re.compile(rb"/nix(?:/|(?=[\x00\s\"'`:;,)\]>}]|$))")
+# "/nix/" anywhere, or a bare "/nix" that ends a path or that a script completes at run time: followed by NUL,
+# whitespace, a quote, a list separator, or one of $ { ( * \ (shell expansion: /nix${p:-/profiles}/bin is
+# /nix/profiles/bin once run). Any other byte after "/nix" is only data that happens to spell it (a compressed
+# table, or a word such as /nixos in prose).
+PAT = re.compile(rb"/nix(?:/|(?=[\x00\s\"'`:;,)\]>}${(*\\]|$))")
 HOME = re.compile(rb"/(?:home|Users)/[A-Za-z0-9_.-]+/")
 # the one literal exempted: a comment in mpv's bundled Lua, not a path. Only this exact string is removed
 # before counting, so any other path under the same directory is still a finding.
