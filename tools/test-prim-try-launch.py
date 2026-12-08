@@ -52,6 +52,26 @@ with tempfile.TemporaryDirectory() as d:
     check("a new bundle with a working `prim open` launches through it", bool(r) and r[1] == "open", r)
     check("a bundle from before `prim open` gets the fallback (None)", cmd(old, silent) is None)
 
+# A bundle whose run-client is missing or unreadable says nothing: fail closed, never a bare engine.
+with tempfile.TemporaryDirectory() as d:
+    d = Path(d)
+    (d / "none").mkdir()
+    (d / "unreadable/tools/run-client").mkdir(parents=True)  # a directory: read_text fails
+    for name in ("none", "unreadable"):
+        try:
+            r = pt.session_open_cmd(d / name, {"PRIM_BIN": "/bin/true", "PRIM_GODOT": "godot"}, [])
+            check(f"a bundle with a {name} run-client is an error, not the dev fallback", False, f"returned {r}")
+        except SystemExit:
+            check(f"a bundle with a {name} run-client is an error, not the dev fallback", True)
+
+# The test launchers' parent-death hooks re-check the parent after arming (the fork-to-prctl race).
+import re, subprocess
+for f in ("test-window-hide.py", "test-session-survive.py"):
+    m = re.search(r"def die_with_parent\(\):.*?\n\n\n", (ROOT / "tools" / f).read_text(), re.S)
+    code = "import os, signal\n_TEST_PID = 1  # not our parent: as if the real parent died before the prctl\n" + m.group(0) + "die_with_parent()\nprint('survived')\n"
+    r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    check(f"{f}: the tie hook exits when its parent already changed", r.returncode == 1 and "survived" not in r.stdout, (r.returncode, r.stdout))
+
 src = (ROOT / "tools/prim-try").read_text()
 check("--pair puts --keep-session on the window's command line", '[*a.rest, "--keep-session"]' in src)
 check("--pair puts no keep-session variable in the sessions' environment", 'e["PRIM_CLOSE_KEEPS_SESSION"]' not in src)

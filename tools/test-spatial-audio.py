@@ -12,6 +12,7 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 import ctypes, shutil, signal, sys
+_ME = os.getpid()
 pulseaudio = shutil.which('pulseaudio')
 if not pulseaudio:
     sys.exit('test-spatial-audio: needs `pulseaudio` to start a private sound server; refusing to load a module into the desktop sound server')
@@ -34,7 +35,7 @@ server = subprocess.Popen(
      '-L', f'module-native-protocol-unix socket={psock}',
      '-L', f'module-null-sink sink_name={sink} rate=48000 channels=2 norewinds=1'],
     env=penv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
-    preexec_fn=lambda: ctypes.CDLL(None).prctl(1, signal.SIGKILL))  # dies with this script
+    preexec_fn=lambda: (ctypes.CDLL(None).prctl(1, signal.SIGKILL), None if os.getppid() == _ME else os._exit(1)))  # dies with this script
 try:
     for _ in range(100):
         if psock.exists():

@@ -831,8 +831,10 @@ fn hide_is_refused_from_any_process_but_the_window_the_session_started() {
     rig.show();
     rig.wait_client();
     rig.call(SessionRequest::WindowReport { visible: true });
-    let st = rig.call(SessionRequest::HideWindow); // from this test process, which is not the window
-    assert!(st.window.want_visible, "a hide from a process that is not the window was accepted");
+    // From this test process, which is not the window: an error, not a status it could read as leave.
+    let r = rig.client().call(&SessionRequest::HideWindow);
+    assert!(r.is_err(), "a hide from a process that is not the window got a success reply: {r:?}");
+    assert!(rig.status().window.want_visible, "a hide from a process that is not the window was accepted");
 }
 
 /// ... and accepted from the window process itself: here the window is `prim ctl session hide`

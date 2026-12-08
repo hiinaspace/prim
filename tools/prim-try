@@ -857,11 +857,15 @@ def client_cmd(build: Path, env: dict, xr: bool, rest: list[str]) -> list[str]:
 
 def bundle_has_open(build: Path) -> bool:
     """Decided from the bundle's own files, not from running its binary: its run-client uses
-    `prim open` from the commit that introduced it."""
+    `prim open` from the commit that introduced it. Only a run-client that is read and does not
+    use it identifies a bundle from before `prim open` (False, the dev fallback). One that is
+    missing or unreadable says nothing, so this fails closed: no bare engine."""
+    runner = build / "tools/run-client"
     try:
-        return "open --wait" in (build / "tools/run-client").read_text()
-    except OSError:
-        return False
+        text = runner.read_text()
+    except OSError as e:
+        die(f"cannot tell whether this bundle has `prim open` ({runner}: {e}); not starting a bare engine")
+    return "open --wait" in text
 
 
 def session_open_cmd(build: Path, env: dict, rest: list[str], xr: bool = False) -> list[str] | None:

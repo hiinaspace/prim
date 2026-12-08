@@ -1,0 +1,52 @@
+//! A test-only environment hook must not work in a release build.
+//!
+//! Every hook that fakes or lifts something the product depends on (a live tray, who may hide the
+//! window, killing the session mid-launch) is read through `prim_session::test_hook`, which is
+//! `None` without debug assertions. This test fails on a raw `env::var` read of such a name in the
+//! session or `prim` sources, and (when the tests themselves run in release) on a hook that
+//! answers.
+
+use std::path::Path;
+
+/// Names that are read raw on purpose: they only add logging or a pause, or suppress something.
+const ALLOWED: &[&str] = &["PRIM_SESSION_VOICE_TEST", "PRIM_UI_VOICE_TEST", "PRIM_DAEMON_TEST_SLEEP", "PRIM_WINDOWS_TEST_DIR"];
+
+fn scan(dir: &Path, bad: &mut Vec<String>) {
+    for e in std::fs::read_dir(dir).unwrap().flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            scan(&p, bad);
+        } else if p.extension().is_some_and(|x| x == "rs") {
+            let text = std::fs::read_to_string(&p).unwrap();
+            for (n, line) in text.lines().enumerate() {
+                let t = line.trim_start();
+                if t.starts_with("//") || !line.contains("env::var") {
+                    continue;
+                }
+                for part in line.split('"').skip(1).step_by(2) {
+                    let hook = part.starts_with("PRIM_")
+                        && (part.contains("TEST") || part.contains("FROM_ANY") || part.contains("PRIVATE_BUS"));
+                    if hook && !ALLOWED.contains(&part) {
+                        bad.push(format!("{}:{}: {part} is read with a raw env::var; use prim_session::test_hook", p.display(), n + 1));
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn no_test_hook_is_read_raw() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let mut bad = vec![];
+    scan(&root.join("prim-session/src"), &mut bad);
+    scan(&root.join("prim/src"), &mut bad);
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+#[test]
+fn the_hook_reader_answers_only_with_debug_assertions() {
+    std::env::set_var("PRIM_SESSION_HIDE_FROM_ANY", "1");
+    let got = prim_session::test_hook("PRIM_SESSION_HIDE_FROM_ANY");
+    assert_eq!(got.is_some(), cfg!(debug_assertions));
+}

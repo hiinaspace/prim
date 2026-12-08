@@ -253,7 +253,9 @@ func hide_window() -> void:
 		var w: Dictionary = d.get("window", {})
 		if _quitting:
 			return
-		if d.get("ok", false) and d.get("tray_live", false) and not w.get("want_visible", true):
+		# Only an ok reply (the session answers anyone else with an error) that says the hide is
+		# in effect counts; anything else is a close with no tray.
+		if d.get("ok", false) == true and d.get("tray_live", false) == true and w.get("want_visible", true) == false:
 			_minimize()
 			_apply_session(d)
 		else:

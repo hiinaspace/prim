@@ -21,6 +21,18 @@
 ))]
 compile_error!("a mutant-* feature of prim-session is on in a build without debug assertions; these features are for tests only");
 
+/// The value of a test-only environment hook (a fake live tray, a private tray bus, hiding from any
+/// caller). Only a build with debug assertions honours it: in a release build it is always `None`,
+/// so setting the variable on a shipped binary does nothing. Every such hook is read through this
+/// function; `tests/test_hooks.rs` fails on a raw read.
+pub fn test_hook(name: &str) -> Option<std::ffi::OsString> {
+    if cfg!(debug_assertions) {
+        std::env::var_os(name)
+    } else {
+        None
+    }
+}
+
 mod daemon;
 mod procs;
 pub mod tray;
@@ -199,19 +211,25 @@ impl Control {
     /// Only the window process this session started may ask: the caller is identified by the
     /// kernel (the peer of the socket), not by anything it says or inherited. A second engine
     /// that copied a session window's environment is therefore not a hideable window; its close
-    /// quits. `PRIM_SESSION_HIDE_FROM_ANY=1` (tests of the session alone) lifts the check.
-    pub fn hide_window(&self, peer: Option<u32>) -> SessionStatus {
+    /// quits. `PRIM_SESSION_HIDE_FROM_ANY=1` (tests of the session alone, debug builds only) lifts the check.
+    /// A refused caller gets an error reply.
+    pub fn hide_window(&self, peer: Option<u32>) -> Result<SessionStatus, String> {
         if cfg!(feature = "mutant-hide-leaves-room") {
             let _ = self.leave();
         }
         let mut s = self.lock();
-        let allowed = std::env::var_os("PRIM_SESSION_HIDE_FROM_ANY").is_some_and(|v| v == "1")
+        let allowed = test_hook("PRIM_SESSION_HIDE_FROM_ANY").is_some_and(|v| v == "1")
             || cfg!(feature = "mutant-hide-from-anyone")
             || peer.is_some_and(|p| s.window.is_child(p));
-        if tray::live() && allowed {
+        if !allowed {
+            // An error, not a status: a caller that is not the window must not be able to read
+            // anything in the reply as permission to hide.
+            return Err("hide refused: only the window process this session started may hide itself".into());
+        }
+        if tray::live() {
             s.window.hide();
         }
-        status_of(&s)
+        Ok(status_of(&s))
     }
 
     /// The client's report of its own window (see `window`).
@@ -484,7 +502,7 @@ fn handle(c: &Control, req: SessionRequest, peer: Option<u32>) -> Result<Session
         }
         VoiceSetting { what, id, key, cdb } => c.voice_setting(&what, id, key, cdb),
         ShowWindow { launch } => c.show_window(launch),
-        HideWindow => Ok(c.hide_window(peer)),
+        HideWindow => c.hide_window(peer),
         WindowReport { visible } => Ok(c.window_report(visible)),
         Quit => Ok(c.quit()),
         LeaveQuit => Ok(c.leave_and_quit_later()),

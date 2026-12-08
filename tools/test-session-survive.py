@@ -147,10 +147,15 @@ def learn_supervisors():
             remember(int(w[4]))
 
 
+_TEST_PID = os.getpid()
+
+
 def die_with_parent():
     """In a child, before exec: the kernel kills it when this script dies."""
     import ctypes
     ctypes.CDLL(None, use_errno=True).prctl(1, signal.SIGKILL)  # PR_SET_PDEATHSIG
+    if os.getppid() != _TEST_PID:  # the parent died between fork and the prctl: its signal will never come
+        os._exit(1)
 
 
 def ppid_of(pid):

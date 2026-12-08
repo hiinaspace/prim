@@ -85,7 +85,7 @@ fn run_foreground(socket: &std::path::Path, launch: ClientLaunch) -> Result<Exit
         std::thread::sleep(Duration::from_millis(50));
     }
     // Test hook (tests/tray.rs): the session dies between "ready" and "show the window".
-    if std::env::var_os("PRIM_OPEN_TEST_KILL_SESSION").is_some_and(|v| v == "1") {
+    if prim_session::test_hook("PRIM_OPEN_TEST_KILL_SESSION").is_some_and(|v| v == "1") {
         let _ = child.kill();
         let _ = child.wait();
     }
