@@ -1,0 +1,7 @@
+[
+  {"id": "8a", "name": "Theater 8A", "file": "theater_8a.glb", "detail": "flat planes, bevelled; glow from joints"},
+  {"id": "8b", "name": "Theater 8B", "file": "theater_8b.glb", "detail": "bigger chips, cleavage terraces"},
+  {"id": "r2", "name": "Rock R2", "file": "rock_r2.glb", "detail": "rhombohedral blocks, plainest"},
+  {"id": "r3", "name": "Rock R3 plain", "file": "rock_r3.glb", "detail": "cave rock, ornaments hidden", "hide": ["Ornament_girih_filigree", "Ornament_muqarnas_ca"]},
+  {"id": "r3o", "name": "Rock R3 ornamented", "file": "rock_r3.glb", "detail": "R3 with the rib and muqarnas ornaments"}
+]

@@ -40,7 +40,9 @@ def export_pack(*, client: Path, godot: Path, mpv: Path, video_ext: Path, native
             f.chmod(0o755)  # store copies are read-only; the editor and the importer write beside them
         if not sample_avatar:
             shutil.rmtree(src / "avatar/models", ignore_errors=True)
-        for raw in RAW_FILES:
+        # the try-only branch ships its theater variants as raw files too (client/room/worlds/)
+        extra = [str(f.relative_to(src)) for f in sorted((src / "room/worlds").glob("*")) if f.suffix in (".glb", ".json")]
+        for raw in RAW_FILES + extra:
             (src / (raw + ".import")).write_text('[remap]\n\nimporter="keep"\n')
         home = scratch / "home"
         home.mkdir(exist_ok=True)
