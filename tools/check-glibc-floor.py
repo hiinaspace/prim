@@ -27,6 +27,10 @@ any other library a file depends on (DT_NEEDED, or the file name of one of its v
 path such as a /nix/store one never matches a bare name) is a finding. This is the host-library allowlist.
 GLIBCXX and CXXABI are enforced only when their floor option is given; they are always printed.
 
+Scope: the gate guards against accidents of our own toolchain, not against hand-crafted hostile ELF files.
+Inconsistent mappings (PT_DYNAMIC p_offset disagreeing with p_vaddr, overlapping PT_LOADs) are out of scope; the
+file is read through its PT_LOAD segments by virtual address, as for a consistently laid-out file.
+
 Exit 0 clean, 1 on a finding or an unreadable ELF, 2 on a usage problem or when DIR holds no ELF file.
 What is not covered is printed at the end: dlopen()ed libraries, whose names are not in the file at all.
 """
@@ -41,6 +45,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 PT_LOAD, PT_DYNAMIC, PT_INTERP = 1, 2, 3
+EM_X86_64 = 62
 DT_NULL, DT_NEEDED, DT_HASH, DT_STRTAB, DT_SYMTAB, DT_STRSZ = 0, 1, 4, 5, 6, 10
 DT_VERNEED, DT_VERNEEDNUM, DT_VERSYM, DT_GNU_HASH = 0x6FFFFFFE, 0x6FFFFFFF, 0x6FFFFFF0, 0x6FFFFEF5
 VER_FLG_WEAK = 2
@@ -62,6 +67,7 @@ class Info:
     symbols: dict = field(default_factory=dict)   # (family, version) -> [undefined symbol names]
     libs: set = field(default_factory=set)        # sonames the file depends on (DT_NEEDED, and the file names of its version needs)
     other: list = field(default_factory=list)     # version names of non-glibc libraries (listed, not enforced)
+    defined: list = None                          # names of the defined dynamic symbols (None: the symbol table could not be sized)
     dynamic: bool = False                         # the file has a PT_DYNAMIC that was read to the end
     error: str = ""
 
@@ -94,6 +100,9 @@ def analyze(path: Path):
             info = Info(path)
             if len(head) < 64 or head[4] != 2 or head[5] != 1:
                 info.error = "not ELF64 little-endian: not checked"
+                return info
+            if struct.unpack_from("<H", head, 0x12)[0] != EM_X86_64:
+                info.error = "not an x86-64 ELF file: not checked"
                 return info
             try:
                 return _analyze64(fh, head, info)
@@ -178,21 +187,32 @@ def _analyze64(fh, head, info: Info) -> Info:
     for off in needed:
         info.libs.add(cstr(off))
 
-    by_index = {}  # version index -> (family, version)
+    by_index = {}  # version index -> (family, version) for the families we classify
+    all_index = set()  # every version index a VERNEED record defines (ALSA_0.9 and the like too)
     nverneed = tags.get(DT_VERNEEDNUM, 0)
+    if DT_VERNEED in tags and not nverneed:
+        raise ValueError("DT_VERNEED without DT_VERNEEDNUM (or a zero count)")
+    if nverneed and DT_VERNEED not in tags:
+        raise ValueError("DT_VERNEEDNUM without DT_VERNEED")
     if nverneed:
-        if DT_VERNEED not in tags:
-            raise ValueError("DT_VERNEEDNUM without DT_VERNEED")
+        # Follow the chains as the loader does (vn_next, vna_next until zero); a count that disagrees is an error.
         vaddr = tags[DT_VERNEED]
-        pos = 0
-        for _ in range(nverneed):
+        pos, nrec = 0, 0
+        while True:
+            nrec += 1
+            if nrec > 100000:
+                raise ValueError("version-need chain does not end")
             _v, cnt, vfile, aux, nxt = struct.unpack("<HHIII", read_at(vaddr + pos, 16))
             vfile_name = cstr(vfile)
             info.libs.add(vfile_name)
-            ap = pos + aux
-            for _ in range(cnt):
+            ap, naux = pos + aux, 0
+            while True:
+                naux += 1
+                if naux > 100000:
+                    raise ValueError("version-need auxiliary chain does not end")
                 _h, flags, other, name, anext = struct.unpack("<IHHII", read_at(vaddr + ap, 16))
                 vname = cstr(name)
+                all_index.add(other & 0x7FFF)
                 cls = classify(vname)
                 if cls is None:
                     if GLIBC_FILES.match(vfile_name) or OWN_PREFIX.match(vname):
@@ -207,45 +227,57 @@ def _analyze64(fh, head, info: Info) -> Info:
                     if flags & VER_FLG_WEAK:
                         info.weak.add((fam, ver))
                     by_index[other & 0x7FFF] = (fam, ver)
-                ap += anext
                 if not anext:
                     break
-            pos += nxt
+                ap += anext
+            if naux != cnt:
+                raise ValueError(f"version-need record for {vfile_name} says {cnt} versions but its chain has {naux}")
             if not nxt:
                 break
+            pos += nxt
+        if nrec != nverneed:
+            raise ValueError(f"DT_VERNEEDNUM says {nverneed} records but the chain has {nrec}")
 
-    # Symbol names, to point a failure at what to rebuild. Best effort: the floor does not depend on it.
-    try:
-        if by_index and DT_VERSYM in tags and DT_SYMTAB in tags:
-            nsyms = 0
-            if DT_HASH in tags:
-                nsyms = struct.unpack("<II", read_at(tags[DT_HASH], 8))[1]
-            elif DT_GNU_HASH in tags:
-                g = tags[DT_GNU_HASH]
-                nb, symoff, bloom, _sh = struct.unpack("<IIII", read_at(g, 16))
-                buckets = struct.unpack(f"<{nb}I", read_at(g + 16 + bloom * 8, nb * 4))
-                last = max(buckets, default=0)
-                if last >= symoff:
-                    chain = g + 16 + bloom * 8 + nb * 4
-                    while True:
-                        if struct.unpack("<I", read_at(chain + (last - symoff) * 4, 4))[0] & 1:
-                            break
-                        last += 1
-                    nsyms = last + 1
-                else:
-                    nsyms = symoff
-            syms = read_at(tags[DT_SYMTAB], nsyms * 24)
-            vs = read_at(tags[DT_VERSYM], nsyms * 2)
-            for i in range(1, nsyms):
-                name_off, _i, _o, shndx, _v, _s = struct.unpack_from("<IBBHQQ", syms, i * 24)
-                if shndx != 0:
-                    continue
-                idx, = struct.unpack_from("<H", vs, 2 * i)
-                key = by_index.get(idx & 0x7FFF)
-                if key:
-                    info.symbols.setdefault(key, []).append(cstr(name_off))
-    except (struct.error, ValueError, IndexError):
-        pass
+    # The dynamic symbols: each undefined one's version index must resolve to a record, and the names of the
+    # undefined ones are kept per version (to point a failure at what to rebuild) and of the defined ones (exports).
+    # Nothing here is best effort: a table that cannot be read is an error.
+    nsyms = None
+    if DT_SYMTAB in tags:
+        if DT_HASH in tags:
+            nsyms = struct.unpack("<II", read_at(tags[DT_HASH], 8))[1]
+        elif DT_GNU_HASH in tags:
+            g = tags[DT_GNU_HASH]
+            nb, symoff, bloom, _sh = struct.unpack("<IIII", read_at(g, 16))
+            buckets = struct.unpack(f"<{nb}I", read_at(g + 16 + bloom * 8, nb * 4))
+            last = max(buckets, default=0)
+            if last >= symoff:
+                chain = g + 16 + bloom * 8 + nb * 4
+                while True:
+                    if struct.unpack("<I", read_at(chain + (last - symoff) * 4, 4))[0] & 1:
+                        break
+                    last += 1
+                nsyms = last + 1
+            else:
+                nsyms = symoff
+    if nsyms is not None:
+        syms = read_at(tags[DT_SYMTAB], nsyms * 24)
+        vs = read_at(tags[DT_VERSYM], nsyms * 2) if DT_VERSYM in tags else None
+        info.defined = []
+        for i in range(1, nsyms):
+            name_off, _i, _o, shndx, _v, _s = struct.unpack_from("<IBBHQQ", syms, i * 24)
+            if shndx != 0:
+                info.defined.append(cstr(name_off))
+                continue
+            if vs is None:
+                continue
+            idx = struct.unpack_from("<H", vs, 2 * i)[0] & 0x7FFF
+            if idx <= 1:
+                continue
+            if idx not in all_index:
+                raise ValueError(f"undefined symbol {cstr(name_off)} has version index {idx}, which no version record defines")
+            key = by_index.get(idx)
+            if key:
+                info.symbols.setdefault(key, []).append(cstr(name_off))
     return info
 
 

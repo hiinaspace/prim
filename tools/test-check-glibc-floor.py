@@ -16,7 +16,8 @@ import os
 TOOL = Path(os.environ.get("CHECK_GLIBC_FLOOR_TOOL") or Path(__file__).resolve().parent / "check-glibc-floor.py")
 
 
-def build_elf(needs, undefined=(), little=True, elf_class=2, dt_needed=None, ptdyn=True, interp=False, end_marker=True, split=False):
+def build_elf(needs, undefined=(), little=True, elf_class=2, dt_needed=None, ptdyn=True, interp=False, end_marker=True, split=False,
+              defined=(), machine=62, verneednum=None, cnt_override=None, versym_index=None):
     """A minimal ELF64 shared object laid out the way the loader reads it: program headers (one PT_LOAD over the
     whole file, vaddr = file offset, and a PT_DYNAMIC) and the tables its DT_* entries name. There is no section
     header table at all, which is what a hostile or stripped file may look like.
@@ -25,6 +26,8 @@ def build_elf(needs, undefined=(), little=True, elf_class=2, dt_needed=None, ptd
     undefined: list of (symbol name, version name or None).
     dt_needed: list of DT_NEEDED sonames (None for none).
     ptdyn: False drops the PT_DYNAMIC program header; interp adds a PT_INTERP.
+    defined: names of defined dynamic symbols. machine: e_machine. verneednum / cnt_override: lie about DT_VERNEEDNUM
+    (False omits the entry) or the first record's vn_cnt. versym_index: {symbol name: raw VERSYM value}.
     split: two adjacent PT_LOADs (cut inside the string table), the way patchelf lays a file out after set-rpath.
     """
     assert little
@@ -42,7 +45,7 @@ def build_elf(needs, undefined=(), little=True, elf_class=2, dt_needed=None, ptd
         file_off = s(soname)
         aux_off = 16
         vn_next = 16 + 16 * len(versions) if fi < len(needs) - 1 else 0
-        verneed += struct.pack("<HHIII", 1, len(versions), file_off, aux_off, vn_next)
+        verneed += struct.pack("<HHIII", 1, cnt_override if (cnt_override is not None and fi == 0) else len(versions), file_off, aux_off, vn_next)
         for vi, (vname, weak) in enumerate(versions):
             index[vname] = other
             anext = 16 if vi < len(versions) - 1 else 0
@@ -53,8 +56,11 @@ def build_elf(needs, undefined=(), little=True, elf_class=2, dt_needed=None, ptd
     versym = bytearray(struct.pack("<H", 0))
     for name, ver in undefined:
         dynsym += struct.pack("<IBBHQQ", s(name), 0x12, 0, 0, 0, 0)  # GLOBAL FUNC, shndx 0 = undefined
-        versym += struct.pack("<H", index[ver] if ver else 1)
-    nsyms = 1 + len(undefined)
+        versym += struct.pack("<H", (versym_index or {}).get(name, index[ver] if ver else 1))
+    for name in defined:
+        dynsym += struct.pack("<IBBHQQ", s(name), 0x12, 0, 1, 0x1000, 0)
+        versym += struct.pack("<H", 1)
+    nsyms = 1 + len(undefined) + len(defined)
     hashtab = struct.pack("<II", 1, nsyms) + struct.pack("<I", 0) + struct.pack("<I", 0) * nsyms  # nbucket 1, nchain nsyms
 
     phnum = 1 + (1 if split else 0) + (1 if ptdyn else 0) + (1 if interp else 0)
@@ -79,7 +85,11 @@ def build_elf(needs, undefined=(), little=True, elf_class=2, dt_needed=None, ptd
     for off in needed_offs:
         dynamic += struct.pack("<qQ", 1, off)
     for tag, val in ((4, where["hash"]), (5, where["dynstr"]), (10, len(strtab)), (6, where["dynsym"]),
-                     (0x6FFFFFF0, where["versym"]), (0x6FFFFFFE, where["verneed"]), (0x6FFFFFFF, len(needs))):
+                     (0x6FFFFFF0, where["versym"]), (0x6FFFFFFE, where["verneed"]), (0x6FFFFFFF, len(needs) if verneednum is None else verneednum)):
+        if tag == 0x6FFFFFFF and (verneednum is False or (verneednum is None and not needs)):
+            continue
+        if tag == 0x6FFFFFFE and not needs:
+            continue
         dynamic += struct.pack("<qQ", tag, val)
     dynamic += struct.pack("<qQ", 0 if end_marker else 0x7FFFFFFF, 0)
     off = where["dynamic"] - body_start
@@ -96,7 +106,7 @@ def build_elf(needs, undefined=(), little=True, elf_class=2, dt_needed=None, ptd
     if interp:
         phs += struct.pack("<IIQQQQQQ", 3, 4, 0, 0, 0, 0, 0, 1)
     header = bytearray(b"\x7fELF" + bytes([elf_class, 1, 1, 0]) + bytes(8))
-    header += struct.pack("<HHIQQQIHHHHHH", 3, 62, 1, 0, 64, 0, 0, 64, 56, phnum, 64, 0, 0)
+    header += struct.pack("<HHIQQQIHHHHHH", 3, machine, 1, 0, 64, 0, 0, 64, 56, phnum, 64, 0, 0)
     return bytes(header) + phs + bytes(body)
 
 
@@ -382,6 +392,53 @@ class Expect(Fixtures):
         r = run(self.dir, "--floor", "2.34", "--expect", "prim")
         self.assertEqual(r.returncode, 1)
         self.assertIn("could not be checked", r.stdout)
+
+
+class LoaderWalk(Fixtures):
+    """What the loader would do with the file, where the first reviewers' hand-built files differ from a clean one."""
+
+    def info(self, name, **kw):
+        return load_tool().analyze(self.write(name, build_elf(**kw)))
+
+    def test_a_non_x86_64_file_is_an_error(self):
+        i = self.info("arm.so", needs=OK2, machine=183)  # EM_AARCH64
+        self.assertIn("x86-64", i.error)
+
+    def test_aux_chain_longer_than_vn_cnt_is_an_error(self):
+        # vn_cnt says 1 (GLIBC_2.34) but vna_next leads on to GLIBC_2.38: the loader follows the link
+        i = self.info("c.so", needs=[("libc.so.6", [("GLIBC_2.34", False), ("GLIBC_2.38", False)])], cnt_override=1)
+        self.assertTrue(i.error)
+
+    def test_record_chain_longer_than_verneednum_is_an_error(self):
+        i = self.info("n.so", needs=[("libc.so.6", [("GLIBC_2.34", False)]), ("libm.so.6", [("GLIBC_2.38", False)])], verneednum=1)
+        self.assertTrue(i.error)
+
+    def test_verneed_without_a_count_is_an_error(self):
+        for count in (False, 0):
+            with self.subTest(count=count):
+                i = self.info("z.so", needs=OK2, verneednum=count)
+                self.assertTrue(i.error)
+
+    def test_a_consistent_chain_still_reads(self):
+        i = self.info("ok.so", needs=[("libc.so.6", [("GLIBC_2.34", False), ("GLIBC_2.17", False)]), ("libm.so.6", [("GLIBC_2.2.5", False)])])
+        self.assertFalse(i.error)
+        self.assertEqual(i.max["GLIBC"], (2, 34))
+
+    def test_undefined_symbol_with_unresolvable_version_index_is_an_error(self):
+        i = self.info("v.so", needs=OK2, undefined=[("foo", "GLIBC_2.34")], versym_index={"foo": 7})
+        self.assertIn("version index 7", i.error)
+
+    def test_hidden_bit_is_masked_when_resolving(self):
+        i = self.info("h.so", needs=OK2, undefined=[("foo", "GLIBC_2.34")], versym_index={"foo": 0x8002})
+        self.assertFalse(i.error)
+        self.assertEqual(i.symbols[("GLIBC", (2, 34))], ["foo"])
+
+    def test_defined_symbols_are_listed(self):
+        i = self.info("d.so", needs=OK2, defined=["main", "x"], undefined=[("foo", "GLIBC_2.34")])
+        self.assertEqual(i.defined, ["main", "x"])
+
+
+OK2 = [("libc.so.6", [("GLIBC_2.34", False)])]
 
 
 if __name__ == "__main__":
