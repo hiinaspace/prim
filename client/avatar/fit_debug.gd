@@ -260,9 +260,10 @@ func _probe_of(side: String) -> String:
 		XRHandTracker.HAND_TRACKING_SOURCE_NOT_TRACKED:
 			src = "not tracked"
 	var n := 0
-	for j in XRHandTracker.HAND_JOINT_MAX:
-		if int(t.get_hand_joint_flags(j)) & XRHandTracker.HAND_JOINT_FLAG_POSITION_VALID != 0:
-			n += 1
+	if t.has_tracking_data: # a tracker with no data has no valid joints, whatever its flags hold
+		for j in XRHandTracker.HAND_JOINT_MAX:
+			if int(t.get_hand_joint_flags(j)) & XRHandTracker.HAND_JOINT_FLAG_POSITION_VALID != 0:
+				n += 1
 	return "%s, %d joints%s" % [src, n, "" if t.has_tracking_data else ", no data"]
 
 

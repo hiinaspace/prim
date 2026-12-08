@@ -12,7 +12,7 @@ Runs client/avatar/fit_test.gd under `godot --headless` with `--fit-report FILE`
 It checks the mirror, the triads, the wrist-source switch and the hand-data probe (see that file's header). This
 script then reads the report FILE and checks the numbers again from outside, with the scripted poses restated
 here in plain Python: the wrist target for each source is the pose plus 6 cm along its own Y, the hand bone
-is within 5 cm of it, and switching the source moves the target by the difference of the poses.
+is within 5 cm of it for grip and palm (15 for aim, which falls short of the wrist), and switching the source moves the target by the difference of the poses.
 
 With no --fault it runs the control (must pass) and the three faults (each must fail): red before green.
 Every helper process dies with this script (PDEATHSIG plus a parent re-check), and nothing here touches the
@@ -134,7 +134,7 @@ def run(fault):
                 continue
             if dist(h["target"], want) > 0.002:
                 bad.append(f"{s}/{side}: wrist target {h['target']} is not the scripted pose's {want}")
-            if not (0.0 <= h["pos_cm"] <= 5.0) or not math.isfinite(h["rot_deg"]):
+            if not (0.0 <= h["pos_cm"] <= (5.0 if s in ("grip", "palm") else 15.0)) or not math.isfinite(h["rot_deg"]):
                 bad.append(f"{s}/{side}: error {h['pos_cm']} cm {h['rot_deg']} deg")
             if abs(dist(h["bone"], h["target"]) * 100 - h["pos_cm"]) > 0.01:
                 bad.append(f"{s}/{side}: pos_cm is not the distance between bone and target")

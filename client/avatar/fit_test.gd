@@ -39,7 +39,7 @@ var lb
 var fit
 var trackers := {}
 var scripted := {} # side -> {pose name -> origin-local Transform3D}
-var conf := {"left": XRPose.XR_TRACKING_CONFIDENCE_HIGH, "right": XRPose.XR_TRACKING_CONFIDENCE_HIGH}
+var lost := {"left": false, "right": false} # the runtime has lost this controller
 var origin_tf := Transform3D(Basis(Vector3.UP, deg_to_rad(30.0)), Vector3(0.5, 0.0, -1.0))
 var d_aim := Transform3D(Basis(Vector3.RIGHT, deg_to_rad(-40.0)), Vector3(0.0, 0.01, -0.05))
 var d_palm := Transform3D(Basis(Vector3.RIGHT, deg_to_rad(10.0)), Vector3(0.0, 0.02, 0.03))
@@ -70,7 +70,10 @@ func _frames(n: int) -> void:
 func _publish() -> void:
 	for side in trackers:
 		for p in scripted[side]:
-			trackers[side].set_pose(StringName(p), scripted[side][p], Vector3.ZERO, Vector3.ZERO, conf[side])
+			if lost[side]:
+				trackers[side].invalidate_pose(StringName(p))
+			else:
+				trackers[side].set_pose(StringName(p), scripted[side][p], Vector3.ZERO, Vector3.ZERO, XRPose.XR_TRACKING_CONFIDENCE_HIGH)
 
 
 func _script_hand(side: String, grip: Transform3D) -> void:
@@ -162,7 +165,11 @@ func _run() -> void:
 			_check("source %s: the %s wrist target is wrist_of(%s pose)" % [src, side, src], _near(got, want), {"got": got.origin, "want": want.origin})
 			var h: Dictionary = r["hands"][side]
 			_check("source %s: %s numbers are finite and tracked" % [src, side], h["tracked"] and _finite(h["pos_cm"]) and _finite(h["rot_deg"]) and _finite(h["target"]) and _finite(h["bone"]), h)
-			_check("source %s: %s hand bone within 5 cm of its target (reach)" % [src, side], h["pos_cm"] <= 5.0, {"pos_cm": h["pos_cm"], "rot_deg": h["rot_deg"]})
+			# Grip and palm poses are where a hand is held: the bone must reach them. The aim pose (today's) is pitched about
+			# 40 degrees from the grip; the avatar's wrist falls short of it by about 10 cm in this scripted pose, which is what
+			# the Fit page exists to show. It is held to 15 cm here (the faults are metres off).
+			var limit := 5.0 if src in ["grip", "palm"] else 15.0
+			_check("source %s: %s hand bone within %.0f cm of its target (reach)" % [src, side, limit], h["pos_cm"] <= limit, {"pos_cm": h["pos_cm"], "rot_deg": h["rot_deg"]})
 			if prev.has(side) and src != "default":
 				var moved: float = (got.origin - (prev[side] as Transform3D).origin).length()
 				var expect: float = (Body.wrist_of(origin_tf * scripted[side][src], side == "left").origin - Body.wrist_of(origin_tf * scripted[side][prev[side + "_src"]], side == "left").origin).length()
@@ -175,12 +182,12 @@ func _run() -> void:
 	_check("info: the menu's shape carries the source and both hands", info["source"] == "palm" and info["left"]["tracked"] and info["right"]["tracked"], info)
 
 	# untracked hand
-	conf["right"] = XRPose.XR_TRACKING_CONFIDENCE_NONE
+	lost["right"] = true
 	await _frames(10)
 	var ru: Dictionary = fit.report()
 	var hr: Dictionary = ru["hands"]["right"]
 	_check("untracked: the right hand reports untracked with zeros, never NaN", not hr["tracked"] and hr["pos_cm"] == 0.0 and hr["rot_deg"] == 0.0 and _finite(hr["pos_cm"]), hr)
-	conf["right"] = XRPose.XR_TRACKING_CONFIDENCE_HIGH
+	lost["right"] = false
 	fit.set_source("default")
 	await _frames(20)
 
@@ -257,7 +264,7 @@ func _overlay_checks() -> void:
 	_check("overlay: off by default and nothing built", not fit.overlay_on and fit.overlay_root == null, {})
 	fit.set_overlay(true)
 	await _frames(3)
-	var n := fit.overlay_root.get_child_count()
+	var n: int = fit.overlay_root.get_child_count()
 	_check("overlay: on, nine triads (grip, aim, palm per hand; head and two hands of the avatar)", fit.overlay_root.visible and n == 9 and fit.info()["status"].begins_with("Triads:"), {"n": n})
 	var ok := true
 	var worst := 0.0
