@@ -1,6 +1,6 @@
 {
   description = "Native development tools for the prim theater prototype";
-  inputs.nixpkgs.url = "github:NixOS/nixpkgs/dc5d91f840324650bac8c379428c7037a416959a";
+  inputs.nixpkgs.url = "github:NixOS/nixpkgs/e713fda5ec9fad59317d86214b1ee646a11896ea";
   # The patched engine's patches and the video runtime's sources live in git submodules: take them with the flake source.
   inputs.self.submodules = true;
   inputs.crane.url = "github:ipetkov/crane";
