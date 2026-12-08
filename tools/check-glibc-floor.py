@@ -130,14 +130,23 @@ def _analyze64(fh, head, info: Info) -> Info:
         raise ValueError("more than one PT_DYNAMIC")
 
     def read_at(vaddr, size):
-        for _t, _f, off, va, _pa, filesz, _ms, _al in loads:
-            if va <= vaddr and vaddr + size <= va + filesz:
-                fh.seek(off + vaddr - va)
-                blob = fh.read(size)
-                if len(blob) != size:
-                    raise ValueError("table cut off")
-                return blob
-        raise ValueError(f"address {vaddr:#x} is not in a loaded segment")
+        # Read like the loader sees memory: a table may begin in one PT_LOAD and end in the next (patchelf
+        # lays out its moved tables that way). Every byte must be file-backed by some PT_LOAD; a gap is an error.
+        out, pos, end = bytearray(), vaddr, vaddr + size
+        while pos < end:
+            for _t, _f, off, va, _pa, filesz, _ms, _al in loads:
+                if va <= pos < va + filesz:
+                    take = min(end, va + filesz) - pos
+                    fh.seek(off + pos - va)
+                    blob = fh.read(take)
+                    if len(blob) != take:
+                        raise ValueError("table cut off")
+                    out += blob
+                    pos += take
+                    break
+            else:
+                raise ValueError(f"address {pos:#x} is not in a loaded segment")
+        return bytes(out)
 
     _t, _f, doff, _va, _pa, dfilesz, _ms, _al = dyn[0]
     fh.seek(doff)

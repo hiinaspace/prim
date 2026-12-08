@@ -16,7 +16,7 @@ import os
 TOOL = Path(os.environ.get("CHECK_GLIBC_FLOOR_TOOL") or Path(__file__).resolve().parent / "check-glibc-floor.py")
 
 
-def build_elf(needs, undefined=(), little=True, elf_class=2, dt_needed=None, ptdyn=True, interp=False, end_marker=True):
+def build_elf(needs, undefined=(), little=True, elf_class=2, dt_needed=None, ptdyn=True, interp=False, end_marker=True, split=False):
     """A minimal ELF64 shared object laid out the way the loader reads it: program headers (one PT_LOAD over the
     whole file, vaddr = file offset, and a PT_DYNAMIC) and the tables its DT_* entries name. There is no section
     header table at all, which is what a hostile or stripped file may look like.
@@ -25,6 +25,7 @@ def build_elf(needs, undefined=(), little=True, elf_class=2, dt_needed=None, ptd
     undefined: list of (symbol name, version name or None).
     dt_needed: list of DT_NEEDED sonames (None for none).
     ptdyn: False drops the PT_DYNAMIC program header; interp adds a PT_INTERP.
+    split: two adjacent PT_LOADs (cut inside the string table), the way patchelf lays a file out after set-rpath.
     """
     assert little
     strtab = bytearray(b"\0")
@@ -56,7 +57,7 @@ def build_elf(needs, undefined=(), little=True, elf_class=2, dt_needed=None, ptd
     nsyms = 1 + len(undefined)
     hashtab = struct.pack("<II", 1, nsyms) + struct.pack("<I", 0) + struct.pack("<I", 0) * nsyms  # nbucket 1, nchain nsyms
 
-    phnum = 1 + (1 if ptdyn else 0) + (1 if interp else 0)
+    phnum = 1 + (1 if split else 0) + (1 if ptdyn else 0) + (1 if interp else 0)
     body_start = 64 + 56 * phnum
     body = bytearray()
     where = {}
@@ -84,7 +85,12 @@ def build_elf(needs, undefined=(), little=True, elf_class=2, dt_needed=None, ptd
     off = where["dynamic"] - body_start
     body[off:off + len(dynamic)] = dynamic
     total = body_start + len(body)
-    phs = struct.pack("<IIQQQQQQ", 1, 5, 0, 0, 0, total, total, 0x1000)  # PT_LOAD, R+X, whole file
+    if split:
+        cut = where["dynstr"] + 5
+        phs = struct.pack("<IIQQQQQQ", 1, 5, 0, 0, 0, cut, cut, 0x1000)
+        phs += struct.pack("<IIQQQQQQ", 1, 5, cut, cut, cut, total - cut, total - cut, 0x1000)
+    else:
+        phs = struct.pack("<IIQQQQQQ", 1, 5, 0, 0, 0, total, total, 0x1000)  # PT_LOAD, R+X, whole file
     if ptdyn:
         phs += struct.pack("<IIQQQQQQ", 2, 6, where["dynamic"], where["dynamic"], where["dynamic"], len(dynamic), len(dynamic), 8)
     if interp:
@@ -140,6 +146,15 @@ class Parse(Fixtures):
         info = tool.analyze(p)
         self.assertEqual(info.max["GLIBC"], (2, 42))
         self.assertIn(("GLIBC", (2, 42)), info.weak)
+
+    def test_table_spanning_two_adjacent_load_segments_is_read(self):
+        # patchelf --set-rpath moves the tables into new PT_LOADs that sit next to each other; a table may
+        # start in one and end in the next. The loader maps both, so the checker must read across them.
+        tool = load_tool()
+        data = build_elf([("libc.so.6", [("GLIBC_2.38", False)])], [("x", "GLIBC_2.38")], split=True)
+        info = tool.analyze(self.write("s.so", data))
+        self.assertFalse(info.error)
+        self.assertEqual(info.max["GLIBC"], (2, 38))
 
     def test_non_elf_and_text_are_skipped(self):
         tool = load_tool()
