@@ -9,10 +9,23 @@ extends Node
 ## layer 1 (the third-person variant: the head is drawn). The spring bones do not run. `prepare()` is the part that costs time
 ## and runs on the loader's thread (it only touches nodes that are not in a tree).
 
+## Holds the arms down: a skeleton's pose is rewritten by its modifiers every frame, so the pose goes in as one.
+class ArmsDown:
+	extends SkeletonModifier3D
+	var poses := {} # bone index -> local rotation
+
+	func _process_modification_with_delta(_delta: float) -> void:
+		var sk := get_skeleton()
+		if sk == null:
+			return
+		for b in poses:
+			sk.set_bone_pose_rotation(b, poses[b])
+
+
 const SIZE := Vector2i(480, 640)
 const FOV := 28.0 # vertical, degrees
 const TURN := 0.55 # radians a second: one turn in about 11 s
-const MARGIN := 1.10 # of the avatar's height
+const MARGIN := 1.25 # of the avatar's height
 const SIDE_PAD := 0.12 # metres around the bones' extent: hair, sleeves, a skirt
 const BACKGROUND := Color(0.16, 0.17, 0.20)
 
@@ -34,7 +47,7 @@ func _init() -> void:
 	viewport.transparent_bg = false
 	viewport.handle_input_locally = false
 	viewport.gui_disable_input = true
-	viewport.render_target_update_mode = SubViewport.UPDATE_DISABLED
+	viewport.render_target_update_mode = SubViewport.UPDATE_ONCE # an empty pedestal-less picture, never stale memory
 	add_child(viewport)
 	var env := Environment.new()
 	env.background_mode = Environment.BG_COLOR
@@ -106,7 +119,7 @@ func show_model(m: Node3D, b: Dictionary) -> void:
 	var c: Vector3 = b["center"]
 	camera.position = Vector3(c.x, c.y, c.z + dist)
 	camera.rotation = Vector3.ZERO
-	var r := clampf(maxf(b["half_width"], b["half_depth"]) * 1.15, 0.3, 2.0)
+	var r := clampf(maxf(b["half_width"], b["half_depth"]) * 0.9, 0.3, 2.0)
 	(pedestal.mesh as CylinderMesh).top_radius = r
 	(pedestal.mesh as CylinderMesh).bottom_radius = r
 	pedestal.position = Vector3(c.x, b["floor"] - 0.03, c.z)
@@ -127,7 +140,7 @@ func clear() -> void:
 		model = null
 	bounds = {}
 	pedestal.visible = false
-	viewport.render_target_update_mode = SubViewport.UPDATE_DISABLED
+	viewport.render_target_update_mode = SubViewport.UPDATE_ONCE
 	set_process(false)
 
 
@@ -177,6 +190,8 @@ static func _layers(n: Node) -> void:
 ## Swing each upper arm from where the T-pose has it to hanging a little away from the body. The rest pose is read from the
 ## skeleton (arms are along the X axis in a normalised humanoid); nothing about the rig is assumed beyond that.
 static func _relax_arms(sk: Skeleton3D) -> void:
+	var mod := ArmsDown.new()
+	mod.name = "ArmsDown"
 	for side in ["Left", "Right"]:
 		var up := sk.find_bone(side + "UpperArm")
 		var lo := sk.find_bone(side + "LowerArm")
@@ -197,7 +212,11 @@ static func _relax_arms(sk: Skeleton3D) -> void:
 		var local := pg.inverse() * (Basis(q) * a.basis)
 		var rq := local.orthonormalized().get_rotation_quaternion()
 		if rq.is_finite():
-			sk.set_bone_pose_rotation(up, rq)
+			mod.poses[up] = rq
+	if not mod.poses.is_empty():
+		sk.add_child(mod)
+	else:
+		mod.free()
 
 
 static func _bounds(m: Node3D, sk: Skeleton3D) -> Dictionary:
@@ -217,19 +236,28 @@ static func _bounds(m: Node3D, sk: Skeleton3D) -> Dictionary:
 	if not lo.is_finite() or not hi.is_finite():
 		lo = Vector3(-0.4, 0.0, -0.2)
 		hi = Vector3(0.4, 1.7, 0.2)
-	# Sideways, the bones say where the body is once the arms are down (the T-pose's mesh box is twice as wide).
+	# Sideways, the bones say where the body is once the arms are down (the T-pose's mesh box is twice as wide): the bones
+	# outside the arms, and the arms hanging a little way out from the shoulder.
 	if sk != null:
-		var bx_lo := Vector3(INF, INF, INF)
-		var bx_hi := Vector3(-INF, -INF, -INF)
 		var skx := _chain(m, sk)
+		var half := 0.0
+		for side in ["Left", "Right"]:
+			var up := sk.find_bone(side + "UpperArm")
+			var hand := sk.find_bone(side + "Hand")
+			if up >= 0 and hand >= 0:
+				var o: Vector3 = sk.get_bone_global_rest(up).origin
+				var len := o.distance_to(sk.get_bone_global_rest(hand).origin)
+				half = maxf(half, absf((skx * o).x) + len * 0.25)
 		for i in sk.get_bone_count():
-			var p := skx * sk.get_bone_global_pose(i).origin
+			var n := sk.get_bone_name(i)
+			if n.contains("Arm") or n.contains("Hand") or n.contains("Thumb") or n.contains("Index") or n.contains("Middle") or n.contains("Ring") or n.contains("Little"):
+				continue
+			var p := skx * sk.get_bone_global_rest(i).origin
 			if p.is_finite():
-				bx_lo = bx_lo.min(p)
-				bx_hi = bx_hi.max(p)
-		if bx_lo.is_finite() and bx_hi.is_finite():
-			lo.x = bx_lo.x - SIDE_PAD
-			hi.x = bx_hi.x + SIDE_PAD
+				half = maxf(half, absf(p.x))
+		var cx := (lo.x + hi.x) * 0.5
+		lo.x = cx - half - SIDE_PAD
+		hi.x = cx + half + SIDE_PAD
 	var size := hi - lo
 	return {"center": (lo + hi) * 0.5, "floor": lo.y, "height": maxf(size.y, 0.3), "half_width": maxf(size.x * 0.5, 0.2),
 		"half_depth": maxf(size.z * 0.5, 0.1)}

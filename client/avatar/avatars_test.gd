@@ -371,6 +371,12 @@ func _wear_checks() -> void:
 func _choice_checks() -> void:
 	var id := _id_of("Alicia One")
 	OS.set_environment("PRIM_AVATAR", dir)
+	var kept := Catalog.load_choice()
+	DirAccess.remove_absolute(Catalog.choice_path())
+	LocalAvatar.reset()
+	var c0 := LocalAvatar.choice()
+	_check("choice: a folder of several avatars with nothing remembered wears the sample avatar", not c0["ok"] and LocalAvatar.notice == "", {"ok": c0["ok"]})
+	Catalog.save_choice(kept)
 	LocalAvatar.reset()
 	var c := LocalAvatar.choice()
 	_check("choice: the remembered avatar is the one worn at the next start", c["ok"] and str(c["path"]).ends_with("Alicia One.vrm") and Catalog.load_choice() == id, {"ok": c["ok"]})

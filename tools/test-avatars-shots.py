@@ -159,9 +159,10 @@ def main():
                     pass
                 break
             time.sleep(0.5)
-        if p.poll() is None:
+        if p.poll() is None and not (OUT / "avatars.report.json").exists():
             print("FAIL godot did not finish in 600 s; see godot.log")
             return 2
+        # a window that will not close after the report is out is stopped by cleanup()
         rep = OUT / "avatars.report.json"
         if not rep.exists():
             print(f"FAIL no report (rc={p.returncode}); see {OUT}/godot.log")

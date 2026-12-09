@@ -212,6 +212,12 @@ static func save_choice(id: String) -> bool:
 static func apply_remembered(c: Dictionary, asked: String) -> Dictionary:
 	var rem := load_choice()
 	if rem == "":
+		# Nothing remembered. A folder of several avatars is a list to choose from, not one avatar: the sample is worn
+		# until one is picked. (One avatar, loose or in its folder, is today's single-avatar behaviour.)
+		if c.get("ok", false) and DirAccess.dir_exists_absolute(asked.replace("~/", OS.get_environment("HOME") + "/")) and list(asked)["entries"].size() > 2:
+			var d := c.duplicate()
+			d["ok"] = false
+			return {"choice": d, "notice": ""}
 		return {"choice": c, "notice": null}
 	var out := c.duplicate()
 	if rem == DEFAULT_ID:
