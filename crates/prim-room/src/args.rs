@@ -5,7 +5,7 @@
 /// are pulled out, the rest are positionals.
 pub struct Args {
     pub positional: Vec<String>,
-    flags: Vec<(String, Option<String>)>,
+    pub flags: Vec<(String, Option<String>)>,
 }
 
 impl Args {

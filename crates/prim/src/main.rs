@@ -114,4 +114,28 @@ fn run_ui(_args: Vec<String>) -> anyhow::Result<ExitCode> {
     anyhow::bail!("this build has no window (built without the `ui` feature)")
 }
 
-pub use prim_room::args::Args;
+/// The daemon's own argument scanner (`prim_room::args`), wrapped so this crate can implement
+/// its own traits for it.
+pub struct Args(pub prim_room::args::Args);
+
+impl std::ops::Deref for Args {
+    type Target = prim_room::args::Args;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Args {
+    pub fn parse(args: Vec<String>, valued: &[&str]) -> anyhow::Result<Args> {
+        prim_room::args::Args::parse(args, valued).map(Args)
+    }
+    pub fn has(&self, name: &str) -> bool {
+        self.0.has(name)
+    }
+    pub fn value(&self, name: &str) -> Option<&str> {
+        self.0.value(name)
+    }
+    pub fn values(&self, name: &str) -> Vec<&str> {
+        self.0.values(name)
+    }
+}

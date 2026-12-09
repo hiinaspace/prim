@@ -54,7 +54,7 @@ pub async fn run(args: Vec<String>) -> Result<ExitCode> {
         }
         None
     };
-    let target = prim_room::daemon::target_from_args(&args)?;
+    let target = prim_room::daemon::target_from_args(&args.0)?;
     let mut opts = DaemonOpts {
         state_dir: target.state_dir,
         resume_room: target.resume_room,
