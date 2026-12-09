@@ -408,6 +408,9 @@ fn the_fit_page_shows_the_tools_and_each_control_asks_for_its_change() {
     // a toggle is shown as "label: state": the state alone, not the label twice (seen in a rendered picture)
     assert_eq!(prim_view::dump::text_of(t.find("fit.mirror").unwrap()), "Mirror: off");
     assert_eq!(prim_view::dump::text_of(t.find("fit.probe").unwrap()), "Hand probe (next start): off");
+    // one notice slot, not an empty one above it (seen in a rendered picture); the other pages keep both
+    assert!(t.find("notice.voice").is_none() && t.find("notice.action").is_some());
+    assert!(tree(&r, &at_tab(Tab::Room, 0)).find("notice.voice").is_some());
     // today's wrist source is the one marked (a tab-style button that looks pressed); the others can be chosen
     assert_eq!(t.find("fit.source.default").unwrap().role, Role::Tab);
     assert_eq!(t.find("fit.source.default").unwrap().value, Value::Bool(true));

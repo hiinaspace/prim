@@ -188,7 +188,6 @@ func _go() -> void:
 	_marker("foot", YELLOW, 0.06)
 	_marker("head", CYAN, 0.06)
 	_live = true
-	app.fit.setup(app, app.local_body) # again: the hand nodes did not exist the first time
 	await _frames(90)
 	app.menu.set_open(false)
 	var report := {"fault": OS.get_environment("PRIM_FAULT"), "window": get_window().size}

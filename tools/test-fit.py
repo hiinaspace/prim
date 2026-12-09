@@ -14,7 +14,10 @@ script then reads the report FILE and checks the numbers again from outside, wit
 here in plain Python: the wrist target for each source is the pose plus 6 cm along its own Y, the hand bone
 is within 5 cm of it for grip and palm (15 for aim, which falls short of the wrist), and switching the source moves the target by the difference of the poses.
 
-With no --fault it runs the control (must pass) and the three faults (each must fail): red before green.
+With no --fault it runs the control (must pass), the three faults (each must fail) and the two gate runs (gate-off-faults:
+a fault set while the native library says 'not a debug build' must be ignored, so it passes; gate-off-entry: the entry
+refuses with exit 2 and writes nothing): red before green.
+Without --out the work goes in a fresh mkdtemp; --out must be absent or an empty directory of yours. Nothing is deleted.
 Every helper process dies with this script (PDEATHSIG plus a parent re-check), and nothing here touches the
 real profile: HOME, XDG_* and the runtime directory are scratch, PRIM_AVATAR is removed.
 """
@@ -23,23 +26,16 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 ap = argparse.ArgumentParser()
-ap.add_argument("--fault", choices=["ik-off", "fit-source-noop", "fit-no-flip"])
+ap.add_argument("--fault", choices=["ik-off", "fit-source-noop", "fit-no-flip", "gate-off-faults", "gate-off-entry"])
 ap.add_argument("--godot")
 ap.add_argument("--bundle", default=str(ROOT))
 ap.add_argument("--out", default=None)
 a = ap.parse_args()
-OUT = Path(a.out or f"/tmp/prim-fit-{os.getuid()}").resolve()
-shutil.rmtree(OUT, ignore_errors=True)
-OUT.mkdir(parents=True)
-(OUT / "CACHEDIR.TAG").write_text("Signature: 8a477f597d28d172789f06886806bc55\n")
-_TEST_PID = os.getpid()
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from fit_runner import fresh_out, die_with, scratch_env  # noqa: E402
 
-
-def die_with_parent():
-    """In the child, before exec: the kernel kills it when this script dies."""
-    ctypes.CDLL(None, use_errno=True).prctl(1, signal.SIGKILL)  # PR_SET_PDEATHSIG
-    if os.getppid() != _TEST_PID:  # the parent died between fork and the prctl
-        os._exit(1)
+OUT = fresh_out(a.out, "prim-fit-")  # a fresh private directory (or an empty one you named); never removed by this script
+die_with_parent = die_with(os.getpid())
 
 
 def godot_bin():
@@ -104,17 +100,25 @@ def dist(a_, b_):
 def run(fault):
     label = fault or "control"
     d = OUT / label
-    scratch = d / "home"
-    for sub in ("home", "data", "config", "run"):
-        (d / sub).mkdir(parents=True)
-    (d / "run").chmod(0o700)
+    d.mkdir()
     rpt = d / "fit.report.json"
     cmd = [godot_bin(), "--headless", "--fixed-fps", "60", "--audio-driver", "Dummy", "--path", str(Path(a.bundle) / "client"),
-           "-s", "res://avatar/fit_test.gd", "--", "--fit-report", str(rpt), "--flag-file", str(d / "override.cfg")]
-    env = {k: v for k, v in os.environ.items() if k not in ("PRIM_AVATAR", "PRIM_AVATAR_REMOTE", "DBUS_SESSION_BUS_ADDRESS", "PULSE_SERVER", "PIPEWIRE_REMOTE", "WAYLAND_DISPLAY", "DISPLAY")}
-    env.update(HOME=str(scratch), XDG_DATA_HOME=str(d / "data"), XDG_CONFIG_HOME=str(d / "config"), XDG_RUNTIME_DIR=str(d / "run"), PRIM_FAULT=fault or "")
+           "-s", "res://avatar/fit_test.gd", "--", "--fit-report", str(rpt)]
+    # gate-off-faults: a shipped build (the test says the native library is not a debug build) must ignore PRIM_FAULT, so a
+    # fault that would fail the control leaves it green. gate-off-entry: the same build refuses to run the entry at all.
+    env_fault = {"gate-off-faults": "fit-source-noop"}.get(fault, fault or "")
+    if fault == "gate-off-faults":
+        cmd.append("--gate-off-faults")
+    if fault == "gate-off-entry":
+        cmd.append("--gate-off-entry")
+    env = scratch_env(os.environ, d)
+    env["PRIM_FAULT"] = env_fault
     p = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=600, stdin=subprocess.DEVNULL, preexec_fn=die_with_parent)
     (d / "godot.log").write_text(p.stdout + p.stderr)
+    if fault == "gate-off-entry":
+        bad = [] if (p.returncode == 2 and not rpt.exists()) else [f"the entry ran or wrote a report (rc={p.returncode})"]
+        print(f"[{label}] refusal rc={p.returncode}, report written: {rpt.exists()}")
+        return {}, bad
     if not rpt.exists():
         print(f"[{label}] FAIL no report (rc={p.returncode}); see {d}/godot.log")
         return None, ["no report"]
@@ -154,7 +158,7 @@ rc = 0
 if a.fault:
     r, bad = run(a.fault)
     sys.exit(2 if r is None else (1 if bad else 0))
-for label, want_pass in (("", True), ("ik-off", False), ("fit-source-noop", False), ("fit-no-flip", False)):
+for label, want_pass in (("", True), ("ik-off", False), ("fit-source-noop", False), ("fit-no-flip", False), ("gate-off-faults", True), ("gate-off-entry", True)):
     r, bad = run(label)
     ok = r is not None and ((not bad) == want_pass)
     print(("OK   " if ok else "WRONG ") + f"{label or 'control'}: expected {'pass' if want_pass else 'fail'}")

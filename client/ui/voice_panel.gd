@@ -50,6 +50,7 @@ signal field_edit_requested(id: String, label: String, text: String)
 var session # RoomSession, or null (headless: reports come from inject())
 var video # RoomVideo or null; media volume is only wired when it can play
 var menu # PrimMenu (native)
+var _fit_stub := false # the one-time empty report that makes the Fit tab appear
 var fit # FitDebug (avatar/fit_debug.gd) or null: the Fit page is absent without it
 
 ## Everything the tree lays out is in logical units (830 x 564); the Controls are drawn `ui_scale`
@@ -193,7 +194,14 @@ func _sync() -> void:
 	var age: int = session.voice_age_ms() if session.has_method("voice_age_ms") else 0
 	menu.sync("" if v.is_empty() else JSON.stringify(v), age, JSON.stringify(people), JSON.stringify(unwired))
 	if fit != null and menu.has_method("sync_fit") and is_visible_in_tree():
-		menu.sync_fit(JSON.stringify(fit.info()))
+		# Fit's numbers are sampled and sent only while its own tab is the one shown; the tab itself needs only a stub to appear.
+		var tab = _controls.get("tab.fit")
+		if tab is Button and tab.button_pressed:
+			menu.sync_fit(JSON.stringify(fit.info()))
+			_fit_stub = false
+		elif not _fit_stub:
+			menu.sync_fit("{}")
+			_fit_stub = true
 	if session.get("phase") != null:
 		menu.sync_room(JSON.stringify(_room_report()), "" if video == null or not video.available else JSON.stringify({"status": video.status_text, "spatial": video.is_spatial()}))
 

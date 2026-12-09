@@ -24,6 +24,7 @@ extends Node
 ## `report()` is the numbers, `info()` the same in the shape prim-view's `FitInfo` reads.
 
 const Body := preload("res://avatar/body.gd")
+const TestHook := preload("res://avatar/test_hook.gd")
 
 const FIT_MIRROR := 1 << 16 # the mirror quad: drawn by the main camera, not by the mirror's own
 const OVERLAY_LAYERS := Body.LOCAL_FIRST | Body.LOCAL_THIRD
@@ -35,14 +36,18 @@ const MIRROR_DIST := 1.5 # from where the player stood, along the way they faced
 const MIRROR_CAM_BEHIND := 1.1 # the camera is this far behind the glass, looking back at the body
 const MIRROR_CENTER_Y := 1.0
 const MIRROR_FOV := 48.0
-const TRIAD_LEN := {"grip": 0.08, "aim": 0.12, "palm": 0.05, "bone": 0.04, "head": 0.06}
-const TRIAD_THICK := {"grip": 0.004, "aim": 0.004, "palm": 0.004, "bone": 0.009, "head": 0.009}
+const TRIAD_LEN := {"grip": 0.04, "aim": 0.06, "palm": 0.025, "bone": 0.025, "head": 0.04}
+const TRIAD_THICK := {"grip": 0.0025, "aim": 0.0025, "palm": 0.002, "bone": 0.003, "head": 0.003}
 const FLIP_SHADER := "shader_type spatial;\nrender_mode unshaded, cull_back;\nuniform sampler2D mirror_tex : source_color, filter_linear;\nvoid fragment() {\n\tALBEDO = texture(mirror_tex, vec2(1.0 - UV.x, UV.y)).rgb;\n}\n"
 const LEGEND := "Triads: long = aim, medium = grip, short = palm, thick = avatar bone. X red, Y green, Z blue."
 const PROBE_KEYS := ["openxr/extensions/hand_tracking", "openxr/extensions/hand_tracking_controller_data_source"]
+const PROBE_MARK := "prim_fit/hand_probe" # (section/key) Fit's own key: the probe runs only where Fit asked for it, never because hand tracking was already on
+const PROBE_LOG_MAX := 20
 
-var fault_source_noop := OS.get_environment("PRIM_FAULT") == "fit-source-noop" # oracle fault: the wrist source switch does nothing
-var fault_no_flip := OS.get_environment("PRIM_FAULT") == "fit-no-flip" # oracle fault: the mirror is not flipped left to right
+## Oracle faults (PRIM_FAULT=fit-source-noop: the wrist source switch does nothing; fit-no-flip: the mirror is not flipped)
+## and every other test entry are read only when the native library says it is a debug build (avatar/test_hook.gd): never in a
+## shipped package. `debug_gate` is what the tests inject to show the gate holds.
+var debug_gate: bool = TestHook.native_debug()
 var rig # main.gd: camera, xr_active, hand_nodes
 var local_body # local_body.gd: body
 var source := "default"
@@ -62,7 +67,16 @@ var _axis_mats: Array[StandardMaterial3D] = []
 var _next_cache := false
 var _probe_acc := 0.0
 var _probe_text := {"left": "", "right": ""}
-var probe_log: Array = [] # test hook: the lines logged
+var probe_log: Array = [] # the last PROBE_LOG_MAX lines logged
+
+
+## May a test entry (the Fit pictures, the headless report) run here? Only in a debug-assertions native build.
+static func entry_allowed(debug: bool = TestHook.native_debug()) -> bool:
+	return debug
+
+
+func _fault(n: String) -> bool:
+	return TestHook.get_hook("PRIM_FAULT", debug_gate) == n
 
 
 func setup(r, lb) -> void:
@@ -70,18 +84,33 @@ func setup(r, lb) -> void:
 	local_body = lb
 	name = "FitDebug"
 	process_priority = 1100 # after LocalBody (1000): this frame's solved bones
-	for side in rig.hand_nodes:
-		var hand: XRController3D = rig.hand_nodes[side]
-		_pose_nodes[side] = {}
-		for p in POSES:
-			var c := XRController3D.new()
-			c.name = "Fit_%s_%s" % [side, p]
-			c.tracker = hand.tracker
-			c.pose = StringName(p)
-			hand.get_parent().add_child(c)
-			_pose_nodes[side][p] = c
 	_next_cache = _read_next()
+	_fit_marked = _next_cache # the marker as this process started (the keys are read at start)
 	_wake()
+
+
+# ---- the pose nodes: only while something needs them ------------------------------------------
+
+## The grip/aim/palm nodes (two hands, three poses, each subscribed to its pose) exist only while the triads are on or a wrist
+## source other than Today's is chosen; with every control off nothing of Fit is attached to the rig.
+func _sync_pose_nodes() -> void:
+	var want := overlay_on or source != "default"
+	if want and _pose_nodes.is_empty():
+		for side in rig.hand_nodes:
+			var hand: XRController3D = rig.hand_nodes[side]
+			_pose_nodes[side] = {}
+			for p in POSES:
+				var c := XRController3D.new()
+				c.name = "Fit_%s_%s" % [side, p]
+				c.tracker = hand.tracker
+				c.pose = StringName(p)
+				hand.get_parent().add_child(c)
+				_pose_nodes[side][p] = c
+	elif not want and not _pose_nodes.is_empty():
+		for side in _pose_nodes:
+			for p in _pose_nodes[side]:
+				(_pose_nodes[side][p] as Node).queue_free()
+		_pose_nodes.clear()
 
 
 # ---- switches ------------------------------------------------------------------------------
@@ -90,7 +119,8 @@ func set_source(s: String) -> bool:
 	if not SOURCES.has(s):
 		return false
 	source = s
-	if fault_source_noop:
+	_sync_pose_nodes()
+	if _fault("fit-source-noop"):
 		return true
 	for side in rig.hand_nodes:
 		(rig.hand_nodes[side] as XRController3D).pose = StringName(s)
@@ -99,6 +129,7 @@ func set_source(s: String) -> bool:
 
 func set_overlay(on: bool) -> void:
 	overlay_on = on
+	_sync_pose_nodes()
 	if on and overlay_root == null:
 		_build_overlay()
 	if overlay_root != null:
@@ -121,34 +152,56 @@ func set_mirror(on: bool) -> void:
 
 
 func probe_active() -> bool:
-	return probe_forced or bool(ProjectSettings.get_setting("xr/" + PROBE_KEYS[0], false))
+	return probe_forced or (bool(ProjectSettings.get_setting("xr/" + PROBE_KEYS[0], false)) and _fit_marked)
 
 
-## Wanted at the next start: the flag file says so (read at setup and when it is changed).
+## Wanted at the next start: Fit's own marker key says so (read at setup and when it is changed).
 func probe_next() -> bool:
 	return _next_cache
+
+
+## The probe runs only where Fit itself asked for it: the marker key must be set. A hand-tracking setting that
+## was already there (someone else's) is not consent.
+var _fit_marked := false
+var _wrote: Array = [] # the keys Fit added (so that off removes only those)
 
 
 func _read_next() -> bool:
 	var cf := ConfigFile.new()
 	if cf.load(_override()) != OK:
 		return false
-	return bool(cf.get_value("xr", PROBE_KEYS[0], false))
+	return bool(cf.get_value("prim_fit", "hand_probe", false))
 
 
 func set_probe_next(on: bool) -> bool:
 	var path := _override()
 	var cf := ConfigFile.new()
-	cf.load(path) # a missing file is fine: nothing else to keep
-	for k in PROBE_KEYS:
-		if on:
-			cf.set_value("xr", k, true)
-		elif cf.has_section_key("xr", k):
-			cf.erase_section_key("xr", k)
+	if FileAccess.file_exists(path):
+		var lerr := cf.load(path)
+		if lerr != OK:
+			status = "Could not read the existing override.cfg, so the probe setting was not changed."
+			return false
+	if on:
+		var wrote: Array = []
+		for k in PROBE_KEYS:
+			if not cf.has_section_key("xr", k):
+				cf.set_value("xr", k, true)
+				wrote.append(k)
+		cf.set_value("prim_fit", "hand_probe", true)
+		cf.set_value("prim_fit", "wrote", wrote)
+	else:
+		if not cf.has_section_key("prim_fit", "hand_probe"):
+			status = "The hand-data probe is off from the next start."
+			_next_cache = false
+			return true # not ours: leave the file and every key in it alone
+		for k in cf.get_value("prim_fit", "wrote", []):
+			if cf.has_section_key("xr", k):
+				cf.erase_section_key("xr", k)
+		if cf.has_section("prim_fit"):
+			cf.erase_section("prim_fit")
 	var err := OK
 	if not on and cf.get_sections().is_empty():
-		if FileAccess.file_exists(path):
-			err = DirAccess.remove_absolute(path)
+		err = DirAccess.remove_absolute(path)
 	else:
 		err = cf.save(path)
 	_next_cache = _read_next()
@@ -244,6 +297,8 @@ func _probe_once() -> void:
 		_probe_text[side] = _probe_of(side)
 	var line := "fit-probe: left=[%s] right=[%s]" % [_probe_text["left"], _probe_text["right"]]
 	probe_log.append(line)
+	if probe_log.size() > PROBE_LOG_MAX:
+		probe_log.pop_front()
 	print(line)
 
 
@@ -360,7 +415,7 @@ func _build_mirror() -> void:
 	q.size = MIRROR_SIZE
 	mirror_quad.mesh = q
 	var sh := Shader.new()
-	sh.code = FLIP_SHADER.replace("1.0 - UV.x", "UV.x") if fault_no_flip else FLIP_SHADER
+	sh.code = FLIP_SHADER.replace("1.0 - UV.x", "UV.x") if _fault("fit-no-flip") else FLIP_SHADER
 	var mat := ShaderMaterial.new()
 	mat.shader = sh
 	mat.set_shader_parameter("mirror_tex", mirror_viewport.get_texture())

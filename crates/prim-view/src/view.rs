@@ -542,10 +542,15 @@ pub fn view(r: &Reports, ui: &UiState) -> UiTree {
     } else {
         (String::new(), Tone::Normal, action_note.clone(), if action_note.is_empty() { Tone::Normal } else { Tone::Info })
     };
+    // The Fit page has one line to say, so it has one notice slot (not an empty one above it).
     let status = group(
         "voice.status",
         "Status",
-        vec![notice("notice.voice", &text, tone, 2), notice("notice.action", &action_note, action_tone, 2)],
+        if tab == Tab::Fit {
+            vec![notice("notice.action", &action_note, action_tone, 2)]
+        } else {
+            vec![notice("notice.voice", &text, tone, 2), notice("notice.action", &action_note, action_tone, 2)]
+        },
     );
 
     // tabs

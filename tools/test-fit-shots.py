@@ -8,15 +8,18 @@
   tools/test-fit-shots.py [--fault fit-no-flip] [--godot BIN] [--bundle DIR] [--out DIR] [--mesa STORE_PATH]
 
 One windowed Godot client inside a private headless sway (pixman compositor, lavapipe Vulkan: no GPU is used), with one
-`prim session` so the client has its daemon. `--avatar-test fit` (client/avatar/fit_shots.gd) scripts two controllers, opens
+`prim session` (our own child) so the client has its daemon. `--avatar-test fit` (client/avatar/fit_shots.gd) scripts two controllers, opens
 the Fit page, switches the tools on and writes PNGs and DIR/fit.report.json. The one pixel check: a magenta ball on the
 avatar's right hand must show on the right of the mirror quad's centre in what the player sees. A faulted run
 (--fault fit-no-flip) must exit non-zero. Everything is private to the run: its own runtime dir, HOME, XDG dirs, no
 session bus, no sound server, no XR runtime; the children die with this script (PDEATHSIG) and are stopped by their
 process group at the end. Heavy: run it through `local-job --cpus 4 -- tools/test-fit-shots.py`.
 """
-import argparse, ctypes, glob, json, os, shutil, signal, subprocess, sys, time
+import argparse, glob, json, os, shutil, signal, subprocess, sys, tempfile, time
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from fit_runner import fresh_out, die_with  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 ap = argparse.ArgumentParser()
@@ -27,22 +30,14 @@ ap.add_argument("--out", default=None)
 ap.add_argument("--mesa", default=os.environ.get("PRIM_MESA"))
 a = ap.parse_args()
 BUNDLE = Path(a.bundle).resolve()
-OUT = Path(a.out or f"/tmp/prim-fit-shots-{os.getuid()}").resolve()
-shutil.rmtree(OUT, ignore_errors=True)
-OUT.mkdir(parents=True)
-(OUT / "CACHEDIR.TAG").write_text("Signature: 8a477f597d28d172789f06886806bc55\n")
-RT = Path(f"/tmp/fitshots-{os.getpid()}")
-RT.mkdir(parents=True)
-RT.chmod(0o700)
+OUT = fresh_out(a.out, "prim-fit-shots-")  # fresh mkdtemp, or an empty directory of yours; this script never removes it
+RT = Path(tempfile.mkdtemp(prefix="fitshots-"))  # the run's private scratch (sockets, HOME, XDG): made here, so removed here
 prim = BUNDLE / "target/debug/prim"
 procs = []
 ME = os.getpid()
 
 
-def die_with_parent():
-    ctypes.CDLL(None, use_errno=True).prctl(1, signal.SIGKILL)  # PR_SET_PDEATHSIG
-    if os.getppid() != ME:
-        os._exit(1)
+die_with_parent = die_with(ME)
 
 
 def godot_bin():
@@ -58,10 +53,9 @@ def godot_bin():
 
 
 def mesa():
-    cands = [a.mesa] + sorted(glob.glob(str(Path.home() / ".cache/prim-try/roots/mesa-*")))
-    for c in cands:
-        if c and (Path(c) / "share/vulkan/icd.d/lvp_icd.x86_64.json").exists():
-            return c
+    c = a.mesa  # only what the caller names (--mesa or PRIM_MESA, e.g. from the nix shell): this never looks in a home directory
+    if c and (Path(c) / "share/vulkan/icd.d/lvp_icd.x86_64.json").exists():
+        return c
     sys.exit("no software Vulkan (lavapipe): pass --mesa STORE_PATH or set PRIM_MESA")
 
 
@@ -111,14 +105,6 @@ def cleanup(env):
                 os.killpg(p.pid, signal.SIGKILL)
             except Exception:
                 pass
-    # the session daemon detaches from `session ensure`; whatever still runs with this run's private directory in its command line is ours
-    me = os.getpid()
-    for pid in [int(x) for x in os.listdir("/proc") if x.isdigit()]:
-        try:
-            if pid != me and str(RT) in Path(f"/proc/{pid}/cmdline").read_bytes().decode(errors="replace"):
-                os.kill(pid, signal.SIGTERM)
-        except Exception:
-            pass
     shutil.rmtree(RT, ignore_errors=True)
 
 
@@ -142,7 +128,15 @@ def main():
     penv = dict(env)
     penv.update(PRIM_SOCKET=str(RT / "room.sock"), PRIM_BIN=str(prim), PRIM_NAME="fitshots")
     try:
-        subprocess.run([prim, "ctl", "--socket", penv["PRIM_SOCKET"], "session", "ensure"], env=penv, capture_output=True, timeout=60)
+        # the session daemon is our own child (not the detached one `session ensure` would start): the exact PID is tracked and dies with us
+        spawn("session", [prim, "session", "--socket", penv["PRIM_SOCKET"], "--no-voice"], penv)
+        for _ in range(100):
+            if (RT / "session.sock").exists():
+                break
+            time.sleep(0.1)
+        else:
+            print("FAIL the session daemon did not come up; see session.log")
+            return 2
         wl = display(env)
         genv = dict(penv)
         genv["WAYLAND_DISPLAY"] = wl

@@ -25,6 +25,7 @@ const LocalBody := preload("res://avatar/local_body.gd")
 const LocalAvatar := preload("res://avatar/local_avatar.gd")
 const Body := preload("res://avatar/body.gd")
 const FitDebug := preload("res://avatar/fit_debug.gd")
+const TestHook := preload("res://avatar/test_hook.gd")
 
 class Rig extends Node3D:
 	var camera: Camera3D
@@ -54,6 +55,10 @@ func _initialize() -> void:
 	var a := OS.get_cmdline_user_args()
 	var i := 0
 	while i < a.size():
+		if a[i].begins_with("--gate-off"):
+			args[a[i].substr(2)] = "1" # valueless flags
+			i += 1
+			continue
 		args[a[i].substr(2)] = a[i + 1] if i + 1 < a.size() else ""
 		i += 2
 	_run.call_deferred()
@@ -103,6 +108,11 @@ func _finite(v) -> bool:
 
 func _run() -> void:
 	var report := {"fault": OS.get_environment("PRIM_FAULT"), "sources": {}}
+	# a test entry runs only in a debug-assertions native build (avatar/test_hook.gd); --gate-off-entry shows it refuses otherwise
+	if not FitDebug.entry_allowed(false if args.has("gate-off-entry") else TestHook.native_debug()):
+		print("fit-test: not a debug build; refusing")
+		quit(2)
+		return
 	if OS.get_environment("PRIM_AVATAR") != "":
 		print("fit-test: PRIM_AVATAR is set; refusing to run with anything but the bundled avatar")
 		quit(2)
@@ -138,8 +148,12 @@ func _run() -> void:
 	lb.setup(rig, null, null, func(): return false)
 	fit = FitDebug.new()
 	root.add_child(fit)
-	fit.override_path = args.get("flag-file", "/tmp/fit-test-override.cfg")
+	fit.override_path = "user://fit-test-override.cfg" # the runner's scratch HOME
+	fit.override_path = ProjectSettings.globalize_path(fit.override_path)
+	if args.has("gate-off-faults"):
+		fit.debug_gate = false # as a shipped build: PRIM_FAULT must be ignored by Fit
 	fit.setup(rig, lb)
+	_check("lazy: with every control off, no Fit node hangs on the rig and nothing is built", fit._pose_nodes.is_empty() and fit.overlay_root == null and fit.mirror_viewport == null and origin.get_child_count() == 1 + 2, {"n": origin.get_child_count()})
 	await _frames(60)
 	_check("the local body is wearing the avatar and posed", lb.body != null and lb.body.ready_pose, {})
 	if lb.body == null:
@@ -193,6 +207,7 @@ func _run() -> void:
 
 	await _mirror_checks()
 	await _overlay_checks()
+	await _lazy_checks()
 	await _probe_checks()
 	_finish(report)
 
@@ -292,6 +307,20 @@ func _overlay_checks() -> void:
 	_check("overlay: off again", not fit.overlay_root.visible and not fit.info()["overlay"], {})
 
 
+func _lazy_checks() -> void:
+	var n0 := origin.get_child_count()
+	fit.set_source("grip")
+	_check("lazy: choosing a source builds the six pose nodes", fit._pose_nodes.size() == 2 and origin.get_child_count() == n0 + 6, {"n": origin.get_child_count() - n0})
+	fit.set_source("default")
+	await _frames(3)
+	_check("lazy: back on Today's with the triads off, they are freed again", fit._pose_nodes.is_empty() and origin.get_child_count() == n0, {"n": origin.get_child_count() - n0})
+	fit.set_overlay(true)
+	_check("lazy: the triads alone build them", fit._pose_nodes.size() == 2, {})
+	fit.set_overlay(false)
+	await _frames(3)
+	_check("lazy: and off frees them", fit._pose_nodes.is_empty() and origin.get_child_count() == n0, {})
+
+
 func _probe_checks() -> void:
 	fit.probe_log.clear()
 	await _frames(90)
@@ -303,6 +332,7 @@ func _probe_checks() -> void:
 	_check("probe: that file requests hand tracking and the controller data source",
 		cf.get_value("xr", "openxr/extensions/hand_tracking", false) == true and cf.get_value("xr", "openxr/extensions/hand_tracking_controller_data_source", false) == true, {})
 	_check("probe: switching it off removes the file", fit.set_probe_next(false) and not fit.probe_next() and not FileAccess.file_exists(fit.override_path), {})
+	_probe_owner_checks()
 	var l := XRHandTracker.new()
 	l.name = &"/user/hand_tracker/left"
 	l.hand = XRPositionalTracker.TRACKER_HAND_LEFT
@@ -326,6 +356,42 @@ func _probe_checks() -> void:
 	XRServer.remove_tracker(l)
 	XRServer.remove_tracker(r)
 	fit.probe_forced = false
+
+
+func _probe_owner_checks() -> void:
+	var path: String = fit.override_path
+	# a pre-existing hand-tracking key is not Fit's: switching on keeps it, and off restores it
+	var cf := ConfigFile.new()
+	cf.set_value("xr", "openxr/extensions/hand_tracking", true)
+	cf.set_value("other", "keep", 7)
+	cf.save(path)
+	_check("probe: someone else's hand-tracking key is not Fit's consent", not fit.probe_next(), {})
+	fit.set_probe_next(true)
+	fit.set_probe_next(false)
+	var after := ConfigFile.new()
+	var lerr := after.load(path)
+	_check("probe: off leaves a key that was there before, and the rest of the file",
+		lerr == OK and after.get_value("xr", "openxr/extensions/hand_tracking", false) == true and after.get_value("other", "keep", 0) == 7 and not after.has_section("prim_fit")
+		and not after.has_section_key("xr", "openxr/extensions/hand_tracking_controller_data_source"), {"err": lerr})
+	# turning off when Fit never turned on touches nothing
+	var before := FileAccess.get_file_as_string(path)
+	fit.set_probe_next(false)
+	_check("probe: off, when Fit never switched it on, changes nothing", FileAccess.get_file_as_string(path) == before, {})
+	# a file that does not load as config is refused, not overwritten
+	var f := FileAccess.open(path, FileAccess.WRITE)
+	f.store_string("[xr\nnot = = config")
+	f.close()
+	var junk := FileAccess.get_file_as_string(path)
+	var ok: bool = fit.set_probe_next(true)
+	_check("probe: an override.cfg that cannot be loaded is refused, said so, and left as it was",
+		not ok and fit.status.contains("override.cfg") and FileAccess.get_file_as_string(path) == junk, {"status": fit.status})
+	DirAccess.remove_absolute(path)
+	# the log is capped
+	fit.probe_log.clear()
+	for i in 100:
+		fit._probe_once()
+	_check("probe: the log keeps only the last lines", fit.probe_log.size() == FitDebug.PROBE_LOG_MAX, {"n": fit.probe_log.size()})
+	fit.probe_log.clear()
 
 
 func _finish(report: Dictionary) -> void:

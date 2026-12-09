@@ -21,6 +21,7 @@ extends Node
 ## restated in this file rather than read back from the body, so a wrong body cannot agree with itself.
 
 const Body := preload("res://avatar/body.gd")
+const TestHook := preload("res://avatar/test_hook.gd")
 const Motion := preload("res://avatar/motion.gd")
 const Wire := preload("res://avatar/body_wire.gd")
 
@@ -44,7 +45,7 @@ func run(main, m: String, d: String) -> void:
 		_stat_loop.call_deferred()
 	elif mode == "greybox":
 		_greybox.call_deferred()
-	elif mode == "fit":
+	elif mode == "fit" and TestHook.native_debug():
 		var fs = preload("res://avatar/fit_shots.gd").new() # the Fit tools' pictures (tools/test-fit-shots.py)
 		add_child(fs)
 		fs.run(app, d)
