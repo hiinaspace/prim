@@ -339,7 +339,7 @@ fn a_malformed_invite_costs_nothing() {
 #[test]
 fn in_a_real_room_nothing_is_replaced_by_a_later_request() {
     let dir = tmp();
-    let (token, _founder) = one_shot_invite(&dir);
+    let (token, _founder) = one_shot_invite(&dir, free_port());
     let s = Solo::start(dir, "--relay=none");
     s.wait_room();
     let st = s.client().call(&SessionRequest::Join { token, args: vec![] }).unwrap();
@@ -359,12 +359,13 @@ fn in_a_real_room_nothing_is_replaced_by_a_later_request() {
 
 /// A founder with `--bind` whose one invite is returned, with the founder alive. The token is
 /// valid until it is used.
-fn one_shot_invite(dir: &tempfile::TempDir) -> (String, Reaped) {
+fn one_shot_invite(dir: &tempfile::TempDir, port: u16) -> (String, Reaped) {
     let fdir = dir.path().join("founder");
     std::fs::create_dir_all(&fdir).unwrap();
     let fsock = fdir.join("room.sock");
     let mut f = Command::new(PRIM);
-    f.args(["room", "found", "--relay=none", "--bind=127.0.0.1:0"])
+    f.args(["room", "found", "--relay=none"])
+        .arg(format!("--bind=127.0.0.1:{port}"))
         .arg(format!("--socket={}", fsock.display()))
         .arg(format!("--state-dir={}", fdir.join("state").display()))
         .stdin(Stdio::null())
@@ -385,7 +386,8 @@ fn one_shot_invite(dir: &tempfile::TempDir) -> (String, Reaped) {
 #[test]
 fn a_refused_join_returns_to_a_solo_room_with_no_window() {
     let dir = tmp();
-    let (token, founder) = one_shot_invite(&dir);
+    let port = free_port();
+    let (token, _founder) = one_shot_invite(&dir, port);
     let fsock = dir.path().join("founder/room.sock");
     // Use the invite up with a plain joiner.
     let jdir = dir.path().join("joiner");
@@ -394,10 +396,6 @@ fn a_refused_join_returns_to_a_solo_room_with_no_window() {
         .lines()
         .find_map(|l| l.strip_prefix("me ").map(|k| k.trim().to_string()))
         .unwrap();
-    let port = wait_for(10, "the founder's port", || {
-        let pid = founder.0.id();
-        inet_sockets(pid).iter().find(|k| k.proto == "udp").map(|k| k.local.1)
-    });
     let mut j = Command::new(PRIM);
     j.args(["room", "join", &token, "--relay=none", "--bind=127.0.0.1:0"])
         .arg(format!("--peer-addr={key}=127.0.0.1:{port}"))
