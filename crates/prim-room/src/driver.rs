@@ -101,6 +101,10 @@ enum Ctl {
         max: usize,
         reply: oneshot::Sender<Vec<Update>>,
     },
+    CheckInvite {
+        relays: Vec<String>,
+        reply: oneshot::Sender<Result<(), room_core::api::ErrorCode>>,
+    },
     Shutdown {
         done: oneshot::Sender<()>,
     },
@@ -146,6 +150,16 @@ impl DriverHandle {
             return Vec::new();
         }
         rx.await.unwrap_or_default()
+    }
+
+    /// Whether the core would accept a `CreateInvite` with these relays (see
+    /// `Room::check_invite`), with no effect. `Err(NoRoom)` if the driver is gone.
+    pub async fn check_invite(&self, relays: Vec<String>) -> Result<(), room_core::api::ErrorCode> {
+        let (reply, rx) = oneshot::channel();
+        if self.ctl.send(Ctl::CheckInvite { relays, reply }).is_err() {
+            return Err(room_core::api::ErrorCode::NoRoom);
+        }
+        rx.await.unwrap_or(Err(room_core::api::ErrorCode::NoRoom))
     }
 
     /// Save state, close every connection and stop the driver.
@@ -388,6 +402,9 @@ impl<T: Transport> Driver<T> {
             } => {
                 let updates = self.room.drain(client, sub, max);
                 let _ = reply.send(updates);
+            }
+            Ctl::CheckInvite { relays, reply } => {
+                let _ = reply.send(self.room.check_invite(&relays).map(|_| ()));
             }
             Ctl::Shutdown { .. } => unreachable!("handled in run"),
         }

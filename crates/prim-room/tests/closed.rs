@@ -115,3 +115,74 @@ async fn a_transport_bound_open_is_reachable_at_once() {
     tokio::time::timeout(Duration::from_secs(10), relay.accept()).await.expect("no relay contact").unwrap();
     t.shutdown().await;
 }
+
+/// A closed room's daemon, its local socket, and the closed transport with a relay that is a
+/// listener of ours (a connection attempt is visible, and nothing leaves the machine).
+async fn closed_daemon(
+    dir: &std::path::Path,
+    relay_port: u16,
+) -> (prim_room::daemon::Daemon, IrohTransport, std::path::PathBuf) {
+    use prim_room::daemon::{Daemon, DaemonOpts, Start};
+    let slot: std::sync::Arc<std::sync::Mutex<Option<IrohTransport>>> = Default::default();
+    let slot2 = slot.clone();
+    let socket = dir.join("room.sock");
+    let opts = DaemonOpts {
+        state_dir: Some(dir.join("state")),
+        socket: Some(socket.clone()),
+        net: Some(std::sync::Arc::new(move || {
+            let t = slot2.lock().unwrap().clone();
+            Box::pin(async move {
+                match t {
+                    Some(t) => t.make_reachable().await.map_err(|e| e.to_string()),
+                    None => Err("no transport".to_string()),
+                }
+            })
+        })),
+        ..Default::default()
+    };
+    let slot3 = slot.clone();
+    let daemon = Daemon::start(opts, Start::Found { meta: vec![] }, move |id| async move {
+        let t = IrohTransport::bind_closed(id.secret(), cfg(relay_port)).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+        *slot3.lock().unwrap() = Some(t.clone());
+        Ok(t)
+    })
+    .await
+    .unwrap();
+    let t = slot.lock().unwrap().clone().unwrap();
+    (daemon, t, socket)
+}
+
+/// The invite check is the core's own (`Room::check_invite`), asked before the endpoint is touched:
+/// an invite with three relay hints (the core allows two) is refused with `too_large` and the room
+/// is still closed: not reachable, no relay contacted, no socket beyond loopback. An acceptable one
+/// does start the opening (it contacts the relay, which here never answers, so the reply is
+/// `network`), so the check is not what keeps the room closed in general.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_invite_the_core_would_refuse_leaves_the_room_closed() {
+    use prim_room::local::{Client, ReplyJson, Request};
+    let _one = SERIAL.lock().await;
+    let relay = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = relay.local_addr().unwrap().port();
+    let dir = std::env::temp_dir().join(format!("prim-closed-invite-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (daemon, t, socket) = closed_daemon(&dir, port).await;
+    let mut c = Client::connect(&socket).await.unwrap();
+
+    let three: Vec<String> = (0..3).map(|i| format!("http://127.0.0.1:{}", 1000 + i)).collect();
+    let r = c.call(|req| Request::CreateInvite { req, expiry_in_ms: 0, relays: three }).await.unwrap();
+    assert!(matches!(&r, ReplyJson::Error { code } if code == "too_large"), "{r:?}");
+    assert!(!t.is_reachable(), "a refused invite opened the endpoint");
+    let quiet = tokio::time::timeout(Duration::from_millis(800), relay.accept()).await;
+    assert!(quiet.is_err(), "a refused invite contacted the relay");
+    let stray = non_loopback_sockets();
+    assert!(stray.is_empty(), "a refused invite left sockets beyond loopback: {stray:?}");
+
+    let r = c.call(|req| Request::CreateInvite { req, expiry_in_ms: 0, relays: vec![] }).await.unwrap();
+    assert!(matches!(&r, ReplyJson::Error { code } if code == "network"), "{r:?}");
+    tokio::time::timeout(Duration::from_secs(10), relay.accept()).await.expect("an acceptable invite never began to open").unwrap();
+    assert!(!t.is_reachable(), "the relay never answered, so the room stays closed");
+
+    daemon.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

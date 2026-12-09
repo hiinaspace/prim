@@ -484,13 +484,21 @@ fn founding_that_keeps_failing_backs_off() {
 fn a_restart_is_a_fresh_room_and_leaves_nothing_behind() {
     let dir = tmp();
     let state = dir.path().join("state");
+    let dir_of_runtime = dir.path().join("xdg");
+    // Something that is not this session's, with the shape of a solo directory: never touched.
+    let neighbour = dir_of_runtime.join("prim/solo-0123456789abcdef");
+    std::fs::create_dir_all(&neighbour).unwrap();
+    std::fs::write(neighbour.join("keep"), b"x").unwrap();
     let first;
     {
         let s = Solo::start(dir, "--relay=none");
         s.wait_room();
         first = s.me();
-        let solo_dir = state.join("prim/solo");
-        assert_eq!(std::fs::read_dir(&solo_dir).unwrap().count(), 1);
+        // The room's state is in the runtime dir, which the OS cleans; nothing in the state home.
+        let solo_dir = dir_of_runtime.join("prim");
+        let mine = |d: &Path| std::fs::read_dir(d).map(|r| r.flatten().filter(|e| e.file_name().to_string_lossy().starts_with("solo-")).count()).unwrap_or(0);
+        assert_eq!(mine(&solo_dir), 1);
+        assert!(!state.join("prim/solo").exists(), "solo state went to the state home");
         let _ = s.invite(); // an invited room is not kept either
         // Quit and start again in the same state directory.
         s.client().call(&SessionRequest::Quit).unwrap();
@@ -501,14 +509,16 @@ fn a_restart_is_a_fresh_room_and_leaves_nothing_behind() {
             }
             std::thread::sleep(Duration::from_millis(100));
         }
-        assert_eq!(std::fs::read_dir(&solo_dir).map(|d| d.count()).unwrap_or(0), 0, "the room's state outlived its session");
+        assert_eq!(mine(&solo_dir), 1, "the room's state outlived its session (or a neighbour went)");
+        assert!(neighbour.join("keep").exists(), "a directory the session did not make was removed");
         // Same directories, new session.
         let dir = std::mem::replace(&mut s.dir, tmp());
         drop(s);
         let s2 = Solo::start(dir, "--relay=none");
         s2.wait_room();
         assert_ne!(s2.me(), first, "the old room came back");
-        assert_eq!(std::fs::read_dir(state.join("prim/solo")).unwrap().count(), 1);
+        assert_eq!(mine(&solo_dir), 2, "one neighbour and this session's room");
+        assert!(neighbour.join("keep").exists());
         assert!(!state.join("prim/rooms").exists(), "a room was left in the rooms directory");
     }
 }

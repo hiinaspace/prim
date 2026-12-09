@@ -928,11 +928,14 @@ async fn handle_request(
     }
     // Minting an invite is the moment a closed room (one that listens on loopback only, see
     // `prim room found --closed`) opens to the network: the invite is useless without it. The
-    // request is validated first (an oversized or malformed one is refused with the room still
-    // closed). Authority needs no check here: only a founder's room is ever closed, and the
-    // founder is the one member that may invite; once open, this is a no-op.
+    // core's own check of the request (size, hint count, authority) runs first, with no effect, so
+    // a request it would refuse leaves the room closed. One check, not a second one here.
     let parsed = req.to_command(unix_ms());
-    if let (Request::CreateInvite { req: id, .. }, Some(sw), Ok(Some(_))) = (&req, net, &parsed) {
+    if let (Request::CreateInvite { req: id, relays, .. }, Some(sw), Ok(Some(_))) = (&req, net, &parsed) {
+        if let Err(code) = handle.check_invite(relays.clone()).await {
+            let reply = ReplyJson::Error { code: error_code(&code).into() };
+            return write_msg(wr, &Event::Reply { req: *id, reply }).await;
+        }
         if let Err(e) = sw().await {
             tracing::warn!("could not open the room to the network: {e}");
             let reply = ReplyJson::Error { code: "network".into() };

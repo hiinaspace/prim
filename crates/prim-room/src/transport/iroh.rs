@@ -153,6 +153,11 @@ async fn bind_endpoint(secret: &[u8; 32], cfg: &IrohConfig, closed: bool) -> Res
     if let Some(ns) = cfg.dns_server {
         b = b.dns_resolver(iroh::dns::DnsResolver::with_nameserver(ns));
     }
+    // Bound to loopback, there is nothing for a gateway to map: no portmapper probes (tests and
+    // the solo harness bind loopback to stay off the network).
+    if !closed && cfg.bind.is_some_and(|a| a.ip().is_loopback()) {
+        b = b.portmapper_config(iroh::endpoint::PortmapperConfig::Disabled);
+    }
     let bind = if closed {
         Some(SocketAddr::from(([127, 0, 0, 1], 0)))
     } else {

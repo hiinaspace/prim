@@ -1,7 +1,7 @@
 //! Glue: state dir + identity + transport + `Room` + driver + local socket.
 
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
@@ -25,6 +25,34 @@ pub enum Start {
     Join(String),
     /// Resume the room in the state dir.
     Resume,
+}
+
+/// What can be known about a start before anything is created or any room given up: a bad token,
+/// a state dir that already holds a room (join, found: "use resume"), a resume with no saved room.
+/// Nothing here depends on another peer. `Daemon::start` runs it, and so does the session before
+/// it lets a join or resume replace the implicit room, so the two cannot disagree.
+pub fn preflight(start: &Start, state_dir: Option<&Path>, resume_room: Option<RoomId>) -> Result<()> {
+    let token = match start {
+        Start::Join(t) => Some(InviteToken::decode(t).map_err(|e| anyhow::anyhow!("bad invite token: {e}"))?),
+        _ => None,
+    };
+    let dir: Option<PathBuf> = match (state_dir, start) {
+        (Some(p), _) => Some(p.to_path_buf()),
+        (None, Start::Found { .. }) => None, // a fresh staging dir
+        (None, Start::Join(_)) => token.as_ref().map(|t| state::room_dir(&t.room)),
+        (None, Start::Resume) => match resume_room {
+            Some(r) => Some(state::room_dir(&r)),
+            None => bail!("resume needs a state dir or a room id"),
+        },
+    };
+    let stored = dir.as_ref().is_some_and(|d| d.join("room.bin").is_file());
+    match start {
+        Start::Found { .. } | Start::Join(_) if stored => {
+            bail!("{} already holds a room; use resume", dir.unwrap().display())
+        }
+        Start::Resume if !stored => bail!("nothing to resume: no room.bin in the state dir"),
+        _ => Ok(()),
+    }
 }
 
 pub struct DaemonOpts {
@@ -102,7 +130,9 @@ impl Daemon {
         F: FnOnce(Identity) -> Fut,
         Fut: Future<Output = Result<T>>,
     {
-        // Parse the token first: it names the room, hence the default state dir.
+        // Everything knowable without creating anything, first.
+        preflight(&start, opts.state_dir.as_deref(), opts.resume_room)?;
+        // Parse the token: it names the room, hence the default state dir.
         let token = match &start {
             Start::Join(t) => {
                 Some(InviteToken::decode(t).map_err(|e| anyhow::anyhow!("bad invite token: {e}"))?)

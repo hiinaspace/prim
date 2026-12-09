@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """A client in a session started with `--solo`: the room of one, with no host or join step.
 
-Starts `prim session --solo` in a private state directory (loopback only; `--relay=none`, so no
-network at all), attaches a headless Godot client to it (client/net/solo_test.gd) and judges its report:
+Starts `prim session --solo` in a private state directory (loopback only: `--relay=none --bind=127.0.0.1:0`,
+so no network at all, also after the Invite opens the endpoint), attaches a headless Godot client to it (client/net/solo_test.gd) and judges its report:
 in a room of one without anyone pressing Host, the menu not forced open, the Room page offers Invite
 and Join and no Host button, Load on the Theater page either plays (with a rendering device and
 --media) or says why it did nothing (headless), and Invite produces an invite.
@@ -22,8 +22,56 @@ import time
 from pathlib import Path
 
 
+HARNESS_PID = os.getpid()
+
+
 def die_with_parent():
     ctypes.CDLL("libc.so.6").prctl(1, 9)  # PR_SET_PDEATHSIG, SIGKILL
+    # The parent may have died between the fork and the prctl: then the signal never comes.
+    if os.getppid() != HARNESS_PID:
+        os._exit(1)
+
+
+def descendants(pid: int) -> set[int]:
+    kids: dict[int, list[int]] = {}
+    for d in Path("/proc").iterdir():
+        if d.name.isdigit():
+            try:
+                ppid = int((d / "stat").read_text().rsplit(")", 1)[1].split()[1])
+            except (OSError, ValueError, IndexError):
+                continue
+            kids.setdefault(ppid, []).append(int(d.name))
+    out, todo = set(), [pid]
+    while todo:
+        for k in kids.get(todo.pop(), []):
+            if k not in out:
+                out.add(k)
+                todo.append(k)
+    return out
+
+
+def non_loopback_sockets(pids: set[int]) -> list[str]:
+    """Local addresses of the IP sockets these processes hold that are not loopback."""
+    inodes = set()
+    for p in pids:
+        try:
+            for fd in Path(f"/proc/{p}/fd").iterdir():
+                t = os.readlink(fd)
+                if t.startswith("socket:["):
+                    inodes.add(t[8:-1])
+        except OSError:
+            pass
+    bad = []
+    for name in ("udp", "udp6", "tcp", "tcp6"):
+        for line in Path(f"/proc/net/{name}").read_text().splitlines()[1:]:
+            f = line.split()
+            if f[9] not in inodes:
+                continue
+            ip = f[1].split(":")[0]
+            loop = ip == "0100007F" or ip == "00000000000000000000000001000000"
+            if not loop:
+                bad.append(f"{name} {f[1]}")
+    return bad
 
 
 def main() -> int:
@@ -51,7 +99,9 @@ def main() -> int:
         "XDG_STATE_HOME": str(tmp / "state"),
         "XDG_RUNTIME_DIR": str(tmp / "xdg"),
         "PRIM_BIN": str(prim),
-        "PRIM_SESSION_DAEMON_ARGS": "--relay=none",
+        # The opened endpoint (the first Invite opens the closed one) binds loopback only, with no
+        # relay: nothing of this test reaches a real network, before or after the Invite.
+        "PRIM_SESSION_DAEMON_ARGS": "--relay=none --bind=127.0.0.1:0",
     }
     (tmp / "xdg").chmod(0o700)
     session = subprocess.Popen([str(prim), "session", "--no-voice", "--solo", f"--socket={sock}"], env=env,
@@ -76,6 +126,9 @@ def main() -> int:
         except (OSError, ValueError):
             print(f"FAIL no report (client log {tmp / 'client.log'})")
             return 1
+        # The Invite has opened the endpoint by now: the session's processes still hold no socket
+        # beyond loopback.
+        stray = non_loopback_sockets(descendants(session.pid) | {session.pid})
     finally:
         subprocess.run([str(prim), "ctl", f"--socket={sock}", "session", "quit"], env=env, capture_output=True, timeout=30)
         try:
@@ -89,6 +142,7 @@ def main() -> int:
         ("Load played, alone" if r.get("video_available") and a.media else "Load said why it did nothing",
          (r.get("playing") and r.get("members_while_playing") == 1) if r.get("video_available") and a.media else r.get("says_why")),
         ("Invite people produced an invite", r.get("invite_shown")),
+        ("after the Invite the session's processes hold no socket beyond loopback" + (f" ({stray})" if stray else ""), not stray),
     ]
     bad = 0
     for name, ok in checks:
