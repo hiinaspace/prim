@@ -2442,7 +2442,10 @@ impl Room {
         }
     }
 
-    fn local_invite(&mut self, expiry_ms: u64, relays: Vec<String>) -> Result<String, ErrorCode> {
+    /// Whether a `CreateInvite` with these relay hints would be accepted, with no effect. The one
+    /// check: `local_invite` runs it, and a caller that must do something costly first (the
+    /// closed room opening its endpoint) runs it before that.
+    pub fn check_invite(&self, relays: &[String]) -> Result<u32, ErrorCode> {
         let g = self.grants.as_ref().ok_or(ErrorCode::NoRoom)?;
         let Lifecycle::Open(generation) = g.lifecycle() else {
             return Err(ErrorCode::Closed);
@@ -2453,6 +2456,11 @@ impl Room {
         if relays.len() > RELAY_CAP || relays.iter().any(|r| r.len() > RELAY_LEN_CAP) {
             return Err(ErrorCode::TooLarge);
         }
+        Ok(generation)
+    }
+
+    fn local_invite(&mut self, expiry_ms: u64, relays: Vec<String>) -> Result<String, ErrorCode> {
+        let generation = self.check_invite(&relays)?;
         let mut peers = vec![self.my_key];
         peers.extend(self.connected_peers().into_iter().take(PEER_CAP - 1));
         let secret: [u8; 32] = self.entropy.bytes();

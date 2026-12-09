@@ -122,33 +122,58 @@ func _session_changed() -> void:
 # ---- person commands (the menu and the test driver call these) ----------------------
 
 func load_source(src: String) -> void:
-	if available:
-		cowatch.load_source(src)
+	if _blocked("Load"):
+		return
+	cowatch.load_source(src)
 
 
 func toggle() -> void:
-	if available:
+	if not _blocked("Play/Pause"):
 		cowatch.user_toggle()
 
 
 func play() -> void:
-	if available:
+	if not _blocked("Play"):
 		cowatch.user_play()
 
 
 func pause() -> void:
-	if available and fault != "ignore_pause":
+	if fault != "ignore_pause" and not _blocked("Pause"):
 		cowatch.user_pause()
 
 
 func seek_to(t: float) -> void:
-	if available:
+	if not _blocked("Seek"):
 		cowatch.user_seek_to(t)
 
 
 func seek_by(dt: float) -> void:
-	if available:
+	if not _blocked("Seek"):
 		cowatch.user_seek_by(dt)
+
+
+## True (and the theater says why) when a person command cannot act right now. A press is never
+## dropped silently: the status line of the Theater page and the notice carry the reason.
+func _blocked(what: String) -> bool:
+	var why := block_reason()
+	if why == "":
+		return false
+	status_text = "%s did nothing: %s" % [what, why]
+	notice_text = status_text
+	print("room-video: ", status_text)
+	changed.emit()
+	return true
+
+
+## Why a command cannot reach the shared player right now, or "" when it can.
+func block_reason() -> String:
+	if not available:
+		return "video is unavailable here (%s)." % why_not
+	if started_me == "":
+		return "you are not in a room yet (one starts when Prim opens; try again in a moment)."
+	if not cowatch.is_ready():
+		return "the room has not answered yet; try again in a moment."
+	return ""
 
 
 ## The bus all film sound plays on (stereo and speakers), so one slider scales it and nothing else.
