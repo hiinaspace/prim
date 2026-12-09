@@ -5,7 +5,7 @@
 #   nix build --impure --no-link --print-out-paths --expr 'import ./tools/oracle-image/image.nix { engine = "/nix/store/...-godot-4.7.2-stable"; }'
 #
 # `engine` is the store path in the bundle's prim-try.json ("engine"). It must exist in the local store
-# (natto has it; the CI bundle lane builds it). The image holds the engine's closure, so the pod needs
+# (the laptop has it; the CI bundle lane builds it). The image holds the engine's closure, so the pod needs
 # nothing from the network. The bundle itself (binaries, client/, the oracle script) is the job input.
 { engine, system ? "x86_64-linux" }:
 let

@@ -45,7 +45,7 @@ requires neither face-tracking hardware nor a voice/pose protocol change.
 
 ### Additional reference findings
 
-The user's `natto:~/code/gLipSync` at `4b802d8` is a Rust/Godot uLipSync port
+A local gLipSync checkout at `4b802d8` is a Rust/Godot uLipSync port
 with MFCC profile matching, normalized volume and SmoothDamp. Its profile-based
 recognizer is not reused: OpenLipSync requires its own paired frontend. The
 separation between background analysis and main-thread expression smoothing was

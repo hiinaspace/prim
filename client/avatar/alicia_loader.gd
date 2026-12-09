@@ -4,7 +4,7 @@ extends RefCounted
 ## file, Alicia Solid (res://avatar/models/alicia.vrm, DWANGO sample terms, see ATTRIBUTION.md there);
 ## the same entry point takes a path so later rounds can load others.
 ##
-## Two fixes carried over from the avatar probe (prim-avatar-probe on sayu, f79c679 and ed4e05c):
+## Two fixes carried over from the avatar probe (a local prim-avatar-probe checkout, f79c679 and ed4e05c):
 ##  * retarget: godot-vrm rotates every bone into a normalised T-pose and collapses the skirt and twist
 ##    bones of avatars exported by ndmf-vrm-exporter. The probe flipped the addon's "short circuit
 ##    the rotations" switch. It is a static flag here (patched in addons/vrm/vrm_utils.gd,

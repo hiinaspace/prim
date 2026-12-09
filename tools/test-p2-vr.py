@@ -15,7 +15,7 @@ buffer N times. This script decodes every crop: the frame code must decode in ea
 frame number must advance across the captures, with left and right agreeing.
   --fault pause   the video is paused before the captures (nothing changes: must FAIL)
   --fault hide    the screen mesh is hidden (nothing decodes: must FAIL)
-GPU gates (sayu): flock /tmp/prim-sayu-gpu.lock, Xid baseline before/during/after (a new Xid
+GPU gates (GPU desktop): flock /tmp/prim-gpu.lock, Xid baseline before/during/after (a new Xid
 aborts, exit 3), >= 8 GiB VRAM free, no client on the real Monado socket.
 """
 import argparse, fcntl, importlib.util, json, os, shutil, signal, subprocess, sys, time
@@ -102,8 +102,8 @@ def main():
     a = ap.parse_args()
     a.out = a.out or f"/tmp/p2vr-{a.fault or 'green'}"
     a.display = "current"
-    lock = open("/tmp/prim-sayu-gpu.lock", "w")
-    fcntl.flock(lock, fcntl.LOCK_EX)  # one GPU job at a time on sayu
+    lock = open("/tmp/prim-gpu.lock", "w")
+    fcntl.flock(lock, fcntl.LOCK_EX)  # one GPU job at a time on the GPU desktop
     if real_clients():
         sys.exit("refusing: a client is on the real Monado socket (S's VR session)")
     used, total = vram()

@@ -24,7 +24,7 @@ envs=(LIBMPV_ZERO_MPV_LIBRARY=$prim/.local/mpv/lib/libmpv.so.2 PRIM_NETWORK_LOCA
 if [ "$mode" = vr ]; then
   args=(); for e in "${envs[@]}"; do args+=(--env "$e"); done
   cd ~/code/xrprobe
-  lock=/tmp/prim-sayu-gpu.lock; [ "${X0_NOLOCK:-}" = 1 ] && lock=/dev/null  # pair runs hold the lock in x0-pair.sh
+  lock=/tmp/prim-gpu.lock; [ "${X0_NOLOCK:-}" = 1 ] && lock=/dev/null  # pair runs hold the lock in x0-pair.sh
   flock $lock bash -c 'for i in $(seq 40); do ss -ltn | grep -q ":4242 " || break; sleep 3; done; exec "$@"' _ \
     uv run xrprobe-run --project $prim/project --godot $prim/.local/godot/bin/godot --timeout 240 --out $out/xrprobe "${args[@]}" \
     -- --audio-driver PulseAudio --script res://tests/xrprobe_blockclock.gd -- --desktop > $out/run.log 2>&1

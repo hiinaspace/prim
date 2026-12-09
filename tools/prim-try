@@ -544,7 +544,7 @@ def settle_xr_runtime() -> None:
     """Point this process (and the clients it starts) at the session's OpenXR runtime.
 
     A shell that was started before the host switched runtimes keeps the old XR_RUNTIME_JSON:
-    on sayu (2026-12-07), Claude's desktop app and the terminals it opens still named Monado
+    on the GPU desktop (2026-12-07), Claude's desktop app and the terminals it opens still named Monado
     after the switch to WiVRn, so `--xr` went to a Monado with no headset and the client quit
     at once. The session's value (systemctl --user show-environment) is what the desktop and the
     runtime service use, so it wins over an inherited one that differs.
