@@ -57,6 +57,7 @@ var probe_vp: SubViewport
 var session # RoomSession (net/room_session.gd): host/join/invite/identity/profile
 var menu # RoomMenu (ui/room_menu.gd)
 var xr_move # XrMove (xr_move.gd): sticks walk and snap-turn, headset only
+var world_sync # WorldSync (world/world_sync.gd): the room's current world
 var video # RoomVideo (media/room_video.gd): the screen's video, kept in step by prim-cowatch
 var avatars # AvatarManager (avatar/avatar_manager.gd): remote members' heads and hands
 var local_body # LocalBody (avatar/local_body.gd): my own Alicia, its IK, the solved-body sender, tracking
@@ -137,6 +138,11 @@ func _ready() -> void:
 	add_child(menu)
 	menu.setup(session, video if video.available else null)
 	menu.voice_panel.worlds = self # the Worlds page
+	world_sync = preload("res://world/world_sync.gd").new()
+	add_child(world_sync)
+	world_sync.setup(client, func(): return session.phase == "in_room" and session.lifecycle == "open" and session.me != "")
+	world_sync.room_world_changed.connect(_on_room_world)
+	world_sync.room_left.connect(func(): if view != null: view.leave_room())
 	if xr_active:
 		xr_move = preload("res://xr_move.gd").new()
 		add_child(xr_move)
@@ -190,6 +196,11 @@ func _ready() -> void:
 		mt.name = "MenuTest"
 		add_child(mt)
 		mt.run(self, str(args["menu-test"]), args.has("menu-host"))
+	if args.has("world-test"):
+		var wt = preload("res://net/world_test.gd").new()
+		wt.name = "WorldTest"
+		add_child(wt)
+		wt.run(self, str(args["world-test"]), args.get("test-dir", ""))
 	if args.has("role"):
 		var t = preload("res://net/room_test.gd").new()
 		t.name = "RoomTest"
@@ -243,7 +254,7 @@ func _parse_args() -> void:
 	var i := 0
 	while i < a.size():
 		var k: String = a[i]
-		if k in ["--socket", "--hold", "--report", "--screenshot", "--name", "--walk", "--role", "--test-dir", "--pose-test", "--rt-socket", "--voice-test", "--drive", "--sent-log", "--body-log", "--avatar-test", "--video-test", "--menu-test"]:
+		if k in ["--socket", "--hold", "--report", "--screenshot", "--name", "--walk", "--role", "--test-dir", "--pose-test", "--rt-socket", "--voice-test", "--drive", "--sent-log", "--body-log", "--avatar-test", "--video-test", "--menu-test", "--world-test"]:
 			args[k.substr(2)] = a[i + 1]
 			i += 2
 		else:
@@ -325,9 +336,25 @@ func _load_view() -> void:
 	view.name = "RoomView"
 	view.set_script(script)
 	add_child(view)
-	view.setup(model, not xr_active)
-	view.world_changed.connect(_place_at_spawn) # a world picked in the menu: stand at its spawn point
+	view.setup(model, not xr_active, world_sync != null and world_sync.is_in_room())
+	view.world_replacing.connect(_on_world_replacing)
+	view.world_changed.connect(_on_world_changed)
+	if world_sync != null and world_sync.announced != "":
+		view.follow_room_world(world_sync.announced) # a reloaded view lands where the room is
 	_snapshot_mtimes()
+
+
+## The old world is about to be freed: the screen, speakers and spawn it held must not be used again.
+func _on_world_replacing() -> void:
+	if video != null:
+		video.world_replacing()
+
+
+## A world is on screen (picked here or by the room): stand at its spawn point, and bind the video to its screen now.
+func _on_world_changed() -> void:
+	_place_at_spawn()
+	if video != null:
+		video.world_changed()
 
 
 ## The menu's Worlds page asks these (ui/voice_panel.gd); the room view may be reloaded under it, so ask it fresh each time.
@@ -335,9 +362,28 @@ func worlds_report() -> Dictionary:
 	return view.worlds_report() if view != null else {}
 
 
+## In a room the choice is room state: it is sent, and this client switches (like everyone's) when the room says so. With no
+## room it is a local choice.
 func choose_world(id: String) -> void:
+	if view == null:
+		return
+	if world_sync != null and world_sync.is_in_room():
+		var e: Dictionary = preload("res://world/world_catalog.gd").find(view.catalog, id)
+		var why := ""
+		if e.is_empty():
+			return
+		if bool(e.get("local", false)):
+			why = "%s is only on this machine and cannot be shared with the room." % e.get("name", id)
+		else:
+			why = world_sync.choose(id)
+		view.room_note = why
+		return
+	view.choose_world(id)
+
+
+func _on_room_world(id: String) -> void:
 	if view != null:
-		view.choose_world(id)
+		view.follow_room_world(id)
 
 
 func _snapshot_mtimes() -> bool:

@@ -1,0 +1,146 @@
+extends Node
+## Keeps the room's current world (room state, see world_state.gd) and tells the owner when it changes.
+##
+## While the client is in a room, `member/*/world` is watched. The room's world is the winner of the records (greatest
+## rev, then writer key); with no record it is the default world. `choose(id)` writes a record and does nothing else:
+## the chooser switches when the state comes back, like everyone else, so a client's view never gets ahead of the room.
+## A client that joins or reconnects reads the whole state first (`synced`) and applies what is current.
+##
+## `room_world_changed(id)` fires when the room's world differs from the last one announced. An id the room has but this
+## client does not is the owner's problem (room_view.gd shows the message and stays where it is).
+
+const WorldState := preload("res://world/world_state.gd")
+
+signal room_world_changed(id: String)
+signal room_left # was in a room, is not now: the world on screen stays and choices are local again
+
+## How long a room with no world record must stay quiet before it counts as "the default": a joiner's first snapshot can be
+## empty a moment before the peers' state arrives, and it must not bounce through the default world meanwhile.
+var settle_s := 2.0
+var default_id := "greybox"
+
+var client
+var in_room := Callable() # () -> bool
+var records := {} # writer -> {rev, id}
+var synced := false
+var announced := ""
+var last_error := ""
+var _sub := -1
+var _was_in_room := false
+var _quiet := 0.0
+var _write_req := -1
+
+
+func setup(c, in_room_fn: Callable) -> void:
+	client = c
+	in_room = in_room_fn
+	name = "WorldSync"
+	client.state_value.connect(_on_value)
+	client.state_removed.connect(_on_removed)
+	client.state_reset.connect(_on_reset)
+	client.snapshot_done.connect(_on_snapshot_done)
+	client.reply.connect(_on_reply)
+	_sub = client.subscribe(WorldState.PATTERN)
+
+
+func is_in_room() -> bool:
+	return in_room.is_valid() and bool(in_room.call())
+
+
+## The id the room is in right now ("" before its state has arrived).
+func current() -> String:
+	if not synced:
+		return ""
+	var w := WorldState.resolve(records)
+	return str(w.id) if not w.is_empty() else default_id
+
+
+## Ask the room to move to `id`. "" when asked; otherwise why not, in words for the menu.
+func choose(id: String) -> String:
+	if not is_in_room():
+		return "You are not in a room."
+	if not WorldState.valid_id(id):
+		return "That world cannot be shared with a room."
+	if not synced:
+		return "Still connecting to the room; try again in a moment."
+	var rev := WorldState.next_rev(records)
+	var req: int = client.write_state("member", WorldState.NAME, false, true, WorldState.encode(rev, id))
+	if req < 0:
+		return "Could not reach the room."
+	_write_req = req
+	last_error = ""
+	return ""
+
+
+func _on_value(sub: int, path: String, writer: String, _live: bool, value: PackedByteArray) -> void:
+	if sub != _sub:
+		return
+	var parts := path.split("/")
+	if parts.size() != 3 or parts[0] != "member" or parts[2] != WorldState.NAME or parts[1] != writer:
+		return
+	var d := WorldState.decode(value)
+	if d.is_empty():
+		records.erase(writer) # not a record this version knows: as if absent
+	else:
+		records[writer] = d
+	_quiet = 0.0
+	_evaluate()
+
+
+func _on_removed(sub: int, path: String) -> void:
+	if sub != _sub:
+		return
+	var parts := path.split("/")
+	if parts.size() == 3 and records.erase(parts[1]):
+		_quiet = 0.0
+		_evaluate()
+
+
+func _on_reset(sub: int) -> void:
+	if sub != _sub:
+		return
+	records.clear()
+	synced = false
+
+
+func _on_snapshot_done(sub: int) -> void:
+	if sub != _sub:
+		return
+	synced = true
+	_quiet = 0.0
+	_evaluate()
+
+
+func _on_reply(req: int, data: Dictionary) -> void:
+	if req == _write_req and data.get("kind", "") == "error":
+		last_error = "The room did not accept the change (%s)." % str(data.get("code", "error"))
+		_write_req = -1
+
+
+func _process(dt: float) -> void:
+	var now_in := is_in_room()
+	if now_in != _was_in_room:
+		_was_in_room = now_in
+		announced = ""
+		last_error = ""
+		if not now_in:
+			room_left.emit()
+			records.clear() # the next room has its own world
+			synced = false
+		_quiet = 0.0
+	if now_in and synced:
+		_quiet += dt
+		_evaluate()
+
+
+func _evaluate() -> void:
+	if not is_in_room() or not synced:
+		return
+	var w := WorldState.resolve(records)
+	var id := str(w.id) if not w.is_empty() else default_id
+	if id == announced:
+		return
+	if w.is_empty() and _quiet < settle_s:
+		return # maybe the peers' state has not arrived yet
+	announced = id
+	room_world_changed.emit(id)

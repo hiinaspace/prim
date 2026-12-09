@@ -13,6 +13,7 @@ const Switcher := preload("res://world/world_switcher.gd")
 const Catalog := preload("res://world/world_catalog.gd")
 const WORLD_FILE := "res://room/greybox.glb"
 
+signal world_replacing # the old world is about to be freed: nothing may keep its nodes
 signal world_changed # a different world is on screen: its spawn point, screen and speakers replace the old ones
 
 var world: Node3D # the loaded PRIM_world glTF
@@ -23,17 +24,19 @@ var hud: Label
 var switcher # WorldSwitcher: loads on a thread, swaps on completion
 var catalog := [] # world_catalog.gd entries
 var _badge: Label3D # "Loading ..." in front of the eyes while a world loads
+var room_world := "" # the id the room is in, "" while no room is followed
+var room_note := "" # why this client is not in the room's world ("this room is in world X, which you don't have")
 
 
-func setup(m, desktop: bool) -> void:
+func setup(m, desktop: bool, in_room := false) -> void:
 	model = m
+	var want := Catalog.load_choice() # read before anything is installed: installing must not touch the saved choice
 	var loaded := PrimWorld.load_file(WORLD_FILE) # the default room is small: loaded at once, so the first frame has a room
 	if loaded.root == null:
 		push_error("room_view: world %s failed to load" % WORLD_FILE)
 	switcher = Switcher.new()
 	add_child(switcher)
 	switcher.setup(self)
-	switcher.world_changed.connect(_on_world_changed)
 	board = Label3D.new()
 	board.name = "RosterBoard"
 	board.pixel_size = 0.004
@@ -42,15 +45,21 @@ func setup(m, desktop: bool) -> void:
 	board.no_depth_test = true
 	add_child(board)
 	switcher.install_initial(Catalog.DEFAULT, loaded)
+	if switcher.world != null:
+		_adopt(switcher.placement) # the initial world: no signal, no saved choice
+	switcher.world_replacing.connect(func(): world_replacing.emit())
+	switcher.world_changed.connect(_on_world_changed)
 	catalog = Catalog.entries()
-	# A world named on the command line (`--world PATH`, or $PRIM_WORLD) is a developer's: listed, loaded now, not remembered.
+	# A world named on the command line (`--world PATH`, or $PRIM_WORLD) is a developer's: listed under an id of its own,
+	# loaded now, local to this machine and not remembered.
 	var dev := PrimWorld.requested_path(OS.get_cmdline_user_args(), OS.get_environment("PRIM_WORLD"))
-	var want := Catalog.load_choice()
 	if dev != "":
-		catalog.insert(1, {"id": "dev", "name": "--world: %s" % dev.get_file(), "path": dev, "detail": "from the command line"})
-		want = "dev"
-	if want != "" and want != "greybox" and not Catalog.find(catalog, want).is_empty():
-		switcher.request(Catalog.find(catalog, want)) # the saved choice loads in the background; the default room is up meanwhile
+		catalog.insert(1, Catalog.dev_entry(dev))
+		want = str(catalog[1].id)
+		in_room = false
+	# The saved choice is for a client with no room open: a room's world comes from the room (follow_room_world).
+	if not in_room and want != "" and want != Catalog.DEFAULT.id and not Catalog.find(catalog, want).is_empty():
+		switcher.request(Catalog.find(catalog, want)) # loads in the background; the default room is up meanwhile
 	if desktop:
 		var layer := CanvasLayer.new()
 		hud = Label.new()
@@ -62,14 +71,16 @@ func setup(m, desktop: bool) -> void:
 		add_child(layer)
 
 
-func _on_world_changed(entry: Dictionary, p: Dictionary) -> void:
+func _adopt(p: Dictionary) -> void:
 	world = switcher.world
 	placement = p
 	world.add_child(ScaleMarks.build(placement.scale_marks)) # freed with the world
 	# above the screen (falls back to the old fixed spot without one)
 	board.position = (placement.screen.pos + Vector3(0, 1.45, 0.1)) if placement.get("screen") != null else Vector3(0, 2.6, -1.9)
-	if str(entry.id) != "dev" and str(entry.id) != Catalog.load_choice():
-		Catalog.save_choice(str(entry.id))
+
+
+func _on_world_changed(_entry: Dictionary, p: Dictionary) -> void:
+	_adopt(p)
 	world_changed.emit()
 
 
@@ -79,16 +90,49 @@ func worlds_report() -> Dictionary:
 	for e in catalog:
 		list.append({"id": str(e.id), "name": str(e.name), "detail": str(e.get("detail", ""))})
 	var loading: bool = switcher.state == "loading"
+	var status: String = switcher.status
+	if status == "" and room_note != "":
+		status = room_note
 	return {"current": switcher.current_id, "loading": switcher.loading_id if loading else "",
-		"status": switcher.status, "entries": list}
+		"status": status, "entries": list}
 
 
+## A person's choice with no room open: switch here and remember it for next time.
 func choose_world(id: String) -> void:
 	var e := Catalog.find(catalog, id)
 	if e.is_empty():
 		return
+	room_note = ""
+	if not bool(e.get("local", false)):
+		Catalog.save_choice(id) # a developer's --world file is not remembered
 	if id != switcher.current_id or switcher.state == "loading":
 		switcher.request(e)
+
+
+## The room is in world `id` (room state, world/world_sync.gd): show it, or say plainly that this client cannot.
+func follow_room_world(id: String) -> void:
+	room_world = id
+	var e := Catalog.find(catalog, id)
+	if e.is_empty() or bool(e.get("local", false)):
+		var here: String = str(switcher.current_entry.get("name", switcher.current_id))
+		room_note = "This room is in world %s, which you don't have. Staying in %s." % [id, here]
+		push_warning("room_view: " + room_note)
+		switcher.state_changed.emit()
+		return
+	room_note = ""
+	if switcher.state == "loading" and switcher.loading_id == id:
+		return
+	if id != switcher.current_id or switcher.state == "loading":
+		switcher.request(e)
+	else:
+		switcher.state_changed.emit()
+
+
+## No room any more: the world on screen stays, and choices are local again.
+func leave_room() -> void:
+	room_world = ""
+	room_note = ""
+	switcher.state_changed.emit()
 
 
 func _process(_dt: float) -> void:

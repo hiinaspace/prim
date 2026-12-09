@@ -48,6 +48,7 @@ Chat is an ordinary app message channel. Nothing in the daemon knows about it.
 |---|---|---|
 | `member/<id>/profile` | each member, persistent | `{"v":1,"name":"..."}`, name at most 32 bytes. Defaults to the machine's hostname the first time. Other clients (the 3D room, round C1) should write and read the same key. |
 | `member/<id>/clients` | each member, presence-bound | `{"v":1,"godot":bool,"player":bool,"deaf":bool}`: which of the member's programs run, beyond `member/<id>/voice` (CONTRACTS.md section 6), which says listening and mic. `deaf` exists because the voice key has no such bit. |
+| `member/<id>/world` | each member who picks a world, persistent, durable | `ver u8 = 1, rev u32 LE, id_len u8, id` (ASCII). `id` is a catalog world id, 1 to 32 of `[a-z0-9._-]`, never a path or URL. The room's world is the record with the greatest `(rev, writer key)`; a chooser writes `rev = greatest seen + 1`, so a choice made after seeing another beats it, and two made at the same time (same rev) resolve to the higher writer key on every client. No record means the default world. A chooser switches when the state comes back, like everyone else. A client without that id stays where it is and says so. Reader and writer: `client/world/world_state.gd`, `world_sync.gd`. |
 
 ## Audio settings (round GW2)
 

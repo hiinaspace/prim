@@ -11,6 +11,7 @@ extends Node
 ## The world scene is a child of `host`. The previous one is removed from the tree before the new one is added, so the
 ## groups (prim_screen, prim_speaker, prim_spawn) never hold two worlds.
 
+signal world_replacing # the old world is about to leave the tree and be freed: let go of its screen, speakers and spawn
 signal world_changed(entry: Dictionary, placement: Dictionary)
 signal load_failed(entry: Dictionary, reason: String)
 signal state_changed
@@ -130,6 +131,7 @@ func _process(_dt: float) -> void:
 
 func _install(entry: Dictionary, loaded: Dictionary) -> void:
 	if world != null:
+		world_replacing.emit()
 		host.remove_child(world) # out of the groups before the new world joins them
 		world.queue_free()
 	world = loaded.root
