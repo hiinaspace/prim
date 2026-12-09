@@ -1,0 +1,64 @@
+RenderingServer.frame_views_located: a point after the XR views are located and before anything is drawn
+
+Adds the signal `RenderingServer.frame_views_located`, emitted once per frame from RenderingServerDefault::_draw
+right after `xr_server->pre_render()` (which is where an OpenXR interface locates the views of the frame about to
+be drawn) and before the scene is updated, culled or drawn.
+
+Why: `frame_pre_draw` is emitted before `_draw`, so a script that reads the XR eye poses there reads the views
+located for the previous frame, one display period old, while the main view uses the new ones. A planar mirror that
+builds its cameras from the eyes needs the same poses the main view draws with. State set by a script from this
+signal through RenderingServer functions (camera transform, frustum, override projection, viewport update mode) is
+read by the draw that follows in the same frame.
+
+Threads: the signal is emitted only when the renderer runs on the main thread (Safe or Unsafe thread model). With
+the Separate thread model `_draw` runs on the render thread, where scripts must not run, so nothing is emitted; a
+script that needs the signal checks that it arrives and does not read the poses then.
+
+The patch touches nothing else: no signal, no change in behaviour for code that does not connect to it.
+Applies on top of 0001-0008.
+
+diff --git a/doc/classes/RenderingServer.xml b/doc/classes/RenderingServer.xml
+index 5f8cb39..e6691f2 100644
+--- a/doc/classes/RenderingServer.xml
++++ b/doc/classes/RenderingServer.xml
+@@ -4689,6 +4689,11 @@
+ 				Emitted at the end of the frame, after the RenderingServer has finished updating all the Viewports.
+ 			</description>
+ 		</signal>
++		<signal name="frame_views_located">
++			<description>
++				Emitted once per frame, after the XR interface has located the views of the frame about to be drawn and before anything is culled or drawn. Not emitted when the renderer runs on its own thread (the [code]Separate[/code] thread model), because scripts must not run there. Camera state set through RenderingServer functions here is used by the very frame being drawn; state set through nodes may be applied only after the next scene-tree update.
++			</description>
++		</signal>
+ 		<signal name="frame_pre_draw">
+ 			<description>
+ 				Emitted at the beginning of the frame, before the RenderingServer updates all the Viewports.
+diff --git a/servers/rendering/rendering_server.cpp b/servers/rendering/rendering_server.cpp
+index ec24672..649cb5e 100644
+--- a/servers/rendering/rendering_server.cpp
++++ b/servers/rendering/rendering_server.cpp
+@@ -3568,6 +3568,7 @@ void RenderingServer::_bind_methods() {
+ 	BIND_ENUM_CONSTANT(RSE::SPLASH_STRETCH_MODE_IGNORE);
+ 
+ 	ADD_SIGNAL(MethodInfo("frame_pre_draw"));
++	ADD_SIGNAL(MethodInfo("frame_views_located"));
+ 	ADD_SIGNAL(MethodInfo("frame_post_draw"));
+ 
+ 	ClassDB::bind_method(D_METHOD("force_sync"), &RenderingServer::sync);
+diff --git a/servers/rendering/rendering_server_default.cpp b/servers/rendering/rendering_server_default.cpp
+index 49b80b1..87df3ee 100644
+--- a/servers/rendering/rendering_server_default.cpp
++++ b/servers/rendering/rendering_server_default.cpp
+@@ -92,6 +92,12 @@ void RenderingServerDefault::_draw(bool p_swap_buffers, double frame_step) {
+ 	}
+ #endif // XR_DISABLED
+ 
++	// The XR views for this frame are now located, and nothing has been culled or drawn yet. Only with a render
++	// thread of our own would this run off the main thread, where scripts must not run: no signal then.
++	if (!create_thread) {
++		RS::get_singleton()->emit_signal(SNAME("frame_views_located"));
++	}
++
+ 	GodotProfileZoneGrouped(_profile_zone, "scene->update");
+ 	RSG::scene->update(); //update scenes stuff before updating instances
+ 	GodotProfileZoneGrouped(_profile_zone, "canvas->update");

@@ -28,6 +28,8 @@ const Placement := preload("res://addons/renik/renik_placement.gd")
 const LOCAL_FIRST := 1 << 17
 const LOCAL_THIRD := 1 << 18
 const REMOTE := 1 << 19
+## Menus, the keyboard, lasers, dots, HUD and status text: drawn by the player's own cameras, never in a mirror.
+const NO_MIRROR := 1 << 15
 const CURL_GAIN := 1.2 # radians of bend per unit curl, each joint of a finger
 ## Alicia's head-to-view offset (from the old client, Mainspring-style approximation), before scaling.
 const VIEW_OFFSET := Vector3(0, 0.023, -0.015)

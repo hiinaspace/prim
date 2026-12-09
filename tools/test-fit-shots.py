@@ -23,7 +23,7 @@ from fit_runner import fresh_out, die_with  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 ap = argparse.ArgumentParser()
-ap.add_argument("--fault", choices=["fit-no-flip", "no-wrist-path", "mirror-msaa-off", "mirror-no-oblique", "mirror-no-flip", "mirror-srgb-twice", "mirror-upside-down", "mirror-override-noop"])
+ap.add_argument("--fault", choices=["fit-no-flip", "no-wrist-path", "mirror-msaa-off", "mirror-no-oblique", "mirror-no-flip", "mirror-srgb-twice", "mirror-upside-down", "mirror-override-noop", "mirror-env-frozen", "mirror-symmetric-projection", "mirror-light-scale", "mirror-ui-visible", "mirror-swap-eyes", "mirror-scale-3d", "mirror-early-eyes"])
 ap.add_argument("--godot")
 ap.add_argument("--bundle", default=str(ROOT))
 ap.add_argument("--out", default=None)
@@ -151,7 +151,7 @@ def main():
         p = spawn("godot", [godot_bin(), "--display-driver", "wayland", "--audio-driver", "Dummy", "--path", BUNDLE / "client", "--xr-mode", "off",
                             "--max-fps", "30", "--resolution", "1280x720", "--", "--desktop", "--name", "fitshots", "--no-publish", "--avatar-test", "fit",
                             "--test-dir", OUT], genv)
-        end = time.time() + 600
+        end = time.time() + 1800
         while p.poll() is None and time.time() < end:
             if (OUT / "fit.report.json").exists():  # written last: the client is only quitting
                 try:
@@ -168,9 +168,17 @@ def main():
                     p.kill()
                 print("FAIL the scenario refused to run without a scratch wrist-settings path (as it must); see godot.log")
                 return 2
+            if glog.exists() and "Failed to load script" in glog.read_text(errors="replace"):
+                p.terminate()  # a script of the scenario does not parse: nothing will run, do not wait it out
+                try:
+                    p.wait(10)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+                print("FAIL a script did not parse; see godot.log")
+                return 2
             time.sleep(0.5)
         if p.poll() is None:
-            print("FAIL godot did not finish in 600 s; see godot.log")
+            print("FAIL godot did not finish in 1800 s; see godot.log")
             return 2
         rep = OUT / "fit.report.json"
         if not rep.exists():

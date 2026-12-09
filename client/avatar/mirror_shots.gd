@@ -13,6 +13,15 @@ extends Node
 ##              and the filmic tonemapper.                                                  fault: mirror-srgb-twice
 ##   edge       a tilted white square on black has anti-aliased edge pixels in the glass.   fault: mirror-msaa-off
 ##   leak       a ball behind the glass does not show in the reflection.                    fault: mirror-no-oblique
+##   stereo     (above) uses two different asymmetric frusta at the window's size and also checks the final sampled eye;
+##              faults: mirror-symmetric-projection, mirror-swap-eyes.
+##   sky landmark two sky discs in the glass's own picture are where a plain camera at the independently computed
+##              reflected pose puts them, for five yaw/pitch/roll poses.   fault: mirror-upside-down (engine: old patch)
+##   lights     an omni light by the glass and a directional shadow draw as they do from the reflected pose.
+##                                                                                          fault: mirror-light-scale
+##   ui layer   an overlay-layer object (menu, laser, dot, status text) is not drawn in the glass.  fault: mirror-ui-visible
+##   environment an in-place edit of the source environment shows in the glass.             fault: mirror-env-frozen
+##   size       resolution_scale 0.5 halves the viewport's own size and its texture.       fault: mirror-scale-3d
 ##   off        with the mirror off there is no SubViewport and no Camera3D left from it.
 ##   override   a Camera3D with override_projection draws a different picture but culls with its own frustum
 ##                                                                                          fault: mirror-override-noop
@@ -153,10 +162,15 @@ func run(shots, main_fault: String) -> Dictionary:
 	await s._frames(10)
 	await _geometry(m_pos, n, tang)
 	await _stereo(m_pos, n, tang)
+	await _timing(m_pos, n, tang)
 	await _sky(m_pos, n)
 	await _brightness(m_pos, n, tang)
 	await _edge(m_pos, n)
 	await _leak(m_pos, n)
+	await _sky_landmark(m_pos, n, tang)
+	await _lights(m_pos, n, tang)
+	await _ui_layer(m_pos, n, tang)
+	await _env_follow(m_pos, n)
 	await _override()
 	await _off()
 	await _cost(m_pos, n)
@@ -219,8 +233,14 @@ func _stereo(m_pos: Vector3, n: Vector3, tang: Vector3) -> void:
 	_view(eye_c, m_pos)
 	var cb: Basis = look.global_transform.basis
 	var ipd := 0.064
-	var sz := Vector2i(640, 720)
-	var proj := Projection.create_perspective(look.fov, float(sz.x) / sz.y, 0.05, 100.0)
+	var sz := Vector2i(s.get_viewport().get_visible_rect().size) # the eyes are as big as the window: the glass then shows each eye's own pixels
+	# two different asymmetric frusta, as a headset's eyes have
+	var near := 0.05
+	var hh := near * tan(deg_to_rad(look.fov) * 0.5)
+	var ww := hh * float(sz.x) / sz.y
+	var proj0 := Projection.create_frustum(-ww * 1.10, ww * 0.90, -hh * 1.04, hh * 0.96, near, 100.0)
+	var proj1 := Projection.create_frustum(-ww * 0.92, ww * 1.08, -hh * 0.97, hh * 1.03, near, 100.0)
+	var projs := [proj0, proj1]
 	var xl := Transform3D(cb, eye_c - cb.x * ipd * 0.5)
 	var xr := Transform3D(cb, eye_c + cb.x * ipd * 0.5)
 	# two virtual points behind the glass, one twice as far (along the viewing axis) as the other
@@ -231,8 +251,8 @@ func _stereo(m_pos: Vector3, n: Vector3, tang: Vector3) -> void:
 	var b_p: Vector3 = MirrorPlanar.reflect_point(b_v, m_pos, n)
 	var na := _unit(MAG, Body.LOCAL_THIRD, a_p, 0.04)
 	var nb := _unit(CYN, Body.LOCAL_THIRD, b_p, 0.08)
-	RenderingServer.frame_pre_draw.disconnect(mirror.update_views)
-	_eyes = [{"transform": xl, "projection": proj, "size": sz}, {"transform": xr, "projection": proj, "size": sz}]
+	mirror.pause_updates()
+	_eyes = [{"transform": xl, "projection": proj0, "size": sz}, {"transform": xr, "projection": proj1, "size": sz}]
 	await s._frames(10)
 	var res := {}
 	for i in 2:
@@ -243,8 +263,8 @@ func _stereo(m_pos: Vector3, n: Vector3, tang: Vector3) -> void:
 		var ba: Dictionary = s._blob(tex, MAG, whole)
 		var bb: Dictionary = s._blob(tex, CYN, whole)
 		res["eye%d" % i] = {"size": [tex.get_width(), tex.get_height()], "a": ba, "b": bb}
-		var wa := _px(xf, proj, a_v, Vector2(sz))
-		var wb := _px(xf, proj, b_v, Vector2(sz))
+		var wa := _px(xf, projs[i], a_v, Vector2(sz))
+		var wb := _px(xf, projs[i], b_v, Vector2(sz))
 		# the texture holds the picture flipped left to right
 		var ga := Vector2(tex.get_width() - ba["x"], ba["y"])
 		var gb := Vector2(tex.get_width() - bb["x"], bb["y"])
@@ -252,21 +272,102 @@ func _stereo(m_pos: Vector3, n: Vector3, tang: Vector3) -> void:
 		res["eye%d" % i]["err_b"] = gb.distance_to(wb)
 		res["eye%d" % i]["got_a"] = [ga.x, ga.y]
 		res["eye%d" % i]["want_a"] = [wa.x, wa.y]
-		s._check("stereo: eye %d's own picture holds both markers where its projection puts them (2 px)" % i, ba["n"] >= 8 and bb["n"] >= 8 and ga.distance_to(wa) <= 2.0 and gb.distance_to(wb) <= 2.0, {"err_a": ga.distance_to(wa), "err_b": gb.distance_to(wb), "n_a": ba["n"], "n_b": bb["n"]})
+		s._check("stereo: eye %d's own picture holds both markers where its own asymmetric projection puts them (2 px)" % i, ba["n"] >= 8 and bb["n"] >= 8 and ga.distance_to(wa) <= 2.0 and gb.distance_to(wb) <= 2.0, {"err_a": ga.distance_to(wa), "err_b": gb.distance_to(wb), "n_a": ba["n"], "n_b": bb["n"]})
 	var da: float = (res["eye0"]["got_a"][0] as float) - (res["eye1"]["got_a"][0] as float)
+	var wa0 := _px(xl, proj0, a_v, Vector2(sz))
+	var wa1 := _px(xr, proj1, a_v, Vector2(sz))
+	res["eyes_differ_px"] = wa0.distance_to(wa1)
+	s._check("stereo: the two eyes' pictures of the same marker are far apart (different asymmetric frusta, more than 20 px)", wa0.distance_to(wa1) > 20.0, {"px": wa0.distance_to(wa1)})
+	# the final sample: the glass of a mono main view samples the left texture, so it shows eye 0's picture at eye 0's own pixel
+	var img: Image = await s._shot("m_stereo_main")
+	var rect := _rect()
+	var bm: Dictionary = s._blob(img, MAG, rect)
+	var got_m := Vector2(bm["x"], bm["y"])
+	res["main_view_a"] = {"n": bm["n"], "got": [got_m.x, got_m.y], "eye0": [wa0.x, wa0.y], "eye1": [wa1.x, wa1.y]}
+	s._check("stereo: what the glass finally shows is the left eye's own picture (the marker at eye 0's pixel within 3 px, not eye 1's)", bm["n"] >= 8 and got_m.distance_to(wa0) <= 3.0 and got_m.distance_to(wa1) > 10.0, {"n": bm["n"], "to_eye0": got_m.distance_to(wa0), "to_eye1": got_m.distance_to(wa1)})
+	res["disparity_a"] = da
+	s._check("stereo: the left eye sees the marker to the right of where the right eye does, with these frusta the disparity is the frusta's own (sign and size)", absf(da - (wa0.x - wa1.x)) < 2.0, {"got": da, "want": wa0.x - wa1.x})
 	var gb0: float = float(mirror.views[0]["vp"].size.x) - float(res["eye0"]["b"]["x"])
 	var gb1: float = float(mirror.views[1]["vp"].size.x) - float(res["eye1"]["b"]["x"])
-	var db: float = gb0 - gb1
-	res["disparity_a"] = da
-	res["disparity_b"] = db
-	s._check("stereo: the left eye sees the marker to the right of where the right eye does (positive disparity)", da > 1.0 and db > 0.2, {"a": da, "b": db})
-	s._check("stereo: a marker twice as far behind the glass has half the disparity", db > 0.2 and absf(db / da - 0.5) < 0.12, {"ratio": db / da if da != 0.0 else 0.0})
+	var wb0 := _px(xl, proj0, b_v, Vector2(sz))
+	var wb1 := _px(xr, proj1, b_v, Vector2(sz))
+	s._check("stereo: a marker twice as far behind the glass has the disparity optics give it", absf((gb0 - gb1) - (wb0.x - wb1.x)) < 2.0, {"got": gb0 - gb1, "want": wb0.x - wb1.x})
 	report["stereo"] = res
 	_eyes = []
-	RenderingServer.frame_pre_draw.connect(mirror.update_views)
+	mirror.resume_updates()
 	na.queue_free()
 	nb.queue_free()
 	await s._frames(4)
+
+
+# ---- the eyes are read after the views are located, and used by the same frame ----------------------------------
+
+var _t_pose := Transform3D.IDENTITY
+var _t_idx := 0
+var _t_early := Transform3D.IDENTITY
+var _t_poses: Array = []
+var _t_sz := Vector2i(1280, 720)
+
+
+func _t_on_early() -> void:
+	_t_pose = _t_early
+
+
+func _t_on_located() -> void:
+	_t_idx = 1 - _t_idx
+	_t_pose = _t_poses[_t_idx]
+
+
+## Three eye poses: an early one (set at frame_pre_draw) and two late ones (set at frame_views_located, alternating
+## every frame). The mirror must draw with the late one of the frame it draws in: the marker in its raw picture is
+## where the late pose of that very frame puts it. A mirror that read the early point draws the early pose; a mirror
+## whose camera transform reached the renderer a frame late draws the previous frame's pose.
+func _timing(m_pos: Vector3, n: Vector3, tang: Vector3) -> void:
+	if not MirrorPlanar.views_signal_available():
+		report["timing"] = {"skipped": "this engine has no frame_views_located (patch 0009)"}
+		return
+	var cm: int = mirror.cull_mask
+	var sz := Vector2i(s.get_viewport().get_visible_rect().size)
+	_t_sz = sz
+	var up := Vector3(0, 0.2, 0)
+	var target := m_pos + up
+	_t_early = _eye_pose(m_pos + n * 2.6 + up + Vector3(0, 0.5, 0), target, 0.0, 0.0, 0.0)
+	_t_poses = [_eye_pose(m_pos + n * 2.0 + tang * 0.45 + up, target, 0.0, 0.0, 0.0), _eye_pose(m_pos + n * 2.0 + tang * -0.45 + up, target, 0.0, 0.0, 0.0)]
+	var mk_v: Vector3 = m_pos - n * 1.5 + up + Vector3(0.0, 0.0, 0.0) # a point in the virtual room, behind the glass
+	var mk_p: Vector3 = MirrorPlanar.reflect_point(mk_v, m_pos, n)
+	var mk := _unit(MAG, Body.LOCAL_THIRD, mk_p, 0.05)
+	mirror.cull_mask = Body.LOCAL_THIRD
+	mirror.pause_updates()
+	_t_pose = _t_early
+	mirror.eyes_source = func(): return [_eye_dict(_t_pose, _t_sz)]
+	RenderingServer.frame_pre_draw.connect(_t_on_early)
+	RenderingServer.connect(&"frame_views_located", _t_on_located)
+	mirror.resume_updates() # connected after ours, so it runs after them
+	await s._frames(4)
+	var good := 0
+	var rows := []
+	var proj := Projection.create_perspective(look.fov, float(sz.x) / sz.y, look.near, look.far)
+	for k in 8:
+		await RenderingServer.frame_post_draw
+		var raw := _raw()
+		var b: Dictionary = s._blob(raw, MAG, Rect2i(Vector2i.ZERO, raw.get_size()))
+		var used: Transform3D = _t_poses[_t_idx]
+		var other: Transform3D = _t_poses[1 - _t_idx]
+		var want := _px(_rigid_reflection(used, m_pos, n), proj, mk_p, Vector2(sz))
+		var wrong := _px(_rigid_reflection(other, m_pos, n), proj, mk_p, Vector2(sz))
+		var early := _px(_rigid_reflection(_t_early, m_pos, n), proj, mk_p, Vector2(sz))
+		var got := Vector2(b["x"], b["y"])
+		var ok: bool = b["n"] >= 30 and got.distance_to(want) <= 2.0
+		good += 1 if ok else 0
+		rows.append({"idx": _t_idx, "n": b["n"], "got": [got.x, got.y], "late_this_frame": [want.x, want.y], "late_other_frame": [wrong.x, wrong.y], "early": [early.x, early.y], "ok": ok})
+	report["timing"] = {"frames_ok": good, "rows": rows, "signal_mode": mirror._signal_mode}
+	s._check("timing: the picture of the glass in each of 8 frames is drawn from the eye pose set between frame_pre_draw and the draw, in that same frame (not the early pose, not the previous frame's)", good >= 7 and mirror._signal_mode, {"frames_ok": good})
+	RenderingServer.frame_pre_draw.disconnect(_t_on_early)
+	RenderingServer.disconnect(&"frame_views_located", _t_on_located)
+	mirror.eyes_source = Callable()
+	mirror.cull_mask = cm
+	mk.queue_free()
+	await s._frames(3)
 
 
 # ---- sky ---------------------------------------------------------------------------------------------
@@ -399,6 +500,281 @@ func _leak(m_pos: Vector3, n: Vector3) -> void:
 	ball.queue_free()
 
 
+# ---- shared: explicit eyes, a rigid reflected camera drawn directly -------------------------------------------
+
+func _explicit(eyes: Array) -> void:
+	mirror.pause_updates()
+	_eyes = eyes
+
+
+func _release() -> void:
+	_eyes = []
+	mirror.resume_updates()
+
+
+## The eye looking at `target` from `at`, then turned by yaw/pitch/roll degrees (its own axes).
+func _eye_pose(at: Vector3, target: Vector3, yaw: float, pitch: float, roll: float) -> Transform3D:
+	var b := Basis.looking_at((target - at).normalized(), Vector3.UP)
+	b = b * Basis.from_euler(Vector3(deg_to_rad(pitch), deg_to_rad(yaw), 0.0)) * Basis(Vector3(0, 0, 1), deg_to_rad(roll))
+	return Transform3D(b, at)
+
+
+## The camera the mirror is meant to be equivalent to, worked out here from first principles: the mirror image of the
+## eye (position and axes reflected), with its x axis turned back to make a rotation. Its picture is the glass's
+## raw texture.
+func _rigid_reflection(e: Transform3D, p: Vector3, n: Vector3) -> Transform3D:
+	var r := func(v: Vector3) -> Vector3: return v - 2.0 * v.dot(n) * n
+	var o: Vector3 = e.origin - 2.0 * (e.origin - p).dot(n) * n
+	return Transform3D(Basis(-r.call(e.basis.x), r.call(e.basis.y), r.call(e.basis.z)), o)
+
+
+func _eye_dict(xf: Transform3D, sz: Vector2i) -> Dictionary:
+	return {"transform": xf, "projection": Projection.create_perspective(look.fov, float(sz.x) / sz.y, look.near, look.far), "size": sz}
+
+
+## A plain camera (no override) at `xf` in its own viewport; the picture it draws.
+func _direct(xf: Transform3D, sz: Vector2i, env: Environment, mask: int) -> Image:
+	var vp := SubViewport.new()
+	vp.size = sz
+	vp.use_hdr_2d = true
+	vp.msaa_3d = Viewport.MSAA_DISABLED
+	vp.render_target_update_mode = SubViewport.UPDATE_ALWAYS
+	s.app.add_child(vp)
+	var cam := Camera3D.new()
+	cam.fov = look.fov
+	cam.near = look.near
+	cam.far = look.far
+	cam.cull_mask = mask
+	cam.environment = env
+	vp.add_child(cam)
+	cam.current = true
+	cam.global_transform = xf
+	await s._frames(6)
+	var img: Image = await _vp_image(vp)
+	vp.queue_free()
+	return img
+
+
+func _lit(mesh: Mesh, c: Color, pos: Vector3, layers: int) -> MeshInstance3D:
+	var m := MeshInstance3D.new()
+	m.mesh = mesh
+	var mat := StandardMaterial3D.new()
+	mat.albedo_color = c
+	mat.roughness = 0.8
+	mat.cull_mode = BaseMaterial3D.CULL_DISABLED
+	m.material_override = mat
+	m.layers = layers
+	s.app.add_child(m)
+	m.global_position = pos
+	return m
+
+
+func _raw(i := 0) -> Image:
+	return mirror.views[i]["vp"].get_texture().get_image()
+
+
+# ---- the sky follows the reflected camera's rotation --------------------------------------------------------
+
+## A panorama sky with two discs of known directions, seen by the glass's own camera (mono override path) and by a
+## plain camera at the independently computed reflected pose: the discs must be at the same pixels, for several yaw,
+## pitch and roll values, and from off-axis positions.
+func _sky_landmark(m_pos: Vector3, n: Vector3, tang: Vector3) -> void:
+	var cm_mirror: int = mirror.cull_mask
+	mirror.cull_mask = 0 # the sky alone
+	var sz := Vector2i(s.get_viewport().get_visible_rect().size)
+	var poses := [[0.0, 0.0, 0.0, 0.0], [30.0, 14.0, -9.0, 0.0], [-25.0, -12.0, 10.0, 30.0], [12.0, 20.0, 14.0, -35.0], [-10.0, 0.0, -16.0, 80.0]]
+	var out := []
+	var e0 := look.environment
+	for k in poses.size():
+		var ps: Array = poses[k]
+		var az := deg_to_rad(float(ps[0]))
+		var at: Vector3 = m_pos + (n * cos(az) + tang * sin(az)) * 2.0 + Vector3(0, 0.2, 0)
+		var xf := _eye_pose(at, m_pos + Vector3(0, 0.2, 0), float(ps[1]), float(ps[2]), float(ps[3]))
+		var t := _rigid_reflection(xf, m_pos, n)
+		var d1: Vector3 = (t.basis * Vector3(0.25, 0.12, -1.0)).normalized()
+		var d2: Vector3 = (t.basis * Vector3(-0.30, -0.20, -1.0)).normalized()
+		var img := Image.create(512, 256, false, Image.FORMAT_RGBA8)
+		img.fill(Color(0, 0, 0, 1))
+		var th1 := acos(d1.y)
+		var th2 := acos(d2.y)
+		var rad := deg_to_rad(4.0)
+		for y in 256:
+			var th := (y + 0.5) / 256.0 * PI
+			if absf(th - th1) > rad * 1.05 and absf(th - th2) > rad * 1.05:
+				continue # only the rows a disc can reach
+			for x in 512:
+				var ph := (x + 0.5) / 512.0 * TAU # Godot's sky: u = atan2(x, -z) / TAU, so -z is the left edge, +z the middle
+				var d := Vector3(sin(th) * sin(ph), cos(th), -sin(th) * cos(ph))
+				if d.dot(d1) > cos(rad):
+					img.set_pixel(x, y, MAG)
+				elif d.dot(d2) > cos(rad):
+					img.set_pixel(x, y, CYN)
+		var pm := PanoramaSkyMaterial.new()
+		pm.panorama = ImageTexture.create_from_image(img)
+		var sky := Sky.new()
+		sky.sky_material = pm
+		var env := Environment.new()
+		env.background_mode = Environment.BG_SKY
+		env.sky = sky
+		env.ambient_light_source = Environment.AMBIENT_SOURCE_DISABLED
+		env.tonemap_mode = Environment.TONE_MAPPER_LINEAR
+		look.environment = env
+		_explicit([_eye_dict(xf, sz)])
+		await s._frames(8)
+		var raw := _raw()
+		raw.save_png(s.dir.path_join("m_sky_landmark_%d_mirror.png" % k))
+		var proj := Projection.create_perspective(look.fov, float(sz.x) / sz.y, look.near, look.far)
+		var row := {"pose": ps, "glass_rendered": mirror.last.size() > 0 and bool(mirror.last[0].get("visible", false))}
+		var worst := 0.0
+		var ok := true
+		for lm in [[MAG, d1], [CYN, d2]]:
+			var whole := Rect2i(Vector2i.ZERO, sz)
+			var bm: Dictionary = s._blob(raw, lm[0], whole)
+			# where the independently computed reflected camera puts that direction on its screen
+			var want := _px(t, proj, t.origin + (lm[1] as Vector3) * 10.0, Vector2(sz))
+			var err := Vector2(bm["x"], bm["y"]).distance_to(want)
+			var named := "mag" if lm[0] == MAG else "cyan"
+			row[named] = {"mirror": [bm["x"], bm["y"], bm["n"]], "want": [want.x, want.y], "err": err}
+			ok = ok and bm["n"] >= 30 and err <= 5.0
+			worst = maxf(worst, err)
+		out.append(row)
+		s._check("sky landmark: yaw %d pitch %d roll %d from %d degrees off-axis: both sky discs in the mirror's own picture are within 5 px of where the independently computed reflected camera puts them" % [int(ps[1]), int(ps[2]), int(ps[3]), int(ps[0])], ok, {"worst_px": worst})
+	_release()
+	look.environment = e0
+	mirror.cull_mask = cm_mirror
+	report["sky_landmark"] = out
+
+
+# ---- lights and shadows agree with the picture -------------------------------------------------------------
+
+func _lights(m_pos: Vector3, n: Vector3, tang: Vector3) -> void:
+	var cm_mirror: int = mirror.cull_mask
+	mirror.cull_mask = Body.LOCAL_THIRD
+	var sz := Vector2i(s.get_viewport().get_visible_rect().size)
+	var floor_y := m_pos.y - 1.0
+	var qm := QuadMesh.new()
+	qm.size = Vector2(10, 10)
+	# the floor lies wholly on the viewer's side of the glass (the mirror clips at the glass plane; the direct render does not)
+	var floor_node := _lit(qm, Color(0.7, 0.7, 0.7), Vector3(m_pos.x, floor_y, m_pos.z) + n * 5.15, Body.LOCAL_THIRD)
+	floor_node.global_transform = Transform3D(Basis.looking_at(-n, Vector3.UP) * Basis(Vector3.RIGHT, deg_to_rad(-90.0)), floor_node.global_position)
+	var sm := SphereMesh.new()
+	sm.radius = 0.35
+	sm.height = 0.7
+	var ball := _lit(sm, Color(0.8, 0.8, 0.8), m_pos + n * 1.0 + Vector3(0, -0.45, 0), Body.LOCAL_THIRD)
+	var wall_q := QuadMesh.new()
+	wall_q.size = Vector2(2.0, 1.2)
+	var wall := _lit(wall_q, Color(0.6, 0.65, 0.7), m_pos + n * 2.2 + tang * -0.6 + Vector3(0, -0.3, 0), Body.LOCAL_THIRD)
+	wall.look_at(wall.global_position - n, Vector3.UP)
+	var omni := OmniLight3D.new()
+	omni.light_color = Color(1.0, 0.6, 0.3)
+	omni.light_energy = 6.0
+	omni.omni_range = 2.5
+	omni.layers = Body.LOCAL_THIRD # lights are culled by the camera's mask like anything else
+	s.app.add_child(omni)
+	omni.global_position = m_pos + n * 0.9 + tang * 0.7 + Vector3(0, -0.3, 0)
+	var sun := DirectionalLight3D.new()
+	sun.shadow_enabled = true
+	sun.light_energy = 0.9
+	sun.rotation_degrees = Vector3(-52, 35, 0)
+	sun.directional_shadow_max_distance = 20.0
+	sun.layers = Body.LOCAL_THIRD
+	s.app.add_child(sun)
+	var env := Environment.new()
+	env.background_mode = Environment.BG_COLOR
+	env.background_color = Color(0.02, 0.02, 0.05)
+	env.ambient_light_source = Environment.AMBIENT_SOURCE_COLOR
+	env.ambient_light_color = Color(0.3, 0.3, 0.35)
+	env.ambient_light_energy = 0.3
+	env.tonemap_mode = Environment.TONE_MAPPER_LINEAR
+	var e0 := look.environment
+	look.environment = env
+	var out := []
+	for k in 2:
+		var az := deg_to_rad([0.0, 28.0][k])
+		var at: Vector3 = m_pos + (n * cos(az) + tang * sin(az)) * 2.0 + Vector3(0, 0.2, 0)
+		var xf := _eye_pose(at, m_pos + Vector3(0, -0.1, 0), [0.0, 8.0][k], [0.0, -6.0][k], 0.0)
+		var t := _rigid_reflection(xf, m_pos, n)
+		_explicit([_eye_dict(xf, sz)])
+		await s._frames(8)
+		var raw := _raw()
+		raw.save_png(s.dir.path_join("m_lights_%d_mirror.png" % k))
+		var dir_img: Image = await _direct(t, sz, env, Body.LOCAL_THIRD)
+		dir_img.save_png(s.dir.path_join("m_lights_%d_direct.png" % k))
+		var bad := 0
+		var tot := 0
+		var lit := 0
+		for y in range(0, sz.y, 2):
+			for x in range(0, sz.x, 2):
+				var a := _lum(raw.get_pixel(x, y))
+				var b := _lum(dir_img.get_pixel(x, y))
+				tot += 1
+				if b > 0.04:
+					lit += 1
+				if absf(a - b) > 0.08:
+					bad += 1
+		# the lit patch of floor under the omni light, and the sphere's shadow on the floor
+		var proj := Projection.create_perspective(look.fov, float(sz.x) / sz.y, look.near, look.far)
+		var spot := _px(t, proj, Vector3(omni.global_position.x, floor_y, omni.global_position.z), Vector2(sz))
+		var shade := _px(t, proj, Vector3(ball.global_position.x - 0.35, floor_y, ball.global_position.z - 0.45), Vector2(sz))
+		var m_spot := _patch_mean(raw, spot, 8)
+		var d_spot := _patch_mean(dir_img, spot, 8)
+		var rel := absf(m_spot - d_spot) / maxf(d_spot, 0.001)
+		var frac := float(bad) / maxf(tot, 1)
+		out.append({"bad_fraction": frac, "lit_fraction": float(lit) / maxf(tot, 1), "omni_patch": [m_spot, d_spot, rel], "spot_px": [spot.x, spot.y], "shade_px": [shade.x, shade.y]})
+		s._check("lights %d: with an omni light by the glass and a directional shadow, the mirror's picture matches a direct render from the reflected pose (under 1%% of pixels differ by 0.08 luminance, the lit patch within 5%%)" % k, lit > tot / 20 and frac < 0.01 and d_spot > 0.05 and rel < 0.05, {"bad_fraction": frac, "lit_fraction": float(lit) / tot, "omni_patch_rel": rel})
+	_release()
+	look.environment = e0
+	mirror.cull_mask = cm_mirror
+	for nd in [floor_node, ball, wall, omni, sun]:
+		nd.queue_free()
+	await s._frames(4)
+	report["lights"] = out
+
+
+# ---- the menu, laser, dot and status text are not drawn in the glass -----------------------------------------
+
+func _ui_layer(m_pos: Vector3, n: Vector3, tang: Vector3) -> void:
+	_view(m_pos + n * 2.0 + Vector3(0, 0.2, 0), m_pos + Vector3(0, 0.2, 0))
+	var xf := Transform3D(Basis.looking_at(-n, Vector3.UP), m_pos + n * 1.0 + tang * -0.15 + Vector3(0, 0.2, 0))
+	var ui := _card(GRN, Body.NO_MIRROR, xf, Vector2(0.3, 0.3)) # an overlay object
+	var xf2 := Transform3D(xf.basis, m_pos + n * 1.0 + tang * 0.2 + Vector3(0, 0.2, 0))
+	var ctl := _card(MAG, Body.LOCAL_THIRD, xf2, Vector2(0.3, 0.3)) # something the mirror is meant to show
+	await s._frames(10)
+	var main_img: Image = await s._shot("m_ui_main")
+	var raw := _raw()
+	raw.save_png(s.dir.path_join("m_ui_mirror_raw.png"))
+	var whole := Rect2i(Vector2i.ZERO, raw.get_size())
+	var g: Dictionary = s._blob(raw, GRN, whole)
+	var m: Dictionary = s._blob(raw, MAG, whole)
+	report["ui_layer"] = {"overlay_px": g["n"], "avatar_layer_px": m["n"], "main_sees_overlay": s._blob(main_img, GRN, Rect2i(Vector2i.ZERO, main_img.get_size()))["n"]}
+	s._check("ui layer: an overlay-layer object (the menu's layer) is not in the mirror's picture, an avatar-layer object is", g["n"] < 12 and m["n"] >= 80, {"overlay_px": g["n"], "avatar_px": m["n"]})
+	ui.queue_free()
+	ctl.queue_free()
+
+
+# ---- an in-place change of the source environment shows in the glass -----------------------------------------
+
+func _env_follow(m_pos: Vector3, n: Vector3) -> void:
+	var cm_mirror: int = mirror.cull_mask
+	mirror.cull_mask = 0
+	var e := Environment.new()
+	e.background_mode = Environment.BG_COLOR
+	e.background_color = Color(1, 0, 0)
+	e.tonemap_mode = Environment.TONE_MAPPER_LINEAR
+	var e0 := look.environment
+	look.environment = e
+	_view(m_pos + n * 2.0 + Vector3(0, 0.2, 0), m_pos + Vector3(0, 0.2, 0))
+	await s._frames(8)
+	var c0: Color = _raw().get_pixel(320, 180)
+	e.background_color = Color(0, 1, 0) # the same resource, edited in place
+	await s._frames(8)
+	var c1: Color = _raw().get_pixel(320, 180)
+	report["env_follow"] = {"before": str(c0), "after": str(c1)}
+	s._check("environment: an in-place edit of the source environment shows in the mirror's picture the next frames", c0.r > 0.8 and c0.g < 0.2 and c1.g > 0.8 and c1.r < 0.2, {"before": str(c0), "after": str(c1)})
+	look.environment = e0
+	mirror.cull_mask = cm_mirror
+
+
 # ---- the engine patch: override changes the picture, not culling ------------------------------------------
 
 func _override() -> void:
@@ -503,8 +879,12 @@ func _cost(m_pos: Vector3, n: Vector3) -> void:
 			for v in mirror.views:
 				cpu += RenderingServer.viewport_get_measured_render_time_cpu(v["vp"].get_viewport_rid())
 				gpu += RenderingServer.viewport_get_measured_render_time_gpu(v["vp"].get_viewport_rid())
-		out[cfg[0]] = {"render_cpu_ms": cpu / k, "render_gpu_ms": gpu / k, "views": mirror.views.size(), "size": [mirror.views[0]["vp"].size.x, mirror.views[0]["vp"].size.y] if mirror.views.size() > 0 else []}
+		out[cfg[0]] = {"render_cpu_ms": cpu / k, "render_gpu_ms": gpu / k, "views": mirror.views.size(), "size": [mirror.views[0]["vp"].size.x, mirror.views[0]["vp"].size.y] if mirror.views.size() > 0 else [], "texture": [mirror.views[0]["vp"].get_texture().get_width(), mirror.views[0]["vp"].get_texture().get_height()] if mirror.views.size() > 0 else []}
 	report["frame_ms_software"] = out
+	var full: Array = out["on_1.0"]["size"]
+	var half: Array = out["on_0.5"]["size"]
+	var tex_half: Array = out["on_0.5"]["texture"]
+	s._check("resolution_scale 0.5 sizes the viewport itself, and its texture, to half the eye's (the full size is the window's)", full.size() == 2 and half.size() == 2 and absi(half[0] * 2 - full[0]) <= 1 and absi(half[1] * 2 - full[1]) <= 1 and full[0] > 0 and tex_half == half, {"full": full, "half": half, "texture": tex_half})
 	s.app.fit.set_mirror(true)
 	s.app.fit.set_mirror_scale(1.0)
 	await s._frames(6)

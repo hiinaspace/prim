@@ -491,7 +491,7 @@ func _build_mirror() -> void:
 	mirror_root.name = "FitMirror"
 	mirror_root.size = MIRROR_SIZE
 	mirror_root.glass_layer = FIT_MIRROR
-	mirror_root.cull_mask = 0xFFFFF & ~(Body.LOCAL_FIRST | FIT_MIRROR)
+	mirror_root.cull_mask = 0xFFFFF & ~(Body.LOCAL_FIRST | FIT_MIRROR | Body.NO_MIRROR)
 	mirror_root.source_camera = rig.camera
 	mirror_root.use_xr = func(): return rig.xr_active
 	var f := TestHook.get_hook("PRIM_FAULT", debug_gate)

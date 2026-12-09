@@ -10,6 +10,7 @@ pkgs.godot_4.overrideAttrs (old: {
     ./0006-companion-overlay.patch
     ./0007-steamvr-vulkan-interop.patch
     ./0008-camera-override-projection.patch
+    ./0009-frame-views-located.patch
   ];
   sconsFlags = builtins.filter (flag: flag != "debug_symbols=true") old.sconsFlags
     ++ [ "use_static_cpp=false" "debug_symbols=false" ];

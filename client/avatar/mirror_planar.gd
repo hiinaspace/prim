@@ -24,6 +24,7 @@ extends Node3D
 ## planar-reflection addon: no code from it is used here.
 
 const TestHook := preload("res://avatar/test_hook.gd")
+const Body := preload("res://avatar/body.gd")
 
 const SHADER := "shader_type spatial;
 render_mode unshaded, cull_back, fog_disabled, depth_draw_opaque;
@@ -39,9 +40,16 @@ void fragment() {
 
 const MIN_SCALE := 0.5
 const MAX_SCALE := 1.0
+## The clip plane sits this far behind the glass as the eye sees it: things on the room side closer than this to the
+## glass are not drawn (a thin gap nobody sees), and the plane never passes through the eye, whatever the eye does.
+const PLANE_OFFSET := 0.004
+## An eye closer than this to the glass plane (or behind it) does not render the mirror: it sees the glass edge-on or not at all.
+const CLEARANCE := 0.02
 
 var size := Vector2(1.2, 2.0) # metres, the glass
-var cull_mask := 0xFFFFF # what the reflection draws (the owner leaves out the mirror's own layer and the first-person body)
+## What the reflection draws: avatars and the room. Never the first-person body, the menus, keyboard, lasers, dots, HUD
+## and status text (Body.NO_MIRROR); the owner also leaves out the mirror's own layer.
+var cull_mask := 0xFFFFF & ~(Body.LOCAL_FIRST | Body.NO_MIRROR)
 var glass_layer := 1 << 16 # the glass quad's layer (drawn by the player's own camera only)
 var msaa := Viewport.MSAA_4X
 var source_camera: Camera3D # the player's camera: environment, near/far, and the eye in desktop mode
@@ -51,16 +59,28 @@ var quad: MeshInstance3D # null until active
 var views: Array = [] # [{"vp": SubViewport, "cam": Camera3D}] while active
 var resolution_scale := 1.0: set = set_resolution_scale
 var visible_now := false # was the glass potentially visible at the last update
-var last := [] # per view of the last update: {"transform": Transform3D, "override": Projection, "size": Vector2i}
+var last := [] # per view of the last update: {"visible": bool} and, when it rendered, "transform", "override", "size"
 var override_supported := true
 
 var _active := false
 var _material: ShaderMaterial
 var _env_src: Environment
 var _env_copy: Environment
+var _env_props: PackedStringArray = []
+var _eye_sizes: Array = [] # per view: the eye's own size, before resolution_scale
 var _warned := false
-## Test-only (PRIM_FAULT, gated): "mirror-msaa-off", "mirror-no-oblique", "mirror-no-flip", "mirror-srgb-twice", "mirror-upside-down"
+## Test-only (PRIM_FAULT, gated): "mirror-msaa-off", "mirror-no-oblique", "mirror-no-flip", "mirror-srgb-twice", "mirror-upside-down",
+## "mirror-no-offset" (no plane offset, no clearance), "mirror-no-eye-gating", "mirror-ignore-visibility", "mirror-scale-3d",
+## "mirror-ui-visible", "mirror-env-frozen", "mirror-symmetric-projection", "mirror-swap-eyes", "mirror-light-scale", "mirror-early-eyes" (reads the eyes at frame_pre_draw)
 var fault := ""
+## Test-only: eyes from here instead of the camera or the headset ([{"transform", "projection", "size"}]).
+var eyes_source: Callable
+## The engine point after the XR views are located (engine patch 0009). Camera state is set from it with RenderingServer
+## calls, which the draw of the same frame uses; nodes set from `frame_pre_draw` land a frame later.
+const LOCATED := &"frame_views_located"
+var _quiet := 0 # frames without the signal while a headset is in use
+var _signal_mode := false
+var thread_refused := false # a headset with a render thread of its own: this mirror draws nothing, one warning
 
 
 func is_active() -> bool:
@@ -69,8 +89,8 @@ func is_active() -> bool:
 
 func set_resolution_scale(s: float) -> void:
 	resolution_scale = clampf(s, MIN_SCALE, MAX_SCALE)
-	for v in views:
-		_apply_scale(v["vp"])
+	for i in views.size():
+		_apply_scale(views[i]["vp"], _eye_sizes[i] if i < _eye_sizes.size() and _eye_sizes[i] is Vector2i else Vector2i.ZERO)
 
 
 # ---- on / off -------------------------------------------------------------------------------------
@@ -81,11 +101,13 @@ func set_active(on: bool) -> void:
 	_active = on
 	if on:
 		_build_quad()
-		if not RenderingServer.frame_pre_draw.is_connected(update_views):
-			RenderingServer.frame_pre_draw.connect(update_views)
+		resume_updates()
+		if not RenderingServer.frame_pre_draw.is_connected(_watch):
+			RenderingServer.frame_pre_draw.connect(_watch)
 	else:
-		if RenderingServer.frame_pre_draw.is_connected(update_views):
-			RenderingServer.frame_pre_draw.disconnect(update_views)
+		pause_updates()
+		if RenderingServer.frame_pre_draw.is_connected(_watch):
+			RenderingServer.frame_pre_draw.disconnect(_watch)
 		_free_views()
 		if quad != null:
 			quad.queue_free()
@@ -93,8 +115,53 @@ func set_active(on: bool) -> void:
 		_material = null
 		_env_src = null
 		_env_copy = null
+		_eye_sizes = []
 		last = []
 		visible_now = false
+
+
+## Whether this engine has the point after the XR views are located (engine patch 0009).
+static func views_signal_available() -> bool:
+	return RenderingServer.has_signal(LOCATED)
+
+
+## The mirror updates from the located-views signal when the engine has it, else from `frame_pre_draw` (which reads
+## the previous frame's headset poses). The fault "mirror-early-eyes" takes the early point on purpose.
+func resume_updates() -> void:
+	pause_updates()
+	_signal_mode = views_signal_available() and fault != "mirror-early-eyes"
+	RenderingServer.connect(LOCATED if _signal_mode else &"frame_pre_draw", update_views)
+
+
+func pause_updates() -> void:
+	for nm in [&"frame_pre_draw", LOCATED]:
+		if RenderingServer.has_signal(nm) and RenderingServer.is_connected(nm, update_views):
+			RenderingServer.disconnect(nm, update_views)
+
+
+func updates_connected() -> bool:
+	for nm in [&"frame_pre_draw", LOCATED]:
+		if RenderingServer.has_signal(nm) and RenderingServer.is_connected(nm, update_views):
+			return true
+	return false
+
+
+## Every frame, early: with a headset, the engine must either give the located-views signal or run the renderer on the
+## main thread; otherwise the poses are not readable and the mirror hides itself (one warning) instead of guessing.
+func _watch() -> void:
+	if not _active or not use_xr.call():
+		_quiet = 0
+		return
+	var separate := int(ProjectSettings.get_setting("rendering/driver/threads/thread_model", 1)) == 2
+	if _signal_mode:
+		_quiet += 1
+	if (_signal_mode and _quiet > 3) or (not _signal_mode and separate and fault != "mirror-early-eyes"):
+		if not thread_refused:
+			thread_refused = true
+			push_warning("mirror_planar: the headset's eye poses cannot be read here (the renderer has a thread of its own): the mirror is off")
+		if quad != null:
+			quad.visible = false
+		_set_updates([])
 
 
 ## Glass centre `at`, facing `toward` (a direction from the glass out to the viewer's side), upright.
@@ -148,14 +215,26 @@ func _new_view(i: int) -> Dictionary:
 	cam.doppler_tracking = Camera3D.DOPPLER_TRACKING_DISABLED
 	vp.add_child(cam)
 	cam.current = true
-	_apply_scale(vp)
-	_material.set_shader_parameter("tex_left" if i == 0 else "tex_right", vp.get_texture())
+	var first := (i == 0) != (fault == "mirror-swap-eyes")
+	_material.set_shader_parameter("tex_left" if first else "tex_right", vp.get_texture())
 	return {"vp": vp, "cam": cam}
 
 
-func _apply_scale(vp: SubViewport) -> void:
-	vp.scaling_3d_mode = Viewport.SCALING_3D_MODE_BILINEAR
-	vp.scaling_3d_scale = resolution_scale
+## The viewport is `resolution_scale` times the eye's size (its own pixels, so the texture is that size); the glass
+## samples it by screen position, bilinear, whatever its size.
+func _apply_scale(vp: SubViewport, eye_size: Vector2i) -> void:
+	if fault == "mirror-scale-3d":
+		vp.scaling_3d_mode = Viewport.SCALING_3D_MODE_BILINEAR
+		vp.scaling_3d_scale = resolution_scale
+		if eye_size != Vector2i.ZERO and vp.size != eye_size:
+			vp.size = eye_size
+		return
+	vp.scaling_3d_scale = 1.0
+	if eye_size == Vector2i.ZERO:
+		return
+	var sz := Vector2i(maxi(1, roundi(eye_size.x * resolution_scale)), maxi(1, roundi(eye_size.y * resolution_scale)))
+	if vp.size != sz:
+		vp.size = sz
 
 
 func _free_views() -> void:
@@ -196,7 +275,7 @@ static func flip_x() -> Projection:
 ## reflected camera's transform, the override projection, and the culling frustum for Camera3D.set_frustum
 ## (size = height at the near plane for KEEP_HEIGHT, offset, near, far), widened by `margin` and fitted to an
 ## image of aspect `aspect`.
-static func reflected_view(eye: Transform3D, proj: Projection, p: Vector3, n: Vector3, aspect: float, use_oblique := true, margin := 1.15, upside_down := false) -> Dictionary:
+static func reflected_view(eye: Transform3D, proj: Projection, p: Vector3, n: Vector3, aspect: float, use_oblique := true, margin := 1.15, upside_down := false, offset := PLANE_OFFSET, guard := true) -> Dictionary:
 	# The camera: at the reflected eye, the eye's axes reflected, then x flipped to make them a right-handed rotation.
 	var refl := Basis(
 		Vector3(1.0 - 2.0 * n.x * n.x, -2.0 * n.x * n.y, -2.0 * n.x * n.z),
@@ -210,9 +289,16 @@ static func reflected_view(eye: Transform3D, proj: Projection, p: Vector3, n: Ve
 	var inv := eye.affine_inverse()
 	var p_e: Vector3 = inv * p
 	var n_e: Vector3 = (inv.basis * n).normalized()
-	var clip := Vector4(-n_e.x, -n_e.y, -n_e.z, n_e.dot(p_e))
-	var o := oblique(proj, clip) if use_oblique else proj
+	var clip := Vector4(-n_e.x, -n_e.y, -n_e.z, n_e.dot(p_e) - offset)
+	var o := proj
+	if use_oblique:
+		var q := Vector4((signf(clip.x) + proj.z.x) / proj.x.x, (signf(clip.y) + proj.z.y) / proj.y.y, -1.0, (1.0 + proj.z.z) / proj.w.z)
+		if guard and (not is_finite(q.x) or not is_finite(q.y) or not is_finite(q.w) or absf(clip.dot(q)) < 1e-6 or clip.w > -1e-6):
+			return {"valid": false}
+		o = oblique(proj, clip)
 	var ov := flip_x() * o * flip_x()
+	if guard and (not _finite_projection(ov) or absf(ov.determinant()) < 1e-12):
+		return {"valid": false}
 	# Culling frustum: the eye frustum's extents at its near plane, x mirrored (the camera's x axis is flipped).
 	var near := proj.get_z_near()
 	var far := proj.get_z_far()
@@ -223,12 +309,20 @@ static func reflected_view(eye: Transform3D, proj: Projection, p: Vector3, n: Ve
 	var height := t - b
 	var width := r - l
 	var h := maxf(height, width / maxf(aspect, 0.01)) * margin
-	return {"transform": xf, "override": ov, "frustum": {"size": h, "offset": Vector2(-(l + r) * 0.5, (b + t) * 0.5), "near": near, "far": far}}
+	return {"valid": true, "transform": xf, "override": ov, "frustum": {"size": h, "offset": Vector2(-(l + r) * 0.5, (b + t) * 0.5), "near": near, "far": far}}
 
 
-## Is the glass (a rectangle of corners `corners`, plane normal `n`) in front of the eye and inside its frustum?
-static func glass_visible(eye: Transform3D, proj: Projection, corners: Array, p: Vector3, n: Vector3) -> bool:
-	if (eye.origin - p).dot(n) <= 0.0:
+static func _finite_projection(m: Projection) -> bool:
+	for c in [m.x, m.y, m.z, m.w]:
+		if not (is_finite(c.x) and is_finite(c.y) and is_finite(c.z) and is_finite(c.w)):
+			return false
+	return true
+
+
+## Is the glass (a rectangle of corners `corners`, plane normal `n`) in front of the eye (at least `clearance` from
+## its plane) and inside its frustum?
+static func glass_visible(eye: Transform3D, proj: Projection, corners: Array, p: Vector3, n: Vector3, clearance := CLEARANCE) -> bool:
+	if (eye.origin - p).dot(n) <= clearance:
 		return false
 	var inv := eye.affine_inverse()
 	var clips := []
@@ -251,11 +345,13 @@ static func glass_visible(eye: Transform3D, proj: Projection, corners: Array, p:
 ## The eyes now: [{"transform", "projection", "size"}] (two in a headset, one on the desktop, none when there is no
 ## camera to look through).
 func current_eyes() -> Array:
+	if eyes_source.is_valid():
+		return eyes_source.call()
 	if source_camera == null or not source_camera.is_inside_tree():
 		return []
 	var out := []
 	var iface := XRServer.primary_interface
-	if use_xr.call() and iface != null and iface.get_tracking_status() != XRInterface.XR_NOT_TRACKING:
+	if use_xr.call() and iface != null and iface.is_initialized(): # a lost track keeps the headset's two views (their last poses)
 		var sz := Vector2i(iface.get_render_target_size())
 		var aspect := float(sz.x) / maxf(sz.y, 1)
 		for v in mini(iface.get_view_count(), 2):
@@ -269,10 +365,15 @@ func current_eyes() -> Array:
 func update_views() -> void:
 	if not _active:
 		return
+	_quiet = 0
+	if thread_refused:
+		return
 	apply_eyes(current_eyes())
 
 
-## Drive the views from `eyes` (the tests give two explicit eyes without a headset).
+## Drive the views from `eyes` (the tests give two explicit eyes without a headset). Each eye is judged alone: an eye
+## that does not see the glass (or sees it from closer than CLEARANCE, or whose reflected view would be degenerate)
+## gets no matrix, no render, and does not hold the other eye back.
 func apply_eyes(eyes: Array) -> void:
 	if not _active or quad == null:
 		return
@@ -280,6 +381,29 @@ func apply_eyes(eyes: Array) -> void:
 		views.append(_new_view(views.size()))
 	while views.size() > eyes.size() and not views.is_empty():
 		(views.pop_back()["vp"] as SubViewport).queue_free()
+	_eye_sizes.resize(eyes.size())
+	for k in _eye_sizes.size():
+		if not (_eye_sizes[k] is Vector2i):
+			_eye_sizes[k] = Vector2i.ZERO
+	visible_now = false
+	last = []
+	var render: Array = []
+	render.resize(eyes.size())
+	render.fill(false)
+	if not views.is_empty() and not ("override_projection" in (views[0]["cam"] as Camera3D)):
+		# A stock engine (no patch 0008): a mirror drawn without the override would show the wrong picture, so draw none.
+		if not _warned:
+			_warned = true
+			push_warning("mirror_planar: this engine has no Camera3D.override_projection (engine patch 0008): the mirror is off")
+		override_supported = false
+		quad.visible = false
+		_set_updates(render)
+		return
+	if not is_visible_in_tree() and fault != "mirror-ignore-visibility":
+		for i in eyes.size():
+			last.append({"visible": false})
+		_set_updates(render)
+		return
 	var p := global_position
 	var n := plane_normal()
 	var half := size * 0.5
@@ -287,46 +411,57 @@ func apply_eyes(eyes: Array) -> void:
 	for sx in [-1.0, 1.0]:
 		for sy in [-1.0, 1.0]:
 			corners.append(global_transform * Vector3(half.x * sx, half.y * sy, 0.0))
-	visible_now = false
-	last = []
 	var env := _view_environment()
+	var no_offset := fault == "mirror-no-offset"
 	for i in eyes.size():
 		var e: Dictionary = eyes[i]
 		var vp: SubViewport = views[i]["vp"]
 		var cam: Camera3D = views[i]["cam"]
 		var sz: Vector2i = e["size"]
-		if vp.size != sz:
-			vp.size = sz
-		var seen := glass_visible(e["transform"], e["projection"], corners, p, n)
-		visible_now = visible_now or seen
-		var rv := reflected_view(e["transform"], e["projection"], p, n, float(sz.x) / maxf(sz.y, 1), fault != "mirror-no-oblique", 1.15, fault == "mirror-upside-down")
+		_eye_sizes[i] = sz
+		_apply_scale(vp, sz)
+		var proj: Projection = e["projection"]
+		if fault == "mirror-symmetric-projection": # the fault: a symmetric frustum of the same height
+			proj = Projection.create_perspective(rad_to_deg(proj.get_fov()), float(sz.x) / maxf(sz.y, 1), proj.get_z_near(), proj.get_z_far())
+		var seen := fault == "mirror-no-eye-gating" or glass_visible(e["transform"], proj, corners, p, n, -1e9 if no_offset else CLEARANCE)
+		if not seen:
+			cam.set("override_projection", Projection(Vector4(), Vector4(), Vector4(), Vector4())) # no matrix for an eye that renders nothing
+			last.append({"visible": false})
+			continue
+		var rv := reflected_view(e["transform"], proj, p, n, float(sz.x) / maxf(sz.y, 1), fault != "mirror-no-oblique", 1.15, fault == "mirror-upside-down", 0.0 if no_offset else PLANE_OFFSET, not no_offset)
+		if not rv["valid"]:
+			cam.set("override_projection", Projection(Vector4(), Vector4(), Vector4(), Vector4()))
+			last.append({"visible": false, "valid": false})
+			continue
 		var fr: Dictionary = rv["frustum"]
-		cam.cull_mask = cull_mask
+		var ov: Projection = rv["override"]
+		if fault == "mirror-light-scale": # the fault: the picture is drawn with a stretched x, the culling frustum is not
+			ov.x.x *= 1.12
+		cam.cull_mask = cull_mask | (Body.NO_MIRROR if fault == "mirror-ui-visible" else 0)
 		cam.environment = env
 		if source_camera != null:
 			cam.attributes = source_camera.attributes
 			cam.compositor = source_camera.compositor
 		cam.set_frustum(fr["size"], fr["offset"], fr["near"], fr["far"])
 		cam.global_transform = rv["transform"]
-		if not ("override_projection" in cam):
-			# A stock engine (no patch 0008): a mirror drawn without the override would show the wrong picture, so draw none.
-			if not _warned:
-				_warned = true
-				push_warning("mirror_planar: this engine has no Camera3D.override_projection (engine patch 0008): the mirror is off")
-			override_supported = false
-			quad.visible = false
-			for v in views:
-				(v["vp"] as SubViewport).render_target_update_mode = SubViewport.UPDATE_DISABLED
-			visible_now = false
-			return
-		cam.set("override_projection", rv["override"])
-		last.append({"transform": rv["transform"], "override": rv["override"], "size": sz, "visible": seen})
+		RenderingServer.camera_set_transform(cam.get_camera_rid(), rv["transform"]) # now, not at the next scene-tree update
+		cam.set("override_projection", ov)
+		render[i] = true
+		visible_now = true
+		last.append({"visible": true, "transform": rv["transform"], "override": ov, "size": sz})
+	_set_updates(render)
+
+
+func _set_updates(render: Array) -> void:
 	for i in views.size():
-		(views[i]["vp"] as SubViewport).render_target_update_mode = SubViewport.UPDATE_ALWAYS if visible_now else SubViewport.UPDATE_DISABLED
+		var on: bool = i < render.size() and render[i]
+		(views[i]["vp"] as SubViewport).render_target_update_mode = SubViewport.UPDATE_ALWAYS if on else SubViewport.UPDATE_DISABLED
 
 
 ## The environment the mirror cameras draw with: the main view's, with what the main view applies to the glass left
-## off (tonemap, exposure, glow, colour adjustments), so those are applied once, to the picture of the glass.
+## off (tonemap, exposure, glow, colour adjustments), so those are applied once, to the picture of the glass. A copy
+## made when the source changes and brought up to date each frame, so an edit of the source in place (ambient light,
+## fog, the sky) shows in the reflection at once.
 func _view_environment() -> Environment:
 	var src: Environment = null
 	if source_camera != null:
@@ -336,11 +471,25 @@ func _view_environment() -> Environment:
 	if src != _env_src:
 		_env_src = src
 		_env_copy = null
+		_env_props = []
 		if src != null:
 			_env_copy = src.duplicate() as Environment
-			_env_copy.tonemap_mode = Environment.TONE_MAPPER_LINEAR
-			_env_copy.tonemap_exposure = 1.0
-			_env_copy.tonemap_white = 1.0
-			_env_copy.glow_enabled = false
-			_env_copy.adjustment_enabled = false
+			for pr in src.get_property_list():
+				var nm: String = pr["name"]
+				if (int(pr["usage"]) & PROPERTY_USAGE_STORAGE) != 0 and not nm.begins_with("resource_") and nm != "script" and not nm.begins_with("tonemap_") and nm != "glow_enabled" and nm != "adjustment_enabled":
+					_env_props.append(nm)
+			_force_linear(_env_copy)
+	elif _env_copy != null and fault != "mirror-env-frozen":
+		for nm in _env_props:
+			var v = src.get(nm)
+			if _env_copy.get(nm) != v:
+				_env_copy.set(nm, v)
 	return _env_copy
+
+
+func _force_linear(e: Environment) -> void:
+	e.tonemap_mode = Environment.TONE_MAPPER_LINEAR
+	e.tonemap_exposure = 1.0
+	e.tonemap_white = 1.0
+	e.glow_enabled = false
+	e.adjustment_enabled = false

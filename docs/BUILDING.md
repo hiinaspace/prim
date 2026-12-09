@@ -30,7 +30,9 @@ patches in `dependencies/godot-libmpv-zero/patches/godot` plus
 `build-support/godot/0006-companion-overlay.patch`,
 `build-support/godot/0007-steamvr-vulkan-interop.patch`, and
 `build-support/godot/0008-camera-override-projection.patch` (the Fit mirror's
-`Camera3D.override_projection`; dropped when Prim moves to Godot 4.8); stock Godot is not a
+`Camera3D.override_projection`; dropped when Prim moves to Godot 4.8), and
+`build-support/godot/0009-frame-views-located.patch` (`RenderingServer.frame_views_located`, the point
+after the XR views are located; the Fit mirror builds its cameras there); stock Godot is not a
 supported runtime for this build.
 
 ## Local build and launch helper
@@ -146,7 +148,8 @@ These are the tested recipe stages; compiler paths are supplied locally:
    `build-support/godot/0005-restore-stereo-on-xr-reentry.patch`,
    `build-support/godot/0006-companion-overlay.patch`,
    `build-support/godot/0007-steamvr-vulkan-interop.patch`, and
-   `build-support/godot/0008-camera-override-projection.patch`. The overlay hook is optional
+   `build-support/godot/0008-camera-override-projection.patch`, and
+   `build-support/godot/0009-frame-views-located.patch`. The overlay hook is optional
    at runtime; SteamVR continues to use an ordinary scene session.
    Build with `scons platform=windows arch=x86_64 target=template_debug
    use_mingw=yes use_static_cpp=yes d3d12=no opengl3=yes debug_symbols=no
@@ -190,7 +193,7 @@ The Windows launchers set the working directory and helper-tool PATH explicitly.
 
 ### Windows engine as a flake output (W3)
 
-`nix build .#godot-windows` cross-builds the patched engine (the same eight patches) with
+`nix build .#godot-windows` cross-builds the patched engine (the same nine patches) with
 nixpkgs' mingw-w64: `bin/prim-client.exe` (`template_debug`, about 82 MB) and
 `prim-client.console.exe` (a wrapper that waits for the real exe; use the plain exe for
 scripted runs). Cold build: about 16 minutes on the CI mirror (7 CPUs), 5.5 minutes with 12

@@ -47,6 +47,7 @@ const KB_GAP := 0.02 # metres between the menu's lower edge and the keyboard's u
 const FLOOR_CLEAR := 0.05 # the keyboard's bottom corners stay at least this far above the floor
 
 const Keyboard := preload("res://ui/vr_keyboard.gd")
+const Body := preload("res://avatar/body.gd")
 
 
 ## A panel in the room that takes the pointer: its quad, its SubViewport, and what was last sent.
@@ -132,6 +133,7 @@ func setup(r, p, owner_menu) -> void:
 	m.render_priority = 10
 	quad.material_override = m
 	quad.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	quad.layers = Body.NO_MIRROR # the menu is for the player, not for a mirror
 	quad.visible = false
 	add_child(quad)
 	menu_surf.quad = quad
@@ -168,6 +170,7 @@ func _glow_mesh(mesh: Mesh, color: Color) -> MeshInstance3D:
 	m.render_priority = 11
 	mi.material_override = m
 	mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	mi.layers = Body.NO_MIRROR # lasers and dots: not in a mirror
 	mi.visible = false
 	return mi
 
