@@ -22,6 +22,14 @@ impl PrimRt {
         rt::mono_us() as i64
     }
 
+    /// True only when this native library was built with debug assertions (a `cargo build` dev profile, never the
+    /// `--release` build every shipped package uses). GDScript test and fault switches (client/avatar/test_hook.gd)
+    /// require it: the shipped engine is an editor build, so the engine's own `OS.is_debug_build()` is true for everyone.
+    #[func]
+    fn is_debug_build() -> bool {
+        cfg!(debug_assertions)
+    }
+
     /// Start holding the lease on the realtime socket at `path` (reconnects by itself).
     #[func]
     fn start(&mut self, path: GString, takeover: bool) {

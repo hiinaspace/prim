@@ -3,14 +3,19 @@ extends RefCounted
 ## inside itself, or well formed. Nothing here names a file, folder or material in a message: callers get counts and
 ## fixed phrases only (what the owner picked must not end up in a log that gets exported).
 
-const MAX_SIDECAR_BYTES := 1024 * 1024
-const MAX_TEXTURE_FILE_BYTES := 32 * 1024 * 1024
-const MAX_TEXTURE_SIDE := 4096
-const MAX_TEXTURE_PIXELS := 4096 * 4096
-const MAX_TEXTURES := 64
-const MAX_DECODED_TOTAL := 384 * 1024 * 1024 # all textures together, decoded with mipmaps (RGBA8 x 4/3)
+## SANITY limits for accidents (a wrong folder, a 3 GB file, a broken export), generous for ordinary VRChat-style
+## avatars. They are NOT a security boundary: a deliberately hostile file can still make the engine's decoders
+## allocate a lot. Avatars from other people must not go through this loader.
+const MAX_SIDECAR_BYTES := 4 * 1024 * 1024
+const MAX_MATERIALS := 512
+const MAX_TEXTURE_FILE_BYTES := 128 * 1024 * 1024
+const MAX_TEXTURE_SIDE := 8192
+const MAX_TEXTURE_PIXELS := 8192 * 8192
+const MAX_TEXTURES := 256
+const MAX_DECODED_TOTAL := 2 * 1024 * 1024 * 1024 # all textures together, decoded with mipmaps (RGBA8 x 4/3)
+const MAX_COORD := 100.0 # metres: a bone rest origin or eye offset beyond this is not a body
 const MIN_SEGMENT := 0.005 # metres: a limb segment shorter than this is not a limb
-const MIN_EYE_HEIGHT := 0.2 # metres: head bone height plus eye offset at scale 1, the divisor of the fit scale
+const MIN_EYE_HEIGHT := 0.05 # metres: head bone height plus eye offset at scale 1, the divisor of the fit scale
 const MAX_EYE_HEIGHT := 10.0
 
 
@@ -83,21 +88,6 @@ static func image_info(bytes: PackedByteArray, ext: String) -> Dictionary:
 		if tag == "VP8 " and bytes[23] == 0x9D and bytes[24] == 0x01 and bytes[25] == 0x2A:
 			return {"fmt": "webp", "w": (bytes[26] | (bytes[27] << 8)) & 0x3FFF, "h": (bytes[28] | (bytes[29] << 8)) & 0x3FFF}
 		return {}
-	if n >= 26 and bytes[0] == 0x42 and bytes[1] == 0x4D:
-		var dib := _le32(bytes, 14)
-		if dib == 12:
-			return {"fmt": "bmp", "w": bytes[18] | (bytes[19] << 8), "h": bytes[20] | (bytes[21] << 8)}
-		if dib >= 40:
-			var w := _le32(bytes, 18)
-			var h := _le32(bytes, 22)
-			if w >= 0x80000000:
-				w = 0x100000000 - w
-			if h >= 0x80000000:
-				h = 0x100000000 - h # a negative height means top-down
-			return {"fmt": "bmp", "w": w, "h": h}
-		return {}
-	if n >= 128 and bytes.slice(0, 4).get_string_from_ascii() == "DDS ":
-		return {"fmt": "dds", "w": _le32(bytes, 16), "h": _le32(bytes, 12)}
 	if ext == "tga" and n >= 18 and bytes[2] in [1, 2, 3, 9, 10, 11] and bytes[16] in [8, 15, 16, 24, 32]:
 		return {"fmt": "tga", "w": bytes[12] | (bytes[13] << 8), "h": bytes[14] | (bytes[15] << 8)}
 	return {}
@@ -131,8 +121,6 @@ static func decode(bytes: PackedByteArray, fmt: String) -> Image:
 		"jpg": err = img.load_jpg_from_buffer(bytes)
 		"webp": err = img.load_webp_from_buffer(bytes)
 		"tga": err = img.load_tga_from_buffer(bytes)
-		"bmp": err = img.load_bmp_from_buffer(bytes)
-		"dds": err = img.load_dds_from_buffer(bytes)
 	return img if err == OK else null
 
 
@@ -157,35 +145,36 @@ static func _nums(v: Variant, n: int) -> bool:
 	return true
 
 
-## "" if the sidecar has the shape sidecar_materials.gd reads, else a fixed phrase (no names from the file).
+static func _material_ok(m: Variant) -> bool:
+	if not m is Dictionary or not (m as Dictionary).get("key") is String or not (m as Dictionary).get("shader") is String:
+		return false
+	for sect in ["floats", "colors", "vectors", "textures"]:
+		if not (m as Dictionary).get(sect) is Dictionary:
+			return false
+	for k in m["floats"]:
+		if not _num(m["floats"][k]):
+			return false
+	for k in m["colors"]:
+		if not _nums(m["colors"][k], 4):
+			return false
+	for k in m["vectors"]:
+		if not _nums(m["vectors"][k], 4):
+			return false
+	for k in m["textures"]:
+		var td: Variant = m["textures"][k]
+		if not td is Dictionary or not _nums((td as Dictionary).get("scale"), 2) or not _nums((td as Dictionary).get("offset"), 2):
+			return false
+		var t: Variant = (td as Dictionary).get("texture")
+		if t != null and not (t is Dictionary and ((t as Dictionary).get("file") == null or (t as Dictionary).get("file") is String)):
+			return false
+	return true
+
+
+## Whole-file problems only ("" if usable, else a fixed phrase): not an object, no materials array, a malformed eye
+## position. Individual malformed or surplus materials are not a problem: `clean_sidecar` drops them.
 static func sidecar_problem(j: Variant) -> String:
 	if not j is Dictionary or not (j as Dictionary).get("materials") is Array:
 		return "the material sidecar is not valid"
-	var mats: Array = j["materials"]
-	if mats.size() > 128:
-		return "the material sidecar has too many materials"
-	for m in mats:
-		if not m is Dictionary or not (m as Dictionary).get("key") is String or not (m as Dictionary).get("shader") is String:
-			return "a material in the sidecar is malformed"
-		for sect in ["floats", "colors", "vectors", "textures"]:
-			if not (m as Dictionary).get(sect) is Dictionary:
-				return "a material in the sidecar is malformed"
-		for k in m["floats"]:
-			if not _num(m["floats"][k]):
-				return "a material in the sidecar is malformed"
-		for k in m["colors"]:
-			if not _nums(m["colors"][k], 4):
-				return "a material in the sidecar is malformed"
-		for k in m["vectors"]:
-			if not _nums(m["vectors"][k], 4):
-				return "a material in the sidecar is malformed"
-		for k in m["textures"]:
-			var td: Variant = m["textures"][k]
-			if not td is Dictionary or not _nums((td as Dictionary).get("scale"), 2) or not _nums((td as Dictionary).get("offset"), 2):
-				return "a material in the sidecar is malformed"
-			var t: Variant = (td as Dictionary).get("texture")
-			if t != null and not (t is Dictionary and ((t as Dictionary).get("file") == null or (t as Dictionary).get("file") is String)):
-				return "a material in the sidecar is malformed"
 	var av: Variant = (j as Dictionary).get("avatar")
 	if av is Dictionary and (av as Dictionary).has("view_position_root_local") and (av as Dictionary).has("head_bone_world"):
 		if not _nums(av["view_position_root_local"], 3) or not _nums(av["head_bone_world"], 3):
@@ -193,24 +182,58 @@ static func sidecar_problem(j: Variant) -> String:
 	return ""
 
 
-## "" if the rig can be solved, else a fixed phrase. Looks at the required humanoid bones' rest pose only.
+## The sidecar with only its well-formed materials (at most MAX_MATERIALS); `skipped` counts what was dropped.
+static func clean_sidecar(j: Dictionary) -> Dictionary:
+	var keep: Array = []
+	var skipped := 0
+	for m in j["materials"]:
+		if keep.size() < MAX_MATERIALS and _material_ok(m):
+			keep.append(m)
+		else:
+			skipped += 1
+	var out := j.duplicate()
+	out["materials"] = keep
+	return {"sidecar": out, "skipped": skipped}
+
+
+static func _xform_problem(t: Transform3D) -> String:
+	if not (t.origin.is_finite() and t.basis.x.is_finite() and t.basis.y.is_finite() and t.basis.z.is_finite()):
+		return "the avatar's skeleton has a broken bone transform"
+	if t.origin.length() > MAX_COORD or t.basis.x.length() > MAX_COORD or t.basis.y.length() > MAX_COORD or t.basis.z.length() > MAX_COORD:
+		return "the avatar's skeleton has an absurd bone transform"
+	if absf(t.basis.determinant()) < 1e-12:
+		return "the avatar's skeleton has a flattened bone"
+	return ""
+
+
+## "" if the rig can be solved, else a fixed phrase. Looks at the rest pose of the required humanoid bones, the head
+## and the eye bones (all components finite and sane), the limb segment lengths, the hips height and the eye offset.
 static func rig_problem(sk: Skeleton3D, required: Array, view_offset: Vector3) -> String:
-	for nm in required:
-		var bi := sk.find_bone(nm)
-		var t := sk.get_bone_global_rest(bi)
-		if not (t.origin.is_finite() and t.basis.x.is_finite() and t.basis.y.is_finite() and t.basis.z.is_finite()):
-			return "the avatar's skeleton has a broken bone transform"
-		if absf(t.basis.determinant()) < 1e-6:
-			return "the avatar's skeleton has a flattened bone"
+	var names: Array = required.duplicate()
+	for extra in ["Head", "LeftEye", "RightEye"]:
+		if sk.find_bone(extra) >= 0 and not names.has(extra):
+			names.append(extra)
+	for nm in names:
+		var why := _xform_problem(sk.get_bone_global_rest(sk.find_bone(nm)))
+		if why != "":
+			return why
 	for seg in [["LeftUpperArm", "LeftLowerArm"], ["LeftLowerArm", "LeftHand"], ["RightUpperArm", "RightLowerArm"], ["RightLowerArm", "RightHand"],
 			["LeftUpperLeg", "LeftLowerLeg"], ["LeftLowerLeg", "LeftFoot"], ["RightUpperLeg", "RightLowerLeg"], ["RightLowerLeg", "RightFoot"]]:
 		var a := sk.get_bone_global_rest(sk.find_bone(seg[0])).origin
 		var b := sk.get_bone_global_rest(sk.find_bone(seg[1])).origin
 		if a.distance_to(b) < MIN_SEGMENT:
 			return "the avatar's skeleton has a limb segment of no length"
-	if not view_offset.is_finite() or view_offset.length() > 2.0:
+	var hips := sk.get_bone_rest(sk.find_bone("Hips")).origin
+	if not hips.is_finite() or hips.y < MIN_EYE_HEIGHT * 0.5:
+		return "the avatar's hips height is not usable"
+	return view_problem(view_offset, sk.get_bone_global_rest(sk.find_bone("Head")).origin.y)
+
+
+## The eye offset (any source) and the eye height it gives with the head bone height `head_y`.
+static func view_problem(view_offset: Vector3, head_y: float) -> String:
+	if not view_offset.is_finite() or view_offset.length() > MAX_COORD:
 		return "the avatar's eye position is not usable"
-	return eye_problem(sk.get_bone_global_rest(sk.find_bone("Head")).origin.y + view_offset.y)
+	return eye_problem(head_y + view_offset.y)
 
 
 ## The divisor of the fit scale (head bone height plus eye offset, at scale 1).

@@ -5,7 +5,7 @@
 # ///
 """AV2 hardening oracle: bounds, containment, fallback, privacy, and what peers receive for a local avatar.
 
-  tools/test-avatar-local.py [--godot BIN] [--bundle DIR] [--out DIR]
+  tools/test-avatar-local.py [--godot BIN] [--bundle DIR] [--out REPORT.json]
 
 Runs client/avatar/local_avatar_test.gd under `godot --headless`. All fixtures are generated in a scratch directory
 (the in-tree sample avatar copied, sidecars and images written byte by byte); no real avatar is read.
@@ -47,11 +47,17 @@ def godot_bin():
 scratch = Path(tempfile.mkdtemp(prefix="prim-avatar-local-"))
 try:
     out = Path(a.out) if a.out else scratch / "report.json"
+    if out.is_symlink():
+        sys.exit("refusing --out: it is a symbolic link")
     fx = scratch / "fx"
     fx.mkdir()
+    home = scratch / "home"
+    for d in ("data", "config", "cache"):
+        (home / d).mkdir(parents=True)
+    env = dict(os.environ, HOME=str(home), XDG_DATA_HOME=str(home / "data"), XDG_CONFIG_HOME=str(home / "config"), XDG_CACHE_HOME=str(home / "cache"))
     cmd = [godot_bin(), "--headless", "--audio-driver", "Dummy", "--path", str(Path(a.bundle) / "client"),
            "-s", "res://avatar/local_avatar_test.gd", "--", "--dir", str(fx), "--out", str(out)]
-    p = subprocess.run(cmd, capture_output=True, text=True, timeout=300, stdin=subprocess.DEVNULL, preexec_fn=die_with_parent)
+    p = subprocess.run(cmd, capture_output=True, text=True, timeout=300, stdin=subprocess.DEVNULL, preexec_fn=die_with_parent, env=env)
     if not out.exists():
         print(p.stdout[-3000:], p.stderr[-3000:])
         sys.exit("no report (rc=%d)" % p.returncode)

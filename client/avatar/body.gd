@@ -67,8 +67,10 @@ var is_local := false
 var model_scale := 1.0
 var view_offset := VIEW_OFFSET # head bone to eye, in the model's own frame at scale 1 (per avatar; Alicia's by default)
 var eye_height := 1.6
+var hips_rest := Vector3(0, 1.0, 0) # rest position of the Hips bone (its parent is the skeleton root), this rig, scale 1
 var fit_ref := 1.0 # head bone height plus eye offset of THIS rig at scale 1: model_scale = eye_height / fit_ref
 static var _alicia_ref := 0.0
+static var _alicia_hips := Vector3.ZERO
 var bone_idx := PackedInt32Array() # per Wire.BONES; -1 when this model lacks it
 var head_target: Node3D
 var hips_target: Node3D
@@ -127,7 +129,7 @@ func adopt_model(m: Node3D, local: bool, height: float, is_alicia: bool) -> bool
 			var mid := (skeleton.get_bone_global_rest(le).origin + skeleton.get_bone_global_rest(re).origin) * 0.5
 			view_offset = mid - skeleton.get_bone_global_rest(hd).origin
 	var head_rest := skeleton.get_bone_global_rest(skeleton.find_bone("Head"))
-	var why := Guard.eye_problem(head_rest.origin.y + view_offset.y)
+	var why := Guard.view_problem(view_offset, head_rest.origin.y)
 	if why == "" and (not is_finite(height) or height <= 0.0):
 		why = "the eye height is not usable"
 	if why != "":
@@ -137,6 +139,13 @@ func adopt_model(m: Node3D, local: bool, height: float, is_alicia: bool) -> bool
 		skeleton = null
 		return false
 	fit_ref = head_rest.origin.y + view_offset.y
+	hips_rest = skeleton.get_bone_rest(skeleton.find_bone("Hips")).origin
+	if not hips_rest.is_finite() or hips_rest.y < 0.025:
+		Loader.last_error = "the avatar's hips height is not usable"
+		model.free()
+		model = null
+		skeleton = null
+		return false
 	model_scale = height / fit_ref
 	model.scale = Vector3.ONE * model_scale
 	_prepare_meshes(model)
@@ -355,12 +364,19 @@ func read_snapshot(seq: int) -> Dictionary:
 		var b := bone_idx[i]
 		rots[i] = _lpose(b).basis.get_rotation_quaternion() if b >= 0 else Quaternion.IDENTITY
 	var hips := bone_idx[0]
-	# What goes on the wire is what the DEFAULT avatar needs for the same tracked eye height (a receiver draws Alicia
-	# for anyone): her scale, and the hips offset in her units. For Alicia herself both ratios are exactly 1.
+	# What goes on the wire is what the DEFAULT avatar (Alicia) needs for the same person: her scale for the tracked
+	# eye height, and her hips where the sender's motion puts them relative to the sender's own standing hips,
+	# normalised by the sender's rest hip height (a crouch to 80% of standing is 80% on Alicia too) and applied to
+	# Alicia's rest hips. So a long- or short-legged rig standing upright puts Alicia's pelvis at her own standing
+	# height (feet on the floor). For Alicia herself every ratio is 1 and the value is the plain local hips origin.
 	var a_scale := eye_height / alicia_ref()
-	var hp := (_lpose(hips).origin * (model_scale / a_scale)) if hips >= 0 else Vector3.ZERO
+	var a_hips := alicia_hips_rest()
+	var hp := a_hips
+	if hips >= 0:
+		var d := _lpose(hips).origin - hips_rest
+		hp = a_hips + d * (a_hips.y / hips_rest.y)
 	if not hp.is_finite():
-		hp = Vector3.ZERO
+		hp = a_hips
 	return {"seq": seq, "scale": a_scale, "root_pos": global_position,
 		"root_rot": global_transform.basis.get_rotation_quaternion(),
 		"hips_pos": hp, "rots": rots}
@@ -368,12 +384,23 @@ func read_snapshot(seq: int) -> Dictionary:
 
 ## Head bone height plus eye offset of the default avatar (Alicia) at scale 1.
 static func alicia_ref() -> float:
+	_alicia_load()
+	return _alicia_ref
+
+
+## Rest position of Alicia's Hips bone at scale 1.
+static func alicia_hips_rest() -> Vector3:
+	_alicia_load()
+	return _alicia_hips
+
+
+static func _alicia_load() -> void:
 	if _alicia_ref <= 0.0:
 		var m := Loader.instantiate()
 		var sk := Loader.find_skeleton(m)
 		_alicia_ref = sk.get_bone_global_rest(sk.find_bone("Head")).origin.y + VIEW_OFFSET.y
+		_alicia_hips = sk.get_bone_rest(sk.find_bone("Hips")).origin
 		m.free()
-	return _alicia_ref
 
 
 ## SNAPSHOT mode: put the bones where the sender solved them.
@@ -397,7 +424,7 @@ func apply_snapshot(s: Dictionary, reset: bool = false) -> void:
 			skeleton.set_bone_pose_rotation(b, rots[i])
 	var hips := bone_idx[0]
 	if hips >= 0:
-		skeleton.set_bone_pose_position(hips, (s["hips_pos"] as Vector3) * (in_scale / own_scale))
+		skeleton.set_bone_pose_position(hips, hips_rest + ((s["hips_pos"] as Vector3) - alicia_hips_rest()) * (hips_rest.y / alicia_hips_rest().y))
 	if reset:
 		reset_springs()
 	ready_pose = true

@@ -135,7 +135,10 @@ static func _load(path: String, opts: Dictionary = {}) -> Node3D:
 			model.free()
 			last_error = "the avatar's material sidecar is unusable (%s)" % (("it is " + why) if why != "" else bad)
 			return null
+		var cleaned := Guard.clean_sidecar(j)
+		j = cleaned["sidecar"]
 		var sm = preload("res://avatar/sidecar_materials.gd").new(j, sidecar_path.get_base_dir())
+		sm.report["skipped_materials"] = cleaned["skipped"]
 		var n: int = sm.apply(model)
 		model.set_meta("prim_materials", {"replaced": n, "report": sm.report})
 		var av: Variant = (j as Dictionary).get("avatar")

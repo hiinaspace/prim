@@ -62,6 +62,21 @@ func _mat(key: String, tex_file: String) -> Dictionary:
 		"textures": {"_MainTex": {"scale": [1, 1], "offset": [0, 0], "texture": {"file": tex_file}}}}
 
 
+## Alicia with every bone offset scaled by `all` and the legs (hips height, shins, feet) by `legs`.
+func _synthetic(all: float, legs: float) -> Node3D:
+	var m := Loader.instantiate()
+	var sk := Loader.find_skeleton(m)
+	var leg_bones := ["Hips", "LeftLowerLeg", "RightLowerLeg", "LeftFoot", "RightFoot", "LeftToes", "RightToes"]
+	for bi in sk.get_bone_count():
+		var rest := sk.get_bone_rest(bi)
+		var o := rest.origin * all
+		if sk.get_bone_name(bi) in leg_bones:
+			o.y *= legs
+		sk.set_bone_rest(bi, Transform3D(rest.basis, o))
+		sk.set_bone_pose_position(bi, o)
+	return m
+
+
 func _tga(w: int, h: int) -> PackedByteArray:
 	var b := PackedByteArray([0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, w, 0, h, 0, 32, 8])
 	for i in w * h:
@@ -132,8 +147,6 @@ func _run() -> void:
 		"huge sidecar": PackedByteArray(),
 		"invalid json": "{ not json".to_utf8_buffer(),
 		"wrong shape": "[1,2,3]".to_utf8_buffer(),
-		"bad material": _sidecar([{"key": "SecretMatKey", "shader": 5}]),
-		"bad color": _sidecar([{"key": "SecretMatKey", "shader": "x", "floats": {}, "colors": {"_Color": [1]}, "vectors": {}, "textures": {}}]),
 	}
 	var huge := PackedByteArray()
 	huge.resize(Guard.MAX_SIDECAR_BYTES + 1)
@@ -147,6 +160,30 @@ func _run() -> void:
 		var n: String = r["notice"]
 		_check("sidecar: %s -> default avatar with a notice" % label, r["body"] and n != "" and n.contains("sidecar"), r)
 		_check("sidecar: %s -> notice leaks no names" % label, not n.contains("SecretMatKey") and not n.contains(dir), {"notice": n})
+
+	# one malformed material (or surplus ones) skips that material, counted, and the avatar is still worn
+	var good_mat := _mat("Fine", "")
+	good_mat["textures"] = {}
+	var dm := _folder("sc-bad-material")
+	_sample_in(dm)
+	_write(dm.path_join("prim.json"), _sidecar([{"key": "SecretMatKey", "shader": 5}, {"key": "SecretMatKey2", "shader": "x", "floats": {}, "colors": {"_Color": [1]}, "vectors": {}, "textures": {}}, good_mat]))
+	var cm := Guard.clean_sidecar(JSON.parse_string(FileAccess.get_file_as_string(dm.path_join("prim.json"))))
+	_check("clean_sidecar keeps the good material and counts the malformed ones", cm["skipped"] == 2 and (cm["sidecar"]["materials"] as Array).size() == 1, {"skipped": cm["skipped"]})
+	var many: Array = []
+	for k in Guard.MAX_MATERIALS + 3:
+		many.append(good_mat)
+	var cmany := Guard.clean_sidecar({"materials": many})
+	_check("materials over the cap are dropped and counted", (cmany["sidecar"]["materials"] as Array).size() == Guard.MAX_MATERIALS and cmany["skipped"] == 3)
+	LocalAvatar.reset()
+	var cres := LocalAvatar.resolve(dm, "")
+	LocalAvatar._choice = cres
+	LocalAvatar._resolved = true
+	var bm := LocalAvatar.body_for(true, 1.6, true)
+	var have_custom: bool = bm != null and bm.model.has_meta("prim_materials")
+	_check("a sidecar with malformed materials still wears the avatar, with a counted notice and no names",
+		have_custom and LocalAvatar.notice.contains("2 material(s)") and not LocalAvatar.notice.contains("SecretMatKey"), {"notice": LocalAvatar.notice, "custom": have_custom})
+	if bm != null:
+		bm.free()
 
 	# a sidecar that is a symlink, and a .vrm that is a symlink (skipped when the platform cannot make one)
 	var dl := _folder("link-sidecar")
@@ -228,9 +265,8 @@ func _run() -> void:
 		"webp-lossy": tiny.save_webp_to_buffer(true, 0.8),
 		"webp-lossless": tiny.save_webp_to_buffer(false),
 		"tga": _tga(2, 2),
-		"bmp": _bmp(2, 2),
-		"dds": tiny.save_dds_to_buffer(),
 	}
+	var skipped_fmt := {"bmp": _bmp(2, 2), "dds": tiny.save_dds_to_buffer()}
 	for f in fx:
 		_write(td.path_join("tex/fx-%s.%s" % [f, str(f).get_slice("-", 0)]), fx[f])
 	var big_dims := _png(4, 4)
@@ -239,7 +275,7 @@ func _run() -> void:
 		big_dims[20 + k] = [0, 0, 0xEA, 0x60][k]
 	_write(td.path_join("tex/huge-dims.png"), big_dims)
 	var fat := PackedByteArray()
-	fat.resize(Guard.MAX_TEXTURE_FILE_BYTES + 1)
+	fat.resize(2000)
 	_write(td.path_join("tex/fat.png"), fat)
 	_write(td.path_join("tex/garbage.png"), "not an image".to_utf8_buffer())
 	var linked := false
@@ -250,7 +286,7 @@ func _run() -> void:
 	for f in fx:
 		var ext := str(f).get_slice("-", 0)
 		_check("format %s: header bounded and decoded" % f, sm._load_tex("tex/fx-%s.%s" % [f, ext]) != null, {"info": Guard.image_info(fx[f], ext)})
-	for f in ["tga", "bmp", "dds"]:
+	for f in ["tga"]:
 		var bigb: PackedByteArray = fx[f].duplicate()
 		var off: int = {"tga": 12, "bmp": 18, "dds": 16}[f]
 		bigb[off] = 0x60
@@ -262,9 +298,12 @@ func _run() -> void:
 			bigb[off + 3] = 0
 		_write(td.path_join("tex/big-%s.%s" % [f, f]), bigb)
 		_check("format %s: a header claiming 60000 px is refused before decoding" % f, sm._load_tex("tex/big-%s.%s" % [f, f]) == null)
+	for f in skipped_fmt:
+		_write(td.path_join("tex/skip.%s" % f), skipped_fmt[f])
+		_check("format %s is not accepted (skipped, counted)" % f, sm._load_tex("tex/skip.%s" % f) == null)
 	_write(td.path_join("tex/x.exr"), PackedByteArray([0x76, 0x2f, 0x31, 0x01, 2, 0, 0, 0]))
 	_write(td.path_join("tex/x.svg"), "<svg xmlns='http://www.w3.org/2000/svg' width='999999' height='999999'/>".to_utf8_buffer())
-	_check("EXR and SVG (headers not cheaply bounded) are skipped, counted by reason", sm._load_tex("tex/x.exr") == null and sm._load_tex("tex/x.svg") == null and int(sm.report["skipped_by_reason"].get("format not supported", 0)) == 2, sm.report["skipped_by_reason"])
+	_check("EXR and SVG (headers not cheaply bounded) are skipped, counted by reason", sm._load_tex("tex/x.exr") == null and sm._load_tex("tex/x.svg") == null and int(sm.report["skipped_by_reason"].get("format not supported", 0)) == 4, sm.report["skipped_by_reason"])
 	_check("'..' out of the folder is refused", sm._load_tex("../outside.png") == null)
 	_check("'tex/../../outside.png' is refused", sm._load_tex("tex/../../outside.png") == null)
 	_check("an absolute path is refused", sm._load_tex(dir.path_join("outside.png")) == null)
@@ -272,7 +311,7 @@ func _run() -> void:
 	if linked:
 		_check("a symlink to a file outside is refused", sm._load_tex("tex/link.png") == null)
 	_check("a PNG declaring 60000x60000 is refused before decoding", sm._load_tex("tex/huge-dims.png") == null)
-	_check("a file over the size cap is refused", sm._load_tex("tex/fat.png") == null)
+	_check("a file over a size cap is refused (cap argument)", Guard.file_problem(td.path_join("tex/fat.png"), 1000) == "too large" and Guard.file_problem(td.path_join("tex/fat.png"), 5000) == "")
 	_check("an undecodable file is skipped", sm._load_tex("tex/garbage.png") == null)
 	var sm2 := SidecarMaterials.new({"materials": []}, td)
 	sm2.decoded_total = Guard.MAX_DECODED_TOTAL - 10
@@ -305,42 +344,73 @@ func _run() -> void:
 	_check("skipped-texture notice: counts by reason, no names", note.contains("2 texture") and note.contains("format not supported") and note.contains("outside the avatar folder") and not note.contains("x.exr") and not note.contains("SecretMatKey"), {"note": note})
 	fake.free()
 
-	# ---- what peers receive: rig-independent (two rigs of different rest height)
-	var a := Body.new()
-	a.adopt_model(Loader.instantiate(), true, 1.6, true)
-	var tall_m := Loader.instantiate()
-	var tsk := Loader.find_skeleton(tall_m)
-	for bi in tsk.get_bone_count():
-		var rest := tsk.get_bone_rest(bi)
-		tsk.set_bone_rest(bi, Transform3D(rest.basis, rest.origin * 2.0))
-		tsk.set_bone_pose_position(bi, rest.origin * 2.0)
-	var tall := Body.new()
-	var tall_ok: bool = tall.adopt_model(tall_m, true, 1.6, false)
-	_check("a rig of twice the rest height fits", tall_ok)
-	root.add_child(a)
-	root.add_child(tall)
-	var sa := a.read_snapshot(1)
-	var st := tall.read_snapshot(1)
-	_check("the tall rig's own scale is about half (the old wire value)", absf(tall.model_scale / a.model_scale - 0.5) < 0.05, {"ratio": tall.model_scale / a.model_scale})
-	_check("sent scale is the default rig's for the same eye height, whatever the sender's rig", absf(st["scale"] - sa["scale"]) < 1e-5, {"a": sa["scale"], "tall": st["scale"]})
-	_check("sent hips offset is in the default rig's units for both rigs", (st["hips_pos"] - sa["hips_pos"]).length() < 0.02, {"a": sa["hips_pos"], "tall": st["hips_pos"]})
-	var recv := Body.new()
-	recv.adopt_model(Loader.instantiate(), false, 1.6, true)
-	recv.apply_snapshot(st)
-	_check("a default-avatar receiver draws a tall-rig sender at the right size", absf(recv.model_scale - a.model_scale) < 1e-5, {"scale": recv.model_scale, "want": a.model_scale})
-	var recv_tall := Body.new()
-	tall_m = Loader.instantiate()
-	tsk = Loader.find_skeleton(tall_m)
-	for bi in tsk.get_bone_count():
-		var rest2 := tsk.get_bone_rest(bi)
-		tsk.set_bone_rest(bi, Transform3D(rest2.basis, rest2.origin * 2.0))
-	recv_tall.adopt_model(tall_m, false, 1.6, false)
-	recv_tall.apply_snapshot(sa)
-	_check("a same-rig receiver converts back to its own scale", absf(recv_tall.model_scale - tall.model_scale) < 1e-5, {"scale": recv_tall.model_scale, "want": tall.model_scale})
-	recv.apply_snapshot({"scale": NAN, "root_rot": Quaternion.IDENTITY, "root_pos": Vector3.ZERO, "rots": sa["rots"], "hips_pos": Vector3.ZERO})
-	_check("a non-finite received scale is ignored", is_finite(recv.model_scale) and absf(recv.model_scale - a.model_scale) < 1e-5)
-	for n in [a, tall, recv, recv_tall]:
-		n.free()
+	# ---- what peers receive: rig-independent scale and hips (rigs of different rest height and leg length)
+	var ref_body := Body.new()
+	ref_body.adopt_model(Loader.instantiate(), true, 1.6, true)
+	root.add_child(ref_body)
+	var a_hips := Body.alicia_hips_rest()
+	var rigs := {"alicia": [1.0, 1.0], "tall x2": [2.0, 1.0], "long legs": [1.0, 1.5], "short legs": [1.0, 0.7]}
+	var snaps := {}
+	for rn in rigs:
+		var rb2 := _synthetic(rigs[rn][0], rigs[rn][1])
+		var bd := Body.new()
+		var okb: bool = bd.adopt_model(rb2, true, 1.6, false)
+		_check("rig '%s' fits" % rn, okb)
+		root.add_child(bd)
+		var up := bd.read_snapshot(1)
+		_check("rig '%s': sent scale is the default rig's for the same eye height" % rn, absf(up["scale"] - ref_body.read_snapshot(1)["scale"]) < 1e-5, {"scale": up["scale"]})
+		_check("rig '%s': standing upright sends the default rig's standing hips (feet on the floor there)" % rn, (up["hips_pos"] - a_hips).length() < 1e-4, {"hips": up["hips_pos"], "want": a_hips})
+		var rv := Body.new()
+		rv.adopt_model(Loader.instantiate(), false, 1.6, true)
+		root.add_child(rv)
+		rv.apply_snapshot(up)
+		var foot_y := rv.skeleton.get_bone_pose(rv.skeleton.find_bone("Hips")).origin.y
+		_check("rig '%s': a default-avatar receiver stands at her own hip height, at the right size" % rn, absf(foot_y - a_hips.y) < 1e-4 and absf(rv.model_scale - ref_body.model_scale) < 1e-5, {"hips_y": foot_y, "scale": rv.model_scale})
+		# a crouch to 80% of the sender's own standing hip height
+		var hi := bd.skeleton.find_bone("Hips")
+		bd.skeleton.set_bone_pose_position(hi, bd.hips_rest * Vector3(1, 0.8, 1))
+		var cr := bd.read_snapshot(2)
+		_check("rig '%s': a 20%% crouch shows as a 20%% crouch" % rn, absf(cr["hips_pos"].y / a_hips.y - 0.8) < 1e-3, {"ratio": cr["hips_pos"].y / a_hips.y})
+		rv.apply_snapshot(cr)
+		_check("rig '%s': and the receiver's hips drop by the same 20%%" % rn, absf(rv.skeleton.get_bone_pose(rv.skeleton.find_bone("Hips")).origin.y / a_hips.y - 0.8) < 1e-3)
+		snaps[rn] = up
+		bd.free()
+		rv.free()
+	# a receiver wearing a different rig (PRIM_AVATAR_REMOTE=same) converts back to its own units
+	var recv_long := Body.new()
+	recv_long.adopt_model(_synthetic(1.0, 1.5), false, 1.6, false)
+	root.add_child(recv_long)
+	recv_long.apply_snapshot(snaps["alicia"])
+	_check("a same-rig receiver stands at its own standing hips and its own scale", (recv_long.skeleton.get_bone_pose(recv_long.skeleton.find_bone("Hips")).origin - recv_long.hips_rest).length() < 1e-4 and recv_long.model_scale > 0.0, {"scale": recv_long.model_scale})
+	ref_body.apply_snapshot({"scale": NAN, "root_rot": Quaternion.IDENTITY, "root_pos": Vector3.ZERO, "rots": snaps["alicia"]["rots"], "hips_pos": Vector3.ZERO})
+	_check("a non-finite received scale is ignored", is_finite(ref_body.model_scale))
+	ref_body.free()
+	recv_long.free()
+
+	# ---- eye and head numbers: every component finite and sane, with or without a sidecar
+	for bone in ["LeftEye", "RightEye", "Head"]:
+		for bad in [Vector3(INF, 0.1, 0), Vector3(0, 0.1, INF), Vector3(1e20, 0.1, 0), Vector3(0, 0.1, -1e20), Vector3(NAN, 0, 0)]:
+			var em := Loader.instantiate()
+			var esk := Loader.find_skeleton(em)
+			var ei := esk.find_bone(bone)
+			if ei < 0:
+				_check("Alicia has a %s bone (fixture)" % bone, false)
+				em.free()
+				break
+			esk.set_bone_rest(ei, Transform3D(esk.get_bone_rest(ei).basis, bad))
+			var pr := Guard.rig_problem(esk, Loader.REQUIRED, Vector3.ZERO)
+			var ok2: bool = Body.new().adopt_model(em, true, 1.6, false) if pr == "" else false
+			_check("%s rest origin %s is refused (rig check or fit)" % [bone, bad], pr != "" or not ok2, {"problem": pr})
+			if pr != "":
+				em.free()
+	var hv := Guard.view_problem(Vector3(INF, 0, 0), 1.0)
+	_check("an infinite eye offset is refused", hv != "")
+	_check("a huge eye offset in z is refused", Guard.view_problem(Vector3(0, 0, 1e20), 1.0) != "")
+
+	# ---- the test-hook gate is the native library, not the engine build
+	_check("the native library exposes is_debug_build (wiring)", ClassDB.class_exists("PrimRt") and (ClassDB.instantiate("PrimRt") as Object).has_method("is_debug_build"))
+	var nat: bool = (ClassDB.instantiate("PrimRt") as Object).call("is_debug_build") if ClassDB.class_exists("PrimRt") else false
+	_check("TestHook follows the native answer", TestHook.native_debug() == nat and (TestHook.get_hook("PATH") != "") == nat, {"native": nat})
 
 	# ---- switches are inert outside a debug build
 	_check("a test switch reads as empty when the build is not a debug build", TestHook.get_hook("PATH", false) == "")

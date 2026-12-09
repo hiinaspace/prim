@@ -107,19 +107,24 @@ static func load_options(c: Dictionary) -> Dictionary:
 	return {"skip_rotate": c["sidecar"] != "", "sidecar": c["sidecar"]}
 
 
-## "N texture(s) were skipped (k reason, ...)" for a model whose sidecar named textures that could not be used; ""
-## when none. Reasons are fixed phrases: no file names.
+## What was skipped from the owner's sidecar, in plain counts and fixed reasons (no names); "" when nothing was.
 static func skipped_notice(model: Node) -> String:
 	var info: Dictionary = model.get_meta("prim_materials", {}) if model != null else {}
 	var rep: Dictionary = info.get("report", {})
-	var n := int(rep.get("skipped_textures", 0))
-	if n == 0:
-		return ""
 	var parts := PackedStringArray()
-	var by: Dictionary = rep.get("skipped_by_reason", {})
-	for k in by:
-		parts.append("%d %s" % [by[k], k])
-	return "%d texture(s) named by your avatar's sidecar were skipped (%s); those parts use plain colours." % [n, ", ".join(parts)]
+	var m := int(rep.get("skipped_materials", 0))
+	if m > 0:
+		parts.append("%d material(s) in your avatar's sidecar were skipped as malformed or surplus" % m)
+	var n := int(rep.get("skipped_textures", 0))
+	if n > 0:
+		var why := PackedStringArray()
+		var by: Dictionary = rep.get("skipped_by_reason", {})
+		for k in by:
+			why.append("%d %s" % [by[k], k])
+		parts.append("%d texture(s) named by your avatar's sidecar were skipped (%s)" % [n, ", ".join(why)])
+	if parts.is_empty():
+		return ""
+	return "; ".join(parts) + "; those parts use plain colours."
 
 
 ## A Body wearing the chosen avatar (when `chosen`), or Alicia: the chosen one failing to load falls back to
