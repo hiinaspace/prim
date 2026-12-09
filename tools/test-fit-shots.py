@@ -1,0 +1,163 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.10"
+# dependencies = []
+# ///
+"""Fit tools, in pixels: the real desktop client in a private headless sway with software rendering, no room.
+
+  tools/test-fit-shots.py [--fault fit-no-flip] [--godot BIN] [--bundle DIR] [--out DIR] [--mesa STORE_PATH]
+
+One windowed Godot client inside a private headless sway (pixman compositor, lavapipe Vulkan: no GPU is used), with one
+`prim session` so the client has its daemon. `--avatar-test fit` (client/avatar/fit_shots.gd) scripts two controllers, opens
+the Fit page, switches the tools on and writes PNGs and DIR/fit.report.json. The one pixel check: a magenta ball on the
+avatar's right hand must show on the right of the mirror quad's centre in what the player sees. A faulted run
+(--fault fit-no-flip) must exit non-zero. Everything is private to the run: its own runtime dir, HOME, XDG dirs, no
+session bus, no sound server, no XR runtime; the children die with this script (PDEATHSIG) and are stopped by their
+process group at the end. Heavy: run it through `local-job --cpus 4 -- tools/test-fit-shots.py`.
+"""
+import argparse, ctypes, glob, json, os, shutil, signal, subprocess, sys, time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+ap = argparse.ArgumentParser()
+ap.add_argument("--fault", choices=["fit-no-flip"])
+ap.add_argument("--godot")
+ap.add_argument("--bundle", default=str(ROOT))
+ap.add_argument("--out", default=None)
+ap.add_argument("--mesa", default=os.environ.get("PRIM_MESA"))
+a = ap.parse_args()
+BUNDLE = Path(a.bundle).resolve()
+OUT = Path(a.out or f"/tmp/prim-fit-shots-{os.getuid()}").resolve()
+shutil.rmtree(OUT, ignore_errors=True)
+OUT.mkdir(parents=True)
+(OUT / "CACHEDIR.TAG").write_text("Signature: 8a477f597d28d172789f06886806bc55\n")
+RT = Path(f"/tmp/fitshots-{os.getpid()}")
+RT.mkdir(parents=True)
+RT.chmod(0o700)
+prim = BUNDLE / "target/debug/prim"
+procs = []
+ME = os.getpid()
+
+
+def die_with_parent():
+    ctypes.CDLL(None, use_errno=True).prctl(1, signal.SIGKILL)  # PR_SET_PDEATHSIG
+    if os.getppid() != ME:
+        os._exit(1)
+
+
+def godot_bin():
+    c = a.godot or os.environ.get("PRIM_GODOT")
+    if c and Path(c).exists():
+        return c
+    m = BUNDLE / "prim-try.json"
+    if m.exists():
+        c = Path(json.loads(m.read_text())["engine"]) / "bin/godot"
+        if c.exists():
+            return str(c)
+    sys.exit("no Godot engine: pass --godot or set PRIM_GODOT")
+
+
+def mesa():
+    cands = [a.mesa] + sorted(glob.glob(str(Path.home() / ".cache/prim-try/roots/mesa-*")))
+    for c in cands:
+        if c and (Path(c) / "share/vulkan/icd.d/lvp_icd.x86_64.json").exists():
+            return c
+    sys.exit("no software Vulkan (lavapipe): pass --mesa STORE_PATH or set PRIM_MESA")
+
+
+def private_env():
+    """From scratch: nothing of the caller's desktop, session bus, sound server or XR runtime reaches the children."""
+    h = RT / "home"
+    for d in ("home", "cfg", "data", "state", "cache", "cfg/pulse"):
+        (RT / d).mkdir(parents=True, exist_ok=True)
+    (RT / "cfg/pulse/client.conf").write_text("autospawn = no\ndefault-server = unix:/nonexistent-prim-fit\n")
+    (RT / "asound.conf").write_text("pcm.!default { type null }\nctl.!default { type null }\n")
+    e = {k: os.environ[k] for k in ("PATH", "LANG", "LC_ALL", "TZ", "SSL_CERT_FILE", "FONTCONFIG_FILE", "FONTCONFIG_PATH", "XDG_DATA_DIRS") if k in os.environ}
+    e.update(HOME=str(h), XDG_CONFIG_HOME=str(RT / "cfg"), XDG_DATA_HOME=str(RT / "data"), XDG_STATE_HOME=str(RT / "state"), XDG_CACHE_HOME=str(RT / "cache"),
+             DBUS_SESSION_BUS_ADDRESS=f"unix:path={RT}/no-bus", PULSE_CLIENTCONFIG=str(RT / "cfg/pulse/client.conf"), PULSE_SERVER="unix:/nonexistent-prim-fit",
+             ALSA_CONFIG_PATH=str(RT / "asound.conf"), XDG_RUNTIME_DIR=str(RT / "run"))
+    (RT / "run").mkdir(exist_ok=True)
+    (RT / "run").chmod(0o700)
+    m = mesa()
+    e.update(VK_DRIVER_FILES=f"{m}/share/vulkan/icd.d/lvp_icd.x86_64.json", VK_LOADER_LAYERS_DISABLE="~implicit~", LIBGL_ALWAYS_SOFTWARE="1")
+    return e
+
+
+def spawn(name, argv, env, cwd=None):
+    lf = open(OUT / f"{name}.log", "w")
+    p = subprocess.Popen([str(x) for x in argv], env=env, stdout=lf, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                         start_new_session=True, cwd=cwd or BUNDLE, preexec_fn=die_with_parent)
+    p.pname = name
+    procs.append(p)
+    return p
+
+
+def cleanup(env):
+    try:
+        subprocess.run([prim, "ctl", "--socket", env["PRIM_SOCKET"], "session", "quit"], capture_output=True, timeout=20, env=env)
+    except Exception:
+        pass
+    for p in reversed(procs):
+        if p.poll() is None:
+            try:
+                os.killpg(p.pid, signal.SIGTERM)
+            except Exception:
+                pass
+    for p in procs:
+        try:
+            p.wait(8)
+        except Exception:
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except Exception:
+                pass
+    shutil.rmtree(RT, ignore_errors=True)
+
+
+def display(env):
+    d = RT / "run"
+    (RT / "sway.cfg").write_text("output * resolution 1280x720\ndefault_border none\nfocus_follows_mouse no\n")
+    senv = dict(env)
+    senv.update(WLR_BACKENDS="headless", WLR_LIBINPUT_NO_DEVICES="1", WLR_RENDERER="pixman", WLR_HEADLESS_OUTPUTS="1", WLR_NO_HARDWARE_CURSORS="1")
+    spawn("sway", ["sway", "-c", RT / "sway.cfg"], senv)
+    for _ in range(100):
+        socks = glob.glob(str(d / "wayland-*[0-9]"))
+        if socks:
+            return Path(socks[0]).name
+        time.sleep(0.1)
+    sys.exit("sway: no wayland socket")
+
+
+def main():
+    env = private_env()
+    penv = dict(env)
+    penv.update(PRIM_SOCKET=str(RT / "room.sock"), PRIM_BIN=str(prim), PRIM_NAME="fitshots")
+    try:
+        subprocess.run([prim, "ctl", "--socket", penv["PRIM_SOCKET"], "session", "ensure"], env=penv, capture_output=True, timeout=60)
+        wl = display(env)
+        genv = dict(penv)
+        genv["WAYLAND_DISPLAY"] = wl
+        genv["PRIM_FAULT"] = a.fault or ""
+        p = spawn("godot", [godot_bin(), "--display-driver", "wayland", "--audio-driver", "Dummy", "--path", BUNDLE / "client", "--xr-mode", "off",
+                            "--max-fps", "30", "--resolution", "1280x720", "--", "--desktop", "--name", "fitshots", "--no-publish", "--avatar-test", "fit",
+                            "--test-dir", OUT], genv)
+        end = time.time() + 600
+        while p.poll() is None and time.time() < end:
+            time.sleep(0.5)
+        if p.poll() is None:
+            print("FAIL godot did not finish in 600 s; see godot.log")
+            return 2
+        rep = OUT / "fit.report.json"
+        if not rep.exists():
+            print(f"FAIL no report (rc={p.returncode}); see {OUT}/godot.log")
+            return 2
+        r = json.loads(rep.read_text())
+        for c in r["checks"]:
+            print(("PASS " if c["pass"] else "FAIL ") + c["name"] + ("" if c["pass"] else "  -- " + json.dumps(c["detail"])))
+        print(f"{len(r['checks'])} checks, {r['failures']} failed (fault={a.fault or 'none'}); out={OUT}")
+        return 1 if r["failures"] else 0
+    finally:
+        cleanup(penv)
+
+
+sys.exit(main())

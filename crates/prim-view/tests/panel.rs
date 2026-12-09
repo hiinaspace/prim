@@ -405,7 +405,11 @@ fn the_fit_page_shows_the_tools_and_each_control_asks_for_its_change() {
     assert_eq!(t.find("fit.left").unwrap().text, "Left hand: 2.0 cm off, 12 deg");
     assert_eq!(t.find("fit.right").unwrap().text, "Right hand: no controller pose");
     assert_eq!(t.find("fit.eye").unwrap().text, "Eye height: you 1.62 m, avatar 1.60 m (-2.0 cm)");
-    // today's wrist source is the one marked; the others can be chosen
+    // a toggle is shown as "label: state": the state alone, not the label twice (seen in a rendered picture)
+    assert_eq!(prim_view::dump::text_of(t.find("fit.mirror").unwrap()), "Mirror: off");
+    assert_eq!(prim_view::dump::text_of(t.find("fit.probe").unwrap()), "Hand probe (next start): off");
+    // today's wrist source is the one marked (a tab-style button that looks pressed); the others can be chosen
+    assert_eq!(t.find("fit.source.default").unwrap().role, Role::Tab);
     assert_eq!(t.find("fit.source.default").unwrap().value, Value::Bool(true));
     assert_eq!(t.find("fit.source.aim").unwrap().value, Value::Bool(false));
     let ask = |id: &str, r: &Reports| update(at_tab(Tab::Fit, 0), r, Event::Activate { id: id.into() }).1;

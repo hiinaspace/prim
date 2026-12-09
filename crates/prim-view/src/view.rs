@@ -437,7 +437,7 @@ fn on_off(id: &str, label: &str, on: bool, tone_on: Tone) -> Node {
     n.actions = vec![Action::Activate];
     n.label = label.into();
     n.value = Value::Bool(on);
-    n.text = format!("{label}: {}", if on { "on" } else { "off" });
+    n.text = if on { "on".into() } else { "off".into() }; // shown as "label: text"
     if on {
         n.tone = tone_on;
     }
@@ -461,6 +461,7 @@ fn fit_rows(r: &Reports) -> Vec<Node> {
     let mut srcs = vec![];
     for (id, label) in FIT_SOURCES {
         let mut b = button(&format!("fit.source.{id}"), label);
+        b.role = Role::Tab; // a pressed-looking button: the source in use
         let cur = f.source == id || (f.source.is_empty() && id == "default");
         b.value = Value::Bool(cur);
         if cur {

@@ -44,6 +44,10 @@ func run(main, m: String, d: String) -> void:
 		_stat_loop.call_deferred()
 	elif mode == "greybox":
 		_greybox.call_deferred()
+	elif mode == "fit":
+		var fs = preload("res://avatar/fit_shots.gd").new() # the Fit tools' pictures (tools/test-fit-shots.py)
+		add_child(fs)
+		fs.run(app, d)
 
 
 func _check(n: String, ok: bool, detail := {}) -> bool:

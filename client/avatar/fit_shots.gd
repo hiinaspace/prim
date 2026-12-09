@@ -1,0 +1,279 @@
+extends Node
+## `--avatar-test fit --test-dir DIR` (tools/test-fit-shots.py): rendered pictures of the Fit tools in the real desktop client,
+## and the one check only pixels can make: the mirror is flipped left to right.
+##
+## The desktop has no controllers, so this puts the pieces the headset has on the desktop rig: two XRControllerTrackers
+## scripted through the XRServer, the XRController3D hand nodes main.gd makes only in VR, and the FitDebug tools set up
+## again on top of them. The head stays the desktop camera; the hands are scripted relative to it every frame, so the
+## avatar's right hand is raised and the left hangs. The scripted aim pose is pitched 40 degrees from the grip, as in
+## fit_test.gd, so the source switch moves the avatar's hands by something a person can see.
+##
+## Pictures (DIR/*.png, 1280x720): the Fit page, the mirror, and a close-up of the right wrist with the pose triads under
+## each wrist source. Checks (DIR/fit.report.json): a magenta ball on the avatar's right hand bone and a yellow one on its
+## left foot (third-person layer only, so the player's own camera never sees them) must show up in the quad's picture on
+## the right of its centre and below the cyan one on the head; the mirror's own texture must hold the same balls the
+## other way round. PRIM_FAULT=fit-no-flip makes the mirror not flip: the right-of-centre check must then fail.
+
+const Body := preload("res://avatar/body.gd")
+
+var app
+var dir := ""
+var checks: Array = []
+var trackers := {}
+var scripted := {} # side -> {pose -> Transform3D relative to the head, yaw only}
+var d_aim := Transform3D(Basis(Vector3.RIGHT, deg_to_rad(-40.0)), Vector3(0.0, 0.01, -0.05))
+var d_palm := Transform3D(Basis(Vector3.RIGHT, deg_to_rad(10.0)), Vector3(0.0, 0.02, 0.03))
+var markers := {}
+var _live := false
+
+
+func run(main, d: String) -> void:
+	app = main
+	dir = d
+	name = "FitShots"
+	process_priority = -1000
+	_go.call_deferred()
+
+
+func _check(n: String, ok: bool, detail := {}) -> bool:
+	checks.append({"name": n, "pass": ok, "detail": detail})
+	print("fit-shots: %s %s %s" % ["PASS" if ok else "FAIL", n, JSON.stringify(detail)])
+	return ok
+
+
+func _wait(pred: Callable, secs: float) -> bool:
+	var end := Time.get_ticks_msec() + int(secs * 1000.0)
+	while not pred.call() and Time.get_ticks_msec() < end:
+		await get_tree().process_frame
+	return pred.call()
+
+
+func _frames(n: int) -> void:
+	for _i in n:
+		await get_tree().process_frame
+
+
+func _yaw_basis() -> Basis:
+	var f: Vector3 = -app.camera.global_transform.basis.z
+	f.y = 0.0
+	f = f.normalized() if f.length_squared() > 0.01 else Vector3.FORWARD
+	return Basis.looking_at(f, Vector3.UP)
+
+
+## What the runtime does each frame, for the scripted pose: every pose of both controllers, in the origin's own frame.
+func _process(_dt: float) -> void:
+	if not _live:
+		return
+	var head: Vector3 = app.camera.global_transform.origin
+	var frame := Transform3D(_yaw_basis(), head)
+	var to_origin: Transform3D = app.xr_origin.global_transform.affine_inverse()
+	for side in trackers:
+		for p in scripted[side]:
+			trackers[side].set_pose(StringName(p), to_origin * (frame * (scripted[side][p] as Transform3D)), Vector3.ZERO, Vector3.ZERO, XRPose.XR_TRACKING_CONFIDENCE_HIGH)
+	var b = app.local_body.body
+	if b != null and b.skeleton != null and b.ready_pose:
+		(markers["hand"] as Node3D).global_position = b.bone_global("RightHand").origin
+		(markers["foot"] as Node3D).global_position = b.bone_global("LeftFoot").origin
+		(markers["head"] as Node3D).global_position = b.bone_global("Head").origin + Vector3(0, 0.3, 0)
+
+
+func _script_hand(side: String, grip: Transform3D) -> void:
+	scripted[side] = {"grip": grip, "aim": grip * d_aim, "palm": grip * d_palm, "default": grip * d_aim}
+
+
+func _tracker(side: String) -> void:
+	var t := XRControllerTracker.new()
+	t.name = &"%s_hand" % side
+	t.hand = XRPositionalTracker.TRACKER_HAND_LEFT if side == "left" else XRPositionalTracker.TRACKER_HAND_RIGHT
+	XRServer.add_tracker(t)
+	trackers[side] = t
+	var c := XRController3D.new()
+	c.tracker = t.name
+	app.xr_origin.add_child(c)
+	app.hand_nodes[side] = c
+
+
+func _marker(key: String, color: Color, radius: float) -> void:
+	var m := MeshInstance3D.new()
+	var s := SphereMesh.new()
+	s.radius = radius
+	s.height = radius * 2.0
+	m.mesh = s
+	var mat := StandardMaterial3D.new()
+	mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	mat.albedo_color = color
+	m.material_override = mat
+	m.layers = Body.LOCAL_THIRD # the mirror's camera sees it; the player's own does not
+	m.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	app.add_child(m)
+	markers[key] = m
+
+
+func _shot(n: String) -> Image:
+	await RenderingServer.frame_post_draw
+	var img: Image = get_viewport().get_texture().get_image()
+	img.save_png(dir.path_join(n + ".png"))
+	return img
+
+
+func _click(id: String) -> void:
+	var vp = app.menu.voice_panel
+	vp._do(vp.menu.activate(id))
+	await _frames(4)
+
+
+func _near(c: Color, want: Color, tol: float) -> bool:
+	return absf(c.r - want.r) < tol and absf(c.g - want.g) < tol and absf(c.b - want.b) < tol
+
+
+## The centroid and count of pixels near a colour, in a rectangle of the image.
+func _blob(img: Image, want: Color, rect: Rect2i, tol := 0.28) -> Dictionary:
+	var n := 0
+	var sx := 0.0
+	var sy := 0.0
+	var r := rect.intersection(Rect2i(Vector2i.ZERO, img.get_size()))
+	for y in range(r.position.y, r.end.y):
+		for x in range(r.position.x, r.end.x):
+			if _near(img.get_pixel(x, y), want, tol):
+				n += 1
+				sx += x
+				sy += y
+	return {"n": n, "x": sx / maxf(n, 1.0), "y": sy / maxf(n, 1.0)}
+
+
+const MAGENTA := Color(1, 0, 1)
+const YELLOW := Color(1, 1, 0)
+const CYAN := Color(0, 1, 1)
+
+
+func _closeup(source: String, n: String) -> void:
+	app.fit.set_source(source)
+	await _frames(40)
+	var b = app.local_body.body
+	var hand: Vector3 = b.bone_global("RightHand").origin
+	for m in markers.values():
+		m.visible = false
+	var cam := Camera3D.new()
+	cam.cull_mask = 0xFFFFF
+	cam.near = 0.02
+	cam.fov = 50.0
+	app.add_child(cam)
+	cam.global_position = hand + _yaw_basis() * Vector3(0.38, 0.12, -0.12) # from the player's right, along the forearm's side
+	cam.look_at(hand + Vector3(0, 0.02, 0), Vector3.UP)
+	cam.current = true
+	await _frames(3)
+	await _shot(n)
+	app.camera.current = true
+	cam.queue_free()
+	for m in markers.values():
+		m.visible = true
+	await _frames(2)
+
+
+func _go() -> void:
+	if OS.get_environment("PRIM_AVATAR") != "":
+		print("fit-shots: PRIM_AVATAR is set; refusing to run with anything but the bundled avatar")
+		get_tree().quit(2)
+		return
+	var ready: bool = await _wait(func(): return app.local_body != null and app.local_body.body != null and app.local_body._fitted and app.fit != null, 90.0)
+	if not _check("the local body is wearing the avatar and fitted", ready):
+		_finish()
+		return
+	_tracker("left")
+	_tracker("right")
+	# The right hand held up beside the head height, the left hanging, both pitched as a hand holds a controller.
+	_script_hand("right", Transform3D(Basis(Vector3.RIGHT, deg_to_rad(-20.0)), Vector3(0.32, -0.08, -0.42)))
+	_script_hand("left", Transform3D(Basis(Vector3.RIGHT, deg_to_rad(-20.0)), Vector3(-0.28, -0.55, -0.30)))
+	_marker("hand", MAGENTA, 0.045)
+	_marker("foot", YELLOW, 0.06)
+	_marker("head", CYAN, 0.06)
+	_live = true
+	app.fit.setup(app, app.local_body) # again: the hand nodes did not exist the first time
+	await _frames(90)
+	app.menu.set_open(false)
+	var report := {"fault": OS.get_environment("PRIM_FAULT"), "window": get_window().size}
+
+	# (a) the Fit page, as it opens: nothing on, today's wrist source, numbers for both hands
+	app.menu.set_open(true)
+	await _frames(4)
+	await _click("tab.fit")
+	await _frames(30)
+	await _shot("a_fit_page")
+	report["page_default"] = app.fit.report()
+
+	# (b) the mirror, switched on from the page; then the page closed so the picture is the mirror's
+	await _click("fit.mirror")
+	await _click("fit.overlay")
+	await _click("fit.source.grip")
+	await _frames(40)
+	await _shot("a2_fit_page_all_on_grip")
+	report["page_grip"] = app.fit.report()
+	app.menu.set_open(false)
+	await _frames(30)
+	# What the player sees looking at it: their own camera (same layers), tipped down 18 degrees so the whole 2 m quad is on screen.
+	var look := Camera3D.new()
+	look.cull_mask = app.camera.cull_mask
+	look.fov = app.camera.fov
+	app.add_child(look)
+	look.global_transform = Transform3D(app.camera.global_transform.basis * Basis(Vector3.RIGHT, deg_to_rad(-18.0)), app.camera.global_transform.origin)
+	look.current = true
+	await _frames(30)
+	var img: Image = await _shot("b_mirror")
+	_judge_mirror(img, look, report)
+	look.queue_free()
+	app.camera.current = true
+	var tex: Image = app.fit.mirror_viewport.get_texture().get_image()
+	tex.save_png(dir.path_join("b_mirror_texture_raw.png"))
+	_judge_texture(tex, report)
+
+	# (c) and (d) the pose triads at the right wrist, under each wrist source, without the mirror in the way
+	app.fit.set_mirror(false)
+	await _closeup("default", "c_triads_todays")
+	report["closeup_default"] = app.fit.report()
+	await _closeup("grip", "d_triads_grip")
+	report["closeup_grip"] = app.fit.report()
+	await _closeup("palm", "d_triads_palm")
+	report["closeup_palm"] = app.fit.report()
+	await _closeup("aim", "d_triads_aim")
+	report["closeup_aim"] = app.fit.report()
+	app.fit.set_source("default")
+	report["checks"] = checks
+	var f := FileAccess.open(dir.path_join("fit.shots.json"), FileAccess.WRITE)
+	f.store_string(JSON.stringify(report, "  "))
+	f.close()
+	_finish()
+
+
+## The picture the player sees: the balls (third-person layer only) are in the quad's picture, the right hand's on the
+## right of the quad's centre, the head's above the foot's.
+func _judge_mirror(img: Image, cam: Camera3D, report: Dictionary) -> void:
+	var quad: MeshInstance3D = app.fit.mirror_quad
+	var c: Vector2 = cam.unproject_position(quad.global_position)
+	# the quad's rectangle on screen, from its corners
+	var tl: Vector2 = cam.unproject_position(quad.global_transform * Vector3(-0.75, 1.0, 0.0))
+	var br: Vector2 = cam.unproject_position(quad.global_transform * Vector3(0.75, -1.0, 0.0))
+	var rect := Rect2i(Vector2i(mini(int(tl.x), int(br.x)), mini(int(tl.y), int(br.y))), Vector2i(absi(int(br.x - tl.x)), absi(int(br.y - tl.y))))
+	var hand := _blob(img, MAGENTA, rect)
+	var foot := _blob(img, YELLOW, rect)
+	var head := _blob(img, CYAN, rect)
+	report["mirror_picture"] = {"centre": [c.x, c.y], "rect": [rect.position.x, rect.position.y, rect.size.x, rect.size.y], "hand": hand, "foot": foot, "head": head}
+	_check("the quad's picture holds the right-hand, left-foot and head balls", hand["n"] >= 20 and foot["n"] >= 20 and head["n"] >= 20, {"hand": hand["n"], "foot": foot["n"], "head": head["n"]})
+	_check("mirror: the avatar's right hand shows on the right of the quad's centre (flipped left to right)", hand["n"] >= 20 and hand["x"] > c.x + 8.0, {"hand_x": hand["x"], "centre_x": c.x})
+	_check("mirror: the head ball shows above the foot ball (upright)", head["n"] >= 20 and foot["n"] >= 20 and head["y"] < foot["y"] - 40.0, {"head_y": head["y"], "foot_y": foot["y"]})
+
+
+## The mirror's own texture is the view from the glass back at the player, not flipped: their right hand is on its left.
+func _judge_texture(tex: Image, report: Dictionary) -> void:
+	var whole := Rect2i(Vector2i.ZERO, tex.get_size())
+	var hand := _blob(tex, MAGENTA, whole)
+	report["mirror_texture"] = {"size": [tex.get_width(), tex.get_height()], "hand": hand}
+	_check("the mirror's texture holds the right-hand ball on its left half (seen from the front)", hand["n"] >= 10 and hand["x"] < tex.get_width() * 0.5, {"hand_x": hand["x"], "n": hand["n"]})
+
+
+func _finish() -> void:
+	var fails := checks.filter(func(c): return not c["pass"]).size()
+	var f := FileAccess.open(dir.path_join("fit.report.json"), FileAccess.WRITE)
+	f.store_string(JSON.stringify({"checks": checks, "failures": fails, "fault": OS.get_environment("PRIM_FAULT")}, "  "))
+	f.close()
+	print("fit-shots: done, failures=%d" % fails)
+	get_tree().quit(1 if fails else 0)
