@@ -160,6 +160,42 @@ pub struct WatchInfo {
     pub spatial: bool,
 }
 
+/// One hand on the Fit page: how far the avatar's wrist is from the pose driving it.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default)]
+pub struct FitHand {
+    /// "left" or "right".
+    pub side: String,
+    /// False: no controller pose arrives for this hand, so the errors mean nothing.
+    pub tracked: bool,
+    /// Distance between the wrist target (driving pose plus today's wrist offset) and the solved hand bone.
+    pub pos_cm: f64,
+    /// Angle between the same two.
+    pub rot_deg: f64,
+    /// The hand-data probe for this hand: "controller, 26 joints", "no tracker", ... "" when the probe is not running.
+    pub probe: String,
+}
+
+/// The Fit page (avatar fit tools; local to this client). None: this client has no such tools.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default)]
+pub struct FitInfo {
+    pub mirror: bool,
+    pub overlay: bool,
+    /// Which pose drives the wrists: "default" (what the client always did), "grip", "aim" or "palm".
+    pub source: String,
+    /// The hand-data probe is wanted at the next start / is running now.
+    pub probe_next: bool,
+    pub probe_now: bool,
+    pub left: FitHand,
+    pub right: FitHand,
+    /// The tracked eye height and the one the avatar shows, metres; None before there is a head.
+    pub eye_tracked_m: Option<f64>,
+    pub eye_avatar_m: Option<f64>,
+    /// A line for the notice slot (what the triads mean; why a switch did not take).
+    pub status: String,
+}
+
 /// One world the client can show (local to this client).
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
 #[serde(default)]
@@ -200,6 +236,8 @@ pub struct Reports {
     pub room: RoomInfo,
     /// None: this client cannot play video, and the theater page is absent.
     pub watch: Option<WatchInfo>,
+    /// None: this client has no avatar fit tools, and the Fit page is absent.
+    pub fit: Option<FitInfo>,
     /// None: this client has no world list, and the worlds page is absent.
     pub worlds: Option<WorldsInfo>,
     /// What this host cannot do yet, by name: "devices", "media_volume", "voice_volume",
@@ -291,6 +329,7 @@ pub enum Tab {
     Own,
     Volumes,
     Theater,
+    Fit,
     Worlds,
 }
 
@@ -301,6 +340,7 @@ impl Tab {
             Tab::Own => "own",
             Tab::Volumes => "volumes",
             Tab::Theater => "theater",
+            Tab::Fit => "fit",
             Tab::Worlds => "worlds",
         }
     }
@@ -409,6 +449,14 @@ pub enum Intent {
     WatchSeek { secs: f64 },
     WatchToggle,
     WatchSpatial { on: bool },
+    /// The personal mirror, on or off (local to this client).
+    FitMirror { on: bool },
+    /// The debug triads at controller poses and avatar bones, on or off.
+    FitOverlay { on: bool },
+    /// Which pose drives the wrists: "default", "grip", "aim" or "palm".
+    FitSource { source: String },
+    /// The hand-data probe at the next start, on or off.
+    FitProbe { on: bool },
     /// Show this world (local to this client).
     WorldChoose { id: String },
 }

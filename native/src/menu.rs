@@ -142,6 +142,12 @@ impl PrimMenu {
         self.reports.watch = if watch_json.is_empty() { None } else { Some(parse("watch", &watch_json)) };
     }
 
+    /// The client's avatar fit tools (`fit_json` is prim-view's `FitInfo`; empty: none, the Fit page is absent).
+    #[func]
+    fn sync_fit(&mut self, fit_json: GString) {
+        self.reports.fit = if fit_json.is_empty() { None } else { Some(parse("fit", &fit_json)) };
+    }
+
     /// The client's world list and what loading is doing (`worlds_json` is prim-view's `WorldsInfo`).
     #[func]
     fn sync_worlds(&mut self, worlds_json: GString) {
