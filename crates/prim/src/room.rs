@@ -9,7 +9,7 @@ use anyhow::{bail, Context, Result};
 use prim_room::daemon::{Daemon, DaemonOpts, Start};
 use prim_room::local;
 use prim_room::transport::iroh::{IrohConfig, IrohTransport, RelaySetting};
-use room_core::ids::{Key, RoomId};
+use room_core::ids::Key;
 
 use crate::Args;
 
@@ -35,17 +35,7 @@ pub async fn run(args: Vec<String>) -> Result<ExitCode> {
     init_tracing();
     let args = Args::parse(
         args,
-        &[
-            "state-dir",
-            "socket",
-            "rt-socket",
-            "rt-clock-offset-us",
-            "relay",
-            "bind",
-            "peer-addr",
-            "meta",
-            "dns",
-        ],
+        prim_room::daemon::ROOM_VALUED,
     )?;
     if args.has("help") || args.positional.is_empty() {
         eprint!("{HELP}");
@@ -64,8 +54,10 @@ pub async fn run(args: Vec<String>) -> Result<ExitCode> {
         }
         None
     };
+    let target = prim_room::daemon::target_from_args(&args)?;
     let mut opts = DaemonOpts {
-        state_dir: args.value("state-dir").map(PathBuf::from),
+        state_dir: target.state_dir,
+        resume_room: target.resume_room,
         socket: Some(socket),
         rt_socket,
         rt_clock_offset_us: match args.value("rt-clock-offset-us") {
@@ -75,28 +67,7 @@ pub async fn run(args: Vec<String>) -> Result<ExitCode> {
         ..Default::default()
     };
     let rt_socket_shown = opts.rt_socket.clone();
-    let start = match args.positional[0].as_str() {
-        "found" => Start::Found {
-            meta: args.value("meta").unwrap_or("").as_bytes().to_vec(),
-        },
-        "join" => Start::Join(
-            args.positional
-                .get(1)
-                .context("join needs an invite token")?
-                .clone(),
-        ),
-        "resume" => {
-            if opts.state_dir.is_none() {
-                let hex = args
-                    .positional
-                    .get(1)
-                    .context("resume needs a room id (hex)")?;
-                opts.resume_room = Some(RoomId::from_hex(hex).context("bad room id")?);
-            }
-            Start::Resume
-        }
-        other => bail!("unknown mode {other:?} (found, join or resume)"),
-    };
+    let start = target.start;
 
     let mut cfg = IrohConfig::default();
     let relays = args.values("relay");

@@ -11,20 +11,52 @@ fn dir(tag: &str) -> std::path::PathBuf {
     d
 }
 
+/// The bytes of a room the daemon would resume.
+fn a_saved_room() -> Vec<u8> {
+    use room_core::api::{Config, Timing};
+    use room_core::frame::caps;
+    use room_core::ids::{Identity, Now};
+    use room_core::room::Room;
+    let config = Config {
+        identity: Identity::from_secret([3u8; 32]),
+        member_incarnation: 1,
+        daemon_incarnation: 1,
+        entropy_seed: [9u8; 32],
+        timing: Timing::default(),
+        caps: caps::R0,
+    };
+    Room::found(config, Now { mono_us: 0, unix_ms: 1 }, &[]).persist().encode()
+}
+
 #[test]
 fn resume_needs_a_saved_room_not_just_a_directory() {
     let d = dir("resume");
     let e = preflight(&Start::Resume, Some(&d), None).unwrap_err().to_string();
     assert!(e.contains("nothing to resume"), "{e}");
-    std::fs::write(d.join("room.bin"), b"x").unwrap();
+    std::fs::write(d.join("room.bin"), a_saved_room()).unwrap();
     preflight(&Start::Resume, Some(&d), None).unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A saved room the daemon cannot decode is refused by preflight, so the session finds out before
+/// it gives up the room it is in, and the daemon says the same thing when it is asked.
+#[test]
+fn a_saved_room_that_does_not_decode_is_refused() {
+    let d = dir("undecodable");
+    std::fs::write(d.join("room.bin"), b"x").unwrap();
+    let e = preflight(&Start::Resume, Some(&d), None).unwrap_err().to_string();
+    assert!(e.contains("room.bin"), "{e}");
+    let mut cut = a_saved_room();
+    cut.truncate(cut.len() / 2);
+    std::fs::write(d.join("room.bin"), cut).unwrap();
+    assert!(preflight(&Start::Resume, Some(&d), None).is_err(), "a truncated room.bin passed");
     let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
 fn found_or_join_into_a_saved_room_says_use_resume() {
     let d = dir("saved");
-    std::fs::write(d.join("room.bin"), b"x").unwrap();
+    std::fs::write(d.join("room.bin"), a_saved_room()).unwrap();
     let e = preflight(&Start::Found { meta: vec![] }, Some(&d), None).unwrap_err().to_string();
     assert!(e.contains("use resume"), "{e}");
     let _ = std::fs::remove_dir_all(&d);

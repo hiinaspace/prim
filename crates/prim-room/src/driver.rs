@@ -67,6 +67,9 @@ pub struct ClientMsg {
     pub routes: Option<Vec<RouteInfo>>,
     /// Filled for `Reply::Status` when the realtime lane runs.
     pub rt: Option<Box<RtJson>>,
+    /// Filled for `Reply::Status`: the room's state was promoted to the rooms directory and the
+    /// promotion committed (see [`DriverHandle::promote`]).
+    pub promoted: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -100,6 +103,15 @@ enum Ctl {
         sub: u32,
         max: usize,
         reply: oneshot::Sender<Vec<Update>>,
+    },
+    Promote {
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+    CommitPromotion {
+        done: oneshot::Sender<()>,
+    },
+    Unpromote {
+        done: oneshot::Sender<()>,
     },
     CheckInvite {
         relays: Vec<String>,
@@ -150,6 +162,35 @@ impl DriverHandle {
             return Vec::new();
         }
         rx.await.unwrap_or_default()
+    }
+
+    /// Move this room's persisted state to the normal rooms directory for its id (identity,
+    /// incarnation and the full room state, written with the atomic writer; the target is created
+    /// exclusively, so an existing room is never touched), and persist there from now on. Idempotent
+    /// once done. On failure nothing is left behind and the state stays where it was.
+    pub async fn promote(&self) -> Result<(), String> {
+        let (reply, rx) = oneshot::channel();
+        if self.ctl.send(Ctl::Promote { reply }).is_err() {
+            return Err("the room is shutting down".into());
+        }
+        rx.await.unwrap_or_else(|_| Err("the room is shutting down".into()))
+    }
+
+    /// The endpoint is open and the invite is going out: the promotion is final (status says so).
+    pub async fn commit_promotion(&self) {
+        let (done, rx) = oneshot::channel();
+        if self.ctl.send(Ctl::CommitPromotion { done }).is_ok() {
+            let _ = rx.await;
+        }
+    }
+
+    /// Undo an uncommitted promotion: persist where it was before, and remove the directory the
+    /// promotion created (only that one).
+    pub async fn unpromote(&self) {
+        let (done, rx) = oneshot::channel();
+        if self.ctl.send(Ctl::Unpromote { done }).is_ok() {
+            let _ = rx.await;
+        }
     }
 
     /// Whether the core would accept a `CreateInvite` with these relays (see
@@ -263,6 +304,16 @@ pub struct Driver<T: Transport> {
     clients: HashMap<ClientId, mpsc::Sender<ClientMsg>>,
     dirty_since: Option<Instant>,
     background: JoinSet<()>,
+    promotion: Option<Promotion>,
+}
+
+/// A room whose state moved to the rooms directory (see [`DriverHandle::promote`]).
+struct Promotion {
+    /// Where the room persisted before.
+    orig: PathBuf,
+    /// The directory the promotion created.
+    dir: PathBuf,
+    committed: bool,
 }
 
 impl<T: Transport> Driver<T> {
@@ -292,6 +343,7 @@ impl<T: Transport> Driver<T> {
             clients: HashMap::new(),
             dirty_since: None,
             background: JoinSet::new(),
+            promotion: None,
         };
         let task = tokio::spawn(async move { driver.run().await });
         (handle, task)
@@ -402,6 +454,19 @@ impl<T: Transport> Driver<T> {
             } => {
                 let updates = self.room.drain(client, sub, max);
                 let _ = reply.send(updates);
+            }
+            Ctl::Promote { reply } => {
+                let _ = reply.send(self.promote());
+            }
+            Ctl::CommitPromotion { done } => {
+                if let Some(p) = &mut self.promotion {
+                    p.committed = true;
+                }
+                let _ = done.send(());
+            }
+            Ctl::Unpromote { done } => {
+                self.unpromote();
+                let _ = done.send(());
             }
             Ctl::CheckInvite { relays, reply } => {
                 let _ = reply.send(self.room.check_invite(&relays).map(|_| ()));
@@ -580,8 +645,9 @@ impl<T: Transport> Driver<T> {
                 } else {
                     None
                 };
+                let promoted = self.promotion.as_ref().is_some_and(|p| p.committed);
                 let overflow = match self.clients.get(&client) {
-                    Some(tx) => tx.try_send(ClientMsg { event, routes, rt }).is_err(),
+                    Some(tx) => tx.try_send(ClientMsg { event, routes, rt, promoted }).is_err(),
                     None => false,
                 };
                 if overflow {
@@ -661,6 +727,50 @@ impl<T: Transport> Driver<T> {
             .collect();
         v.sort_by_key(|r| (r.peer, r.conn));
         v
+    }
+
+    fn promote(&mut self) -> Result<(), String> {
+        if self.promotion.is_some() {
+            return Ok(());
+        }
+        let orig = self.cfg.persist_path.clone().ok_or("this room keeps no state")?;
+        let src = orig.parent().ok_or("this room keeps no state")?.to_path_buf();
+        let to = state::room_dir(&self.room.room_id());
+        // The target is created exclusively: if anything is there already (a saved room with this
+        // id, a file, a link), nothing is touched and the promotion fails.
+        let made = (|| -> std::io::Result<()> {
+            if let Some(parent) = to.parent() {
+                prim_sys::fs::private_dir(parent)?;
+            }
+            prim_sys::fs::create_private_new_dir(&to)
+        })();
+        if let Err(e) = made {
+            return Err(format!("{}: {e}", to.display()));
+        }
+        let filled = (|| -> std::io::Result<()> {
+            for name in ["identity.key", "incarnation"] {
+                state::atomic_write(&to.join(name), &std::fs::read(src.join(name))?, 0o600)?;
+            }
+            state::atomic_write(&to.join("room.bin"), &self.room.persist().encode(), 0o600)
+        })();
+        if let Err(e) = filled {
+            // Only the directory this call made.
+            let _ = std::fs::remove_dir_all(&to);
+            return Err(format!("{}: {e}", to.display()));
+        }
+        self.cfg.persist_path = Some(to.join("room.bin"));
+        self.dirty_since = None;
+        self.promotion = Some(Promotion { orig, dir: to, committed: false });
+        Ok(())
+    }
+
+    fn unpromote(&mut self) {
+        if self.promotion.as_ref().is_some_and(|p| !p.committed) {
+            if let Some(p) = self.promotion.take() {
+                self.cfg.persist_path = Some(p.orig);
+                let _ = std::fs::remove_dir_all(&p.dir);
+            }
+        }
     }
 
     fn persist_now(&mut self) {

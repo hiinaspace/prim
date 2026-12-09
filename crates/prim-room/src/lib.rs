@@ -2,6 +2,7 @@
 //! [`transport`]s (iroh `prim/1`, in-memory), the [`state`] directory and the
 //! provisional [`local`] socket API.
 
+pub mod args;
 pub mod daemon;
 pub mod driver;
 pub mod limits;

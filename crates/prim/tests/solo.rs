@@ -101,6 +101,10 @@ impl Solo {
         let sock = dir.path().join("run/room.sock");
         std::fs::create_dir_all(sock.parent().unwrap()).unwrap();
         std::fs::create_dir_all(dir.path().join("xdg")).unwrap();
+        // The test never reads or writes the user's own configuration, cache or data.
+        for d in ["home", "config", "cache", "data"] {
+            std::fs::create_dir_all(dir.path().join(d)).unwrap();
+        }
         let mut cmd = Command::new(PRIM);
         cmd.args(["session", "--no-voice", "--solo", "--socket"])
             .arg(&sock)
@@ -108,6 +112,10 @@ impl Solo {
             .env("PRIM_SESSION_DAEMON_ARGS", daemon_args)
             .env("XDG_STATE_HOME", dir.path().join("state"))
             .env("XDG_RUNTIME_DIR", dir.path().join("xdg"))
+            .env("HOME", dir.path().join("home"))
+            .env("XDG_CONFIG_HOME", dir.path().join("config"))
+            .env("XDG_CACHE_HOME", dir.path().join("cache"))
+            .env("XDG_DATA_HOME", dir.path().join("data"))
             .env_remove("DBUS_SESSION_BUS_ADDRESS")
             .envs(env.iter().copied())
             .stdin(Stdio::null())
@@ -151,6 +159,11 @@ impl Solo {
 
     fn ctl_text(&self, args: &[&str]) -> String {
         String::from_utf8_lossy(&self.ctl(args).stdout).to_string()
+    }
+
+    /// The current room's id (hex), as `prim ctl status` prints it.
+    fn room_id(&self) -> String {
+        self.ctl_text(&["status"]).lines().find_map(|l| l.strip_prefix("room ")?.split_whitespace().next().map(str::to_string)).unwrap_or_default()
     }
 
     fn me(&self) -> String {
@@ -265,22 +278,37 @@ fn a_solo_session_has_a_room_of_one_before_anyone_asks() {
 /// Before an invite the room listens on loopback only and holds no connection to anything (on its
 /// default configuration it would also home on a relay and publish its address: that is covered
 /// where the relay can be a listener of the test's own, `prim-room` tests/closed.rs); the first
-/// invite opens it.
+/// invite opens it, at the address it was configured with (loopback here, so nothing reaches past
+/// the machine), which the session learns from the daemon.
 #[test]
 fn the_solo_room_is_closed_to_the_network_until_the_first_invite() {
-    let s = Solo::start(tmp(), "--relay=none");
+    let port = free_port();
+    let s = Solo::start(tmp(), &format!("--relay=none --bind=127.0.0.1:{port}"));
     let pid = s.wait_room();
-    std::thread::sleep(Duration::from_secs(2));
-    let socks = inet_sockets(pid);
-    assert!(!socks.is_empty(), "the daemon holds no network socket at all: the probe sees nothing");
-    for k in &socks {
-        assert!(is_loopback(&k.local.0), "bound beyond loopback before any invite: {k:?}");
-        assert!(k.remote.0.is_unspecified(), "connected out before any invite: {k:?}");
+    // Sampled over the whole window: a probe socket can come and go between two looks.
+    let end = Instant::now() + Duration::from_secs(2);
+    let mut seen = 0;
+    while Instant::now() < end {
+        for k in inet_sockets(pid) {
+            seen += 1;
+            assert!(is_loopback(&k.local.0), "bound beyond loopback before any invite: {k:?}");
+            assert!(k.remote.0.is_unspecified(), "connected out before any invite: {k:?}");
+            assert_ne!(k.local.1, port, "listening on the configured address before any invite: {k:?}");
+        }
+        std::thread::sleep(Duration::from_millis(25));
     }
+    assert!(seen > 0, "the daemon holds no network socket at all: the probe sees nothing");
+    assert!(s.status().solo);
     let _token = s.invite();
-    wait_for(10, "the room is reachable after the invite", || {
-        inet_sockets(pid).iter().any(|k| k.proto == "udp" && !is_loopback(&k.local.0)).then_some(())
+    // Open: the endpoint now holds its configured address, and the session says the room is no
+    // longer the disposable one.
+    wait_for(10, "the endpoint is open at its configured address", || {
+        inet_sockets(pid).iter().any(|k| k.proto == "udp" && k.local == ("127.0.0.1".parse().unwrap(), port)).then_some(())
     });
+    wait_for(10, "the session learns the room was promoted", || (!s.status().solo).then_some(()));
+    for k in inet_sockets(pid) {
+        assert!(is_loopback(&k.local.0), "opened beyond the configured loopback address: {k:?}");
+    }
 }
 
 /// Invite, then join from a second client: the room that was alone takes a second member.
@@ -499,7 +527,6 @@ fn a_restart_is_a_fresh_room_and_leaves_nothing_behind() {
         let mine = |d: &Path| std::fs::read_dir(d).map(|r| r.flatten().filter(|e| e.file_name().to_string_lossy().starts_with("solo-")).count()).unwrap_or(0);
         assert_eq!(mine(&solo_dir), 2, "the neighbour and this session's room");
         assert!(!state.join("prim/solo").exists(), "solo state went to the state home");
-        let _ = s.invite(); // an invited room is not kept either
         // Quit and start again in the same state directory.
         s.client().call(&SessionRequest::Quit).unwrap();
         let mut s = s;
@@ -596,4 +623,59 @@ fn a_video_loaded_alone_plays_with_no_host_or_join_step() {
     let later = ipc.get("time-pos").and_then(|v| v.as_f64()).expect("a position");
     assert!(later > first + 1.0, "the video is not advancing: {first} then {later}");
     assert_eq!(s.members_online(), 1, "the room was not alone");
+}
+
+/// The first invite makes the room an ordinary one: it is kept in the rooms directory (the runtime
+/// directory the solo room started in is gone), a later Join is refused like any join in a room
+/// ("leave it first") and costs nothing, and after the session quits `resume` brings the same room
+/// back with the same keyholder authority.
+#[test]
+fn an_invited_room_is_kept_joins_are_refused_and_it_resumes() {
+    let dir = tmp();
+    let (other, _founder) = one_shot_invite(&dir, free_port());
+    let state = dir.path().join("state");
+    let runtime = dir.path().join("xdg/prim");
+    let port = free_port();
+    let args = format!("--relay=none --bind=127.0.0.1:{port}");
+    let mut s = Solo::start(dir, &args);
+    let pid = s.wait_room();
+    let (id, me) = (s.room_id(), s.me());
+    assert!(!id.is_empty() && s.status().solo);
+    let solo_dirs = |d: &Path| std::fs::read_dir(d).map(|r| r.flatten().filter(|e| e.file_name().to_string_lossy().starts_with("solo-")).count()).unwrap_or(0);
+    assert_eq!(solo_dirs(&runtime), 1);
+    assert!(!state.join("prim/rooms").exists());
+
+    let token = s.invite();
+    wait_for(10, "the session learns the room was promoted", || (!s.status().solo).then_some(()));
+    assert!(state.join("prim/rooms").join(&id).join("room.bin").is_file(), "the invited room is not in the rooms directory");
+    assert_eq!(solo_dirs(&runtime), 0, "the unused runtime directory was left");
+
+    // As in any room: a valid Join is refused, and nothing is disturbed.
+    let e = s.client().call(&SessionRequest::Join { token: other, args: vec![] }).unwrap_err().to_string();
+    assert!(e.contains("leave it first"), "{e}");
+    let st = s.status();
+    assert_eq!((st.room.as_str(), st.kind.as_str(), st.room_pid, st.solo), ("up", "found", Some(pid), false), "{st:?}");
+    assert_eq!((s.room_id(), s.me()), (id.clone(), me.clone()));
+    assert!(!token.is_empty());
+
+    // Quit; the saved room is the one that was invited.
+    s.client().call(&SessionRequest::Quit).unwrap();
+    for _ in 0..100 {
+        if matches!(s.session.try_wait(), Ok(Some(_))) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(state.join("prim/rooms").join(&id).join("room.bin").is_file(), "quitting lost the invited room");
+    let dir = std::mem::replace(&mut s.dir, tmp());
+    drop(s);
+    let s2 = Solo::start(dir, &args);
+    s2.wait_room();
+    assert_ne!(s2.me(), me, "a fresh solo room is a different member");
+    s2.client().call(&SessionRequest::Resume { room: id.clone(), args: vec![] }).unwrap();
+    wait_for(30, "the invited room is back", || (s2.room_id() == id).then_some(()));
+    assert_eq!(s2.me(), me, "the resumed room is another member");
+    let line = format!("member {me} keyholder=true");
+    wait_for(10, "the resumed member is keyholder", || s2.ctl_text(&["status"]).contains(&line).then_some(()));
+    assert!(!s2.status().solo, "a resumed room is an ordinary room");
 }

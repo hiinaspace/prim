@@ -294,6 +294,10 @@ pub struct StatusJson {
     /// The realtime voice lane, when the daemon runs one.
     #[serde(default)]
     pub rt: Option<Box<crate::rt::RtJson>>,
+    /// A closed (solo) room that has been invited from: its state moved to the normal rooms
+    /// directory and the endpoint is open. False for every other room.
+    #[serde(default)]
+    pub promoted: bool,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -636,6 +640,7 @@ pub fn event_json(msg: &ClientMsg) -> Option<Event> {
                                 .map(route_json)
                                 .collect(),
                             rt: msg.rt.clone(),
+                            promoted: msg.promoted,
                         },
                     }
                 }
@@ -927,20 +932,28 @@ async fn handle_request(
         return write_msg(wr, &Event::Reply { req: *id, reply }).await;
     }
     // Minting an invite is the moment a closed room (one that listens on loopback only, see
-    // `prim room found --closed`) opens to the network: the invite is useless without it. The
-    // core's own check of the request (size, hint count, authority) runs first, with no effect, so
-    // a request it would refuse leaves the room closed. One check, not a second one here.
+    // `prim room found --closed`) stops being disposable. In this order: the core's own check of
+    // the request, with no effect (so a request it would refuse changes nothing); the room's state
+    // moves to the normal rooms directory (if that fails the invite fails and the room stays
+    // closed); the endpoint opens (if that fails the move is undone and the room stays closed);
+    // the promotion is committed (status `promoted`); only then the token is minted.
     let parsed = req.to_command(unix_ms());
     if let (Request::CreateInvite { req: id, relays, .. }, Some(sw), Ok(Some(_))) = (&req, net, &parsed) {
+        let fail = |code: &str| ReplyJson::Error { code: code.into() };
         if let Err(code) = handle.check_invite(relays.clone()).await {
-            let reply = ReplyJson::Error { code: error_code(&code).into() };
+            let reply = fail(error_code(&code));
             return write_msg(wr, &Event::Reply { req: *id, reply }).await;
+        }
+        if let Err(e) = handle.promote().await {
+            tracing::warn!("could not keep the room before inviting: {e}");
+            return write_msg(wr, &Event::Reply { req: *id, reply: fail("persist") }).await;
         }
         if let Err(e) = sw().await {
             tracing::warn!("could not open the room to the network: {e}");
-            let reply = ReplyJson::Error { code: "network".into() };
-            return write_msg(wr, &Event::Reply { req: *id, reply }).await;
+            handle.unpromote().await;
+            return write_msg(wr, &Event::Reply { req: *id, reply: fail("network") }).await;
         }
+        handle.commit_promotion().await;
     }
     match parsed {
         Ok(Some(cmd)) => handle.local(client, cmd),

@@ -45,14 +45,59 @@ pub fn preflight(start: &Start, state_dir: Option<&Path>, resume_room: Option<Ro
             None => bail!("resume needs a state dir or a room id"),
         },
     };
-    let stored = dir.as_ref().is_some_and(|d| d.join("room.bin").is_file());
+    let room_bin = dir.as_ref().map(|d| d.join("room.bin"));
+    let stored = room_bin.as_ref().is_some_and(|p| p.is_file());
     match start {
         Start::Found { .. } | Start::Join(_) if stored => {
             bail!("{} already holds a room; use resume", dir.unwrap().display())
         }
         Start::Resume if !stored => bail!("nothing to resume: no room.bin in the state dir"),
+        Start::Resume => {
+            // The daemon decodes the saved room next: one that does not decode cannot be resumed.
+            let bytes = std::fs::read(room_bin.unwrap()).context("room.bin")?;
+            Persisted::decode(&bytes).map_err(|e| anyhow::anyhow!("room.bin: {e}"))?;
+            Ok(())
+        }
         _ => Ok(()),
     }
+}
+
+/// The flags of `prim room` that take a value (the rest are booleans).
+pub const ROOM_VALUED: &[&str] =
+    &["state-dir", "socket", "rt-socket", "rt-clock-offset-us", "relay", "bind", "peer-addr", "meta", "dns"];
+
+/// What a `prim room` argument list (`found|join|resume ...`) asks to start, and where its state
+/// is: parsed once, here, for the daemon and for anyone who must predict what the daemon will say.
+pub struct Target {
+    pub start: Start,
+    pub state_dir: Option<PathBuf>,
+    pub resume_room: Option<RoomId>,
+}
+
+pub fn target_from_args(args: &crate::args::Args) -> Result<Target> {
+    let state_dir = args.value("state-dir").map(PathBuf::from);
+    let mut resume_room = None;
+    let start = match args.positional.first().map(String::as_str) {
+        Some("found") => Start::Found { meta: args.value("meta").unwrap_or("").as_bytes().to_vec() },
+        Some("join") => Start::Join(args.positional.get(1).context("join needs an invite token")?.clone()),
+        Some("resume") => {
+            if state_dir.is_none() {
+                let hex = args.positional.get(1).context("resume needs a room id (hex)")?;
+                resume_room = Some(RoomId::from_hex(hex).context("bad room id")?);
+            }
+            Start::Resume
+        }
+        Some(other) => bail!("unknown mode {other:?} (found, join or resume)"),
+        None => bail!("no mode (found, join or resume)"),
+    };
+    Ok(Target { start, state_dir, resume_room })
+}
+
+/// [`preflight`] for a `prim room` argument list, read the way the daemon reads it.
+pub fn preflight_args(args: Vec<String>) -> Result<()> {
+    let a = crate::args::Args::parse(args, ROOM_VALUED)?;
+    let t = target_from_args(&a)?;
+    preflight(&t.start, t.state_dir.as_deref(), t.resume_room)
 }
 
 pub struct DaemonOpts {

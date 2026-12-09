@@ -60,22 +60,17 @@ pub(crate) fn create_in(base: &Path, mut name: impl FnMut() -> io::Result<String
     Err(last)
 }
 
-/// Can this join or resume possibly work? The room daemon's own preflight, asked before the
-/// implicit room is given up, so everything knowable locally (a bad token, a saved room that is
-/// missing, a token for a room already saved: "use resume") costs nothing. What only the inviter
-/// can say (a refused or used-up invite) may still cost the solo room, which is refounded.
+/// Can this join or resume possibly work? The room daemon's own preflight, on the argument list
+/// it will be given (parsed by its own parser: both `--state-dir X` and `--state-dir=X`, the last
+/// one wins, the environment's extras included), asked before the implicit room is given up. A bad
+/// token, a saved room that is missing or does not decode, a token for a room already saved ("use
+/// resume") cost nothing. What only the inviter can say (a refused or used-up invite) may still
+/// cost the solo room, which is refounded.
 pub(crate) fn check_target(kind: &crate::RoomKind, args: &[String]) -> Result<(), String> {
-    use prim_room::daemon::{preflight, Start};
-    let state_dir = args.iter().find_map(|a| a.strip_prefix("--state-dir=")).map(PathBuf::from);
-    let (start, room) = match kind {
-        crate::RoomKind::Join(t) => (Start::Join(t.clone()), None),
-        crate::RoomKind::Resume(h) => {
-            let id = room_core::RoomId::from_hex(h.trim()).ok_or("that is not a room id; you are still in your room")?;
-            (Start::Resume, Some(id))
-        }
-        crate::RoomKind::Found { .. } => return Ok(()),
-    };
-    preflight(&start, state_dir.as_deref(), room).map_err(|e| format!("{e}; you are still in your room"))
+    if matches!(kind, crate::RoomKind::Found { .. }) {
+        return Ok(());
+    }
+    crate::daemon::preflight(kind, args).map_err(|e| format!("{e}; you are still in your room"))
 }
 
 #[cfg(all(test, unix))]
@@ -138,18 +133,69 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    fn resume(id: &str) -> crate::RoomKind {
+        crate::RoomKind::Resume(id.to_string())
+    }
+
     #[test]
     fn a_resume_with_no_saved_room_is_refused_before_anything_is_given_up() {
         let d = scratch("target");
         let args = vec![format!("--state-dir={}", d.display())];
         let id = "00".repeat(32);
-        let kind = crate::RoomKind::Resume(id);
-        let e = check_target(&kind, &args).unwrap_err();
+        let e = check_target(&resume(&id), &args).unwrap_err();
         assert!(e.contains("nothing to resume") && e.contains("still in your room"), "{e}");
-        std::fs::write(d.join("room.bin"), b"x").unwrap();
-        check_target(&kind, &args).unwrap();
-        assert!(check_target(&crate::RoomKind::Resume("zz".into()), &args).is_err());
+        assert!(check_target(&resume("zz"), &[]).is_err());
         assert!(check_target(&crate::RoomKind::Join("junk".into()), &[]).is_err());
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_saved_room_that_does_not_decode_is_refused_too() {
+        let d = scratch("decode");
+        std::fs::write(d.join("room.bin"), b"not a room").unwrap();
+        let args = vec![format!("--state-dir={}", d.display())];
+        let e = check_target(&resume(&"00".repeat(32)), &args).unwrap_err();
+        assert!(e.contains("room.bin"), "{e}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_state_dir_is_read_as_the_daemon_reads_it() {
+        let a = scratch("argsa");
+        let b = scratch("argsb");
+        std::fs::write(b.join("room.bin"), b"junk").unwrap();
+        let id = "00".repeat(32);
+        // Separate-value form, and the last --state-dir wins: a (nothing saved) then b (junk).
+        let sep = vec!["--state-dir".to_string(), a.display().to_string(), format!("--state-dir={}", b.display())];
+        let e = check_target(&resume(&id), &sep).unwrap_err();
+        assert!(e.contains("room.bin:") || e.contains("room.bin"), "{e}");
+        assert!(!e.contains("nothing to resume"), "read the first --state-dir, not the last: {e}");
+        // Reversed: b then a; a has nothing saved.
+        let rev = vec![format!("--state-dir={}", b.display()), "--state-dir".to_string(), a.display().to_string()];
+        let e = check_target(&resume(&id), &rev).unwrap_err();
+        assert!(e.contains("nothing to resume"), "{e}");
+        let _ = std::fs::remove_dir_all(&a);
+        let _ = std::fs::remove_dir_all(&b);
+    }
+
+    #[test]
+    fn the_environments_extra_arguments_are_part_of_what_is_asked() {
+        // The daemon appends PRIM_SESSION_DAEMON_ARGS after the caller's, so the check does too.
+        let (a, b) = (scratch("envargs-a"), scratch("envargs-b"));
+        std::fs::write(b.join("room.bin"), b"junk").unwrap();
+        let env = |v: &str| (v == "PRIM_SESSION_DAEMON_ARGS").then(|| format!("--state-dir={}", b.display()));
+        let caller = vec![format!("--state-dir={}", a.display())];
+        // The caller's dir has nothing saved; the environment's (appended, so last) holds junk.
+        let e = crate::daemon::preflight_with(&resume(&"00".repeat(32)), &caller, env).unwrap_err();
+        assert!(!e.contains("nothing to resume"), "the environment's argument was not read: {e}");
+        let e = crate::daemon::preflight_with(&resume(&"00".repeat(32)), &caller, |_| None).unwrap_err();
+        assert!(e.contains("nothing to resume"), "{e}");
+        let _ = (std::fs::remove_dir_all(&a), std::fs::remove_dir_all(&b));
+    }
+
+    #[test]
+    fn a_resume_id_is_not_trimmed_the_daemon_does_not_trim_it() {
+        let id = format!(" {} ", "00".repeat(32));
+        assert!(check_target(&resume(&id), &[]).is_err());
     }
 }

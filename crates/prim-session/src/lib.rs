@@ -150,6 +150,11 @@ impl Control {
             let mut s = self.lock();
             let sock = s.room_socket.clone();
             let mut start = true;
+            // An Invite may have been sent (by this window or another client) that the supervise
+            // tick has not seen yet: ask the daemon, so a request never replaces an invited room.
+            if s.solo && s.implicit && matches!(s.room.phase(), "starting" | "up") && s.room.sync_promoted(&sock) {
+                forget_implicit(&mut s);
+            }
             if s.solo && s.implicit && matches!(s.room.phase(), "starting" | "up") {
                 // The room running is the implicit one, which nobody asked for.
                 match &kind {
@@ -729,6 +734,15 @@ fn handle(c: &Control, req: SessionRequest, peer: Option<u32>) -> Result<Session
     }
 }
 
+/// The room running stops being the disposable implicit one (it was invited from and is kept):
+/// the session behaves as on main for it, and the runtime directory it made is no longer used.
+fn forget_implicit(s: &mut State) {
+    s.implicit = false;
+    if let Some(d) = s.solo_dir.take() {
+        d.remove();
+    }
+}
+
 /// A solo session is never without a room: found the implicit one when there is none and none is
 /// starting. Every path that finds the session roomless (first start, Leave, Cancel, a failed or
 /// refused join, a daemon that died, a spawn error) comes through here and waits the same backoff.
@@ -739,6 +753,11 @@ fn solo_tick(s: &mut State) {
     let now = Instant::now();
     match s.room.phase() {
         "starting" | "up" => {
+            // The daemon says the room was invited from: it is kept like any room from now on.
+            // Learnt from its status, not from who sent the Invite.
+            if s.implicit && s.room.promoted() {
+                forget_implicit(s);
+            }
             // A join that its inviter refused: the supervisor returns to the implicit room itself,
             // so it happens with the window hidden too. The window gets a moment to read why.
             if s.room.kind_name() == "join" && !s.implicit {
