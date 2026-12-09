@@ -8,7 +8,7 @@ tools=$(dirname "$(realpath "$0")")
 start=$(python3 -c "import time; print(time.time()+$lead)")
 startB=$(python3 -c "print($start+($off))")
 echo "pair $label offset=$off start=$start"
-flock -o /tmp/prim-sayu-gpu.lock bash -c '
+flock -o /tmp/prim-gpu.lock bash -c '
   export X0_NOLOCK=1 X0_NOTHUMB=1 X0_MULT=4 X0_SECONDS=10 X0_BURST=20
   "$0"/x0-run.sh "$1"A vr "$2" &
   a=$!

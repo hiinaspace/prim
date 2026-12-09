@@ -49,6 +49,7 @@ pub fn ready() -> Reports {
         room: RoomInfo::default(),
         watch: None,
         fit: None,
+        worlds: None,
         people: vec![
             Person { id: "a".into(), name: "Ana".into(), speaking: false },
             Person { id: "b".into(), name: "Bo".into(), speaking: true },

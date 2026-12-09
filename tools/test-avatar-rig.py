@@ -32,15 +32,38 @@ ap.add_argument("--godot")
 ap.add_argument("--bundle", default=str(ROOT))
 ap.add_argument("--out", default=None)
 a = ap.parse_args()
+def child_env(home, runtime):
+    """Env for the Godot child: scratch HOME/XDG, scratch runtime dir, and no route to the session's bus or sound server."""
+    env = {k: v for k, v in os.environ.items()
+           if k != "DBUS_SESSION_BUS_ADDRESS" and not k.startswith(("PULSE_", "PIPEWIRE_", "ALSA_", "XDG_RUNTIME_DIR", "SDL_AUDIODRIVER"))}
+    runtime.mkdir(mode=0o700, parents=True, exist_ok=True)
+    env.update(HOME=str(home), XDG_DATA_HOME=str(home / "data"), XDG_CONFIG_HOME=str(home / "config"),
+               XDG_CACHE_HOME=str(home / "cache"), XDG_RUNTIME_DIR=str(runtime))
+    return env
+
+
+def check_out_dir(p, own_tag=None):
+    """--out: a directory this run creates, or an existing one that is empty (or tagged as ours), owned by the user,
+    with no symbolic link in the final component. A regular file or anything else is refused."""
+    if p.is_symlink():
+        sys.exit(f"refusing --out: {p} is a symbolic link")
+    if p.exists():
+        if not p.is_dir():
+            sys.exit(f"refusing --out: {p} exists and is not a directory")
+        if p.stat().st_uid != os.getuid():
+            sys.exit(f"refusing --out: {p} is not owned by you")
+        if any(p.iterdir()) and not own_tag:
+            sys.exit(f"refusing --out: {p} is not empty")
+
+MARK = "CACHEDIR.TAG"
 if a.out:
     OUT = Path(a.out).absolute()
-    if OUT.is_symlink():
-        sys.exit(f"refusing --out: {OUT} is a symbolic link")
+    _mine = OUT.is_dir() and not OUT.is_symlink() and (OUT / MARK).is_file() and not (OUT / MARK).is_symlink() and "prim-avatar-rig" in (OUT / MARK).read_text()
+    check_out_dir(OUT, own_tag=_mine)
     OUT = OUT.resolve()
 else:
     OUT = Path(tempfile.mkdtemp(prefix="prim-avatar-rig-"))  # fresh, private (0700): never a predictable shared path
     print(f"output in {OUT}")
-MARK = "CACHEDIR.TAG"
 TAG = "Signature: 8a477f597d28d172789f06886806bc55\n# prim-avatar-rig: owned by tools/test-avatar-rig.py\n"
 if OUT.exists():
     # Only a directory this tool made (its own tag file) or an empty one is reused; anything else is somebody's files.
@@ -64,7 +87,7 @@ write_text(OUT / MARK, TAG)
 HOME = OUT / "home"  # the engine writes its user data and caches here, not into the real profile
 for d in ("data", "config", "cache"):
     (HOME / d).mkdir(parents=True, exist_ok=True)
-CHILD_ENV = dict(HOME=str(HOME), XDG_DATA_HOME=str(HOME / "data"), XDG_CONFIG_HOME=str(HOME / "config"), XDG_CACHE_HOME=str(HOME / "cache"))
+CHILD_ENV = child_env(HOME, OUT / "run")
 _TEST_PID = os.getpid()
 
 
@@ -98,7 +121,7 @@ def run(label, avatar=None, scramble=None, fault=""):
         cmd += ["--avatar", avatar]
     if scramble:
         cmd += ["--scramble", str(scramble)]
-    env = dict(os.environ, PRIM_FAULT=fault, **CHILD_ENV)
+    env = dict(CHILD_ENV, PRIM_FAULT=fault)
     p = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=600, stdin=subprocess.DEVNULL, preexec_fn=die_with_parent)
     write_text(OUT / f"{label}.log", p.stdout + p.stderr)
     if not out.exists():

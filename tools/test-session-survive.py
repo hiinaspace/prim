@@ -24,7 +24,7 @@ Faults, each of which must turn the run red (--fault NAME):
 Tests use private tone/null audio only; nothing touches real microphones or speakers.
 Pass an output directory as the first positional argument (default /tmp/prim-session-survive).
 """
-import argparse, json, os, shutil, signal, socket, subprocess, sys, time
+import argparse, importlib.machinery, importlib.util, json, os, shutil, signal, socket, subprocess, sys, time
 from pathlib import Path
 
 ap = argparse.ArgumentParser()
@@ -64,7 +64,7 @@ if not (ROOT / "client/.godot/extension_list.cfg").exists():
 
 pa = free_port()
 sock_a, sock_b = OUT / "a/room.sock", OUT / "b/room.sock"
-mine = []  # pids this run started (never kill by name)
+mine = {}  # pid -> start time of what this run started (never kill by name or a reused pid)
 checks = []
 
 
@@ -80,9 +80,15 @@ def ctl(sock, *a):
 
 
 def jctl(sock, *a):
-    rc, out, err = ctl(sock, *a)
     try:
-        return json.loads(out)
+        rc, out, err = ctl(sock, *a)
+    except subprocess.TimeoutExpired:
+        return {"_error": "timed out", "_rc": -1}
+    try:
+        d = json.loads(out)
+        if isinstance(d, dict) and "room_socket" in d:
+            remember(d.get("pid"))  # the detached supervisors
+        return d
     except ValueError:
         return {"_error": err or out, "_rc": rc}
 
@@ -103,6 +109,70 @@ def snapshot():
     }
 
 
+def starttime(pid):
+    """Kernel start time of a process (clock ticks since boot): with the pid, its identity."""
+    try:
+        return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[19]
+    except (OSError, IndexError):
+        return None
+
+
+def remember(pid):
+    """Record a process this run started or found holding its own session lock."""
+    if isinstance(pid, int) and pid not in mine and starttime(pid):
+        mine[pid] = starttime(pid)
+
+
+def mine_alive(pid):
+    """Still the same process we recorded (a reused pid is not ours; never signal it)."""
+    return starttime(pid) is not None and starttime(pid) == mine.get(pid)
+
+
+def learn_supervisors():
+    """The detached supervisors, found without asking them: the pid holding each session lock file
+    under this run's own directory (/proc/locks names the holder by pid and inode)."""
+    inodes = set()
+    for f in OUT.rglob("session.sock.lock"):
+        try:
+            inodes.add(f.stat().st_ino)
+        except OSError:
+            pass
+    try:
+        lines = Path("/proc/locks").read_text().splitlines()
+    except OSError:
+        return
+    for ln in lines:
+        w = ln.split()
+        if len(w) >= 6 and int(w[5].split(":")[-1], 10) in inodes:
+            remember(int(w[4]))
+
+
+_TEST_PID = os.getpid()
+
+
+def die_with_parent():
+    """In a child, before exec: the kernel kills it when this script dies."""
+    import ctypes
+    ctypes.CDLL(None, use_errno=True).prctl(1, signal.SIGKILL)  # PR_SET_PDEATHSIG
+    if os.getppid() != _TEST_PID:  # the parent died between fork and the prctl: its signal will never come
+        os._exit(1)
+
+
+def ppid_of(pid):
+    try:
+        return int(Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[1])
+    except (OSError, IndexError, ValueError):
+        return None
+
+
+def kill_window(pid, session_pid):
+    """SIGKILL the window the session reported, but only while it is still the very process we
+    recorded for that pid (same start time) and still the session's child. Anything else (a pid
+    that was reused) is never signalled."""
+    if mine_alive(pid) and ppid_of(pid) == session_pid:
+        os.kill(pid, signal.SIGKILL)
+
+
 def pid_alive(pid):
     try:
         os.kill(pid, 0)
@@ -111,8 +181,27 @@ def pid_alive(pid):
         return False
 
 
+_l = importlib.machinery.SourceFileLoader("prim_try", str(ROOT / "tools/prim-try"))
+prim_try = importlib.util.module_from_spec(importlib.util.spec_from_loader("prim_try", _l))
+_l.exec_module(prim_try)
+_launches = [0]
+
+
+def jctl_status_pid():
+    return jctl(sock_a, "session", "status").get("pid")
+
+
+def window_pid():
+    return (jctl(sock_a, "session", "status").get("window") or {}).get("client_pid")
+
+
 def start_godot(role, log, extra_env=None):
-    env = os.environ | {
+    """Launch the window the way a friend's build does: `prim open --client ENGINE ...` (the command
+    prim-try builds). The first launch starts the session; the window is the session's child and
+    attaches to that session only. Per-launch settings go into a wrapper around the engine, because
+    the window inherits the session's environment, not the launcher's. Returns the launcher."""
+    # Never inherit a desktop bus (or a private-bus override): a test session must not reach a real tray.
+    env = {k: v for k, v in os.environ.items() if k not in ("DBUS_SESSION_BUS_ADDRESS", "PRIM_SESSION_TRAY_PRIVATE_BUS")} | {
         "XDG_DATA_HOME": str(OUT / "godot/data"),
         "XDG_STATE_HOME": str(OUT / "a/state"),
         "XDG_RUNTIME_DIR": str(OUT / "a/run"),
@@ -120,12 +209,18 @@ def start_godot(role, log, extra_env=None):
         "PRIM_BIN": str(prim),
         "PRIM_SESSION_VOICE_TEST": "1",
         "PRIM_DAEMON_ARGS": f"--relay none --bind 127.0.0.1:{pa} --state-dir {OUT}/a/room-state",
-        "ROOM_TEST_FAULT": args.fault if args.fault == "restart-on-attach" else "",
-    } | (extra_env or {})
-    cmd = [godot, "--headless", "--path", str(ROOT / "client"), "--xr-mode", "off", "--", "--desktop", "--role", role,
-           "--test-dir", str(OUT), "--socket", str(sock_a), "--name", "Godot-default"]
-    p = subprocess.Popen(cmd, env=env, stdout=open(OUT / log, "w"), stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
-    mine.append(p.pid)
+    }
+    per_launch = {"ROOM_TEST_FAULT": args.fault if args.fault == "restart-on-attach" else ""} | (extra_env or {})
+    _launches[0] += 1
+    wrapper = OUT / f"engine-{_launches[0]}.sh"
+    wrapper.write_text("#!/bin/sh\n" + "".join(f"export {k}='{v}'\n" for k, v in per_launch.items()) + f'exec "{godot}" --headless "$@"\n')
+    wrapper.chmod(0o755)
+    env["PRIM_GODOT"] = str(wrapper)
+    rest = ["--role", role, "--test-dir", str(OUT), "--socket", str(sock_a), "--name", "Godot-default"]
+    cmd = prim_try.session_open_cmd(ROOT, env, rest)
+    assert cmd, "prim open is missing"
+    p = subprocess.Popen(cmd, cwd=ROOT, env=env, stdout=open(OUT / log, "w"), stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True, preexec_fn=die_with_parent)
+    remember(p.pid)
     return p
 
 
@@ -149,14 +244,15 @@ try:
     info = wait_file(OUT / "reattach1.json", 120, g1)
     if not check("first client hosted, named itself and unmuted", info is not None, None if info else "see godot1.log"):
         raise SystemExit
+    learn_supervisors()
     # The friend: a second daemon joins A's room.
     penv = os.environ | {"XDG_STATE_HOME": str(OUT / "b/state")}
     peer = subprocess.Popen(
         [str(prim), "room", "join", info["token"], "--socket", str(sock_b), "--rt-socket", str(OUT / "b/rt.sock"),
          "--relay", "none", "--bind", "127.0.0.1:0", "--state-dir", str(OUT / "b/room-state"),
          "--peer-addr", f"{info['key']}=127.0.0.1:{pa}"],
-        env=penv, stdout=open(OUT / "peer.log", "w"), stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
-    mine.append(peer.pid)
+        env=penv, stdout=open(OUT / "peer.log", "w"), stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True, preexec_fn=die_with_parent)
+    remember(peer.pid)
     end = time.time() + 60
     before = snapshot()
     while time.time() < end and not (len(before["members"]) >= 2 and before["incarnation"]):
@@ -168,8 +264,12 @@ try:
     before = snapshot()
 
     # --- the property: kill the client mid-call -------------------------------------------
-    os.killpg(g1.pid, signal.SIGKILL)  # Godot's whole process group, as closing a terminal would
-    g1.wait()
+    w1 = window_pid()
+    remember(w1)
+    kill_window(w1, jctl_status_pid())  # the window, hard; the session that started it carries on
+    wait_for_dead = time.time() + 10
+    while pid_alive(w1) and time.time() < wait_for_dead:
+        time.sleep(0.1)
     if args.fault == "quit-on-close":
         ctl(sock_a, "session", "quit")
     time.sleep(4.0)
@@ -194,6 +294,13 @@ try:
           after["voice"]["pid"] == before["voice"]["pid"] and after["voice"]["starts"] == before["voice"]["starts"], {"before": before["voice"], "after": after["voice"]})
     check("relaunch: same voice incarnation", after["incarnation"] == before["incarnation"] and bool(after["incarnation"]), {"before": before["incarnation"], "after": after["incarnation"]})
     check("relaunch: both members still in the room", after["members"] == before["members"], after["members"])
+    w2 = window_pid()
+    if w2:
+        remember(w2)
+        kill_window(w2, jctl_status_pid())  # the reattached window goes; the closers below launch their own
+        t_end = time.time() + 10
+        while pid_alive(w2) and time.time() < t_end:
+            time.sleep(0.1)
     if g2 is not None and g2.poll() is None:
         g2.terminate()
     # Window close with no tray (tray_live is false until round T1): leave + quit, so no
@@ -217,11 +324,22 @@ try:
 except SystemExit:
     pass
 finally:
-    # End only what we started: the session (and through it room + voice), then stragglers by pid.
+    # End only what we started, by recorded pid and start time: the session (and through it room
+    # and voice), then stragglers. A pid that now belongs to someone else is never signalled.
+    try:
+        learn_supervisors()
+    except BaseException:
+        pass
     try:
         ctl(sock_a, "session", "quit")
-    except Exception:
+    except BaseException:  # a timed-out control call must not skip the kills below
         pass
+    for pid in list(mine):  # the supervisors first
+        if mine_alive(pid):
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except OSError:
+                pass
     for p in (g1, g2, peer):
         if p is not None and p.poll() is None:
             p.terminate()
@@ -230,10 +348,10 @@ finally:
             except subprocess.TimeoutExpired:
                 p.kill()
     time.sleep(1.0)
-    for pid in mine:
-        if pid_alive(pid):
+    for pid in list(mine):
+        if mine_alive(pid):
             try:
-                os.kill(pid, signal.SIGTERM)
+                os.kill(pid, signal.SIGKILL)
             except OSError:
                 pass
 

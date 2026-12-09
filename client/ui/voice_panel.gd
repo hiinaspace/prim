@@ -52,6 +52,7 @@ var video # RoomVideo or null; media volume is only wired when it can play
 var menu # PrimMenu (native)
 var _fit_stub := false # the one-time empty report that makes the Fit tab appear
 var fit # FitDebug (avatar/fit_debug.gd) or null: the Fit page is absent without it
+var worlds # main.gd (worlds_report(), choose_world(id)) or null: the Worlds page is absent without it
 
 ## Everything the tree lays out is in logical units (830 x 564); the Controls are drawn `ui_scale`
 ## times bigger, so text stays sharp at any size (a Control's own `scale` would blur it). The dump
@@ -202,6 +203,8 @@ func _sync() -> void:
 		elif not _fit_stub:
 			menu.sync_fit("{}")
 			_fit_stub = true
+	if worlds != null and menu.has_method("sync_worlds"):
+		menu.sync_worlds(JSON.stringify(worlds.worlds_report()))
 	if session.get("phase") != null:
 		menu.sync_room(JSON.stringify(_room_report()), "" if video == null or not video.available else JSON.stringify({"status": video.status_text, "spatial": video.is_spatial()}))
 
@@ -317,6 +320,9 @@ func _exec(i: Dictionary) -> void:
 		"fit_probe":
 			if fit != null:
 				fit.set_probe_next(bool(i["on"]))
+		"world_choose":
+			if worlds != null:
+				worlds.choose_world(str(i["id"]))
 		"set_media_volume":
 			volume_changed.emit("media", "", float(i["percent"]))
 			_apply_volumes_to_host()

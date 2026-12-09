@@ -4,7 +4,7 @@ extends RefCounted
 ## file, Alicia Solid (res://avatar/models/alicia.vrm, DWANGO sample terms, see ATTRIBUTION.md there);
 ## the same entry point takes a path so later rounds can load others.
 ##
-## Two fixes carried over from the avatar probe (prim-avatar-probe on sayu, f79c679 and ed4e05c):
+## Two fixes carried over from the avatar probe (a local prim-avatar-probe checkout, f79c679 and ed4e05c):
 ##  * retarget: godot-vrm rotates every bone into a normalised T-pose and collapses the skirt and twist
 ##    bones of avatars exported by ndmf-vrm-exporter. The probe flipped the addon's "short circuit
 ##    the rotations" switch. It is a static flag here (patched in addons/vrm/vrm_utils.gd,
@@ -15,7 +15,11 @@ extends RefCounted
 ##    keeps colliders as data on the secondary node, not as scene nodes, so there is nothing to
 ##    reparent here; this note is where AV2 should look if it moves to SpringBoneSimulator3D.
 
-const MAX_BYTES := 100 * 1024 * 1024 # the design's hard cap for a received avatar (decision 5)
+const MAX_BYTES := 512 * 1024 * 1024 # sanity limit on the .vrm of the owner's own avatar (see docs/LOCAL_AVATAR.md)
+const MAX_JSON_CHUNK := 16 * 1024 * 1024
+const MAX_NODES := 16384
+const MAX_IMAGES := 256
+const MAX_VRM_MATERIALS := 512
 const Guard := preload("res://avatar/avatar_guard.gd")
 const TestHook := preload("res://avatar/test_hook.gd")
 const ALICIA := "res://avatar/models/alicia.vrm"
@@ -41,8 +45,26 @@ static var last_error := ""
 
 
 ## `opts` (AV2, see local_avatar.gd): skip_rotate (bool), sidecar (path of the lilToon sidecar, "" for none).
+static func _key(path: String, opts: Dictionary) -> String:
+	return "%s|%s|%s" % [path, opts.get("skip_rotate", skip_rotate), opts.get("sidecar", "")]
+
+
+## Drops the cached template for this avatar (a rejected avatar is fully released).
+static func forget(path: String, opts: Dictionary = {}) -> void:
+	var key := _key(path, opts)
+	if _cache.has(key):
+		var t: Variant = _cache[key]
+		_cache.erase(key)
+		if t is Node and is_instance_valid(t):
+			(t as Node).free()
+
+
+static func cache_size() -> int:
+	return _cache.size()
+
+
 static func instantiate(path: String = ALICIA, opts: Dictionary = {}) -> Node3D:
-	var key := "%s|%s|%s" % [path, opts.get("skip_rotate", skip_rotate), opts.get("sidecar", "")]
+	var key := _key(path, opts)
 	if not _cache.has(key):
 		var t := _load(path, opts)
 		if t == null:
@@ -67,7 +89,7 @@ static func _load(path: String, opts: Dictionary = {}) -> Node3D:
 		last_error = "not a binary glTF"
 		return null
 	var json_size := bytes.decode_u32(12)
-	if bytes.decode_u32(16) != 0x4e4f534a or json_size > 4 * 1024 * 1024 or json_size + 28 > size:
+	if bytes.decode_u32(16) != 0x4e4f534a or json_size > MAX_JSON_CHUNK or json_size + 28 > size:
 		last_error = "bad JSON chunk"
 		return null
 	var document: Variant = JSON.parse_string(bytes.slice(20, 20 + json_size).get_string_from_utf8())
@@ -78,7 +100,7 @@ static func _load(path: String, opts: Dictionary = {}) -> Node3D:
 	if not ext.has("VRM") and not ext.has("VRMC_vrm"):
 		last_error = "not a VRM"
 		return null
-	if document.get("nodes", []).size() > 4096 or document.get("images", []).size() > 64 or document.get("materials", []).size() > 128:
+	if document.get("nodes", []).size() > MAX_NODES or document.get("images", []).size() > MAX_IMAGES or document.get("materials", []).size() > MAX_VRM_MATERIALS:
 		last_error = "avatar exceeds the local complexity limits"
 		return null
 	preload("res://addons/vrm/vrm_utils.gd").skip_rotate = rotate_off
@@ -115,6 +137,11 @@ static func _load(path: String, opts: Dictionary = {}) -> Node3D:
 			model.free()
 			last_error = "the avatar is missing the humanoid bone %s" % bone
 			return null
+	var rest_why := Guard.rest_problem(sk) # nothing may write a pose from a broken rest
+	if rest_why != "":
+		model.free()
+		last_error = rest_why
+		return null
 	if opts.has("scramble"): # test only: give the humanoid bones foreign orientations (rig_normalize.scramble)
 		preload("res://avatar/rig_normalize.gd").scramble(model, sk, int(opts["scramble"]), 60.0)
 	if (rotate_off or opts.get("normalize", false)) and TestHook.get_hook("PRIM_FAULT") != "no-normalize":
@@ -151,7 +178,8 @@ static func _load(path: String, opts: Dictionary = {}) -> Node3D:
 		model.set_meta("prim_view_offset", (model.get_meta("prim_view_offset", Vector3(0, 0.023, -0.015)) as Vector3) + Vector3(0, 0.12, 0))
 	# Validate once, before any IK runs. Eye offset: the sidecar's, the fault's, or (no sidecar, VRM's own eye bones) 0 here;
 	# Body.setup checks the eye-bone case again once it has computed it.
-	var rig_why := Guard.rig_problem(sk, REQUIRED, model.get_meta("prim_view_offset", Vector3.ZERO))
+	var vo: Variant = model.get_meta("prim_view_offset", Guard.eye_mid_offset(sk) if path != ALICIA else null)
+	var rig_why := Guard.rig_problem(sk, REQUIRED, vo if vo != null else Vector3.ZERO)
 	if rig_why != "":
 		model.free()
 		last_error = rig_why

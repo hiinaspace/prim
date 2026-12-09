@@ -26,6 +26,7 @@ d2f8453) the panel check fails: that is the red run.
 from __future__ import annotations
 
 import argparse
+import os as _os; _os.environ.setdefault("PRIM_DEV_ENSURE_SESSION", "1")  # dev harness: the engine may start the session it attaches to
 import importlib.util
 import json
 import re

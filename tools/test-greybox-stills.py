@@ -16,6 +16,7 @@ native libraries (the Rust side is not needed for GDScript and scene work). `--o
 a client with the previous room (spawn and corner stills only). Outputs: OUT/*.png, greybox.json, logs.
 """
 import argparse, glob, json, os, shutil, signal, subprocess, sys, time
+import os as _os; _os.environ.setdefault("PRIM_DEV_ENSURE_SESSION", "1")  # dev harness: the engine may start the session it attaches to
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]

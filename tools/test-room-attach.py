@@ -9,6 +9,7 @@ given (the Godot default name must not overwrite it), mints an invite, sees a se
 join with it, and renames itself.
 """
 import json, os, shutil, socket, subprocess, sys, time
+import os as _os; _os.environ.setdefault("PRIM_DEV_ENSURE_SESSION", "1")  # dev harness: the engine may start the session it attaches to
 from pathlib import Path
 
 

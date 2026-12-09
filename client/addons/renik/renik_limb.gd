@@ -645,7 +645,7 @@ func _process_modification_with_delta(_delta: float) -> void: # Godot 4.7: the d
 				var shoulderParent: int = skeleton.get_bone_parent(rootBone)
 				var targetVector: Vector3 = root.affine_inverse() * (target_pole_transform.origin if has_pole else target_transform.origin)
 				var offsetQuat: Quaternion = Quaternion(Vector3(0,1,0), arm_shoulder_influence * Quaternion(arm_shoulder_offset * Vector3(-1,0,0), joint_axis).get_euler().y)
-				var poleOffset: float = atan(4 * (1 - targetVector.length() / lower.origin.length()))
+				var poleOffset: float = atan(4 * (1 - targetVector.length() / maxf(lower.origin.length(), 1e-6)))
 				poleOffset = maxf(poleOffset, 2.0 * (root.affine_inverse() * target_transform).origin.normalized().z)
 				var poleOffsetScaled: float = poleOffset * (arm_shoulder_influence / 2 if poleOffset < 0.0 else arm_shoulder_influence)
 				var quatAlignToTarget: Quaternion = Quaternion(arm_shoulder_pole_offset * Vector3(0,1,0), poleOffsetScaled * PI / 2).normalized()
@@ -657,7 +657,9 @@ func _process_modification_with_delta(_delta: float) -> void: # Godot 4.7: the d
 		apply_ik_map_basis(solve_trig_ik_redux(root, target_transform, joint_axis), root, bone_id_order_limb())
 		var scl: float = clampf(
 			skeleton.get_bone_global_pose(upper_id).origin.distance_to(target_transform.origin) /
-			skeleton.get_bone_global_pose(upper_id).origin.distance_to(skeleton.get_bone_global_pose(leaf_id).origin),
+			maxf(skeleton.get_bone_global_pose(upper_id).origin.distance_to(skeleton.get_bone_global_pose(leaf_id).origin), 1e-6),
 			1.0, 1.0 + stretchiness)
+		if not is_finite(scl):
+			scl = 1.0
 		skeleton.set_bone_pose_scale(upper_id, Vector3(1, scl, 1))
 		skeleton.set_bone_pose_scale(leaf_id, Vector3(1, 1 /scl, 1))

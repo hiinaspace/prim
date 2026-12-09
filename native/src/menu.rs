@@ -148,6 +148,12 @@ impl PrimMenu {
         self.reports.fit = if fit_json.is_empty() { None } else { Some(parse("fit", &fit_json)) };
     }
 
+    /// The client's world list and what loading is doing (`worlds_json` is prim-view's `WorldsInfo`).
+    #[func]
+    fn sync_worlds(&mut self, worlds_json: GString) {
+        self.reports.worlds = if worlds_json.is_empty() { None } else { Some(parse("worlds", &worlds_json)) };
+    }
+
     /// Replace every report at once and freeze the clock at the reports' own time: the headless
     /// tests' way to show one fixture state.
     #[func]

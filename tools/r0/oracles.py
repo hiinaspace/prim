@@ -59,12 +59,26 @@ for _s in (signal.SIGTERM, signal.SIGHUP):
     signal.signal(_s, lambda *a: sys.exit(130))
 
 
+def die_with(parent):
+    """preexec_fn: the child dies (SIGKILL) when this script dies, SIGKILL included, so nothing a run
+    started outlives it however it ends. The parent is re-checked after arming: a parent that died
+    before the signal was armed would never signal."""
+    def arm():
+        import ctypes
+        if ctypes.CDLL(None, use_errno=True).prctl(1, signal.SIGKILL) != 0:  # PR_SET_PDEATHSIG
+            os._exit(1)
+        if os.getppid() != parent:
+            os._exit(1)
+    return arm
+
+
 class Proc:
     def __init__(self, name, argv, logpath, env=None, stdout=None):
         self.name, self.argv = name, argv
         self.logf = open(logpath, "ab")
         self.p = subprocess.Popen(argv, stdout=stdout or self.logf, stderr=self.logf,
-                                  stdin=subprocess.DEVNULL, env=env, start_new_session=True)
+                                  stdin=subprocess.DEVNULL, env=env, start_new_session=True,
+                                  preexec_fn=die_with(os.getpid()))
         PROCS.append(self)
 
     @property
@@ -2842,7 +2856,7 @@ def vc_takeover_checks(o, what):
              "exit %s, reconnects %s, attempts %s" % (t["exit"], c.get("reconnects"), c.get("reconnect_attempts")))]
 
 
-def vc_safety_run(args, res, audio, label, t_extra=(), ctl_tray=False, kill=True):
+def vc_safety_run(args, res, audio, label, t_extra=(), kill=True):
     """T1 sends a tone with a tracking source on its daemon; the tracker is killed. What happens to T1's mic?"""
     run = os.path.join(res.run, "vc")
     os.makedirs(run, exist_ok=True)
@@ -2858,8 +2872,6 @@ def vc_safety_run(args, res, audio, label, t_extra=(), ctl_tray=False, kill=True
         time.sleep(1.5)
         v0 = vc_wait_running(T1)
         out["before"] = v0
-        if ctl_tray:
-            vc_call(T1, tray_live=True)
         time.sleep(0.5)
         t_kill = mono()
         if kill:
@@ -3004,10 +3016,8 @@ def scen_vc(args, res, audio):
     vc_record(res, scen, vc_safety_checks(sa))
     sh_ = vc_safety_run(args, res, audio, "flag", t_extra=["--tray-live"])
     vc_record(res, scen, vc_safety_hold_checks(sh_))
-    sc = vc_safety_run(args, res, audio, "ctl", ctl_tray=True)
-    rows = vc_safety_hold_checks(sc)
-    rows[0] = (rows[0][0] + "-ctl",) + rows[0][1:]
-    vc_record(res, scen, rows)
+    # (The session's own pipe is the only other way a tray state reaches voice, and the room socket
+    # refuses `tray_live`; both are covered by the session's tests, not by a hand-made file.)
     # proofs: the default-rule check run against the tray_live run must fail
     pf = [r for r in vc_safety_checks(sh_) if r[0] == "vc-4a"]
     res.oracle(scen, "vc-4a-proof-tray-live", "(proof) with the safety rule off (--tray-live) the vc-4a check fails", all(r[2] is False for r in pf), pf[0][3])
@@ -3024,7 +3034,7 @@ def scen_vc(args, res, audio):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("scenario", choices=["baseline", "bulk", "listener", "faults", "stale", "scenes", "loss", "reorder", "drift", "quantum", "idle", "vc", "all"])
-    ap.add_argument("--prim", default=os.path.join(ROOT, "target/release/prim"))
+    ap.add_argument("--prim", default=None, help="the prim binary (default: target/debug/prim for the vc scenarios, which need the debug-only --tray-live; target/release/prim otherwise)")
     ap.add_argument("--out", default=os.path.join(ROOT, ".local/r0-runs"))
     ap.add_argument("--scale", type=float, default=1.0, help="scale the long durations (debug)")
     ap.add_argument("--godot", default=GODOT_DEF)
@@ -3036,6 +3046,11 @@ def main():
     ap.add_argument("--listener-prim", default=None, help="run the listener (node L) voice process from this build, talkers from --prim (proves the new talker faults fail an old receiver)")
     ap.add_argument("--drop-every", type=int, default=0, help="TEST ONLY: talkers drop every Nth media packet (proves 1b can fail)")
     args = ap.parse_args()
+    needs_debug = args.scenario in ("vc", "all")
+    if args.prim is None:
+        args.prim = os.path.join(ROOT, "target/debug/prim" if needs_debug else "target/release/prim")
+    if needs_debug and "/release/" in args.prim:
+        sys.exit("oracles: the vc scenarios pass --tray-live, which only a build with debug assertions accepts; use --prim target/debug/prim (not %s)" % args.prim)
     global SKEWS, CLIP_ORDER, DROP_EVERY
     if args.skews:
         SKEWS = [int(x) for x in args.skews.split(",")]

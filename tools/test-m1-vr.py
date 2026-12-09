@@ -5,7 +5,8 @@
 # ///
 """M1 VR head-turn check: in a real OpenXR session the film's sound stays in the room when the head turns.
 
-  ~/org/tools/sayu-run -- tools/test-m1-vr.py [--fault swap|freeze] [--bundle DIR] [--out DIR] [--xrprobe DIR]
+  # on the GPU desktop:
+  tools/test-m1-vr.py [--fault swap|freeze] [--bundle DIR] [--out DIR] [--xrprobe DIR]
 
 Same rig as test-p2-vr.py (one `prim room` daemon, the client under xrprobe-run: private Monado with the
 null compositor and a private headless Weston, never the real Monado socket; the same GPU lock, Xid
@@ -19,6 +20,7 @@ audio goes to a private null sink that this script records with parec. Phases:
 Faults (red first): swap -> facing fails; freeze -> turned fails; invert -> the 90 degree phases fail.
 """
 import argparse, fcntl, importlib.util, json, os, signal, subprocess, sys, time
+import os as _os; _os.environ.setdefault("PRIM_DEV_ENSURE_SESSION", "1")  # dev harness: the engine may start the session it attaches to
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -47,7 +49,7 @@ def main():
     a = ap.parse_args()
     a.out = a.out or f"/tmp/m1vr-{a.fault or 'green'}"
     a.display = "current"
-    lock = open("/tmp/prim-sayu-gpu.lock", "w")
+    lock = open("/tmp/prim-gpu.lock", "w")
     fcntl.flock(lock, fcntl.LOCK_EX)
     if vr.real_clients():
         sys.exit("refusing: a client is on the real Monado socket (S's VR session)")

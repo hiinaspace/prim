@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Private Monado/QWERTY real-session companion test; no host XR service changes."""
 import json, os, subprocess, tempfile, time
+import os as _os; _os.environ.setdefault("PRIM_DEV_ENSURE_SESSION", "1")  # dev harness: the engine may start the session it attaches to
 from pathlib import Path
 ROOT=Path(__file__).resolve().parents[1]
 OUT=ROOT/'.local/xr-companion'/time.strftime('coexistence-%Y%m%d-%H%M%S')

@@ -286,6 +286,9 @@ pub struct StatusJson {
     pub records: usize,
     pub durable_bytes_room: usize,
     pub durable_bytes_mine: usize,
+    /// The node's state is as of a peer's snapshot (see room-core `Status::synced`).
+    #[serde(default)]
+    pub synced: bool,
     /// One entry per live peer connection.
     pub routes: Vec<RouteJson>,
     /// The realtime voice lane, when the daemon runs one.
@@ -624,6 +627,7 @@ pub fn event_json(msg: &ClientMsg) -> Option<Event> {
                             records: s.records,
                             durable_bytes_room: s.durable_bytes_room,
                             durable_bytes_mine: s.durable_bytes_mine,
+                            synced: s.synced,
                             routes: msg
                                 .routes
                                 .as_deref()
@@ -958,8 +962,14 @@ async fn voice_reply(req: &Request, rt: &Option<RtShared>) -> ReplyJson {
             tray_live,
             ..
         } => {
+            // The tray state is the session's to set, on its own channel (a file the voice client
+            // reads, `--tray-file`): a caller of this socket cannot make voice believe a control
+            // surface exists.
+            if tray_live.is_some() {
+                return err("tray_live_is_set_by_the_session");
+            }
             // Nothing to change is a question: the client answers with its report.
-            match rt.voice_control(*mic, *deaf, *tray_live).await {
+            match rt.voice_control(*mic, *deaf, None).await {
                 Ok(voice) => ReplyJson::Voice { voice },
                 Err(code) => err(code),
             }
