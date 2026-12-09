@@ -5,7 +5,7 @@
 # ///
 """AV2 hardening oracle: bounds, containment, fallback, privacy, and what peers receive for a local avatar.
 
-  tools/test-avatar-local.py [--godot BIN] [--bundle DIR] [--out REPORT.json]
+  tools/test-avatar-local.py [--godot BIN] [--bundle DIR] [--out DIR]
 
 Runs client/avatar/local_avatar_test.gd under `godot --headless`. All fixtures are generated in a scratch directory
 (the in-tree sample avatar copied, sidecars and images written byte by byte); no real avatar is read.
@@ -21,6 +21,30 @@ ap.add_argument("--bundle", default=str(ROOT))
 ap.add_argument("--out", default=None)
 a = ap.parse_args()
 _TEST_PID = os.getpid()
+
+
+def child_env(home, runtime):
+    """Env for the Godot child: scratch HOME/XDG, scratch runtime dir, and no route to the session's bus or sound server."""
+    env = {k: v for k, v in os.environ.items()
+           if k != "DBUS_SESSION_BUS_ADDRESS" and not k.startswith(("PULSE_", "PIPEWIRE_", "ALSA_", "XDG_RUNTIME_DIR", "SDL_AUDIODRIVER"))}
+    runtime.mkdir(mode=0o700, parents=True, exist_ok=True)
+    env.update(HOME=str(home), XDG_DATA_HOME=str(home / "data"), XDG_CONFIG_HOME=str(home / "config"),
+               XDG_CACHE_HOME=str(home / "cache"), XDG_RUNTIME_DIR=str(runtime))
+    return env
+
+
+def check_out_dir(p, own_tag=None):
+    """--out: a directory this run creates, or an existing one that is empty (or tagged as ours), owned by the user,
+    with no symbolic link in the final component. A regular file or anything else is refused."""
+    if p.is_symlink():
+        sys.exit(f"refusing --out: {p} is a symbolic link")
+    if p.exists():
+        if not p.is_dir():
+            sys.exit(f"refusing --out: {p} exists and is not a directory")
+        if p.stat().st_uid != os.getuid():
+            sys.exit(f"refusing --out: {p} is not owned by you")
+        if any(p.iterdir()) and not own_tag:
+            sys.exit(f"refusing --out: {p} is not empty")
 
 
 def die_with_parent():
@@ -46,15 +70,18 @@ def godot_bin():
 
 scratch = Path(tempfile.mkdtemp(prefix="prim-avatar-local-"))
 try:
-    out = Path(a.out) if a.out else scratch / "report.json"
+    outdir = Path(a.out).absolute() if a.out else scratch / "out"
+    check_out_dir(outdir)
+    outdir.mkdir(mode=0o700, exist_ok=True)
+    out = outdir / "report.json"
     if out.is_symlink():
-        sys.exit("refusing --out: it is a symbolic link")
+        sys.exit("refusing --out: report.json is a symbolic link")
     fx = scratch / "fx"
     fx.mkdir()
     home = scratch / "home"
     for d in ("data", "config", "cache"):
         (home / d).mkdir(parents=True)
-    env = dict(os.environ, HOME=str(home), XDG_DATA_HOME=str(home / "data"), XDG_CONFIG_HOME=str(home / "config"), XDG_CACHE_HOME=str(home / "cache"))
+    env = child_env(home, scratch / "run")
     cmd = [godot_bin(), "--headless", "--audio-driver", "Dummy", "--path", str(Path(a.bundle) / "client"),
            "-s", "res://avatar/local_avatar_test.gd", "--", "--dir", str(fx), "--out", str(out)]
     p = subprocess.run(cmd, capture_output=True, text=True, timeout=300, stdin=subprocess.DEVNULL, preexec_fn=die_with_parent, env=env)

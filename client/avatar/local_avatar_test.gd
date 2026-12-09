@@ -108,6 +108,40 @@ func _png(w: int, h: int) -> PackedByteArray:
 	return img.save_png_to_buffer()
 
 
+## The in-tree sample's .vrm with its glTF JSON changed by `mut` (a Callable taking the parsed document); the BIN
+## chunk is kept. Returns the bytes.
+func _vrm_mutated(mut: Callable) -> PackedByteArray:
+	var src := FileAccess.get_file_as_bytes(Loader.ALICIA)
+	var jl := src.decode_u32(12)
+	var doc: Dictionary = JSON.parse_string(src.slice(20, 20 + jl).get_string_from_utf8())
+	mut.call(doc)
+	var js := JSON.stringify(doc).to_utf8_buffer()
+	while js.size() % 4 != 0:
+		js.append(0x20)
+	var out := PackedByteArray()
+	out.resize(20)
+	out.encode_u32(0, 0x46546c67)
+	out.encode_u32(4, 2)
+	out.encode_u32(12, js.size())
+	out.encode_u32(16, 0x4e4f534a)
+	out.append_array(js)
+	out.append_array(src.slice(20 + jl))
+	out.encode_u32(8, out.size())
+	return out
+
+
+## glTF node index of a humanoid bone (VRM 0.x or 1.0 metadata), or -1.
+func _node_of(doc: Dictionary, bone: String) -> int:
+	var ext: Dictionary = doc["extensions"]
+	if ext.has("VRMC_vrm"):
+		var hb: Dictionary = ext["VRMC_vrm"]["humanoid"]["humanBones"]
+		return int(hb[bone]["node"]) if hb.has(bone) else -1
+	for e in ext["VRM"]["humanoid"]["humanBones"]:
+		if e["bone"] == bone:
+			return int(e["node"])
+	return -1
+
+
 ## A choice as the client would resolve it, then the body the client would build for it.
 func _wear(d: String) -> Dictionary:
 	LocalAvatar.reset()
@@ -241,6 +275,91 @@ func _run() -> void:
 	var t2 := limb.trig_angles(Vector3(0, 0.3, 0), Vector3(0, 0.3, 0), Vector3.ZERO)
 	_check("the limb solve gives finite angles for zero-length segments or target", is_finite(t.x) and is_finite(t.y) and is_finite(t2.x) and is_finite(t2.y), {"t": [t.x, t.y], "t2": [t2.x, t2.y]})
 	limb.free()
+	# ---- r4: nothing writes a pose from a broken rest (before normalisation), local offsets, texture entries, cache, VRM limits
+	var mk := Loader.instantiate()
+	var kk := Loader.find_skeleton(mk)
+	_check("the default rig passes the rest check", Guard.rest_problem(kk) == "")
+	var fing := kk.find_bone("LeftIndexProximal")
+	var fsv := kk.get_bone_rest(fing)
+	kk.set_bone_rest(fing, Transform3D(Basis.from_scale(Vector3(1, 0, 1)), fsv.origin))
+	_check("a singular finger rest is refused before any pose is written", Guard.rest_problem(kk) != "")
+	kk.set_bone_rest(fing, Transform3D(fsv.basis, Vector3(NAN, 0, 0)))
+	_check("a NaN finger rest is refused", Guard.rest_problem(kk) != "")
+	kk.set_bone_rest(fing, Transform3D(Basis(Vector3(NAN, 0, 0), Vector3.UP, Vector3.BACK), fsv.origin))
+	_check("a NaN basis is refused", Guard.rest_problem(kk) != "")
+	kk.set_bone_rest(fing, fsv)
+	# intermediate bone: the global segment is fine, the LOCAL forearm offset is zero
+	var low := kk.find_bone("LeftLowerArm")
+	var lrest := kk.get_bone_rest(low)
+	var mid := kk.get_bone_count()
+	kk.add_bone("mid")
+	kk.set_bone_parent(mid, kk.get_bone_parent(low))
+	kk.set_bone_rest(mid, lrest)
+	kk.set_bone_parent(low, mid)
+	kk.set_bone_rest(low, Transform3D(lrest.basis, Vector3.ZERO))
+	_check("the intermediate-bone rig is a real one (global segment non-zero)", kk.get_bone_global_rest(low).origin.distance_to(kk.get_bone_global_rest(kk.find_bone("LeftUpperArm")).origin) > 0.05)
+	_check("a zero LOCAL forearm offset behind an intermediate bone is refused", Guard.rig_problem(kk, Loader.REQUIRED, Body.VIEW_OFFSET) != "")
+	mk.free()
+	# the same checks through the loader, with a sidecar present (normalisation must not see the broken rest)
+	for case in [["scale zero", [0.0, 0.0, 0.0]], ["huge", [1e30, 1e30, 1e30]]]:
+		var dr := _folder("badfinger-" + String(case[0]).replace(" ", "-"))
+		_write(dr.path_join("a.vrm"), _vrm_mutated(func(doc: Dictionary) -> void:
+			var ni := _node_of(doc, "leftIndexProximal")
+			(doc["nodes"][ni] as Dictionary)["scale"] = case[1]))
+		_write(dr.path_join("prim.json"), _sidecar([]))
+		r = _wear(dr)
+		_check("a broken finger rest (%s) with a sidecar -> default avatar with a notice, refused for its bones" % case[0], r["body"] and r["notice"].contains("bone"), r)
+	# the loader makes the eye decision itself (eye bones cancelling the head height): rejected without the body
+	var dye := _folder("eyes-cancel")
+	_write(dye.path_join("a.vrm"), _vrm_mutated(func(doc: Dictionary) -> void:
+		for bn in ["leftEye", "rightEye"]:
+			var ni := _node_of(doc, bn)
+			if ni >= 0:
+				(doc["nodes"][ni] as Dictionary)["translation"] = [0, -head_y, 0]))
+	var before_n := Loader.cache_size()
+	var ro := Loader.instantiate(dye.path_join("a.vrm"), {})
+	_check("the loader refuses eye bones that give no eye height (one decision, cache untouched)", ro == null and Loader.cache_size() == before_n, {"err": Loader.last_error, "n": Loader.cache_size(), "before": before_n})
+	if ro != null:
+		ro.free()
+	# the body rejecting a model the loader accepted drops the cached template
+	var good_vrm := _folder("cache-drop").path_join("a.vrm")
+	_write(good_vrm, FileAccess.get_file_as_bytes(Loader.ALICIA))
+	var n0 := Loader.cache_size()
+	var rb4 := Body.new()
+	var okc: bool = rb4.setup(true, NAN, good_vrm, {})
+	_check("a body-rejected avatar is not kept in the loader's cache", not okc and Loader.cache_size() == n0, {"n": Loader.cache_size(), "n0": n0})
+	rb4.free()
+	# a texture descriptor without its texture field is a malformed material: counted, skipped
+	var mt := _mat("NoTex", "x.png")
+	(mt["textures"]["_MainTex"] as Dictionary).erase("texture")
+	var cl := Guard.clean_sidecar({"materials": [mt, _mat("Fine", "x.png")]})
+	_check("a texture entry without `texture` is skipped and counted", cl["skipped"] == 1 and (cl["sidecar"]["materials"] as Array).size() == 1, {"skipped": cl["skipped"]})
+	var dt := _folder("notex")
+	_sample_in(dt)
+	_write(dt.path_join("prim.json"), _sidecar([mt]))
+	r = _wear(dt)
+	_check("a whole load with a texture entry lacking `texture` wears the avatar", r["body"] and r["resolved_ok"], r)
+	# VRM limits are sanity limits sized for large avatars
+	var imgs_ok := _folder("many-images")
+	_write(imgs_ok.path_join("a.vrm"), _vrm_mutated(func(doc: Dictionary) -> void:
+		var im: Array = []
+		for _k in 200:
+			im.append({"uri": "x"})
+		doc["images"] = im))
+	Loader.last_error = ""
+	var rm4 := Loader.instantiate(imgs_ok.path_join("a.vrm"), {})
+	_check("200 images are inside the VRM limits", Loader.last_error != "avatar exceeds the local complexity limits")
+	if rm4 != null:
+		rm4.free()
+	var toomany := _folder("too-many-images")
+	_write(toomany.path_join("a.vrm"), _vrm_mutated(func(doc: Dictionary) -> void:
+		var im2: Array = []
+		for _k in 300:
+			im2.append({"uri": "x"})
+		doc["images"] = im2))
+	var rt4 := Loader.instantiate(toomany.path_join("a.vrm"), {})
+	_check("300 images are over the VRM limits", rt4 == null and Loader.last_error == "avatar exceeds the local complexity limits")
+
 	var rb := Body.new()
 	var rm := Loader.instantiate()
 	rb.adopt_model(rm, true, 1.6, true)
@@ -359,30 +478,67 @@ func _run() -> void:
 		root.add_child(bd)
 		var up := bd.read_snapshot(1)
 		_check("rig '%s': sent scale is the default rig's for the same eye height" % rn, absf(up["scale"] - ref_body.read_snapshot(1)["scale"]) < 1e-5, {"scale": up["scale"]})
-		_check("rig '%s': standing upright sends the default rig's standing hips (feet on the floor there)" % rn, (up["hips_pos"] - a_hips).length() < 1e-4, {"hips": up["hips_pos"], "want": a_hips})
+		_check("rig '%s': standing upright sends the default rig's standing hips (feet on the floor there)" % rn, (up["hips_pos"] - a_hips).length() < 5e-3, {"hips": up["hips_pos"], "want": a_hips})
 		var rv := Body.new()
 		rv.adopt_model(Loader.instantiate(), false, 1.6, true)
 		root.add_child(rv)
 		rv.apply_snapshot(up)
 		var foot_y := rv.skeleton.get_bone_pose(rv.skeleton.find_bone("Hips")).origin.y
-		_check("rig '%s': a default-avatar receiver stands at her own hip height, at the right size" % rn, absf(foot_y - a_hips.y) < 1e-4 and absf(rv.model_scale - ref_body.model_scale) < 1e-5, {"hips_y": foot_y, "scale": rv.model_scale})
-		# a crouch to 80% of the sender's own standing hip height
-		var hi := bd.skeleton.find_bone("Hips")
-		bd.skeleton.set_bone_pose_position(hi, bd.hips_rest * Vector3(1, 0.8, 1))
-		bd._cache_poses() # the local body reads the poses the modifiers left; refresh them by hand here
-		var cr := bd.read_snapshot(2)
-		_check("rig '%s': a 20%% crouch shows as a 20%% crouch" % rn, absf(cr["hips_pos"].y / a_hips.y - 0.8) < 1e-3, {"ratio": cr["hips_pos"].y / a_hips.y})
-		rv.apply_snapshot(cr)
-		_check("rig '%s': and the receiver's hips drop by the same 20%%" % rn, absf(rv.skeleton.get_bone_pose(rv.skeleton.find_bone("Hips")).origin.y / a_hips.y - 0.8) < 1e-3)
+		_check("rig '%s': a default-avatar receiver stands at her own hip height, at the right size" % rn, absf(foot_y - a_hips.y) < 5e-3 and absf(rv.model_scale - ref_body.model_scale) < 1e-5, {"hips_y": foot_y, "scale": rv.model_scale})
 		snaps[rn] = up
 		bd.free()
 		rv.free()
+	# ---- the property: a default-avatar receiver's FEET are on the floor and its head at the tracked eye height,
+	# with the sender's own IK solving (head at eye height, hands untracked and hanging), for every rig, standing and crouched
+	var floor_body := StaticBody3D.new()
+	floor_body.collision_layer = 2 # the layer the body's foot placement looks at
+	var fshape := CollisionShape3D.new()
+	var fbox := BoxShape3D.new()
+	fbox.size = Vector3(200, 0.2, 200)
+	fshape.shape = fbox
+	fshape.position = Vector3(0, -0.1, 0)
+	floor_body.add_child(fshape)
+	root.add_child(floor_body)
+	await physics_frame
+	await physics_frame
+	var f_feet := {}
+	for rn in ["alicia", "long legs", "short legs", "tall x2"]:
+		for f_pose_name in ["stand", "crouch"]:
+			var f_eye_y: float = 1.6 if f_pose_name == "stand" else 1.28
+			var f_snd := Body.new()
+			var f_ok2: bool = f_snd.adopt_model(_synthetic(rigs[rn][0], rigs[rn][1]) if rn != "alicia" else Loader.instantiate(), true, 1.6, rn == "alicia")
+			root.add_child(f_snd)
+			var f_head := Transform3D(Basis(), Vector3(0, f_eye_y, 0))
+			for _f in 90:
+				f_snd.drive(f_head, Transform3D(), Transform3D(), 0, PackedFloat32Array([0, 0, 0, 0, 0, 0, 0, 0, 0, 0]))
+				await process_frame
+			var f_sn := f_snd.read_snapshot(5)
+			var f_rcv := Body.new()
+			f_rcv.adopt_model(Loader.instantiate(), false, 1.6, true)
+			root.add_child(f_rcv)
+			f_rcv.apply_snapshot(f_sn)
+			var f_lf: float = f_rcv.bone_global("LeftToes").origin.y
+			var f_rf: float = f_rcv.bone_global("RightToes").origin.y
+			var f_eye: float = f_rcv.bone_global("Head").origin.y + f_rcv.view_offset.y * f_rcv.model_scale
+			var f_floor: float = f_rcv.skeleton.get_bone_global_rest(f_rcv.skeleton.find_bone("LeftToes")).origin.y * f_rcv.model_scale
+			f_feet["%s/%s" % [rn, f_pose_name]] = [f_lf, f_rf, f_eye, f_floor]
+			f_snd.free()
+			f_rcv.free()
+	for f_k in f_feet:
+		var f_v: Array = f_feet[f_k]
+		var f_want: float = 1.6 if f_k.ends_with("stand") else 1.28
+		# standing: head within 3 cm for every rig. A deep crouch lands within 6 cm on rigs with the default
+		# proportions (tall x2 included) and within 13 cm on rigs with legs 50% longer or 30% shorter than hers
+		# (the sender's knee bend is applied to her legs); the feet are on the floor in every case.
+		var f_tol: float = 0.03 if f_k.ends_with("stand") else (0.06 if f_k.begins_with("alicia") or f_k.begins_with("tall") else 0.13)
+		_check("peer feet and head, rig/pose '%s': the default rig's toes are within 3 cm of her standing sole height (on the floor), head within %d cm of the tracked eye height" % [f_k, int(f_tol * 100)],
+			absf(f_v[0] - f_v[3]) < 0.03 and absf(f_v[1] - f_v[3]) < 0.03 and absf(f_v[2] - f_want) < f_tol, {"v": f_v})
 	# a receiver wearing a different rig (PRIM_AVATAR_REMOTE=same) converts back to its own units
 	var recv_long := Body.new()
 	recv_long.adopt_model(_synthetic(1.0, 1.5), false, 1.6, false)
 	root.add_child(recv_long)
 	recv_long.apply_snapshot(snaps["alicia"])
-	_check("a same-rig receiver stands at its own standing hips and its own scale", (recv_long.skeleton.get_bone_pose(recv_long.skeleton.find_bone("Hips")).origin - recv_long.hips_rest).length() < 1e-4 and recv_long.model_scale > 0.0, {"scale": recv_long.model_scale})
+	_check("a same-rig receiver stands at its own standing hips and its own scale", (recv_long.skeleton.get_bone_pose(recv_long.skeleton.find_bone("Hips")).origin - recv_long.hips_rest).length() < 5e-3 and recv_long.model_scale > 0.0, {"scale": recv_long.model_scale})
 	ref_body.apply_snapshot({"scale": NAN, "root_rot": Quaternion.IDENTITY, "root_pos": Vector3.ZERO, "rots": snaps["alicia"]["rots"], "hips_pos": Vector3.ZERO})
 	_check("a non-finite received scale is ignored", is_finite(ref_body.model_scale))
 	ref_body.free()

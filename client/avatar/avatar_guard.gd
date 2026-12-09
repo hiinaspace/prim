@@ -162,7 +162,7 @@ static func _material_ok(m: Variant) -> bool:
 			return false
 	for k in m["textures"]:
 		var td: Variant = m["textures"][k]
-		if not td is Dictionary or not _nums((td as Dictionary).get("scale"), 2) or not _nums((td as Dictionary).get("offset"), 2):
+		if not td is Dictionary or not (td as Dictionary).has("texture") or not _nums((td as Dictionary).get("scale"), 2) or not _nums((td as Dictionary).get("offset"), 2):
 			return false
 		var t: Variant = (td as Dictionary).get("texture")
 		if t != null and not (t is Dictionary and ((t as Dictionary).get("file") == null or (t as Dictionary).get("file") is String)):
@@ -196,13 +196,29 @@ static func clean_sidecar(j: Dictionary) -> Dictionary:
 	return {"sidecar": out, "skipped": skipped}
 
 
-static func _xform_problem(t: Transform3D) -> String:
+static func _xform_problem(t: Transform3D, must_invert: bool = true) -> String:
 	if not (t.origin.is_finite() and t.basis.x.is_finite() and t.basis.y.is_finite() and t.basis.z.is_finite()):
 		return "the avatar's skeleton has a broken bone transform"
 	if t.origin.length() > MAX_COORD or t.basis.x.length() > MAX_COORD or t.basis.y.length() > MAX_COORD or t.basis.z.length() > MAX_COORD:
 		return "the avatar's skeleton has an absurd bone transform"
-	if absf(t.basis.determinant()) < 1e-12:
+	if must_invert and absf(t.basis.determinant()) < 1e-12:
 		return "the avatar's skeleton has a flattened bone"
+	return ""
+
+
+## Before anything writes a pose: every bone's local and global rest is finite and bounded, and every bone the
+## normaliser or the IK inverts (humanoid bones, fingers included, and any bone with children) is invertible.
+static func rest_problem(sk: Skeleton3D) -> String:
+	var profile := SkeletonProfileHumanoid.new()
+	var hum := {}
+	for i in profile.bone_size:
+		hum[String(profile.get_bone_name(i))] = true
+	for b in sk.get_bone_count():
+		var must_invert: bool = hum.has(String(sk.get_bone_name(b))) or sk.get_bone_children(b).size() > 0
+		for t in [sk.get_bone_rest(b), sk.get_bone_global_rest(b)]:
+			var why := _xform_problem(t, must_invert)
+			if why != "":
+				return why
 	return ""
 
 
@@ -223,10 +239,26 @@ static func rig_problem(sk: Skeleton3D, required: Array, view_offset: Vector3) -
 		var b := sk.get_bone_global_rest(sk.find_bone(seg[1])).origin
 		if a.distance_to(b) < MIN_SEGMENT:
 			return "the avatar's skeleton has a limb segment of no length"
+	# the IK divides by the LOCAL offsets: an intermediate bone must not hide a zero one
+	for nm in ["LeftUpperArm", "LeftLowerArm", "LeftHand", "RightUpperArm", "RightLowerArm", "RightHand",
+			"LeftUpperLeg", "LeftLowerLeg", "LeftFoot", "RightUpperLeg", "RightLowerLeg", "RightFoot"]:
+		if sk.get_bone_rest(sk.find_bone(nm)).origin.length() < MIN_SEGMENT:
+			return "the avatar's skeleton has a limb segment of no length"
 	var hips := sk.get_bone_rest(sk.find_bone("Hips")).origin
 	if not hips.is_finite() or hips.y < MIN_EYE_HEIGHT * 0.5:
 		return "the avatar's hips height is not usable"
 	return view_problem(view_offset, sk.get_bone_global_rest(sk.find_bone("Head")).origin.y)
+
+
+## Offset of the midpoint of the eye bones from the head bone (rest, scale 1), or null when the rig has no eye
+## bones. The loader and the body both decide on this one number.
+static func eye_mid_offset(sk: Skeleton3D) -> Variant:
+	var le := sk.find_bone("LeftEye")
+	var re := sk.find_bone("RightEye")
+	var hd := sk.find_bone("Head")
+	if le < 0 or re < 0 or hd < 0:
+		return null
+	return (sk.get_bone_global_rest(le).origin + sk.get_bone_global_rest(re).origin) * 0.5 - sk.get_bone_global_rest(hd).origin
 
 
 ## The eye offset (any source) and the eye height it gives with the head bone height `head_y`.

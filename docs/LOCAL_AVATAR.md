@@ -16,7 +16,7 @@ Sanity limits, for accidents and not a security boundary: the sidecar at most 4 
 or surplus material, beyond 512, is skipped and counted, not fatal); textures are PNG, JPEG, WebP or TGA, each at
 most 128 MiB and 8192 px a side, 256 of them and 2 GiB decoded together (BMP, DDS, KTX, EXR, HDR and SVG are
 skipped: rare for avatars, and their decoders size buffers from header fields); every texture path must stay inside
-the avatar folder (no `..`, absolute paths or symbolic links); the `.vrm` and sidecar must be regular files, not
+the avatar folder (no `..`, absolute paths or symbolic links); the `.vrm` itself at most 512 MiB with a JSON chunk of at most 16 MiB, 256 images, 512 materials and 16384 nodes; the `.vrm` and sidecar must be regular files, not
 links. A rig with a zero-length limb segment, a non-finite or absurd bone or eye position, or an unusable eye or
 hips height is refused. The owner is told, by counts and fixed reasons, what was skipped or refused, and the sample
 avatar is worn if the avatar as a whole cannot be. A deliberately hostile file can still make the engine's decoders
