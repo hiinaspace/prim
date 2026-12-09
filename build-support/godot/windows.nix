@@ -24,6 +24,7 @@ in pkgs.stdenv.mkDerivation {
     ./0005-restore-stereo-on-xr-reentry.patch
     ./0006-companion-overlay.patch
     ./0007-steamvr-vulkan-interop.patch
+    ./0008-camera-override-projection.patch
   ];
   nativeBuildInputs = [ pkgs.scons pkgs.pkg-config pkgs.python3 cc ];
   strictDeps = true;
