@@ -4830,6 +4830,7 @@ dependencies = [
  "prim-client",
  "prim-sys",
  "proptest",
+ "room-core",
  "serde_json",
 ]
 
