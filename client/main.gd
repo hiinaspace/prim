@@ -63,6 +63,7 @@ var avatars # AvatarManager (avatar/avatar_manager.gd): remote members' heads an
 var local_body # LocalBody (avatar/local_body.gd): my own Alicia, its IK, the solved-body sender, tracking
 var publisher # PosePublisher (avatar/pose_publisher.gd): my head and hands, 20 Hz
 var listener_sender # ListenerSender (avatar/listener_sender.gd): my head to voice, every frame
+var avatar_picker # AvatarPicker (avatar/avatar_picker.gd): the menu's Avatars page
 var fit # FitDebug (avatar/fit_debug.gd): the menu's Fit page
 var hand_nodes := {} # "left"/"right" -> XRController3D when in VR
 var sub_pose := -1
@@ -163,6 +164,10 @@ func _ready() -> void:
 	local_body = preload("res://avatar/local_body.gd").new()
 	add_child(local_body)
 	local_body.setup(self, client, avatars, func(): return session.lifecycle == "open" and session.me != "")
+	avatar_picker = preload("res://avatar/avatar_picker.gd").new()
+	add_child(avatar_picker)
+	avatar_picker.setup(local_body)
+	menu.voice_panel.avatars = avatar_picker # the Avatars page
 	fit = preload("res://avatar/fit_debug.gd").new()
 	add_child(fit)
 	fit.setup(self, local_body)

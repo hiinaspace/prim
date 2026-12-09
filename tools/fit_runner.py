@@ -39,9 +39,9 @@ def die_with(parent_pid):
 
 def scratch_env(base, d):
     """The environment for a child: HOME and every XDG directory inside `d`, no desktop, bus or sound endpoints."""
-    drop = ("PRIM_AVATAR", "PRIM_AVATAR_REMOTE", "WAYLAND_DISPLAY", "DISPLAY", "XDG_SESSION_ID")
+    drop = ("WAYLAND_DISPLAY", "DISPLAY", "XDG_SESSION_ID")
     # whole families by prefix: the session bus, sound servers and ALSA configuration all name the real profile or session
-    env = {k: v for k, v in base.items() if k not in drop and not k.startswith(("PULSE_", "PIPEWIRE_", "ALSA_", "DBUS_"))}
+    env = {k: v for k, v in base.items() if k not in drop and not k.startswith(("PRIM_", "PULSE_", "PIPEWIRE_", "ALSA_", "DBUS_"))}  # every PRIM_* too: PRIM_AUDIO_SETTINGS would name a real profile
     for sub in ("home", "data", "config", "cache", "state", "run"):
         (d / sub).mkdir(parents=True, exist_ok=True)
     (d / "run").chmod(0o700)

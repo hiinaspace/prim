@@ -51,7 +51,9 @@ var session # RoomSession, or null (headless: reports come from inject())
 var video # RoomVideo or null; media volume is only wired when it can play
 var menu # PrimMenu (native)
 var _fit_stub := false # the one-time empty report that makes the Fit tab appear
+var _avatars_stub := false # the same, for the Avatars tab
 var fit # FitDebug (avatar/fit_debug.gd) or null: the Fit page is absent without it
+var avatars # AvatarPicker (avatar/avatar_picker.gd) or null: the Avatars page is absent without it
 var worlds # main.gd (worlds_report(), choose_world(id)) or null: the Worlds page is absent without it
 
 ## Everything the tree lays out is in logical units (830 x 564); the Controls are drawn `ui_scale`
@@ -139,6 +141,7 @@ func _process(dt: float) -> void:
 	if menu == null:
 		return
 	menu.set_open(is_visible_in_tree())
+	_avatars_page()
 	if session != null:
 		_sync()
 	_tick -= dt
@@ -161,6 +164,14 @@ func _process(dt: float) -> void:
 		_apply()
 	else:
 		_apply_hud()
+
+
+## The Avatars page's preview exists only while that page is the one showing; this runs hidden too, so a closed menu frees it.
+func _avatars_page() -> void:
+	if avatars == null:
+		return
+	var tab = _controls.get("tab.avatars")
+	avatars.page_open(is_visible_in_tree() and tab is Button and tab.button_pressed)
 
 
 func _apply_hud() -> void:
@@ -203,6 +214,15 @@ func _sync() -> void:
 		elif not _fit_stub:
 			menu.sync_fit("{}")
 			_fit_stub = true
+	if avatars != null and menu.has_method("sync_avatars") and is_visible_in_tree():
+		# The list is serialised and sent only while the Avatars tab is the one shown; the tab itself needs only a stub.
+		var atab = _controls.get("tab.avatars")
+		if atab is Button and atab.button_pressed:
+			menu.sync_avatars(JSON.stringify(avatars.avatars_report()))
+			_avatars_stub = false
+		elif not _avatars_stub:
+			menu.sync_avatars("{}")
+			_avatars_stub = true
 	if worlds != null and menu.has_method("sync_worlds"):
 		menu.sync_worlds(JSON.stringify(worlds.worlds_report()))
 	if session.get("phase") != null:
@@ -339,6 +359,12 @@ func _exec(i: Dictionary) -> void:
 		"fit_probe":
 			if fit != null:
 				fit.set_probe_next(bool(i["on"]))
+		"avatar_select":
+			if avatars != null:
+				avatars.select_avatar(str(i["id"]))
+		"avatar_wear":
+			if avatars != null:
+				avatars.wear_avatar(str(i["id"]))
 		"world_choose":
 			if worlds != null:
 				worlds.choose_world(str(i["id"]))

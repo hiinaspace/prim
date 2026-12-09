@@ -1,4 +1,5 @@
 @tool
+# Prim: diagnostics print fixed messages only; names, paths and strings from the avatar file never reach the log (they are the owner's).
 extends GLTFDocumentExtension
 
 const vrm_constants_class = preload("../vrm_constants.gd")
@@ -64,7 +65,7 @@ func _parse_secondary_node(secondary_node: Node, vrm_extension: Dictionary, gsta
 				# array by bone idx.
 				var bone_idx: int = skeleton.find_bone(collider.bone)
 				if bone_idx == -1:
-					push_error("Unrecognized bone " + str(bone_idx) + " used by springBone")
+					push_error("VRM1: springBone uses an unrecognized bone")
 				pose_diff = skeleton.get_meta("vrm_pose_diffs")[bone_idx]
 			#print(str(collider.bone) + " diff " + str(pose_diff))
 
@@ -138,7 +139,7 @@ func _parse_secondary_node(secondary_node: Node, vrm_extension: Dictionary, gsta
 				# Note that we make an assumption that a given SpringBone object is
 				# only part of a single Skeleton*. This error might print if a given
 				# SpringBone references bones from multiple Skeleton's.
-				printerr("Failed to find node " + str(bone_node) + " in skel " + str(skeleton))
+				printerr("VRM1: a spring bone node was not found in its skeleton")
 			else:
 				spring_bone.joint_nodes.append(bone_name)
 
@@ -175,7 +176,7 @@ func _parse_secondary_node(secondary_node: Node, vrm_extension: Dictionary, gsta
 				spring_bone.center_bone = ""
 				spring_bone.center_node = (secondary_node.get_path_to(gstate.get_scene_node(int(center_node_idx))))
 				if spring_bone.center_node == NodePath():
-					printerr("Failed to find center scene node " + str(center_node_idx))
+					printerr("VRM1: a spring bone center node was not found")
 					spring_bone.center_node = secondary_node.get_path_to(secondary_node)  # Fallback
 
 		spring_bones.append(spring_bone)
@@ -243,7 +244,7 @@ func _import_post(state: GLTFState, root_node: Node):
 	var gltf_json: Dictionary = state.json
 	var vrm_extension: Dictionary = gltf_json["extensions"]["VRMC_springBone"]
 	if vrm_extension.get("specVersion", "") != "1.0":
-		push_warning("Unsupported VRMC_springBone specVersion " + str(vrm_extension.get("specVersion", "")))
+		push_warning("VRM1: unsupported VRMC_springBone specVersion")
 
 	var secondary_node: Node
 	if root_node.has_node("secondary"):
@@ -347,7 +348,7 @@ func _export_post(state: GLTFState):
 			# FIXME: This case should perhaps no longer be supported.
 			node_idx = godot_node_to_idx.get(secondary.get_node(collider.node_path), -1)
 		if node_idx == -1:
-			push_warning("Unable to find spring bone collider node " + str(collider.node_path) + "/" + str(collider.bone))
+			push_warning("VRM1: a spring bone collider node was not found")
 			continue
 		json_colliders.push_back({"node": node_idx, "shape": shape})
 	sbone_extension["colliders"] = json_colliders
@@ -429,7 +430,7 @@ func _export_post(state: GLTFState):
 				joint["dragForce"] = drag_force
 			joints.push_back(joint)
 		if len(joints) < 2:
-			push_warning("Unable to resolve vrm springbone joints " + ','.join(springbone.joint_nodes))
+			push_warning("VRM1: spring bone joints could not be resolved")
 			continue
 		spring["joints"] = joints
 		json_springs.push_back(spring)

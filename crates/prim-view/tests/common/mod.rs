@@ -50,6 +50,7 @@ pub fn ready() -> Reports {
         watch: None,
         fit: None,
         worlds: None,
+        avatars: None,
         people: vec![
             Person { id: "a".into(), name: "Ana".into(), speaking: false },
             Person { id: "b".into(), name: "Bo".into(), speaking: true },

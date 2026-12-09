@@ -95,6 +95,7 @@ fn activate(ui: &mut UiState, r: &Reports, id: &str, out: &mut Vec<Intent>) {
         "tab.theater" => return go_tab(ui, Tab::Theater),
         "tab.fit" => return go_tab(ui, Tab::Fit),
         "tab.worlds" => return go_tab(ui, Tab::Worlds),
+        "tab.avatars" => return go_tab(ui, Tab::Avatars),
         "tab.own" => return go_tab(ui, Tab::Own),
         "tab.volumes" => return go_tab(ui, Tab::Volumes),
         "pager.prev" | "pager.next" => {
@@ -168,6 +169,8 @@ fn activate(ui: &mut UiState, r: &Reports, id: &str, out: &mut Vec<Intent>) {
         "fit.edit.left" => out.push(Intent::FitEditSide { side: "left".into() }),
         "fit.edit.right" => out.push(Intent::FitEditSide { side: "right".into() }),
         _ if id.starts_with("fit.source.") => out.push(Intent::FitSource { source: id["fit.source.".len()..].to_string() }),
+        "avatar.wear" => out.push(Intent::AvatarWear { id: r.avatars.as_ref().map(|a| a.selected.clone()).unwrap_or_default() }),
+        _ if id.starts_with("avatar.pick.") => out.push(Intent::AvatarSelect { id: id["avatar.pick.".len()..].to_string() }),
         _ if id.starts_with("world.pick.") => out.push(Intent::WorldChoose { id: id["world.pick.".len()..].to_string() }),
         _ => {
             if let Some(pid) = id.strip_prefix("person.").and_then(|s| s.strip_suffix(".mute")) {

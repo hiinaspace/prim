@@ -315,6 +315,7 @@ pub fn pages_of(tab: Tab, r: &Reports) -> usize {
         Tab::Theater => 1,
         Tab::Fit => 2, // page 1: the tools and readouts; page 2: the wrist offsets
         Tab::Worlds => r.worlds.as_ref().map_or(1, |w| w.entries.len().div_ceil(ROWS).max(1)),
+        Tab::Avatars => r.avatars.as_ref().map_or(1, |a| a.entries.len().div_ceil(AVATARS_PER_PAGE).max(1)),
         Tab::Room => {
             if r.room.phase == "in_room" && !r.room.members.is_empty() && rule!(room_pages) {
                 1 + r.room.members.len().div_ceil(MEMBERS_PER_PAGE)
@@ -573,6 +574,63 @@ fn worlds_rows(r: &Reports, page: usize) -> Vec<Node> {
     rows
 }
 
+/// Avatar entries on a page: the last two rows are the hint line and the Wear row, on every page.
+pub const AVATARS_PER_PAGE: usize = ROWS - 2;
+
+/// The avatars page: one row per avatar (its name to select, and beside it where it stands), then a line
+/// of hint and the Wear row for the selected one. Selecting only shows it on the pedestal; Wear is the press that changes the body.
+fn avatars_rows(r: &Reports, page: usize) -> Vec<Node> {
+    let a = r.avatars.clone().unwrap_or_default();
+    let mut rows = vec![];
+    for (i, e) in a.entries.iter().skip(page * AVATARS_PER_PAGE).take(AVATARS_PER_PAGE).enumerate() {
+        let worn = e.id == a.worn;
+        let selected = e.id == a.selected;
+        let mut b = button(&format!("avatar.pick.{}", e.id), &e.name);
+        if selected {
+            b.value = Value::Bool(true);
+            b.tone = Tone::Info;
+        }
+        if worn {
+            b.tone = Tone::Live;
+        }
+        let (text, tone) = if worn {
+            ("Wearing".to_string(), Tone::Live)
+        } else if e.state == "loading" {
+            ("Loading...".to_string(), Tone::Info)
+        } else if e.state == "failed" {
+            ("Could not load".to_string(), Tone::Error)
+        } else if selected && e.state == "ready" {
+            ("On the pedestal".to_string(), Tone::Info)
+        } else {
+            (e.detail.clone(), Tone::Normal)
+        };
+        rows.push(row(i, vec![(b, 4), (label_node(&format!("avatar.state.{}", e.id), &text, tone), 3)]));
+    }
+    while rows.len() < AVATARS_PER_PAGE {
+        rows.push(empty_row(rows.len()));
+    }
+    rows.push(row(AVATARS_PER_PAGE, vec![(label_node("avatar.hint", &a.hint, Tone::Normal), 1)]));
+    let sel = a.entries.iter().find(|e| e.id == a.selected);
+    let mut wear = button("avatar.wear", "Wear this avatar");
+    let why = match sel {
+        None => Some("Select an avatar first."),
+        Some(e) if e.id == a.worn => Some("You are already wearing this avatar."),
+        Some(e) if e.state == "loading" => Some("Its preview is still loading."),
+        Some(e) if e.state == "failed" => Some("That avatar could not be loaded."),
+        Some(e) if e.state != "ready" => Some("Its preview is not ready yet."),
+        _ => None,
+    };
+    if let Some(w) = why {
+        wear.enabled = false;
+        wear.disabled_reason = Some(w.into());
+    } else {
+        wear.tone = Tone::Live;
+    }
+    let who = sel.map(|e| e.name.clone()).unwrap_or_default();
+    rows.push(row(AVATARS_PER_PAGE + 1, vec![(wear, 4), (label_node("avatar.wear.state", &who, Tone::Normal), 3)]));
+    rows
+}
+
 pub fn view(r: &Reports, ui: &UiState) -> UiTree {
     let ph = phase(r);
     let unavailable = matches!(ph, Phase::Unavailable(_));
@@ -581,6 +639,7 @@ pub fn view(r: &Reports, ui: &UiState) -> UiTree {
         Tab::Theater if r.watch.is_none() => Tab::Room,
         Tab::Fit if r.fit.is_none() => Tab::Room,
         Tab::Worlds if r.worlds.is_none() => Tab::Room,
+        Tab::Avatars if r.avatars.is_none() => Tab::Room,
         t => t,
     };
     let pages = pages_of(tab, r);
@@ -626,6 +685,11 @@ pub fn view(r: &Reports, ui: &UiState) -> UiTree {
         let st = r.worlds.as_ref().map(|w| w.status.clone()).unwrap_or_default();
         let tn = if st.starts_with("Could not") { Tone::Error } else if st.is_empty() { Tone::Normal } else { Tone::Info };
         (String::new(), Tone::Normal, st, tn)
+    } else if tab == Tab::Avatars {
+        // What a preview load is doing, or why a load or a swap failed, is the one thing this page has to say.
+        let st = r.avatars.as_ref().map(|a| a.status.clone()).unwrap_or_default();
+        let tn = if st.starts_with("Could not") { Tone::Error } else if st.is_empty() { Tone::Normal } else { Tone::Info };
+        (String::new(), Tone::Normal, st, tn)
     } else if tab == Tab::Own || tab == Tab::Volumes {
         (text, tone, action_note.clone(), if action_note.is_empty() { Tone::Normal } else { Tone::Info })
     } else {
@@ -660,6 +724,9 @@ pub fn view(r: &Reports, ui: &UiState) -> UiTree {
     if r.worlds.as_ref().is_some_and(|w| w.entries.len() > 1) {
         tab_nodes.push(tab_node("tab.worlds", "Worlds", Tab::Worlds));
     }
+    if r.avatars.is_some() {
+        tab_nodes.push(tab_node("tab.avatars", "Avatars", Tab::Avatars));
+    }
     let tabs = group("voice.tabs", "Tabs", tab_nodes);
 
     // the dev block shared by the volume and device controls
@@ -675,6 +742,7 @@ pub fn view(r: &Reports, ui: &UiState) -> UiTree {
         Tab::Theater => rows = theater_rows(r, ui),
         Tab::Fit => rows = fit_rows(r, page),
         Tab::Worlds => rows = worlds_rows(r, page),
+        Tab::Avatars => rows = avatars_rows(r, page),
         Tab::Own => {
             // mic
             let mic_slot = ui.slot(Control::Mic);

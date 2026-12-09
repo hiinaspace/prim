@@ -27,7 +27,10 @@ const REQUIRED := ["Hips", "Spine", "Head", "LeftUpperArm", "LeftLowerArm", "Lef
 	"RightLowerArm", "RightHand", "LeftUpperLeg", "LeftLowerLeg", "LeftFoot", "RightUpperLeg", "RightLowerLeg", "RightFoot"]
 
 static var skip_rotate := false # see the header; part of the cache key
+static var max_bytes := MAX_BYTES # the file size limit; a test lowers it to make a "too big" avatar from a small file
+static var loads := 0 # how many files were actually parsed (a cached template is not a load)
 static var _cache := {} # path -> template Node3D (never in the tree; instances are duplicates)
+static var _lock := Mutex.new() # one parse at a time: the VRM importer's flags (VRMUtils.skip_rotate) are global
 
 
 static func find_skeleton(node: Node) -> Skeleton3D:
@@ -73,16 +76,76 @@ static func instantiate(path: String = ALICIA, opts: Dictionary = {}) -> Node3D:
 	return (_cache[key] as Node3D).duplicate(Node.DUPLICATE_SCRIPTS) as Node3D
 
 
-static func _load(path: String, opts: Dictionary = {}) -> Node3D:
+static func _load(path: String, opts: Dictionary = {}, preset: Array = []) -> Node3D:
+	_lock.lock()
+	var m := _load_locked(path, opts, preset)
+	_lock.unlock()
+	return m
+
+
+## The VRM importer's extensions, a fresh set. `register_plugins` adds them to the engine's list and must run on the main
+## thread (that list is not safe to change while another thread parses a file); `unregister_plugins` takes them out again.
+static func make_plugins() -> Array:
+	var plugins: Array[GLTFDocumentExtension] = [
+		preload("res://addons/vrm/vrm_extension.gd").new(),
+		preload("res://addons/vrm/1.0/VRMC_node_constraint.gd").new(),
+		preload("res://addons/vrm/1.0/VRMC_springBone.gd").new(),
+		preload("res://addons/vrm/1.0/VRMC_materials_mtoon.gd").new(),
+		preload("res://addons/vrm/1.0/VRMC_materials_hdr_emissiveMultiplier.gd").new(),
+		preload("res://addons/vrm/1.0/VRMC_vrm.gd").new(),
+	]
+	return plugins
+
+
+static var registered := 0 # extensions of ours now in the engine's list (the engine's own name list does not show them)
+
+
+static func register_plugins(plugins: Array) -> void:
+	for plugin in plugins:
+		GLTFDocument.register_gltf_document_extension(plugin, true)
+		registered += 1
+
+
+static func unregister_plugins(plugins: Array) -> void:
+	for plugin in plugins:
+		GLTFDocument.unregister_gltf_document_extension(plugin)
+		registered -= 1
+
+
+## A template for the file, parsed here and now (any thread), the importer's extensions `plugins` having been registered by
+## the caller on the main thread (`register_plugins`). Returns {model, error}: nothing is cached and the cache is not read; the
+## caller owns the model and frees it.
+static func load_template(path: String, opts: Dictionary, plugins: Array) -> Dictionary:
+	_lock.lock()
+	var m := _load_locked(path, opts, plugins)
+	var err := last_error
+	_lock.unlock()
+	return {"model": m, "error": err}
+
+
+## Runs `fn` while holding the loader's lock: for the code that reads or writes `last_error` (or the importer's flags) from a
+## thread while another may be loading.
+static func locked(fn: Callable) -> Variant:
+	_lock.lock()
+	var r: Variant = fn.call()
+	_lock.unlock()
+	return r
+
+
+static func _load_locked(path: String, opts: Dictionary, preset: Array) -> Node3D:
 	last_error = ""
+	loads += 1
 	var rotate_off: bool = opts.get("skip_rotate", skip_rotate)
+	if not path.begins_with("res://") and (Guard.is_link(path) or not FileAccess.file_exists(path)): # checked again here, at load time
+		last_error = "the avatar file is not a regular file"
+		return null
 	var file := FileAccess.open(path, FileAccess.READ)
 	if file == null:
 		last_error = "the avatar file cannot be opened"
 		return null
 	var size := file.get_length()
-	if size < 28 or size > MAX_BYTES:
-		last_error = "the avatar file size is outside the allowed range (28 bytes to %d MiB)" % (MAX_BYTES >> 20)
+	if size < 28 or size > max_bytes:
+		last_error = "the avatar file size is outside the allowed range (28 bytes to %d MiB)" % maxi(1, max_bytes >> 20)
 		return null
 	var bytes := file.get_buffer(size)
 	if bytes.size() != size or bytes.decode_u32(0) != 0x46546c67 or bytes.decode_u32(4) != 2 or bytes.decode_u32(8) != size:
@@ -105,16 +168,10 @@ static func _load(path: String, opts: Dictionary = {}) -> Node3D:
 		return null
 	preload("res://addons/vrm/vrm_utils.gd").skip_rotate = rotate_off
 	var gltf := GLTFDocument.new()
-	var plugins: Array[GLTFDocumentExtension] = [
-		preload("res://addons/vrm/vrm_extension.gd").new(),
-		preload("res://addons/vrm/1.0/VRMC_node_constraint.gd").new(),
-		preload("res://addons/vrm/1.0/VRMC_springBone.gd").new(),
-		preload("res://addons/vrm/1.0/VRMC_materials_mtoon.gd").new(),
-		preload("res://addons/vrm/1.0/VRMC_materials_hdr_emissiveMultiplier.gd").new(),
-		preload("res://addons/vrm/1.0/VRMC_vrm.gd").new(),
-	]
-	for plugin in plugins:
-		GLTFDocument.register_gltf_document_extension(plugin, true)
+	var own := preset.is_empty() # a caller that registered its own set (on the main thread) leaves that to the caller
+	var plugins: Array = make_plugins() if own else preset
+	if own:
+		register_plugins(plugins)
 	var state := GLTFState.new()
 	state.handle_binary_image = GLTFState.HANDLE_BINARY_EMBED_AS_UNCOMPRESSED
 	state.set_additional_data("vrm/head_hiding_method", 3) # BothLayers
@@ -122,8 +179,8 @@ static func _load(path: String, opts: Dictionary = {}) -> Node3D:
 	state.set_additional_data("vrm/third_person_layers", 4)
 	var err := gltf.append_from_buffer(bytes, "", state, 16) # IMPORT_USE_NAMED_SKIN_BINDS
 	var model: Node3D = gltf.generate_scene(state) if err == OK else null
-	for plugin in plugins:
-		GLTFDocument.unregister_gltf_document_extension(plugin)
+	if own:
+		unregister_plugins(plugins)
 	if model == null:
 		last_error = "the VRM importer could not load the avatar"
 		return null
