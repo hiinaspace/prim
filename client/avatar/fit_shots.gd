@@ -83,6 +83,7 @@ func _script_hand(side: String, grip: Transform3D) -> void:
 
 func _tracker(side: String) -> void:
 	var t := XRControllerTracker.new()
+	t.profile = "/interaction_profiles/oculus/touch_controller" # a bound controller: the offset controls are editable
 	t.name = &"%s_hand" % side
 	t.hand = XRPositionalTracker.TRACKER_HAND_LEFT if side == "left" else XRPositionalTracker.TRACKER_HAND_RIGHT
 	XRServer.add_tracker(t)
@@ -212,8 +213,11 @@ func _go() -> void:
 	app.fit.set_roll(20.0)
 	app.fit.set_nudge("along", 1.5)
 	await _frames(30)
+	await _click("pager.next") # the offsets are on the page's second page
+	await _frames(30)
 	await _shot("a3_fit_page_offsets_set")
 	report["page_offsets"] = app.fit.info()
+	await _click("pager.prev")
 	app.fit.reset_offsets()
 	await _frames(10)
 	app.menu.set_open(false)

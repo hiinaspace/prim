@@ -23,7 +23,7 @@ extends RefCounted
 ## It is the profile's default for that source (the table below) plus what the person set, which is what is saved.
 ## Roll turns about the grip's Y axis, and the wrist lies on that axis, so a roll never moves the wrist.
 ##
-## "default" (Today's) reads the hand node's pose, which the action map binds to aim, as a grip. Its offsets still
+## "default" (Old (aim)) reads the hand node's pose, which the action map binds to aim, as a grip. Its offsets still
 ## act on the anatomical axes: the offset is conjugated by the same Rx(+90) as aim's, so with nothing set the very
 ## transform it was given comes back, and with something set Forward is along the fingers whatever the source.
 ##
@@ -42,8 +42,10 @@ signal source_changed
 
 const Body := preload("res://avatar/body.gd")
 
-## The one place the shipped wrist source is chosen: "default" (today's), "grip", "aim" or "palm".
-const DEFAULT_SOURCE := "default"
+## The one place the shipped wrist source is chosen: "grip", "aim", "palm" or "default" (the old mapping: the hand node's
+## own pose, which the action map binds to aim, read as a grip; the Fit page calls it "Old (aim)"). Grip since the first
+## headset pass: it felt close to other VR social apps, the old one did not.
+const DEFAULT_SOURCE := "grip"
 const SOURCES := ["default", "grip", "aim", "palm"]
 
 const ROLL_MAX := 45.0 # degrees
@@ -88,6 +90,7 @@ var profile_override := {}: # test hook: side -> profile path, instead of asking
 	set(v):
 		profile_override = v
 		refresh()
+var idle := true # the source is the grip frame itself (or the old mapping) and neither hand has an offset set: grip_for hands the pose back as it is, no arithmetic
 var active := false # false: the source is Today's and neither hand has an offset set, so the pose goes to the body untouched
 var writes := 0 # how many times the file was written (tests)
 var computed := 0 # how many times grip_for did real work (tests: zero while idle)
@@ -218,6 +221,11 @@ func _recompute() -> void:
 		if not on and not is_default(side):
 			on = true
 	active = on or fault == "fit-idle-recompute"
+	var quiet := source == "default" or source == "grip"
+	for side in ["left", "right"]:
+		if quiet and not is_default(side):
+			quiet = false
+	idle = quiet and fault != "fit-idle-recompute"
 
 
 # ---- the source -------------------------------------------------------------------------------
@@ -360,7 +368,7 @@ static func source_rotation(src: String) -> Basis:
 
 ## The grip frame for this hand: what `Body.wrist_of` is given. With the default source and nothing set, `pose` itself.
 func grip_for(side: String, pose: Transform3D) -> Transform3D:
-	if not active:
+	if not active or idle:
 		return pose
 	computed += 1
 	var b := base_of(side)

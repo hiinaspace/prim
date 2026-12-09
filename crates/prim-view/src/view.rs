@@ -441,7 +441,7 @@ fn theater_rows(r: &Reports, ui: &UiState) -> Vec<Node> {
 }
 
 /// The wrist-source choices, in the order they are offered: id suffix and label.
-pub const FIT_SOURCES: [(&str, &str); 4] = [("default", "Today's"), ("grip", "Grip"), ("aim", "Aim"), ("palm", "Palm")];
+pub const FIT_SOURCES: [(&str, &str); 4] = [("default", "Old (aim)"), ("grip", "Grip"), ("aim", "Aim"), ("palm", "Palm")];
 
 fn on_off(id: &str, label: &str, on: bool, tone_on: Tone) -> Node {
     let mut n = Node::new(id, Role::Toggle, label);

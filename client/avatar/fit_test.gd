@@ -9,7 +9,7 @@ extends SceneTree
 ## FILE gets, per wrist source, the report numbers: position error (cm) and rotation error (degrees) between the
 ## wrist target and the solved hand bone for each hand, the eye point against the tracked head, and the wrist
 ## target itself. Checks (the scripted poses and the expected transforms are restated here):
-##   default    nothing changes for anyone who does not touch it: the hand nodes keep pose "default" and drive today's target
+##   default    nothing touched = the Grip source with zero offsets: the hand nodes keep pose "default" (aim, the pointer's) and the wrists are built from the grip pose
 ##   source     grip / aim / palm each move the wrist target to the wrist of the same ideal hand (the scripted aim and palm
 ##              poses are the grip's by the OpenXR definitions, aim shifted ahead by the profile's tip distance), live;
 ##              Today's (the aim pose read as a grip) stays 5 cm or more away from it
@@ -173,7 +173,7 @@ func _run() -> void:
 	if args.has("gate-off-faults"):
 		fit.debug_gate = false # as a shipped build: PRIM_FAULT must be ignored by Fit
 	fit.setup(rig, lb)
-	_check("lazy: with every control off, no Fit node hangs on the rig and nothing is built", fit._pose_nodes.is_empty() and fit.overlay_root == null and fit.mirror_viewport == null and origin.get_child_count() == 1 + 2, {"n": origin.get_child_count()})
+	_check("lazy: with every control off, only the shipped source's pose nodes hang on the rig (the six, none of the overlay or mirror)", fit._pose_nodes.size() == 2 and fit.overlay_root == null and fit.mirror_viewport == null and origin.get_child_count() == 1 + 2 + 6, {"n": origin.get_child_count()})
 	await _frames(60)
 	_check("the local body is wearing the avatar and posed", lb.body != null and lb.body.ready_pose, {})
 	if lb.body == null:
@@ -182,9 +182,9 @@ func _run() -> void:
 
 	# default: nothing changed
 	var left_default: Transform3D = origin_tf * scripted["left"]["default"]
-	_check("default: the hand nodes keep the pose they always had", (rig.hand_nodes["left"] as XRController3D).pose == &"default" and fit.source == "default",
+	_check("default: the hand nodes keep the pose they always had (aim) and the source is the shipped Grip", (rig.hand_nodes["left"] as XRController3D).pose == &"default" and fit.source == "grip",
 		{"pose": str(rig.hand_nodes["left"].pose)})
-	_check("default: the wrist target is today's (wrist_of the default pose)", _near(lb.body.hand_targets[0].global_transform, Body.wrist_of(left_default, true)), {})
+	_check("default: the wrist target is the grip pose's wrist, the hand node's ray stays aim's", _near(lb.body.hand_targets[0].global_transform, Body.wrist_of(origin_tf * scripted["left"]["grip"], true)) and _ray_is_aim("left"), {})
 
 	# each source
 	var ideal := {}
@@ -237,7 +237,7 @@ func _run() -> void:
 	var hr: Dictionary = ru["hands"]["right"]
 	_check("untracked: the right hand reports untracked with zeros, never NaN", not hr["tracked"] and hr["pos_cm"] == 0.0 and hr["rot_deg"] == 0.0 and _finite(hr["pos_cm"]), hr)
 	lost["right"] = false
-	fit.set_source("default")
+	fit.set_source(WristFit.DEFAULT_SOURCE)
 	await _frames(20)
 
 	await _offset_checks(report)
@@ -325,12 +325,14 @@ func _offset_checks(report: Dictionary) -> void:
 		fam_ok = fam_ok and W.family_of(k) == fam[k]
 	_check("profile: Index, the Touch family (exact known paths) and anything else, a lookalike path included, are told apart", fam_ok and not W.is_bound_profile("") and not W.is_bound_profile("/interaction_profiles/none") and W.is_bound_profile(PROFILES["index"]), {})
 	_check("default: nothing set, the default source is the shipped one and the offsets are all zero",
-		W.DEFAULT_SOURCE == "default" and wf.is_default("left") and wf.is_default("right") and wf.link, {"src": W.DEFAULT_SOURCE})
+		W.DEFAULT_SOURCE == "grip" and wf.is_default("left") and wf.is_default("right") and wf.link, {"src": W.DEFAULT_SOURCE})
 	# Today's stays the plain grip mapping, whatever the profile: the frame is the very transform it was given
 	var today_same := true
 	for side in ["left", "right"]:
 		var node: XRController3D = rig.hand_nodes[side]
 		wf.source = "default"
+		today_same = today_same and wf.grip_for(side, node.global_transform) == node.global_transform
+		wf.source = W.DEFAULT_SOURCE
 		today_same = today_same and wf.grip_for(side, node.global_transform) == node.global_transform
 	_check("default: with nothing touched the grip frame handed to the body is the hand node's own transform (main's behaviour)", today_same, {})
 	# idle cost: nothing set and the default source: LocalBody sees one cached boolean, and nothing is recomputed per frame
@@ -338,7 +340,7 @@ func _offset_checks(report: Dictionary) -> void:
 	var comp0: int = wf.computed
 	var refr0: int = wf.refreshes
 	await _frames(30)
-	_check("idle: nothing set, default source: the cached flag is off, no per-frame mapping work and no cache recompute", not wf.active and wf.computed == comp0 and wf.refreshes == refr0, {"computed": wf.computed - comp0, "refreshes": wf.refreshes - refr0})
+	_check("idle: nothing set, default source: the cached flag is off, no per-frame mapping work and no cache recompute", wf.idle and wf.computed == comp0 and wf.refreshes == refr0, {"computed": wf.computed - comp0, "refreshes": wf.refreshes - refr0})
 	_set_profiles("touch", "index")
 	await _frames(2)
 	_check("idle: a profile that changes is noticed by the signal (the cache is recomputed then, and only then)", wf.refreshes > refr0 and wf.profile_of("left") == PROFILES["touch"] and wf.profile_of("right") == PROFILES["index"], {"refreshes": wf.refreshes - refr0})
@@ -402,8 +404,8 @@ func _offset_checks(report: Dictionary) -> void:
 	fit.reset_offsets()
 	await _frames(40)
 	_check("reset: back to the defaults for both hands (linked), and the saved wrist source goes too (Today's again)",
-		wf.is_default("left") and wf.is_default("right") and wf.source == W.DEFAULT_SOURCE and fit.source == W.DEFAULT_SOURCE and not wf.active
-		and _near(_target("left"), Body.wrist_of(origin_tf * scripted["left"]["default"], true)), {"src": wf.source})
+		wf.is_default("left") and wf.is_default("right") and wf.source == W.DEFAULT_SOURCE and fit.source == W.DEFAULT_SOURCE and wf.idle
+		and _near(_target("left"), Body.wrist_of(origin_tf * scripted["left"]["grip"], true)), {"src": wf.source})
 	fit.set_source("grip")
 	await _frames(40)
 	var peers_zero: PackedByteArray = Wire.encode(lb.body.read_snapshot(1))
@@ -541,7 +543,7 @@ func _roll_sweeps(report: Dictionary) -> void:
 	await _sweep_turn("slider", steps_s, func(deg: float) -> void: fit.set_roll(deg), 90.0, 9.0, report)
 	fit.reset_offsets()
 	await _frames(10)
-	fit.set_source("default")
+	fit.set_source(WristFit.DEFAULT_SOURCE)
 	await _frames(10)
 
 
@@ -639,7 +641,7 @@ func _persistence_checks() -> void:
 	var sp := dir.path_join("s.json")
 	DirAccess.remove_absolute(sp)
 	var fresh = _mkw(sp, P)
-	_check("source: a user who never touched anything starts on the shipped default source with no offsets", fresh.source == W.DEFAULT_SOURCE and fresh.is_default("left") and not fresh.active, {"src": fresh.source})
+	_check("source: a user who never touched anything starts on the shipped default source with no offsets", fresh.source == W.DEFAULT_SOURCE and fresh.is_default("left") and fresh.idle, {"src": fresh.source})
 	fresh.set_source("aim")
 	fresh.set_field("left", "roll", 5.0)
 	fresh.flush()
@@ -650,7 +652,7 @@ func _persistence_checks() -> void:
 	again.reset("left")
 	again.flush()
 	var cleared = _mkw(sp, P)
-	_check("source: Reset to default clears the saved source too", cleared.source == W.DEFAULT_SOURCE and cleared.is_default("left") and not cleared.active, {"src": cleared.source})
+	_check("source: Reset to default clears the saved source too", cleared.source == W.DEFAULT_SOURCE and cleared.is_default("left") and cleared.idle, {"src": cleared.source})
 	DirAccess.remove_absolute(sp)
 	# corrupt and out-of-range files: defaults, no crash
 	var junk := {
@@ -802,12 +804,14 @@ func _overlay_checks() -> void:
 
 func _lazy_checks() -> void:
 	await _frames(3) # the nodes the overlay checks freed are gone
+	fit.set_source("default")
+	await _frames(3)
 	var n0 := origin.get_child_count()
 	fit.set_source("grip")
 	_check("lazy: choosing a source builds the six pose nodes", fit._pose_nodes.size() == 2 and origin.get_child_count() == n0 + 6, {"n": origin.get_child_count() - n0})
 	fit.set_source("default")
 	await _frames(3)
-	_check("lazy: back on Today's with the triads off, they are freed again", fit._pose_nodes.is_empty() and origin.get_child_count() == n0, {"n": origin.get_child_count() - n0})
+	_check("lazy: back on the old mapping with the triads off, they are freed again", fit._pose_nodes.is_empty() and origin.get_child_count() == n0, {"n": origin.get_child_count() - n0})
 	fit.set_overlay(true)
 	_check("lazy: the triads alone build them", fit._pose_nodes.size() == 2, {})
 	fit.set_overlay(false)

@@ -171,7 +171,7 @@ func sample() -> Dictionary:
 
 
 ## The pose the wrist is built from: the source's own node when it has data, else the hand node's (aim) pose.
-func _wrist_pose(side: String, fallback: Transform3D) -> Transform3D:
+func wrist_pose(side: String, fallback: Transform3D) -> Transform3D:
 	var n = wrist_nodes.get(side)
 	if n != null and is_instance_valid(n) and (n as XRController3D).get_has_tracking_data():
 		return (n as XRController3D).global_transform
@@ -195,9 +195,9 @@ func _process(dt: float) -> void:
 	var rg: Transform3D = tracking["right"]
 	if wrist_fit != null and wrist_fit.active: # one cached boolean (false until a source other than Today's or an offset is set: then main's code runs unchanged); what the body is given is the grip frame after the source's geometry and the offsets; `tracking` (and what peers get as the head-and-hands record) stays the raw pose
 		if tracked & 1 != 0:
-			lg = wrist_fit.grip_for("left", _wrist_pose("left", lg))
+			lg = wrist_fit.grip_for("left", wrist_pose("left", lg))
 		if tracked & 2 != 0:
-			rg = wrist_fit.grip_for("right", _wrist_pose("right", rg))
+			rg = wrist_fit.grip_for("right", wrist_pose("right", rg))
 	if fault_swap_hands:
 		var tmp := lg
 		lg = rg

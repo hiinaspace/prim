@@ -301,7 +301,7 @@ func report() -> Dictionary:
 		var h := {"tracked": false, "pos_cm": 0.0, "rot_deg": 0.0, "probe": _probe_text.get(side, "")}
 		var node: XRController3D = rig.hand_nodes.get(side)
 		if node != null and node.get_has_tracking_data() and body != null and body.skeleton != null and body.ready_pose:
-			var target: Transform3D = wrist.wrist_for(side, node.global_transform)
+			var target: Transform3D = wrist.wrist_for(side, local_body.wrist_pose(side, node.global_transform))
 			var bone: Transform3D = body.bone_global(("Left" if side == "left" else "Right") + "Hand")
 			var d := bone.origin - target.origin
 			h["tracked"] = true
