@@ -319,13 +319,7 @@ func _size_shot(eye: float, n: String, report: Dictionary) -> void:
 	if not nb.adopt_model(m, true, 1.6, true):
 		_check("%s: the synthetic avatar was worn" % n, false)
 		return
-	nb.name = "Body"
-	nb.use_native_size()
-	var old = lb.body
-	lb.remove_child(old)
-	old.free()
-	lb.add_child(nb)
-	lb.body = nb
+	lb.set_body(nb)
 	await _frames(60)
 	for m2 in markers.values():
 		m2.visible = false

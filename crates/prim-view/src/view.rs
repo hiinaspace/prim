@@ -453,13 +453,19 @@ fn fit_height_rows(f: &FitInfo) -> Vec<Node> {
     let mut measure = button("fit.measure", if f.measuring { "Measuring..." } else { "Measure now" });
     if f.measuring {
         disable(&mut measure, Some("Hold still: it is measuring.".to_string()));
+    } else if !f.can_measure {
+        disable(&mut measure, Some("Needs a headset on and tracking.".to_string()));
     }
     let mut arm = on_off("fit.armfit", "Arm fit", f.arm_fit, Tone::Live);
     arm.tone = if f.arm_fit { Tone::Live } else { Tone::Normal };
     rows.push(row(1, vec![(measure, 1), (arm, 1)]));
     let k = if f.world_scale > 0.0 { f.world_scale } else { 1.0 };
     let (scale, tone) = if !f.height_set {
-        (format!("Height not set: using {:.0} cm. Stand up and press Measure now, or set it above.", FIT_HEIGHT_DEFAULT), Tone::Warn)
+        if f.can_measure {
+            (format!("Height not set: using {:.0} cm. Stand up and press Measure now, or set it above.", FIT_HEIGHT_DEFAULT), Tone::Warn)
+        } else {
+            (format!("Height not set: using {:.0} cm. Set it above.", FIT_HEIGHT_DEFAULT), Tone::Warn)
+        }
     } else if k < 0.98 {
         (format!("World scale {:.2}: a shorter avatar than you, so the room looks bigger.", k), Tone::Normal)
     } else if k > 1.02 {
@@ -468,7 +474,8 @@ fn fit_height_rows(f: &FitInfo) -> Vec<Node> {
         (format!("World scale {:.2}: the avatar and you are the same size.", k), Tone::Normal)
     };
     rows.push(row(2, vec![(label_node("fit.scale", &scale, tone), 1)]));
-    let note = if f.measure_note.is_empty() { "Measure while standing straight and looking ahead (100 to 220 cm).".to_string() } else { f.measure_note.clone() };
+    let idle = if f.can_measure { "Measure while standing straight and looking ahead (100 to 220 cm)." } else { "Measure now needs a headset on and tracking. Set the height above." };
+    let note = if f.measure_note.is_empty() { idle.to_string() } else { f.measure_note.clone() };
     rows.push(row(3, vec![(label_node("fit.measure.note", &note, if f.measuring { Tone::Info } else { Tone::Normal }), 1)]));
     let armtxt = if f.arm_fit { format!("Arms x{:.2} (0.90 to 1.10): the hands reach the controllers.", if f.arm_scale > 0.0 { f.arm_scale } else { 1.0 }) } else { "Arm fit off: the avatar's arms keep their own length.".to_string() };
     rows.push(row(4, vec![(label_node("fit.arms", &armtxt, Tone::Normal), 1)]));

@@ -89,7 +89,7 @@ var edit_side := "left"
 var path := "" # where it is saved ("" = beside prim-menu.json); tests point it elsewhere
 var last_error := "" # why the last load fell back (for tests and the log)
 var fault := "" # PRIM_FAULT as FitDebug read it (debug builds only): fit-roll-snap, fit-offset-noop, fit-no-mirror, fit-no-table, fit-default-axes,
-# fit-unbound-edit, fit-offset-unscaled, fit-height-unsaved, fit-height-noclamp, fit-idle-recompute, fit-unbound-save, fit-save-always, fit-save-follow, fit-load-whole, fit-source-unsaved, fit-no-commit-save, fit-fixed-tmp, fit-roll-moves-wrist, fit-unbound-mirror
+# fit-load-fallback, fit-unbound-edit, fit-offset-unscaled, fit-height-unsaved, fit-height-noclamp, fit-idle-recompute, fit-unbound-save, fit-save-always, fit-save-follow, fit-load-whole, fit-source-unsaved, fit-no-commit-save, fit-fixed-tmp, fit-roll-moves-wrist, fit-unbound-mirror
 var profile_override := {}: # test hook: side -> profile path, instead of asking the XRServer
 	set(v):
 		profile_override = v
@@ -552,11 +552,13 @@ func _load_dict(d: Dictionary) -> void:
 		arm_fit = d["arm_fit"]
 	var h = d.get("height_cm")
 	if h is float or h is int:
-		if is_finite(float(h)) and float(h) >= FitScale.MIN_EYE_CM and float(h) <= FitScale.MAX_EYE_CM:
-			height_cm = float(h)
+		if is_finite(float(h)) and (fault != "fit-load-fallback" or (float(h) >= FitScale.MIN_EYE_CM and float(h) <= FitScale.MAX_EYE_CM)): # the fault: the old behaviour, out of range falls back to the default
+			height_cm = clampf(float(h), FitScale.MIN_EYE_CM, FitScale.MAX_EYE_CM) # out of range clamps into the page's range; it never falls back to the default
 			height_set = true
+			if height_cm != float(h):
+				last_error = "height out of range, clamped"
 		else:
-			last_error = "height out of range" # a value that cannot be a person's eye height is dropped: the default stays
+			last_error = "height is not finite" # a value that is not a number at all is dropped: the default stays
 	elif h != null:
 		last_error = "bad height"
 	var offs = d.get("offsets")

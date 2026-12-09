@@ -41,6 +41,8 @@ const PX_PER_UNIT := 2.0 # texture pixels per logical unit of the panel (about 2
 const PRESS := 0.5
 const RELEASE := 0.4
 const MAX_RAY := 120.0
+const TestHook := preload("res://avatar/test_hook.gd")
+var _fault_cut: bool = TestHook.get_hook("PRIM_FAULT", TestHook.native_debug()) == "pointer-cutoff-unscaled" # test fault (debug builds only)
 const STUB := 0.6 # the laser's length when it points at nothing
 const OUTSIDE := Vector2(-4096, -4096) # a pointer position off the panel
 const KB_GAP := 0.02 # metres between the menu's lower edge and the keyboard's upper edge
@@ -304,7 +306,7 @@ func ray_hit(origin: Vector3, dir: Vector3, surf: Surf = null) -> Dictionary:
 	if d.z >= -0.000001:
 		return {}
 	var t := -o.z / d.z
-	if t < 0.0 or t > MAX_RAY:
+	if t < 0.0 or t > MAX_RAY * (1.0 if _fault_cut else world_k()): # the cutoff is on the person's own scale, like the visible stub
 		return {}
 	var p := o + d * t
 	var size: Vector2 = (sf.quad.mesh as QuadMesh).size

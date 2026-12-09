@@ -105,8 +105,17 @@ func setup(r, lb) -> void:
 	wrist.source_changed.connect(_on_wrist_source)
 	wrist.watch() # profiles bound later, controllers coming and going
 	local_body.wrist_fit = wrist
+	local_body.fit_changed.connect(_on_fit_changed)
 	_on_wrist_source()
 	_wake()
+
+
+## The body, the world scale or the arm scale changed (an avatar swap, a new height): an open mirror is sized and placed for the avatar it shows.
+func _on_fit_changed() -> void:
+	if _fault("mirror-no-refit"):
+		return
+	if mirror_on and mirror_root != null:
+		_place_mirror()
 
 
 # ---- the pose nodes: only while something needs them ------------------------------------------
@@ -387,7 +396,7 @@ func info() -> Dictionary:
 		"left": hands["left"], "right": hands["right"], "eye_tracked_m": eye["tracked_m"], "eye_avatar_m": eye["avatar_m"], "status": st,
 		"edit_side": wrist.edit_side, "link": wrist.link, "profile": wrist.profile_name(wrist.edit_side), "bound": wrist.is_bound(wrist.edit_side),
 		"roll_deg": u["roll"], "along_cm": u["along"], "across_cm": u["across"], "out_cm": u["out"],
-		"height_cm": wrist.height_cm, "height_set": wrist.height_set, "arm_fit": wrist.arm_fit, "measuring": local_body.measure.running,
+		"height_cm": wrist.height_cm, "height_set": wrist.height_set, "arm_fit": wrist.arm_fit, "measuring": local_body.measure.running, "can_measure": local_body.can_measure(),
 		"measure_note": local_body.measure.note, "world_scale": local_body.scale_k, "arm_scale": local_body.body.arm_scale if local_body.body != null else 1.0}
 
 

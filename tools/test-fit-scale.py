@@ -5,7 +5,7 @@
 # ///
 """Device scaling oracle (Fit round 3): no headset, no window, no daemon, no audio, no session bus.
 
-  tools/test-fit-scale.py [--fault control|scale-live-head|scale-off|loco-unscaled|fit-offset-unscaled|fit-height-unsaved|fit-height-noclamp|measure-norange|measure-nosteady|measure-shortwindow|arm-fit-noclamp|arm-fit-noop] [--godot BIN] [--bundle DIR] [--out DIR]
+  tools/test-fit-scale.py [--fault control|scale-live-head|scale-off|loco-unscaled|fit-offset-unscaled|fit-height-unsaved|fit-height-noclamp|measure-norange|measure-nosteady|measure-shortwindow|measure-untracked|measure-longframe|measure-desktop|fit-load-fallback|set-body-prescaled|k-clamp-narrow|near-floor|scale-every-frame|mirror-no-refit|pointer-cutoff-unscaled|arm-fit-noclamp|arm-fit-noop|arm-fit-bone-scale] [--godot BIN] [--bundle DIR] [--out DIR]
 
 Runs client/avatar/scale_test.gd under `godot --headless` with `--scale-report FILE` (see that file's header for the cases), then
 checks the report's numbers again from outside, restated here in plain Python: the world scale is the avatar's eye height over the
@@ -21,7 +21,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 FAULTS = ["scale-live-head", "scale-off", "loco-unscaled", "fit-offset-unscaled", "fit-height-unsaved", "fit-height-noclamp",
-          "measure-norange", "measure-nosteady", "measure-shortwindow", "arm-fit-noclamp", "arm-fit-noop"]
+          "measure-norange", "measure-nosteady", "measure-shortwindow", "measure-untracked", "measure-longframe", "measure-desktop",
+          "fit-load-fallback", "set-body-prescaled", "k-clamp-narrow", "near-floor", "scale-every-frame", "mirror-no-refit",
+          "pointer-cutoff-unscaled", "arm-fit-noclamp", "arm-fit-noop", "arm-fit-bone-scale"]
 ap = argparse.ArgumentParser()
 ap.add_argument("--fault", choices=["control"] + FAULTS)
 ap.add_argument("--godot")
@@ -72,7 +74,7 @@ def run(fault):
     bad = [f"godot: {c['name']}  {json.dumps(c['detail'])[:160]}" for c in r["checks"] if not c["pass"]]
     # the same numbers, from outside
     u = r.get("untouched", {})
-    if u and not near(u["k"], max(0.2, min(5.0, u["avatar_eye"] / 1.6)), 0.001):
+    if u and not near(u["k"], max(0.05 / 2.2, min(10.0, u["avatar_eye"] / 1.6)), 0.001):
         bad.append(f"untouched: k {u['k']} is not avatar eye {u['avatar_eye']} over 1.6")
     s = r.get("seated", {})
     if s and not (near(s["k_seated"], s["want"], 0.002) and near(s["k_standing"], s["want"], 0.002)):
@@ -92,6 +94,17 @@ def run(fault):
         sc = v["on"]["scale"]
         if not (0.9 - 5e-4 <= sc <= 1.1 + 5e-4):
             bad.append(f"arms {name}: scale {sc} outside 0.9 to 1.1")
+    for name, v in r.get("bends", {}).items():
+        if v["miss_m"] > 0.02 or abs(v["drawn"][0] - v["solver"][0]) > 0.002 or abs(v["drawn"][1] - v["solver"][1]) > 0.002:
+            bad.append(f"bends {name}: {v}")
+    if r.get("bends") is not None and len(r["bends"]) != 6:
+        bad.append(f"bends: {len(r['bends'])} cases, want 6")
+    for name, v in r.get("limits", {}).items():
+        near_want = max(0.001, min(1.0, 0.05 * v["k"]))
+        if abs(v["near"] - near_want) > 0.001:
+            bad.append(f"limits {name}: near {v['near']} for k {v['k']}")
+    if not (r.get("lifecycle") and r.get("idle") and r.get("mirror") and r.get("pointer")):
+        bad.append("report lacks lifecycle/idle/mirror/pointer")
     pr = r.get("peers", {})
     if pr and pr["size"] != 248:
         bad.append(f"peers: {pr}")

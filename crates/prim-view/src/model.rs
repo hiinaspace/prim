@@ -215,6 +215,8 @@ pub struct FitInfo {
     /// "Measure now" is running; `measure_note` is the line it (or its last result) has for the person.
     pub measuring: bool,
     pub measure_note: String,
+    /// "Measure now" is available: a headset is on and tracking the head. False on the desktop (nothing to measure there).
+    pub can_measure: bool,
     /// The world scale now applied (avatar eye height over the standing height; 1 on the desktop) and the arm scale (1 = none).
     pub world_scale: f64,
     pub arm_scale: f64,

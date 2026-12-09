@@ -43,6 +43,15 @@ var log_path := "" # test hook: one JSON line per datagram sent (the snapshot it
 var fault_bone_order := OS.get_environment("PRIM_FAULT") == "bone-order"
 var fault_swap_hands := OS.get_environment("PRIM_FAULT") == "swap-hands"
 var _acc := 0.0
+signal fit_changed # the body, the world scale or the arm scale changed
+var scale_recalcs := 0 # how many times the world scale and arm fit were worked out (they are only when an input changes; the oracle counts)
+var _scale_stale := true
+var _in_body := 0 # the inputs of the last calculation: the body's instance id and size, the saved height, XR on, the arm fit switch, the settings object
+var _in_ms := 0.0
+var _in_cm := -1.0
+var _in_xr := false
+var _in_arm := false
+var _in_wf := 0
 var scale_k := 1.0 # the world scale now applied to the tracked space (fit_scale.gd); 1 on the desktop
 var measure := FitScale.Measure.new() # the Fit page's "Measure now"
 var _sim_sized: Node3D = null # the body already sized to a stand-in person
@@ -68,12 +77,9 @@ func setup(r, c: PrimClient, mgr, ready_callable: Callable) -> void:
 	process_priority = 1000
 	_fault = TestHook.get_hook("PRIM_FAULT", debug_gate)
 	measure.fault = _fault
-	body = LocalAvatar.body_for(true, 1.6, true)
-	if body != null:
-		body.name = "Body"
-		body.use_native_size() # the avatar keeps its own size; the person's tracked space is scaled to it (fit_scale.gd)
-		add_child(body)
-		_apply_scale()
+	var first = LocalAvatar.body_for(true, 1.6, true)
+	if first != null:
+		set_body(first)
 	else:
 		push_error("local body: no avatar loaded: %s" % preload("res://avatar/alicia_loader.gd").last_error)
 	if LocalAvatar.notice != "":
@@ -89,6 +95,29 @@ func setup(r, c: PrimClient, mgr, ready_callable: Callable) -> void:
 		var who := OS.get_environment("PRIM_NAME")
 		if parts.size() == 1 or who.ends_with("-" + parts[1]):
 			start_drive(parts[0])
+
+
+## The one way a body becomes the local body (setup, an avatar swap, the Avatars page's replace_body): LocalBody owns the conversion, so
+## nobody can hand it a pre-scaled body. The avatar keeps its own size (use_native_size, whatever size the caller built it at), the old body
+## is freed, and the world scale and arm fit are worked out afresh for the new rig. Listeners (the Fit mirror) hear `fit_changed`.
+func set_body(nb: Node3D) -> void:
+	if nb == null or nb == body:
+		return
+	var old = body
+	if old != null:
+		if old.get_parent() == self:
+			remove_child(old)
+		old.free()
+	body = nb
+	body.name = "Body"
+	if _fault != "set-body-prescaled": # the fault: the body is taken as it came (a rig built at a person's height stays that size)
+		body.use_native_size() # the avatar keeps its own size; the person's tracked space is scaled to it (fit_scale.gd)
+	add_child(body)
+	_sim_sized = null
+	_fitted = false
+	_scale_stale = true
+	_apply_scale()
+	fit_changed.emit()
 
 
 ## A few seconds of plain words in front of the owner (the avatar they asked for could not be worn).
@@ -221,13 +250,32 @@ func _apply_scale() -> void:
 	if body == null or body.skeleton == null:
 		return
 	var cm: float = wrist_fit.height_cm if wrist_fit != null else FitScale.DEFAULT_EYE_CM
+	var xr := bool(rig.get("xr_active"))
+	var armfit: bool = wrist_fit == null or wrist_fit.arm_fit
+	var wfid: int = wrist_fit.get_instance_id() if wrist_fit != null else 0
+	# Only when an input changed (a cheap compare otherwise); the faults that read the live head or want it every frame skip the cache.
+	if not _scale_stale and _fault != "scale-live-head" and _fault != "scale-every-frame" and body.get_instance_id() == _in_body and body.model_scale == _in_ms and cm == _in_cm and xr == _in_xr and armfit == _in_arm and wfid == _in_wf:
+		return
+	_scale_stale = false
+	if _fault == "arm-fit-bone-scale":
+		for l in body.limbs:
+			l.fault_bone_scale = true
+	_in_body = body.get_instance_id()
+	_in_ms = body.model_scale
+	_in_cm = cm
+	_in_xr = xr
+	_in_arm = armfit
+	_in_wf = wfid
+	scale_recalcs += 1
 	var k := FitScale.world_scale(body.native_eye_height(), cm)
 	if _fault == "scale-live-head" and tracking.has("head"): # the old behaviour: the live head decides
 		k = FitScale.world_scale(body.native_eye_height(), maxf((tracking["head"] as Transform3D).origin.y, 0.5) * 100.0)
-	if not bool(rig.get("xr_active")) or _fault == "scale-off":
+	if _fault == "k-clamp-narrow": # the old limits
+		k = clampf(k, 0.2, 5.0)
+	if not xr or _fault == "scale-off":
 		k = 1.0
 	var arm := 1.0
-	if wrist_fit == null or wrist_fit.arm_fit:
+	if armfit:
 		arm = body.arm_fit_scale()
 		if _fault == "arm-fit-noclamp":
 			arm = clampf(FitScale.ARM_HALF_SPAN_PER_EYE * body.native_eye_height() - 0.5 * body.shoulder_w_ref, 0.1, 10.0) / maxf(body.arm_len_ref, 0.001)
@@ -239,8 +287,9 @@ func _apply_scale() -> void:
 		var o = rig.get("xr_origin")
 		if o is XROrigin3D:
 			(o as XROrigin3D).world_scale = k
-		if bool(rig.get("xr_active")) and rig.camera != null:
-			rig.camera.near = clampf(FitScale.NEAR_PLANE * k, 0.01, 0.2)
+		if xr and rig.camera != null:
+			rig.camera.near = clampf(FitScale.NEAR_PLANE * k, 0.01, 0.2) if _fault == "near-floor" else FitScale.near_plane(k)
+		fit_changed.emit()
 	if body.hand_k != k:
 		body.hand_k = k # also for a body that was swapped in after the scale was applied
 	if wrist_fit != null and wrist_fit.scale_k != k: # also when the settings object arrives after the first scale was applied
@@ -253,15 +302,40 @@ func _apply_scale() -> void:
 			body.arm_scale = arm
 		else:
 			body.set_arm_scale(arm)
+		fit_changed.emit()
 
 
-## "Measure now" from the Fit page: a short run that averages the head height while it is steady.
+## True when a headset is worn and tracking the head right now: XR is running AND the HMD's "head" tracker has a pose with data this frame
+## (a frozen pose after tracking loss has no tracking data, and does not count).
+func head_tracked() -> bool:
+	if not bool(rig.get("xr_active")) and _fault != "measure-desktop":
+		return false
+	var t := XRServer.get_tracker(&"head") as XRPositionalTracker
+	if t == null:
+		return false
+	var pose: XRPose = t.get_pose(&"default")
+	return pose != null and pose.has_tracking_data and pose.tracking_confidence != XRPose.XR_TRACKING_CONFIDENCE_NONE
+
+
+## Whether the Fit page may offer "Measure now": a headset on and tracked. On the desktop there is nothing to measure (the camera is
+## the avatar's own eye height), so it is off, and the saved height is never touched from there.
+func can_measure() -> bool:
+	return head_tracked()
+
+
+## "Measure now" from the Fit page: a short run that averages the head height while it is steady and tracked. Refused (and says why)
+## unless a headset is on and tracking the head.
 func measure_now() -> void:
+	if not can_measure():
+		measure.cancel()
+		measure.result = "untracked"
+		measure.note = "Measure needs your headset on and tracking. Nothing was changed."
+		return
 	measure.start()
 
 
 func _measure_done() -> void:
-	if measure.result == "ok" and wrist_fit != null:
+	if measure.result == "ok" and wrist_fit != null and (bool(rig.get("xr_active")) or _fault == "measure-desktop"): # never from the desktop
 		wrist_fit.set_height_cm(measure.cm)
 		wrist_fit.flush()
 
@@ -272,7 +346,7 @@ func _process(dt: float) -> void:
 		return
 	_apply_scale()
 	_fitted = true
-	if measure.running and measure.tick(dt, real_head()):
+	if measure.running and measure.tick(dt, real_head(), can_measure()):
 		_measure_done()
 	var flags: int = tracking["flags"]
 	var tracked := (1 if flags & PrimPose.FLAG_LEFT != 0 else 0) | (2 if flags & PrimPose.FLAG_RIGHT != 0 else 0)

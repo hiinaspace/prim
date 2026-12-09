@@ -693,6 +693,7 @@ fn the_fit_height_page_sets_the_height_measures_and_toggles_the_arm_fit() {
     f.height_cm = 172.0;
     f.height_set = true;
     f.arm_fit = true;
+    f.can_measure = true;
     f.world_scale = 0.8;
     f.arm_scale = 1.07;
     r.fit = Some(f);
@@ -724,12 +725,18 @@ fn the_fit_height_page_sets_the_height_measures_and_toggles_the_arm_fit() {
     u.world_scale = 1.0;
     r.fit = Some(u);
     let t = tree(&r, &p1());
-    assert!(t.find("fit.scale").unwrap().text.starts_with("Height not set: using 160 cm"));
+    assert_eq!(t.find("fit.scale").unwrap().text, "Height not set: using 160 cm. Set it above.", "no headset: no \"press Measure now\"");
     assert_eq!(ask("fit.armfit", &r), vec![Intent::FitArmFit { on: true }]);
+    // no headset on and tracking (the desktop): the button is off and a press asks for nothing
+    let t = tree(&r, &p1());
+    assert!(!t.find("fit.measure").unwrap().enabled, "Measure now is off without a tracked headset");
+    assert_eq!(ask("fit.measure", &r), vec![], "a press on the disabled button asks for nothing");
+    assert!(t.find("fit.measure.note").unwrap().text.contains("headset"));
     // while it measures the button says so and refuses a second press
     let mut m = fit_info();
     m.height_cm = 160.0;
     m.measuring = true;
+    m.can_measure = true;
     r.fit = Some(m);
     let t = tree(&r, &p1());
     assert!(!t.find("fit.measure").unwrap().enabled);

@@ -23,14 +23,25 @@ const DEFAULT_EYE_CM := 160.0 # an untouched install's standing eye height
 const MIN_EYE_CM := 100.0 # the range the page and "Measure now" accept
 const MAX_EYE_CM := 220.0
 const STEP_CM := 1.0
-const K_MIN := 0.2 # world scale limits (an avatar of about 0.3 m up to about 8 m)
-const K_MAX := 5.0
+const Guard := preload("res://avatar/avatar_guard.gd")
+## World scale limits: exactly what the avatar guard lets through (a rig's eye height 0.05 m to 10 m) over the page's range (1.0 m to 2.2 m),
+## so no avatar the loader accepts is silently given a different scale than its size asks for.
+const K_MIN := Guard.MIN_EYE_HEIGHT / (MAX_EYE_CM * 0.01)
+const K_MAX := Guard.MAX_EYE_HEIGHT / (MIN_EYE_CM * 0.01)
 const ARM_HALF_SPAN_PER_EYE := 0.45
 const ARM_FIT_MAX := 0.10
-const NEAR_PLANE := 0.05 # the XR camera's near plane at world scale 1
+const NEAR_PLANE := 0.05 # the XR camera's near plane at world scale 1: k x this, so 0.25 m at k = 5 and 0.5 m at the limit of 10
+const NEAR_MIN := 0.001 # the smallest near plane the camera takes
+const NEAR_MAX := 1.0
 
-## Measure now: a one second average, only while the head is steady, only when it lands in range.
+static func near_plane(k: float) -> float:
+	return clampf(NEAR_PLANE * k, NEAR_MIN, NEAR_MAX)
+
+## Measure now: a one second average, only while a headset is on and tracking the head every frame of it, only while the head is steady,
+## only when it lands in range.
 const MEASURE_SECONDS := 1.0
+const MIN_SAMPLES := 30 # a window needs this many frames as well as the time: one long frame is not a window
+const MAX_FRAME := 0.1 # a frame longer than this (a hitch) throws the window away and starts it over
 const STEADY_SPEED := 0.25 # m/s of the head, in real metres
 const STEADY_SPREAD := 0.03 # m: the height samples of the window stay within this of each other
 
@@ -56,7 +67,8 @@ static func arm_scale(avatar_eye: float, shoulder_w: float, arm_len: float) -> f
 
 
 ## One "Measure now" run. Feed it each frame with the head's real position (metres, the person's own scale: the camera's origin-local
-## position divided by the world scale); it says when it is done. `result` is then "ok" (cm holds the answer), "unsteady" or "range".
+## position divided by the world scale) and whether the head is tracked this frame; it says when it is done. `result` is then "ok" (cm
+## holds the answer), "unsteady", "range" or "untracked".
 class Measure extends RefCounted:
 	var running := false
 	var result := ""
@@ -77,25 +89,33 @@ class Measure extends RefCounted:
 		_ys = []
 		_have_last = false
 		_fast = false
-		note = "Stand (or sit) upright and look ahead. Hold still."
+		note = "Stand upright and look ahead. Hold still."
 
 	func cancel() -> void:
 		running = false
 		note = ""
 
 	## Returns true on the frame the run finishes.
-	func tick(dt: float, head: Vector3) -> bool:
+	func tick(dt: float, head: Vector3, tracked := true) -> bool:
 		if not running or dt <= 0.0:
 			return false
+		if not tracked and fault != "measure-untracked":
+			return _finish("untracked", 0.0)
 		if not head.is_finite():
 			return _finish("unsteady", 0.0)
+		if dt > MAX_FRAME and fault != "measure-longframe": # a hitch: what came before is not one steady second
+			_ys = []
+			_t = 0.0
+			_have_last = false
+			_fast = false
+			return false
 		if _have_last and head.distance_to(_last) / dt > STEADY_SPEED:
 			_fast = true
 		_last = head
 		_have_last = true
 		_ys.append(head.y)
 		_t += dt
-		if _t < (MEASURE_SECONDS * 0.1 if fault == "measure-shortwindow" else MEASURE_SECONDS):
+		if _t < (MEASURE_SECONDS * 0.1 if fault == "measure-shortwindow" else MEASURE_SECONDS) or (_ys.size() < MIN_SAMPLES and fault != "measure-longframe"):
 			return false
 		var lo := INF
 		var hi := -INF

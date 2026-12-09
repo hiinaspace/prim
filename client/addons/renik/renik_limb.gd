@@ -171,7 +171,11 @@ var mirror_factor: float = 1
 
 @export_range(0.0,10.0,0.01) var stretchiness: float = 0.0
 ## Prim: both segments (upper and lower) are this much longer than the rig's rest lengths (the arm fit); the leaf is as it was.
+## Longer or shorter segments (the arm fit): the bones between the upper bone and the leaf are moved, never scaled. The skeleton then draws
+## exactly the segment lengths the solver assumes, at any joint angle, and no bone (the hand and the fingers below it) gets a non-uniform
+## scale. The solver reads `length_scale` for the same two vectors the bone positions are made from, so the two cannot disagree.
 var length_scale: float = 1.0
+var fault_bone_scale := false # test fault (arm-fit-bone-scale, debug builds only): the old way, see _process_modification_with_delta
 
 # STATE: We're keeping a little bit of state now... kinda goes against the design, but it makes life easier so fuck it.
 var overflow_state: int = 0 # 0 means no twist overflow. -1 means underflow. 1 means overflow.
@@ -603,6 +607,25 @@ func is_valid_in_skeleton(skeleton: Skeleton3D) -> bool:
 	return curr != -1
 
 
+## Put the bones between the upper bone and the leaf at their rest offsets times `length_scale`. A skeleton modifier's pose changes last
+## one frame (the skeleton restores the user pose before the modifiers run again), so this is done every frame the scale is not 1.
+func _apply_lengths(skeleton: Skeleton3D) -> void:
+	if length_scale == 1.0 or skeleton == null:
+		return
+	var ids := PackedInt32Array()
+	ids.append_array(upper_extra_bone_ids)
+	ids.append(lower_id)
+	ids.append_array(lower_extra_bone_ids)
+	ids.append(leaf_id)
+	for id in ids:
+		skeleton.set_bone_pose_position(id, skeleton.get_bone_rest(id).origin * length_scale)
+
+
+## The two segment lengths the solver works with: upper bone to lower bone, lower bone to leaf (metres, in the skeleton's own space).
+func solver_lengths() -> Vector2:
+	return Vector2((upper_extra_bones * lower).origin.length() * length_scale, (lower_extra_bones * leaf).origin.length() * length_scale)
+
+
 func _process_modification_with_delta(_delta: float) -> void: # Godot 4.7: the delta-less virtual is no longer called
 	if not is_valid_in_skeleton(get_skeleton()):
 		return
@@ -610,6 +633,8 @@ func _process_modification_with_delta(_delta: float) -> void: # Godot 4.7: the d
 		return
 
 	var skeleton := get_skeleton()
+	if not fault_bone_scale:
+		_apply_lengths(skeleton)
 	var global_parent: Transform3D = skeleton.get_bone_global_pose(skeleton.get_bone_parent(upper_id))
 	var skel_inverse: Transform3D = skeleton.global_transform.affine_inverse()
 	var target_transform: Transform3D = (skel_inverse * target.global_transform).orthonormalized()
@@ -663,6 +688,7 @@ func _process_modification_with_delta(_delta: float) -> void: # Godot 4.7: the d
 			1.0, 1.0 + stretchiness)
 		if not is_finite(scl):
 			scl = 1.0
-		scl *= length_scale
+		if fault_bone_scale: # test fault (arm-fit-bone-scale, debug builds only): the old way, the upper bone stretched along its own Y
+			scl *= length_scale
 		skeleton.set_bone_pose_scale(upper_id, Vector3(1, scl, 1))
 		skeleton.set_bone_pose_scale(leaf_id, Vector3(1, 1 /scl, 1))
