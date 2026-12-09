@@ -938,8 +938,13 @@ async fn handle_request(
     // closed); the endpoint opens (if that fails the move is undone and the room stays closed);
     // the promotion is committed (status `promoted`); only then the token is minted.
     let parsed = req.to_command(unix_ms());
-    if let (Request::CreateInvite { req: id, relays, .. }, Some(sw), Ok(Some(_))) = (&req, net, &parsed) {
+    let promoting = matches!(&parsed, Ok(Some(_)));
+    if let (Request::CreateInvite { req: id, relays, .. }, Some(sw), true) = (&req, net, promoting) {
         let fail = |code: &str| ReplyJson::Error { code: code.into() };
+        // One Invite at a time through the whole sequence: a second one waits for the first to
+        // finish (and sees its promotion) or to undo it.
+        let lock = handle.invite_lock();
+        let _one = lock.lock().await;
         if let Err(code) = handle.check_invite(relays.clone()).await {
             let reply = fail(error_code(&code));
             return write_msg(wr, &Event::Reply { req: *id, reply }).await;
@@ -953,7 +958,19 @@ async fn handle_request(
             handle.unpromote().await;
             return write_msg(wr, &Event::Reply { req: *id, reply: fail("network") }).await;
         }
-        handle.commit_promotion().await;
+        if let Err(e) = handle.commit_promotion().await {
+            tracing::warn!("could not commit the room before inviting: {e}");
+            return write_msg(wr, &Event::Reply { req: *id, reply: fail("persist") }).await;
+        }
+        // Mint while still holding the lock, so a token never exists for a room whose promotion a
+        // later Invite could undo.
+        return match parsed {
+            Ok(Some(cmd)) => {
+                handle.local(client, cmd);
+                Ok(())
+            }
+            _ => Ok(()),
+        };
     }
     match parsed {
         Ok(Some(cmd)) => handle.local(client, cmd),

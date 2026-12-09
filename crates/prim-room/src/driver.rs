@@ -108,7 +108,7 @@ enum Ctl {
         reply: oneshot::Sender<Result<(), String>>,
     },
     CommitPromotion {
-        done: oneshot::Sender<()>,
+        done: oneshot::Sender<Result<(), String>>,
     },
     Unpromote {
         done: oneshot::Sender<()>,
@@ -127,9 +127,17 @@ pub struct DriverHandle {
     ctl: mpsc::UnboundedSender<Ctl>,
     next_client: Arc<AtomicU64>,
     queue: usize,
+    /// Held across the whole check, persist, open, commit and mint of an Invite on a closed room:
+    /// two Invites never interleave their promotion.
+    invite_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl DriverHandle {
+    /// The lock an Invite on a closed room holds from its check to its mint.
+    pub fn invite_lock(&self) -> Arc<tokio::sync::Mutex<()>> {
+        self.invite_lock.clone()
+    }
+
     /// A new local API session. The core sees `Attach` before anything else.
     pub fn attach(&self) -> (ClientId, mpsc::Receiver<ClientMsg>) {
         let client = self.next_client.fetch_add(1, Ordering::Relaxed);
@@ -177,11 +185,13 @@ impl DriverHandle {
     }
 
     /// The endpoint is open and the invite is going out: the promotion is final (status says so).
-    pub async fn commit_promotion(&self) {
+    /// Fails when there is no promotion to commit (the room must not be invited from then).
+    pub async fn commit_promotion(&self) -> Result<(), String> {
         let (done, rx) = oneshot::channel();
-        if self.ctl.send(Ctl::CommitPromotion { done }).is_ok() {
-            let _ = rx.await;
+        if self.ctl.send(Ctl::CommitPromotion { done }).is_err() {
+            return Err("the room is shutting down".into());
         }
+        rx.await.unwrap_or_else(|_| Err("the room is shutting down".into()))
     }
 
     /// Undo an uncommitted promotion: persist where it was before, and remove the directory the
@@ -328,6 +338,7 @@ impl<T: Transport> Driver<T> {
             ctl,
             next_client: Arc::new(AtomicU64::new(1)),
             queue: cfg.client_queue,
+            invite_lock: Arc::new(tokio::sync::Mutex::new(())),
         };
         let mut driver = Driver {
             room,
@@ -459,10 +470,14 @@ impl<T: Transport> Driver<T> {
                 let _ = reply.send(self.promote());
             }
             Ctl::CommitPromotion { done } => {
-                if let Some(p) = &mut self.promotion {
-                    p.committed = true;
-                }
-                let _ = done.send(());
+                let r = match &mut self.promotion {
+                    Some(p) => {
+                        p.committed = true;
+                        Ok(())
+                    }
+                    None => Err("the room was not saved".to_string()),
+                };
+                let _ = done.send(r);
             }
             Ctl::Unpromote { done } => {
                 self.unpromote();
@@ -784,6 +799,9 @@ impl<T: Transport> Driver<T> {
     }
 
     async fn finish(&mut self) {
+        // A promotion that was never committed (an Invite was interrupted by the shutdown): no
+        // token can exist for it, so the room goes back to where it was.
+        self.unpromote();
         if self.dirty_since.is_some() {
             self.persist_now();
         }

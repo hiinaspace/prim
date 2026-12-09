@@ -54,8 +54,33 @@ pub fn preflight(start: &Start, state_dir: Option<&Path>, resume_room: Option<Ro
         Start::Resume if !stored => bail!("nothing to resume: no room.bin in the state dir"),
         Start::Resume => {
             // The daemon decodes the saved room next: one that does not decode cannot be resumed.
-            let bytes = std::fs::read(room_bin.unwrap()).context("room.bin")?;
-            Persisted::decode(&bytes).map_err(|e| anyhow::anyhow!("room.bin: {e}"))?;
+            let room_bin = room_bin.unwrap();
+            let bytes = std::fs::read(&room_bin).context("room.bin")?;
+            let p = Persisted::decode(&bytes).map_err(|e| anyhow::anyhow!("room.bin: {e}"))?;
+            // The same files the daemon reads before it builds the room: a key that is not 32
+            // bytes or a counter that is not 4 cannot be resumed from.
+            let sibling = |n: &str| room_bin.with_file_name(n);
+            let secret = match std::fs::read(sibling("identity.key")) {
+                Ok(b) => <[u8; 32]>::try_from(b.as_slice()).map_err(|_| anyhow::anyhow!("identity.key is not 32 bytes"))?,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => [1u8; 32], // the daemon makes one
+                Err(e) => return Err(anyhow::Error::new(e).context("identity.key")),
+            };
+            let incarnation = match std::fs::read(sibling("incarnation")) {
+                Ok(b) => u32::from_le_bytes(<[u8; 4]>::try_from(b.as_slice()).map_err(|_| anyhow::anyhow!("incarnation is not 4 bytes"))?),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+                Err(e) => return Err(anyhow::Error::new(e).context("incarnation")),
+            };
+            // And the room itself, built the way `Room::resume` will build it (genesis, records,
+            // state), on a throwaway configuration.
+            let config = Config {
+                identity: Identity::from_secret(secret),
+                member_incarnation: incarnation.saturating_add(1),
+                daemon_incarnation: 1,
+                entropy_seed: [0u8; 32],
+                timing: Timing::default(),
+                caps: caps::R0,
+            };
+            Room::resume(config, p, now()).map_err(|e| anyhow::anyhow!("room.bin: {e}"))?;
             Ok(())
         }
         _ => Ok(()),

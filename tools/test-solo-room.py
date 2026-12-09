@@ -135,6 +135,8 @@ def main() -> int:
             session.wait(timeout=20)
         except subprocess.TimeoutExpired:
             session.kill()
+    kept = list((tmp / "state/prim/rooms").glob("*/room.bin"))
+    leftover = list((tmp / "xdg/prim").glob("solo-*"))
     checks = [
         ("in a room of one with no host or join step", r.get("in_room_unprompted") and r.get("members") == 1 and r.get("solo")),
         ("never showed the host/join screen, menu not forced open", not r.get("saw_choose_screen") and not r.get("menu_open_by_itself")),
@@ -142,6 +144,10 @@ def main() -> int:
         ("Load played, alone" if r.get("video_available") and a.media else "Load said why it did nothing",
          (r.get("playing") and r.get("members_while_playing") == 1) if r.get("video_available") and a.media else r.get("says_why")),
         ("Invite people produced an invite", r.get("invite_shown")),
+        # An invited room is kept like any room: in the rooms directory, and the runtime directory the
+        # solo room started in is gone again.
+        ("the invited room is kept in the rooms directory", bool(kept)),
+        ("the runtime directory of the solo room is gone after the Invite", not leftover),
         ("after the Invite the session's processes hold no socket beyond loopback" + (f" ({stray})" if stray else ""), not stray),
     ]
     bad = 0

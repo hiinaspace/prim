@@ -71,3 +71,28 @@ fn a_bad_token_is_refused_and_a_fresh_found_is_not() {
     assert_eq!(std::fs::read_dir(&d).unwrap().count(), 0, "preflight made something");
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// A room.bin that decodes but that `Room::resume` would refuse (no genesis), and the identity and
+/// incarnation files the daemon reads before it builds the room, are checked by preflight too.
+#[test]
+fn what_the_daemon_would_fail_to_resume_from_is_refused() {
+    use room_core::room::Persisted;
+    let d = dir("resume-deep");
+    let mut p = Persisted::decode(&a_saved_room()).unwrap();
+    p.records.clear();
+    std::fs::write(d.join("room.bin"), p.encode()).unwrap();
+    assert!(preflight(&Start::Resume, Some(&d), None).is_err(), "a room with no genesis passed");
+    std::fs::write(d.join("room.bin"), a_saved_room()).unwrap();
+    preflight(&Start::Resume, Some(&d), None).unwrap();
+    std::fs::write(d.join("identity.key"), [0u8; 5]).unwrap();
+    let e = preflight(&Start::Resume, Some(&d), None).unwrap_err().to_string();
+    assert!(e.contains("identity.key"), "{e}");
+    std::fs::write(d.join("identity.key"), [3u8; 32]).unwrap();
+    preflight(&Start::Resume, Some(&d), None).unwrap();
+    std::fs::write(d.join("incarnation"), [0u8; 3]).unwrap();
+    let e = preflight(&Start::Resume, Some(&d), None).unwrap_err().to_string();
+    assert!(e.contains("incarnation"), "{e}");
+    std::fs::write(d.join("incarnation"), 7u32.to_le_bytes()).unwrap();
+    preflight(&Start::Resume, Some(&d), None).unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+}

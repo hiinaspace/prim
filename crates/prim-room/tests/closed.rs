@@ -138,17 +138,33 @@ async fn closed_daemon(
     dir: &std::path::Path,
     relay_port: u16,
 ) -> (prim_room::daemon::Daemon, IrohTransport, std::path::PathBuf) {
-    closed_daemon_with(dir, cfg(relay_port), false).await
+    closed_daemon_with(dir, cfg(relay_port), Net::Open).await
 }
 
-/// As `closed_daemon`, with the transport's configuration; `fail_open` makes the opening itself
-/// fail (an offline relay) without any network at all.
+/// What the opening does (the net switch of a closed room), with no network involved.
+#[derive(Clone, Copy)]
+enum Net {
+    /// The transport's own `make_reachable`.
+    Open,
+    /// Fails at once (an offline relay).
+    Fail,
+    /// Never returns (a relay that never answers, until the daemon shuts down).
+    Hang,
+    /// Openings are made one at a time; the first waits 300 ms and fails, the rest succeed.
+    FirstFailsSlowly,
+}
+
+/// As `closed_daemon`, with the transport's configuration and what the opening does. The state
+/// home is always a scratch one under `dir` (a test daemon that promotes never writes into the
+/// user's own).
 async fn closed_daemon_with(
     dir: &std::path::Path,
     tcfg: IrohConfig,
-    fail_open: bool,
+    net: Net,
 ) -> (prim_room::daemon::Daemon, IrohTransport, std::path::PathBuf) {
     use prim_room::daemon::{Daemon, DaemonOpts, Start};
+    with_state_home(&dir.join("xdg-state"));
+    let gate = std::sync::Arc::new(tokio::sync::Mutex::new(0usize));
     let slot: std::sync::Arc<std::sync::Mutex<Option<IrohTransport>>> = Default::default();
     let slot2 = slot.clone();
     let socket = dir.join("room.sock");
@@ -157,9 +173,20 @@ async fn closed_daemon_with(
         socket: Some(socket.clone()),
         net: Some(std::sync::Arc::new(move || {
             let t = slot2.lock().unwrap().clone();
+            let gate = gate.clone();
             Box::pin(async move {
-                if fail_open {
-                    return Err("relay offline".to_string());
+                match net {
+                    Net::Fail => return Err("relay offline".to_string()),
+                    Net::Hang => std::future::pending::<()>().await,
+                    Net::FirstFailsSlowly => {
+                        let mut n = gate.lock().await;
+                        *n += 1;
+                        if *n == 1 {
+                            tokio::time::sleep(Duration::from_millis(300)).await;
+                            return Err("relay offline".to_string());
+                        }
+                    }
+                    Net::Open => {}
                 }
                 match t {
                     Some(t) => t.make_reachable().await.map_err(|e| e.to_string()),
@@ -265,8 +292,7 @@ async fn the_first_invite_persists_the_room_and_it_resumes_with_the_same_authori
     use prim_room::local::{Client, ReplyJson, Request};
     let _one = SERIAL.lock().await;
     let dir = scratch("promote");
-    with_state_home(&dir.join("xdg-state"));
-    let (daemon, _t, socket) = closed_daemon_with(&dir, loopback_cfg(), false).await;
+    let (daemon, _t, socket) = closed_daemon_with(&dir, loopback_cfg(), Net::Open).await;
     let mut c = Client::connect(&socket).await.unwrap();
     let before = status(&mut c).await;
     assert!(!before.promoted);
@@ -317,8 +343,8 @@ async fn a_failed_persist_fails_the_invite_and_leaves_the_room_closed_and_implic
     // A *file* where the state home should be: no rooms directory can be made under it.
     let blocked = dir.join("not-a-dir");
     std::fs::write(&blocked, b"x").unwrap();
+    let (daemon, t, socket) = closed_daemon_with(&dir, loopback_cfg(), Net::Open).await;
     with_state_home(&blocked);
-    let (daemon, t, socket) = closed_daemon_with(&dir, loopback_cfg(), false).await;
     let mut c = Client::connect(&socket).await.unwrap();
     let r = c.call(|req| Request::CreateInvite { req, expiry_in_ms: 0, relays: vec![] }).await.unwrap();
     assert!(matches!(&r, ReplyJson::Error { code } if code == "persist"), "{r:?}");
@@ -341,12 +367,11 @@ async fn a_failed_opening_leaves_no_half_state() {
     let _one = SERIAL.lock().await;
     let dir = scratch("promote-open");
     let home = dir.join("xdg-state");
-    with_state_home(&home);
     // A neighbour room that is not ours: it must survive untouched.
     let neighbour = home.join("prim/rooms/aaaa");
     std::fs::create_dir_all(&neighbour).unwrap();
     std::fs::write(neighbour.join("room.bin"), b"theirs").unwrap();
-    let (daemon, t, socket) = closed_daemon_with(&dir, loopback_cfg(), true).await;
+    let (daemon, t, socket) = closed_daemon_with(&dir, loopback_cfg(), Net::Fail).await;
     let mut c = Client::connect(&socket).await.unwrap();
     let r = c.call(|req| Request::CreateInvite { req, expiry_in_ms: 0, relays: vec![] }).await.unwrap();
     assert!(matches!(&r, ReplyJson::Error { code } if code == "network"), "{r:?}");
@@ -357,5 +382,65 @@ async fn a_failed_opening_leaves_no_half_state() {
     assert!(dir.join("state/room.bin").is_file(), "the solo dir lost the room");
     assert_eq!(status(&mut c).await.members.len(), 1);
     daemon.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Two Invites at once, the first opening failing after a wait and the second succeeding: the
+/// Invites are one at a time through promote, open, commit and mint, so one fails and undoes its
+/// promotion and the other promotes afresh and succeeds. Whenever a token is returned the room is
+/// in the rooms directory and status says promoted; no token is out for a room that is not saved.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_invites_at_once_never_mint_for_an_unsaved_room() {
+    use prim_room::local::{Client, ReplyJson, Request};
+    let _one = SERIAL.lock().await;
+    let dir = scratch("promote-two");
+    let (daemon, _t, socket) = closed_daemon_with(&dir, loopback_cfg(), Net::FirstFailsSlowly).await;
+    let mut a = Client::connect(&socket).await.unwrap();
+    let mut b = Client::connect(&socket).await.unwrap();
+    let mut probe = Client::connect(&socket).await.unwrap();
+    let room = status(&mut probe).await.room.unwrap();
+    let (ra, rb) = tokio::join!(
+        a.call(|req| Request::CreateInvite { req, expiry_in_ms: 0, relays: vec![] }),
+        b.call(|req| Request::CreateInvite { req, expiry_in_ms: 0, relays: vec![] }),
+    );
+    let replies = [ra.unwrap(), rb.unwrap()];
+    let tokens = replies.iter().filter(|r| matches!(r, ReplyJson::Invite { .. })).count();
+    let kept = dir.join("xdg-state/prim/rooms").join(&room).join("room.bin");
+    if tokens > 0 {
+        assert!(kept.is_file(), "a token was returned for a room that is not saved: {replies:?}");
+        assert!(status(&mut probe).await.promoted, "a token was returned for a room not marked promoted: {replies:?}");
+    }
+    assert_eq!(tokens, 1, "one invite fails with the relay, the other must succeed: {replies:?}");
+    assert!(replies.iter().any(|r| matches!(r, ReplyJson::Error { code } if code == "network")), "{replies:?}");
+    daemon.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A graceful shutdown while an Invite is still opening (nothing committed, so no token exists)
+/// puts the room back where it was: the rooms directory holds nothing of it and the solo state
+/// still does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutting_down_mid_invite_undoes_the_uncommitted_promotion() {
+    use prim_room::local::{Client, Request};
+    let _one = SERIAL.lock().await;
+    let dir = scratch("promote-shutdown");
+    let (daemon, _t, socket) = closed_daemon_with(&dir, loopback_cfg(), Net::Hang).await;
+    let mut c = Client::connect(&socket).await.unwrap();
+    let mut inviter = Client::connect(&socket).await.unwrap();
+    let room = status(&mut c).await.room.unwrap();
+    let hung = tokio::spawn(async move {
+        let _ = inviter.call(|req| Request::CreateInvite { req, expiry_in_ms: 0, relays: vec![] }).await;
+    });
+    let kept = dir.join("xdg-state/prim/rooms").join(&room);
+    let end = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !kept.join("room.bin").is_file() {
+        assert!(tokio::time::Instant::now() < end, "the invite never promoted");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(!status(&mut c).await.promoted, "promoted before the opening finished");
+    daemon.shutdown().await;
+    hung.abort();
+    assert!(!kept.exists(), "an uncommitted promotion outlived the shutdown: {:?}", entries(&dir.join("xdg-state/prim/rooms")));
+    assert!(dir.join("state/room.bin").is_file(), "the solo state was lost");
     let _ = std::fs::remove_dir_all(&dir);
 }
