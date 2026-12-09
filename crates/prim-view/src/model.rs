@@ -157,6 +157,29 @@ pub struct WatchInfo {
     pub spatial: bool,
 }
 
+/// One world the client can show (local to this client).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default)]
+pub struct WorldEntry {
+    pub id: String,
+    pub name: String,
+    /// One short line: what distinguishes it.
+    pub detail: String,
+}
+
+/// The world list and what loading is doing. None: this client has no world list, and the page is absent.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default)]
+pub struct WorldsInfo {
+    pub entries: Vec<WorldEntry>,
+    /// The id of the world on screen.
+    pub current: String,
+    /// The id being loaded in the background, "" when none.
+    pub loading: String,
+    /// "Loading X... 12 s", or why the last load failed, or "".
+    pub status: String,
+}
+
 /// Everything the owners last said, with when. `now_ms` is the host's monotonic clock.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
 #[serde(default)]
@@ -174,6 +197,8 @@ pub struct Reports {
     pub room: RoomInfo,
     /// None: this client cannot play video, and the theater page is absent.
     pub watch: Option<WatchInfo>,
+    /// None: this client has no world list, and the worlds page is absent.
+    pub worlds: Option<WorldsInfo>,
     /// What this host cannot do yet, by name: "devices", "media_volume", "voice_volume",
     /// "person_volume". Those controls are shown off, with the reason.
     pub unwired: Vec<String>,
@@ -263,6 +288,7 @@ pub enum Tab {
     Own,
     Volumes,
     Theater,
+    Worlds,
 }
 
 impl Tab {
@@ -272,6 +298,7 @@ impl Tab {
             Tab::Own => "own",
             Tab::Volumes => "volumes",
             Tab::Theater => "theater",
+            Tab::Worlds => "worlds",
         }
     }
 }
@@ -379,5 +406,7 @@ pub enum Intent {
     WatchSeek { secs: f64 },
     WatchToggle,
     WatchSpatial { on: bool },
+    /// Show this world (local to this client).
+    WorldChoose { id: String },
 }
 

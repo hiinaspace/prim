@@ -348,7 +348,25 @@ func _process(dt: float) -> void:
 
 # ---- the screen ----------------------------------------------------------------------
 
+## The world that holds the screen is about to be freed: forget the screen now, so nothing touches the freed mesh in the
+## quarter second before the next poll. (`_screen` is also checked with is_instance_valid wherever it is used.)
+func world_replacing() -> void:
+	_screen = null
+	_shown = false
+	if movie != null:
+		movie.world_replacing()
+
+
+## The new world is in the tree: bind to its screen and speakers at once (no wait for the poll).
+func world_changed() -> void:
+	_find_screen()
+	if movie != null:
+		movie.rescan()
+
 func _find_screen() -> void:
+	if _screen != null and not is_instance_valid(_screen):
+		_screen = null
+		_shown = false
 	var s := get_tree().get_first_node_in_group("prim_screen")
 	if s != _screen:
 		_screen = s
@@ -368,13 +386,16 @@ func _show_screen() -> void:
 		_mat.albedo_texture = tex
 		_mat.albedo_texture_force_srgb = true
 	(_screen as MeshInstance3D).material_override = _mat
+	var sl := _screen.get_node_or_null("ScreenLight") as AreaLight3D # a world that asks for a screen light (PrimWorld.add_screen_light)
+	if sl != null:
+		sl.area_texture = tex
 	_shown = true
 
 
 ## Where the screen is in window pixels, for the oracles: the bounding rect of its four
 ## corners as the camera sees them, or an empty Rect2 when it is not in view.
 func screen_rect(camera: Camera3D) -> Rect2:
-	if _screen == null or not (_screen is MeshInstance3D):
+	if _screen == null or not is_instance_valid(_screen) or not (_screen is MeshInstance3D):
 		return Rect2()
 	var mesh: Mesh = (_screen as MeshInstance3D).mesh
 	var aabb := mesh.get_aabb()
