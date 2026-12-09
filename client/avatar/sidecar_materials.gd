@@ -6,13 +6,15 @@ extends RefCounted
 ## cutout render priority, outline as next_pass), but reads the sidecar instead of a .mat file.
 ## Textures are read from `raw_dir` (the sidecar's "file" paths are relative to it). Nothing here is the avatar's data.
 
+const Guard := preload("res://avatar/avatar_guard.gd")
 const Classifier := preload("res://addons/liltoon_godot/importer/liltoon_classifier.gd")
 
 var sidecar: Dictionary
 var raw_dir: String
 var tex_cache: Dictionary = {}
 var report: Dictionary = {"matched": [], "unmatched_vrm_materials": [], "unused_sidecar_materials": [],
-	"unsupported_flags": {}, "cull": {}, "unknown_shader_names": [], "missing_texture_files": []}
+	"unsupported_flags": {}, "cull": {}, "unknown_shader_names": [], "missing_texture_files": [], "skipped_textures": 0, "skipped_by_reason": {}}
+var decoded_total := 0 # bytes of textures decoded so far (see Guard.MAX_DECODED_TOTAL)
 
 func _init(p_sidecar: Dictionary, p_raw_dir: String) -> void:
 	sidecar = p_sidecar
@@ -48,16 +50,44 @@ func _find_sidecar_mat(vrm_name: String) -> Variant:
 			return m
 	return null
 
+func _skip_tex(rel: String, why: String) -> Texture2D:
+	# Only a count and a fixed reason are logged: the file name comes from the owner's files.
+	report["skipped_textures"] += 1
+	report["skipped_by_reason"][why] = int(report["skipped_by_reason"].get(why, 0)) + 1
+	report["missing_texture_files"].append(rel)
+	tex_cache[rel] = null
+	push_warning("avatar: a texture named by the sidecar was skipped (%s)" % why)
+	return null
+
+
 func _load_tex(rel: String) -> Texture2D:
 	if tex_cache.has(rel):
 		return tex_cache[rel]
-	var p := raw_dir.path_join(rel)
-	var img := Image.load_from_file(p)
-	if img == null:
-		report["missing_texture_files"].append(rel)
-		tex_cache[rel] = null
-		return null
-	img.generate_mipmaps()
+	if tex_cache.size() >= Guard.MAX_TEXTURES:
+		return _skip_tex(rel, "too many textures")
+	var p := Guard.contained(raw_dir, rel)
+	if p == "":
+		return _skip_tex(rel, "outside the avatar folder")
+	var why := Guard.file_problem(p, Guard.MAX_TEXTURE_FILE_BYTES)
+	if why != "":
+		return _skip_tex(rel, why)
+	var bytes := FileAccess.get_file_as_bytes(p)
+	var info := Guard.image_info(bytes, p.get_extension().to_lower())
+	if info.is_empty():
+		return _skip_tex(rel, "format not supported")
+	var w: int = info["w"]
+	var h: int = info["h"]
+	if w <= 0 or h <= 0 or w > Guard.MAX_TEXTURE_SIDE or h > Guard.MAX_TEXTURE_SIDE or w * h > Guard.MAX_TEXTURE_PIXELS:
+		return _skip_tex(rel, "too large")
+	var cost := w * h * 4 * 4 / 3
+	if decoded_total + cost > Guard.MAX_DECODED_TOTAL:
+		return _skip_tex(rel, "too much memory together")
+	var img := Guard.decode(bytes, info["fmt"])
+	if img == null or img.get_width() != w or img.get_height() != h:
+		return _skip_tex(rel, "cannot decode")
+	decoded_total += cost
+	if not img.is_compressed() and not img.has_mipmaps():
+		img.generate_mipmaps()
 	var t := ImageTexture.create_from_image(img)
 	tex_cache[rel] = t
 	return t
@@ -104,7 +134,7 @@ func build(sm: Dictionary) -> ShaderMaterial:
 	report["cull"][sm["key"]] = {"_Cull": cull_v, "godot_cull_mode": ["cull_disabled", "UNSUPPORTED cull_front", "cull_back"][clampi(cull_v, 0, 2)],
 		"_OutlineCull": int(floats.get("_OutlineCull", 1)), "outline_pass": "cull_front (inverted hull)" if variant["outline"] else "none"}
 	if cull_v == 1:
-		push_warning("PRIMPROBE material %s uses _Cull=Front, not supported by liltoon-godot" % sm["key"])
+		push_warning("avatar: a material in the sidecar uses front-face culling, which is not supported")
 	mat.render_priority = -10 if variant["variant"] == "cutout" else 0
 	var mats: Array = [mat]
 	if variant["outline"]:

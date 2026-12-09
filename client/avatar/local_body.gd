@@ -151,7 +151,9 @@ func sample() -> Dictionary:
 			var o := 0 if side == "left" else 5
 			var grip := clampf(node.get_float("grip"), 0.0, 1.0)
 			var trig := clampf(node.get_float("trigger"), 0.0, 1.0)
-			var thumb := node.is_button_pressed("ax_button") or node.is_button_pressed("by_button") or node.is_button_pressed("primary_touch")
+			# the thumb is up when it rests on a face button or the stick (the touch sensors, not the
+			# clicks: posing the hand must not press anything)
+			var thumb := node.is_button_pressed("ax_touch") or node.is_button_pressed("by_touch") or node.is_button_pressed("primary_touch")
 			curls[o] = 0.7 if thumb else 0.0
 			curls[o + 1] = trig
 			curls[o + 2] = grip

@@ -21,6 +21,70 @@ let
   noGit = dir: fs.fileFilter (f: f.name != ".git") dir;
   mpvPkgs = libmpv-zero.packages.${system};
 
+  # ---- the portable baseline: the glibc every shipped ELF file may ask of the host, and the
+  # libraries a shipped file may expect the host to supply (the glibc family, ALSA, libstdc++/libgcc for
+  # prebuilt Steam Audio). Everything else is bundled or linked statically.
+  glibcFloor = "2.34";
+  # One list, two uses: the glibc family is what both gates allow. The Rust binaries also link libasound
+  # (voice capture and playback through cpal); the engine does not link it (it dlopens what it needs), so a
+  # libasound dependency appearing on the engine is a finding. The table is in docs/PACKAGING.md.
+  glibcLibs = "libc.so.6,libm.so.6,libdl.so.2,libpthread.so.0,librt.so.1,ld-linux-x86-64.so.2";
+  engineLibs = glibcLibs;
+  hostLibs = "${glibcLibs},libasound.so.2";
+  # The engine's other shipped property, used by the standalone gate and by package-portable on the packaged
+  # binary: no exported libstdc++/cxxabi symbol (they would interpose on the host libstdc++).
+  # The check reads the dynamic symbols with the same fail-closed reader as the floor gate (not nm: an empty nm
+  # listing passed); an engine that yields no defined symbols fails.
+  engineExportCheck = bin: report: ''
+    python3 -I ${portableFloorSrc}/tools/check-portable-package.py --export-check ${bin} | tee -a ${report}
+  '';
+
+  # ---- Godot's build SDK (nix/sdk.nix) and its gate: a C and a C++ program built inside the sandbox
+  # with it ask for glibc 2.34 at most, have no libstdc++ dependency (it is static), and the checker
+  # accepts them at the floor. The same check run on a nixpkgs-built hello fails, so it does discriminate.
+  godot-sdk = import ./sdk.nix { inherit pkgs; };
+  sdk-hello-check = pkgs.runCommand "godot-sdk-hello-check" { nativeBuildInputs = [ pkgs.python3 ]; } ''
+    mkdir -p tree $out
+    cat > hello.c <<'EOT'
+    #define _GNU_SOURCE
+    #include <stdio.h>
+    #include <math.h>
+    #include <pthread.h>
+    #include <dlfcn.h>
+    int main(int argc, char **argv) { printf("hello %f %p\n", sqrt((double)argc), dlsym(RTLD_DEFAULT, "puts")); return 0; }
+    EOT
+    cat > hello.cc <<'EOT'
+    #include <iostream>
+    #include <string>
+    #include <vector>
+    #include <thread>
+    #include <map>
+    #include <memory>
+    int main() { std::map<std::string, std::vector<int>> m; m["a"].push_back(1); auto p = std::make_unique<int>(3);
+      std::thread t([&]{ std::cout << "hello " << m.size() << *p << "\n"; }); t.join(); try { throw std::runtime_error("x"); } catch (const std::exception &e) { std::cout << e.what(); } return 0; }
+    EOT
+    ${godot-sdk}/bin/${godot-sdk.triple}-gcc -O2 -o tree/hello-c hello.c -ldl -lm
+    ${godot-sdk}/bin/${godot-sdk.triple}-g++ -O2 -static-libgcc -static-libstdc++ -o tree/hello-cxx hello.cc -pthread
+    python3 -I ${floorSrc}/tools/check-glibc-floor.py tree --floor ${glibcFloor} --glibcxx-floor 0 --cxxabi-floor 0 --allow-needed ${hostLibs} \
+      --expect hello-c --expect hello-cxx | tee $out/report.txt
+  '';
+
+  # ---- the portable engine (nix/engine-portable.nix) and its gate: the editor binary asks the
+  # host for glibc 2.34 at most, depends on the glibc family only (every other library is dlopen'd),
+  # carries no libstdc++ version tags and exports no libstdc++ symbol (the prebuilt Steam Audio library
+  # loads the host's libstdc++.so.6, and a static copy exporting the same names would interpose on it).
+  godot-prim-portable = import ./engine-portable.nix { inherit pkgs; sdk = godot-sdk; };
+  # Same engine without link-time optimisation: a quick way (minutes, little memory) to see that the
+  # SDK toolchain and the flags work, for iterating on a build host. Not shipped.
+  godot-prim-portable-nolto = import ./engine-portable.nix { inherit pkgs; sdk = godot-sdk; extraFlags = [ "lto=none" ]; };
+  engine-floor-check = pkgs.runCommand "godot-prim-portable-floor-check" { nativeBuildInputs = [ pkgs.python3 ]; } ''
+    mkdir -p tree $out
+    cp ${godot-prim-portable}/libexec/${godot-prim-portable.binary} tree/
+    python3 -I ${floorSrc}/tools/check-glibc-floor.py tree --floor ${glibcFloor} --glibcxx-floor 0 --cxxabi-floor 0 \
+      --allow-needed ${engineLibs} --expect ${godot-prim-portable.binary} | tee $out/report.txt
+    ${engineExportCheck "tree/${godot-prim-portable.binary}" "$out/report.txt"}
+  '';
+
   # ---- sources
   engineSrc = fs.toSource {
     root = ./..;
@@ -65,6 +129,8 @@ let
     ];
   };
   # The last step (pack, revision, check-no-nix) has its own tools: editing them leaves `binaries` alone.
+  floorSrc = fs.toSource { root = ./..; fileset = ../tools/check-glibc-floor.py; };
+  portableFloorSrc = fs.toSource { root = ./..; fileset = fs.unions [ ../tools/check-glibc-floor.py ../tools/check-portable-package.py ]; };
   stampSrc = fs.toSource { root = ./..; fileset = ../tools/package-stamp.py; };
   finishSrc = fs.toSource { root = ./..; fileset = fs.unions [ ../tools/package-finish.py ../tools/check-no-nix.py ]; };
 
@@ -163,12 +229,76 @@ let
       cargoExtraArgs = "--locked -p prim";
       PRIM_PACKAGE_VERSION = version;
     });
+
+    # ---- the same Rust, linked for an old glibc (portable baseline R1).
+    # cargo-zigbuild links with zig against the glibc named by the target suffix, so the binaries ask
+    # the host for symbol versions up to `glibcFloor` only and use the host's glibc at run time.
+    # tools/check-glibc-floor.py proves it (portable-floor-check below). libasound comes from the nix
+    # store at link time only (it is a host library at run time, see hostLibs); the store copy was
+    # built against a newer glibc, so the linker's shared-library undefined check is off.
+    zigTarget = "x86_64-unknown-linux-gnu.${glibcFloor}";
+    zigCommon = rustCommon // {
+      nativeBuildInputs = rustCommon.nativeBuildInputs ++ [ p.zig p.cargo-zigbuild ];
+      LIBOPUS_STATIC = "1";
+      CMAKE_POLICY_VERSION_MINIMUM = "3.5";
+      postUnpack = rustCommon.postUnpack + ''
+        export RUSTFLAGS="$RUSTFLAGS -C link-arg=-Wl,--allow-shlib-undefined"
+        export ZIG_GLOBAL_CACHE_DIR="$TMPDIR/zig-global" ZIG_LOCAL_CACHE_DIR="$TMPDIR/zig-local" HOME="$TMPDIR"
+        # The bundled opus is C, compiled by `zig cc` through the cc/cmake crates: zig does not read the nix
+        # wrapper's NIX_CFLAGS_COMPILE, so its __FILE__ strings need the remap in CFLAGS (the builder directory,
+        # and its resolved name, would otherwise be compiled into prim and libprim_native.so; check-no-nix fails on it).
+        export CFLAGS="''${CFLAGS:-} -ffile-prefix-map=$NIX_BUILD_TOP=/build -ffile-prefix-map=$(realpath "$NIX_BUILD_TOP")=/build"
+      '';
+    };
+    zigBuild = pkgsArg: "cargo zigbuild --release --locked --target ${zigTarget} ${pkgsArg}";
+    zigDeps = craneLib.buildDepsOnly (zigCommon // {
+      inherit dummySrc;
+      pname = "prim-deps-portable";
+      version = "0";
+      buildPhaseCargoCommand = zigBuild "-p prim -p prim_native";
+      cargoCheckCommand = "true";
+    });
+    portable-prim-native = craneLib.buildPackage (zigCommon // {
+      cargoArtifacts = zigDeps;
+      pname = "prim-native-portable";
+      version = "0";
+      buildPhaseCargoCommand = zigBuild "-p prim_native";
+      doInstallCargoArtifacts = false;
+      doNotPostBuildInstallCargoBinaries = true;
+      installPhaseCommand = ''
+        mkdir -p $out/lib
+        cp target/x86_64-unknown-linux-gnu/release/libprim_native.so $out/lib/
+      '';
+    });
+    portable-prim = craneLib.buildPackage (zigCommon // {
+      cargoArtifacts = zigDeps;
+      pname = "prim-portable";
+      version = "0";
+      buildPhaseCargoCommand = zigBuild "-p prim";
+      doInstallCargoArtifacts = false;
+      doNotPostBuildInstallCargoBinaries = true;
+      PRIM_PACKAGE_VERSION = version;
+      installPhaseCommand = ''
+        mkdir -p $out/bin
+        cp target/x86_64-unknown-linux-gnu/release/prim $out/bin/
+      '';
+    });
+    # The gate: every ELF file of the portable Rust outputs needs at most glibc `glibcFloor` and depends
+    # only on the host libraries listed. (A copy, not a link: the checker does not follow symlinks.)
+    portable-floor-check = p.runCommand "prim-portable-floor-check" { nativeBuildInputs = [ p.python3 ]; } ''
+      mkdir -p tree $out
+      cp ${portable-prim}/bin/prim tree/prim
+      cp ${portable-prim-native}/lib/libprim_native.so tree/libprim_native.so
+      python3 -I ${floorSrc}/tools/check-glibc-floor.py tree --floor ${glibcFloor} --allow-needed ${hostLibs} \
+        --expect prim --expect libprim_native.so | tee $out/report.txt
+    '';
   };
 
-  release = { version ? "0.4.0-dev", sourceRev ? (self.rev or self.dirtyRev or "dirty"), shipPkgs ? pkgs, shipMpvPkgs ? mpvPkgs }: rec {
+  release = { version ? "0.4.0-dev", sourceRev ? (self.rev or self.dirtyRev or "dirty"), shipPkgs ? pkgs, shipMpvPkgs ? mpvPkgs, portableEngine ? godot-prim-portable }: rec {
     dev = pieces { p = pkgs; mpv = mpvPkgs; inherit version; };
     ship = pieces { p = shipPkgs; mpv = shipMpvPkgs; inherit version; };
     inherit (dev) godot-prim video prim-native prim;
+    inherit (ship) portable-prim portable-prim-native portable-floor-check;
 
     content = pkgs.runCommand "prim-content" {
       nativeBuildInputs = with pkgs; [ python3 patchelf binutils glibc.bin ];
@@ -189,6 +319,32 @@ let
       cp -r "$TMPDIR/tree" $out
     '';
 
+    # The package with the portable pieces (R3 of the baseline plan): Rust linked at glibc 2.34 (zig), the
+    # SDK-built engine; the video runtime is still the nixpkgs one until the video round. Same assembly
+    # tool and the same finish step as `package`. Not yet the shipped output.
+    binaries-portable = pkgs.runCommand "prim-binaries-portable-${version}" {
+      nativeBuildInputs = with pkgs; [ python3 patchelf binutils glibc.bin ];
+    } ''
+      mkdir rel
+      ln -s ${ship.portable-prim}/bin/prim rel/prim
+      ln -s ${ship.portable-prim-native}/lib/libprim_native.so rel/libprim_native.so
+      python3 -I ${toolsSrc}/tools/package-prim.py --layer binaries --release rel --engine ${portableEngine} --portable-engine \
+        --compat-lib ${ship.compat}/lib/libprim-compat.so \
+        --mpv ${ship.video}/mpv --video-ext ${ship.video}/bin --version ${version} --out "$TMPDIR/tree"
+      cp -r "$TMPDIR/tree" $out
+    '';
+    # The floor is checked on what ships: the Rust binaries and the engine as they sit in the finished package
+    # (after the interpreter and RUNPATH were rewritten), so a package cannot exist without having passed, and
+    # a `portableEngine` override is checked in place of the default. The video runtime in the same tree is held
+    # to its own floor in a later round, which is why only these three files are in scope.
+    package-portable = pkgs.runCommand "prim-linux-portable-${version}" {
+      nativeBuildInputs = with pkgs; [ python3 binutils patchelf glibc.bin ];
+    } ''
+      python3 -I -c 'from compression import zstd'
+      python3 -I ${finishSrc}/tools/package-finish.py ${binaries-portable} $out --pck ${content}/prim.pck
+      python3 -I ${portableFloorSrc}/tools/check-portable-package.py $out --floor ${glibcFloor} --host-libs ${hostLibs} --engine-libs ${engineLibs}  # floor, host libraries and engine exports, on the finished tree
+    '';
+
     # check-no-nix must be able to decode every packed member: this python has compression.zstd.
     package = pkgs.runCommand "prim-linux-${version}" {
       nativeBuildInputs = with pkgs; [ python3 binutils patchelf glibc.bin ];
@@ -205,7 +361,9 @@ let
   default = release { };
 in {
   packages.${system} = {
-    inherit (default) godot-prim video prim prim-native content binaries package package-stamped;
+    inherit godot-sdk sdk-hello-check godot-prim-portable godot-prim-portable-nolto engine-floor-check;
+    inherit (default) binaries-portable package-portable;
+    inherit (default) godot-prim video prim prim-native content binaries package package-stamped portable-prim portable-prim-native portable-floor-check;
   };
   lib.${system}.release = release;
 }

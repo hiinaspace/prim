@@ -106,7 +106,9 @@ fn activate(ui: &mut UiState, r: &Reports, id: &str, out: &mut Vec<Intent>) {
         }
         _ => {}
     }
-    let tree = view(r, ui);
+    // The microphone toggle works from any page (a controller button presses it with another page
+    // showing), so its node is looked up as the Your voice page lays it out.
+    let tree = if id == "voice.mic" { view(r, &UiState { tab: Tab::Own, ..ui.clone() }) } else { view(r, ui) };
     let Some(node) = tree.find(id) else { return };
     if !node.enabled {
         let why = node.disabled_reason.clone().unwrap_or_else(|| "That isn't available right now.".into());
@@ -211,7 +213,9 @@ pub fn adopt(ui: &mut UiState, r: &Reports) {
 }
 
 fn set_value(ui: &mut UiState, r: &Reports, id: &str, value: f64, out: &mut Vec<Intent>) {
-    let tree = view(r, ui);
+    // The microphone toggle works from any page (a controller button presses it with another page
+    // showing), so its node is looked up as the Your voice page lays it out.
+    let tree = if id == "voice.mic" { view(r, &UiState { tab: Tab::Own, ..ui.clone() }) } else { view(r, ui) };
     let Some(node) = tree.find(id) else { return };
     if !node.enabled {
         let why = node.disabled_reason.clone().unwrap_or_default();
@@ -244,7 +248,9 @@ fn set_value(ui: &mut UiState, r: &Reports, id: &str, value: f64, out: &mut Vec<
 }
 
 fn select(ui: &mut UiState, r: &Reports, id: &str, option: String, out: &mut Vec<Intent>) {
-    let tree = view(r, ui);
+    // The microphone toggle works from any page (a controller button presses it with another page
+    // showing), so its node is looked up as the Your voice page lays it out.
+    let tree = if id == "voice.mic" { view(r, &UiState { tab: Tab::Own, ..ui.clone() }) } else { view(r, ui) };
     let Some(node) = tree.find(id) else { return };
     if !node.enabled {
         let why = node.disabled_reason.clone().unwrap_or_default();
