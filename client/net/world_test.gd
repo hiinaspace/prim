@@ -12,6 +12,10 @@ var session
 var role := ""
 var dir := ""
 var checks: Array = []
+## The worlds the switcher actually installed, with whether the client was in the room at that moment. A client sitting in its
+## own local world before it joins (the default, or its saved choice) is expected and is not a failure; what must not happen is
+## an install while in the room that is not the room's world.
+var installs: Array = []
 
 
 func run(main, r: String, d: String) -> void:
@@ -74,7 +78,13 @@ func _settled(secs: float) -> String:
 	return last
 
 
+func _in_room_installs() -> Array:
+	return installs.filter(func(i): return i.in_room).map(func(i): return i.id)
+
+
 func _go() -> void:
+	await get_tree().process_frame
+	app.view.world_changed.connect(func(): installs.append({"id": _world(), "in_room": session.phase == "in_room"}))
 	match role:
 		"a": await _host()
 		_: await _member()
@@ -135,6 +145,7 @@ func _host() -> void:
 	_drop("late.json", {"world": wa})
 	var c: Dictionary = await _read("c.s4.json", 60.0)
 	_check("a: a late joiner landed in the room's current world", c.get("world", "") == wa and wa != "", {"c": c, "room": wa})
+	_check("a: and installed no other world once in the room", c.get("installs", []) == [wa], c)
 	# 5. b's daemon dies and b resumes the room while a picks a new world: b must land in it, no stale or default bounce
 	_drop("rc.start.json", {})
 	await _read("b.rc.down.json", 60.0)
@@ -144,7 +155,7 @@ func _host() -> void:
 	_drop("rc.pick.json", {"world": want})
 	var rb: Dictionary = await _read("b.rc.json", 90.0)
 	_check("a: b came back and landed in the room's current world", rb.get("world", "") == want, rb)
-	_check("a: b saw only that world after it came back (no stale record, no default)", rb.get("history", []) == [want] or rb.get("history", []) == [wa, want], rb)
+	_check("a: b installed exactly the room's world after it came back (no stale world, no default)", rb.get("installs", []) == [want], rb)
 	_drop("done.json", {})
 	await get_tree().create_timer(1.0).timeout
 
@@ -163,7 +174,9 @@ func _member() -> void:
 		var want: String = (await _read("late.json", 5.0)).get("world", "")
 		await _wait(func(): return _world() == want, 30.0)
 		_check("c: lands in the room's current world, not the default", _world() == want and want != "greybox", {"world": _world(), "want": want})
-		_drop("c.s4.json", {"world": _world()})
+		await get_tree().create_timer(2.0).timeout
+		_check("c: the only world installed after it was in the room is the room's", _in_room_installs() == [want], {"installs": installs})
+		_drop("c.s4.json", {"world": _world(), "installs": _in_room_installs()})
 		await _read("done.json", 60.0)
 		return
 	var ok1: bool = await _wait(func(): return _world() == "x", 30.0)
@@ -203,16 +216,16 @@ func _reconnect(h: Dictionary) -> void:
 	await _wait(func(): return session.phase != "in_room", 30.0)
 	_drop("b.rc.down.json", {})
 	var want: String = (await _read("rc.pick.json", 60.0)).get("world", "")
-	var history := []
-	app.world_sync.room_world_changed.connect(func(id): history.append(id))
+	await _wait(func(): return app.view.switcher.state == "idle", 20.0) # the local world it fell back to on leaving
+	installs.clear()
 	var ready := [false]
 	session.call_session("resume", room, ["--peer-addr", "%s=127.0.0.1:%d" % [h["key"], h["port"]]], func(_r): ready[0] = true)
 	await _wait(func(): return session.phase == "in_room" and session.me != "", 60.0)
 	var landed: bool = await _wait(func(): return _world() == want, 40.0)
 	await get_tree().create_timer(2.0).timeout
 	_check("b: resumed the room and landed in the room's current world", landed and session.phase == "in_room", {"world": _world(), "want": want, "phase": session.phase})
-	_check("b: no bounce through the default world", not history.has("greybox"), {"history": history})
-	_drop("b.rc.json", {"world": _world(), "history": history})
+	_check("b: the only world installed after resuming is the room's, with no intermediate one", _in_room_installs() == [want], {"installs": installs})
+	_drop("b.rc.json", {"world": _world(), "installs": _in_room_installs()})
 
 
 func _finish() -> void:

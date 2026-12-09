@@ -344,6 +344,8 @@ func _load_view() -> void:
 	view.set_script(script)
 	add_child(view)
 	view.setup(model, not xr_active, world_sync != null and world_sync.is_in_room())
+	if world_sync != null:
+		view.sync_ok = world_sync.room_synced
 	view.world_replacing.connect(_on_world_replacing)
 	view.world_changed.connect(_on_world_changed)
 	if world_sync != null and world_sync.announced != "":
@@ -383,7 +385,7 @@ func choose_world(id: String) -> void:
 			why = "%s is only on this machine and cannot be shared with the room." % e.get("name", id)
 		else:
 			why = world_sync.choose(id)
-		view.room_note = why
+		view.set_pick_note(why, "unavailable" if not world_sync.room_synced() else "refused")
 		return
 	view.choose_world(id)
 

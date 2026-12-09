@@ -103,7 +103,6 @@ func _run() -> void:
 	check("the old screen is gone and nothing holds it", not is_instance_valid(old_screen))
 
 	# the room-driven switches said so, and a refused write is visible too
-	r.room_moved = ""
 	r.follow_room_world("x")
 	await _until(func(): return r.switcher.current_id == "x")
 	check("a room-driven switch shows 'The room moved to X.'", str(r.worlds_report().status).begins_with("The room moved to ")
@@ -118,6 +117,49 @@ func _run() -> void:
 	r.leave_room()
 	check("leaving the room restores the saved local world", await _until(func(): return r.switcher.current_id == "x"), r.switcher.current_id)
 	check("with no room the room's notices are gone", str(r.worlds_report().status) == "", str(r.worlds_report().status))
+
+	# leaving retires everything of the room's: notes and a failed room load
+	r.follow_room_world("x")
+	r.set_pick_note("The room did not accept the change (denied).", "refused")
+	r.switcher.status = "Could not load Y: broken. Still in X."
+	r.leave_room()
+	check("leaving clears a refusal note and a failed room load's status", str(r.worlds_report().status) == "" and r.room_notice() == "", str(r.worlds_report().status))
+	await _until(func(): return r.switcher.state == "idle")
+
+	# notice sequence 1: "not available yet" goes when the room is synced, with no other event
+	var synced := [false]
+	r.sync_ok = func(): return synced[0]
+	r.follow_room_world("x")
+	r.set_pick_note("Picking a world is not available yet: still syncing with the room.", "unavailable")
+	check("not available yet shows while unsynced", "not available yet" in r.room_notice(), r.room_notice())
+	synced[0] = true
+	check("and clears once synced", r.room_notice() == "", r.room_notice())
+	r.leave_room()
+	await _until(func(): return r.switcher.state == "idle")
+
+	# notice sequence 2: 'moved to Y' while Y loads, then the room returns to the displayed world: no stale 'moved'
+	r.follow_room_world("x")
+	await _until(func(): return r.switcher.current_id == "x" and r.switcher.state == "idle")
+	r.follow_room_world("y")
+	check("moved-to shows while the world loads", r.room_notice().begins_with("The room moved to "), r.room_notice())
+	r.follow_room_world("x")
+	check("the room going back to the displayed world retires 'moved to Y'", r.room_notice() == "", r.room_notice())
+	await _until(func(): return r.switcher.state == "idle")
+	check("and the superseded load did not change the displayed world", r.switcher.current_id == "x", r.switcher.current_id)
+
+	# notice sequence 3: 'Staying in' follows the world actually on screen, and a load for a world the room left is dropped
+	r.follow_room_world("y")
+	r.follow_room_world("ghost")
+	await _until(func(): return r.switcher.state == "idle")
+	var xname: String = str(Catalog.find(r.catalog, "x").name)
+	var yname: String = str(Catalog.find(r.catalog, "y").name)
+	check("a room world this client lacks: the load for the world the room left is dropped", r.switcher.current_id == "x", r.switcher.current_id)
+	check("'Staying in' names the displayed world", r.room_notice().ends_with("Staying in %s." % xname), r.room_notice())
+	r.switcher.request(Catalog.find(r.catalog, "y"))
+	await _until(func(): return r.switcher.current_id == "y" and r.switcher.state == "idle")
+	check("'Staying in' is recomputed when the displayed world changes", r.room_notice().ends_with("Staying in %s." % yname), r.room_notice())
+	r.leave_room()
+	await _until(func(): return r.switcher.state == "idle")
 
 	# the winner's writer is removed: the room moves to the earlier record, and the Worlds page says so
 	var fc := FakeClient.new()
@@ -134,7 +176,6 @@ func _run() -> void:
 	fc.state_value.emit(7, "member/p2/world", "p2", false, preload("res://world/world_state.gd").encode(7, "y"))
 	fc.snapshot_done.emit(7)
 	await _until(func(): return r.switcher.current_id == "y")
-	r.room_moved = ""
 	fc.state_removed.emit(7, "member/p2/world")
 	check("removing the winner's writer moves the view to the next record", await _until(func(): return r.switcher.current_id == "x"), r.switcher.current_id)
 	check("and the Worlds page says the room moved", str(r.worlds_report().status).begins_with("The room moved to "), str(r.worlds_report().status))

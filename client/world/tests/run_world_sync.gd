@@ -162,11 +162,21 @@ func _run() -> void:
 	check("a pick is asked for", a[0].choose("k") == "" and a[1].writes.size() == wcount + 1)
 	a[1].reply.emit(a[1].writes.size(), {"kind": "error", "code": "denied"})
 	check("a refused write is reported with its reason", failed.size() == 1 and "denied" in str(failed[0]), str(failed))
-	check("and the pick is no longer pending", a[0]._write_req == -1)
+	check("and the pick is no longer pending", not a[0]._pending.has(a[1].writes.size()))
 	a[1].reply.emit(a[1].writes.size(), {"kind": "error", "code": "denied"})
 	check("a repeat reply is not reported twice", failed.size() == 1)
 
 	await _sync_gate()
+
+	# two picks in flight: the refusal of the earlier one is still reported
+	failed.clear()
+	var base_n: int = a[1].writes.size()
+	a[0].choose("k1")
+	a[0].choose("k2")
+	a[1].reply.emit(base_n + 1, {"kind": "error", "code": "first"})
+	check("a refusal of an earlier pick is reported even after a later pick", failed.size() == 1 and "first" in str(failed[0]), str(failed))
+	a[1].reply.emit(base_n + 2, {"kind": "ok"})
+	check("an accepted pick is not reported", failed.size() == 1)
 
 	# leaving
 	var left := [0]
@@ -174,6 +184,19 @@ func _run() -> void:
 	in_a[0] = false
 	await frames()
 	check("leaving the room is announced and forgets the room's state", left[0] == 1 and a[0].current() == "")
+	# a pick still unanswered when we leave: its late reply is ignored
+	in_a[0] = true
+	await frames()
+	a[0].set_status(status("aa11", true, true))
+	a[1].snapshot()
+	await frames()
+	failed.clear()
+	var n2: int = a[1].writes.size()
+	a[0].choose("k3")
+	in_a[0] = false
+	await frames()
+	a[1].reply.emit(n2 + 1, {"kind": "error", "code": "late"})
+	check("a late reply for a pick from a room we left is ignored", failed.is_empty(), str(failed))
 	quit(fails)
 
 
