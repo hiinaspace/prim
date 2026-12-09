@@ -378,6 +378,19 @@ fn a_room_error_shows_in_the_notice_and_the_voice_notice_stays_on_the_voice_page
     assert_eq!(t.find("notice.action").unwrap().text, "");
 }
 
+fn fit_info() -> FitInfo {
+    FitInfo {
+        mirror: false,
+        overlay: false,
+        source: "default".into(),
+        left: FitHand { side: "left".into(), tracked: true, pos_cm: 2.04, rot_deg: 11.6, probe: String::new() },
+        right: FitHand { side: "right".into(), tracked: false, ..Default::default() },
+        eye_tracked_m: Some(1.62),
+        eye_avatar_m: Some(1.60),
+        ..Default::default()
+    }
+}
+
 fn worlds_info(current: &str, loading: &str, status: &str) -> WorldsInfo {
     let e = |id: &str, name: &str, detail: &str| WorldEntry { id: id.into(), name: name.into(), detail: detail.into() };
     WorldsInfo {
@@ -386,6 +399,84 @@ fn worlds_info(current: &str, loading: &str, status: &str) -> WorldsInfo {
         loading: loading.into(),
         status: status.into(),
     }
+}
+
+#[test]
+fn the_fit_page_shows_the_tools_and_each_control_asks_for_its_change() {
+    let mut r = in_room(1);
+    // no fit tools on this client: no tab, and a stale "fit" tab falls back to the room page
+    assert!(tree(&r, &UiState::default()).find("tab.fit").is_none());
+    assert_eq!(tree(&r, &at_tab(Tab::Fit, 0)).tab, "room");
+    r.fit = Some(fit_info());
+    let t = tree(&r, &at_tab(Tab::Fit, 0));
+    assert_eq!(t.tab, "fit");
+    assert!(t.find("tab.fit").is_some());
+    // the numbers the person judges by, in words
+    assert_eq!(t.find("fit.left").unwrap().text, "Left hand: 2.0 cm off, 12 deg");
+    assert_eq!(t.find("fit.right").unwrap().text, "Right hand: no controller pose");
+    assert_eq!(t.find("fit.eye").unwrap().text, "Eye height: you 1.62 m, avatar 1.60 m (-2.0 cm)");
+    // a toggle is shown as "label: state": the state alone, not the label twice (seen in a rendered picture)
+    assert_eq!(prim_view::dump::text_of(t.find("fit.mirror").unwrap()), "Mirror: off");
+    assert_eq!(prim_view::dump::text_of(t.find("fit.probe").unwrap()), "Hand probe (next start): off");
+    // one notice slot, not an empty one above it (seen in a rendered picture); the other pages keep both
+    assert!(t.find("notice.voice").is_none() && t.find("notice.action").is_some());
+    assert!(tree(&r, &at_tab(Tab::Room, 0)).find("notice.voice").is_some());
+    // today's wrist source is the one marked (a tab-style button that looks pressed); the others can be chosen
+    assert_eq!(t.find("fit.source.default").unwrap().role, Role::Tab);
+    assert_eq!(t.find("fit.source.default").unwrap().value, Value::Bool(true));
+    assert_eq!(t.find("fit.source.aim").unwrap().value, Value::Bool(false));
+    let ask = |id: &str, r: &Reports| update(at_tab(Tab::Fit, 0), r, Event::Activate { id: id.into() }).1;
+    assert_eq!(ask("fit.mirror", &r), vec![Intent::FitMirror { on: true }]);
+    assert_eq!(ask("fit.overlay", &r), vec![Intent::FitOverlay { on: true }]);
+    assert_eq!(ask("fit.probe", &r), vec![Intent::FitProbe { on: true }]);
+    for s in ["grip", "aim", "palm", "default"] {
+        assert_eq!(ask(&format!("fit.source.{s}"), &r), vec![Intent::FitSource { source: s.into() }]);
+    }
+    // each toggle asks for the opposite of what is on
+    let mut on = fit_info();
+    on.mirror = true;
+    on.overlay = true;
+    on.probe_next = true;
+    on.source = "palm".into();
+    r.fit = Some(on);
+    assert_eq!(ask("fit.mirror", &r), vec![Intent::FitMirror { on: false }]);
+    assert_eq!(ask("fit.overlay", &r), vec![Intent::FitOverlay { on: false }]);
+    assert_eq!(ask("fit.probe", &r), vec![Intent::FitProbe { on: false }]);
+    let t = tree(&r, &at_tab(Tab::Fit, 0));
+    assert_eq!(t.find("fit.source.palm").unwrap().value, Value::Bool(true));
+    assert_eq!(t.find("fit.source.default").unwrap().value, Value::Bool(false));
+    // the tab is reachable from another tab
+    let (ui, _) = update(at_tab(Tab::Room, 0), &r, Event::Activate { id: "tab.fit".into() });
+    assert_eq!(ui.tab, Tab::Fit);
+}
+
+#[test]
+fn the_fit_page_has_one_page_in_fixed_slots_and_reads_the_probe() {
+    let mut r = in_room(1);
+    r.fit = Some(fit_info());
+    let a = tree(&r, &at_tab(Tab::Fit, 0));
+    assert_eq!(a.pages, 1);
+    assert_eq!(node(&a, "voice.page").children.len(), ROWS);
+    assert_eq!(a.find("fit.probe.state").unwrap().text, "Hand-data probe off");
+    let mut f = fit_info();
+    f.probe_next = true;
+    r.fit = Some(f.clone());
+    assert_eq!(tree(&r, &at_tab(Tab::Fit, 0)).find("fit.probe.state").unwrap().text, "Hand-data probe starts at the next launch");
+    f.probe_now = true;
+    f.left.probe = "controller, 26 joints".into();
+    f.right.probe = "no tracker".into();
+    f.status = "Triads: long aim, medium grip, short palm, thick avatar bone.".into();
+    r.fit = Some(f);
+    let b = tree(&r, &at_tab(Tab::Fit, 0));
+    assert_eq!(b.find("fit.probe.state").unwrap().text, "Probe L: controller, 26 joints   R: no tracker");
+    assert!(b.find("notice.action").unwrap().text.starts_with("Triads:"));
+    // nothing moved between the two states
+    for id in ["fit.mirror", "fit.overlay", "fit.source.grip", "fit.left", "fit.eye", "fit.probe", "fit.probe.state", "notice.action", "tab.fit"] {
+        assert_eq!(a.find(id).unwrap().rect, b.find(id).unwrap().rect, "{id} moved");
+    }
+    // the Fit page has one notice slot (its own line), not an empty voice one above it
+    assert!(a.find("notice.voice").is_none() && a.find("notice.action").is_some());
+    assert!(tree(&r, &at_tab(Tab::Room, 0)).find("notice.voice").is_some());
 }
 
 #[test]
