@@ -286,6 +286,9 @@ pub struct StatusJson {
     pub records: usize,
     pub durable_bytes_room: usize,
     pub durable_bytes_mine: usize,
+    /// The node's state is as of a peer's snapshot (see room-core `Status::synced`).
+    #[serde(default)]
+    pub synced: bool,
     /// One entry per live peer connection.
     pub routes: Vec<RouteJson>,
     /// The realtime voice lane, when the daemon runs one.
@@ -624,6 +627,7 @@ pub fn event_json(msg: &ClientMsg) -> Option<Event> {
                             records: s.records,
                             durable_bytes_room: s.durable_bytes_room,
                             durable_bytes_mine: s.durable_bytes_mine,
+                            synced: s.synced,
                             routes: msg
                                 .routes
                                 .as_deref()

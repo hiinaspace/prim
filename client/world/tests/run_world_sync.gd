@@ -65,9 +65,19 @@ func member(bus: Bus, key: String, in_room: Array) -> Array:
 	s.settle_s = 0.0
 	get_root().add_child(s)
 	s.setup(f, func(): return in_room[0])
+	s.set_status(status(key, true, true))
 	var seen := []
 	s.room_world_changed.connect(func(id): seen.append(id))
 	return [s, f, seen]
+
+
+## A daemon status as the client sees it: me, one other member (connected or not), and `synced`.
+func status(me: String, synced, peer_up: bool) -> Dictionary:
+	var st := {"me": me, "members": [{"key": me, "connected": false, "online": true, "fresh": true},
+		{"key": "peer", "connected": peer_up, "online": peer_up, "fresh": peer_up}]}
+	if synced != null:
+		st["synced"] = synced
+	return st
 
 
 func frames(n := 3) -> void:
@@ -145,6 +155,19 @@ func _run() -> void:
 	await frames()
 	check("garbage and writer/path mismatches are ignored", a[2][-1] == "r", str(a[2]))
 
+	# a refused write is reported, and no longer pending
+	var failed := []
+	a[0].write_failed.connect(func(m): failed.append(m))
+	var wcount: int = a[1].writes.size()
+	check("a pick is asked for", a[0].choose("k") == "" and a[1].writes.size() == wcount + 1)
+	a[1].reply.emit(a[1].writes.size(), {"kind": "error", "code": "denied"})
+	check("a refused write is reported with its reason", failed.size() == 1 and "denied" in str(failed[0]), str(failed))
+	check("and the pick is no longer pending", a[0]._write_req == -1)
+	a[1].reply.emit(a[1].writes.size(), {"kind": "error", "code": "denied"})
+	check("a repeat reply is not reported twice", failed.size() == 1)
+
+	await _sync_gate()
+
 	# leaving
 	var left := [0]
 	a[0].room_left.connect(func(): left[0] += 1)
@@ -152,3 +175,87 @@ func _run() -> void:
 	await frames()
 	check("leaving the room is announced and forgets the room's state", left[0] == 1 and a[0].current() == "")
 	quit(fails)
+
+
+## Item 1: "synced" means synced with the room, from the daemon's own `synced` status.
+func _sync_gate() -> void:
+	# a stale local record, then the peer's snapshot: the stale world is never shown
+	var bus := Bus.new()
+	var inr := [true]
+	bus.durable["peer"] = WS.encode(3, "stale")
+	var m := member(bus, "mm01", inr)
+	m[0].set_status(status("mm01", false, true))
+	await frames()
+	m[1].snapshot() # the daemon's local view, before any peer answered
+	await frames()
+	check("a stale local record is not applied before the peer snapshot", m[2] == [], str(m[2]))
+	check("picking is refused as not available yet", "not available yet" in m[0].choose("x"), m[0].choose("x"))
+	check("and nothing was written", m[1].writes.size() == 0)
+	bus.durable["peer"] = WS.encode(9, "fresh")
+	m[1].snapshot() # the peer's snapshot ends: the daemon resets and replays, then reports synced
+	m[0].set_status(status("mm01", true, true))
+	await frames()
+	check("the peer snapshot applies once, with no intermediate switch", m[2] == ["fresh"], str(m[2]))
+	check("picking works once synced", m[0].choose("x") == "")
+
+	# a slow snapshot: an empty local store must not bounce the room to the default world
+	var bus2 := Bus.new()
+	var m2 := member(bus2, "mm02", inr)
+	m2[0].set_status(status("mm02", false, true))
+	m2[1].snapshot()
+	await frames(20)
+	check("a slow peer snapshot: no default-world bounce", m2[2] == [], str(m2[2]))
+	bus2.durable["peer"] = WS.encode(4, "x")
+	m2[1].snapshot()
+	m2[0].set_status(status("mm02", true, true))
+	await frames()
+	check("the room's world arrives and is the first and only switch", m2[2] == ["x"], str(m2[2]))
+
+	# reconnect: the daemon drops to unsynced again; choosing is refused until the peer's snapshot ends
+	m2[0].set_status(status("mm02", false, true))
+	check("after a reconnect picking is refused until synced", "not available yet" in m2[0].choose("y"))
+	bus2.durable["peer"] = WS.encode(6, "y")
+	m2[1].snapshot()
+	m2[0].set_status(status("mm02", true, true))
+	await frames()
+	check("the reconnect snapshot applies", m2[2] == ["x", "y"], str(m2[2]))
+
+	# a lone member who resumed a room: the daemon stays unsynced, nobody could answer: not stuck
+	var bus3 := Bus.new()
+	var m3 := member(bus3, "mm03", inr)
+	await frames() # the in-room transition is seen first
+	m3[0].set_status(status("mm03", false, false))
+	m3[1].snapshot()
+	await frames()
+	check("a lone member is not held back by an unsynced daemon", m3[2] == ["greybox"] and m3[0].choose("x") == "", str(m3[2]))
+
+	# an old daemon with no `synced` field: today's behaviour, not blocked forever
+	var bus4 := Bus.new()
+	var m4 := member(bus4, "mm04", inr)
+	await frames() # the in-room transition is seen first
+	m4[0].set_status(status("mm04", null, true))
+	m4[1].snapshot()
+	await frames()
+	check("a daemon without the field: falls back to the local snapshot", m4[2] == ["greybox"] and m4[0].choose("x") == "", str(m4[2]))
+
+	# no status yet: not synced
+	var bus5 := Bus.new()
+	var m5 := member(bus5, "mm05", inr)
+	m5[0].peer_synced = null
+	m5[1].snapshot()
+	await frames()
+	check("before the first status nothing is announced", m5[2] == [] and m5[0].choose("x") != "")
+
+	# the winner's writer is removed from the room: the room moves to the next record, and the view is told so
+	var bus6 := Bus.new()
+	var m6 := member(bus6, "mm06", inr)
+	await frames() # the in-room transition is seen first
+	m6[0].set_status(status("mm06", true, true))
+	bus6.durable["pe01"] = WS.encode(5, "p1")
+	bus6.durable["pe02"] = WS.encode(7, "p2")
+	m6[1].snapshot()
+	await frames()
+	check("the highest record wins", m6[2] == ["p2"], str(m6[2]))
+	m6[1].state_removed.emit(7, "member/pe02/world")
+	await frames()
+	check("removing the winner's record moves the room to the next one and announces it", m6[2] == ["p2", "p1"], str(m6[2]))

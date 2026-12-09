@@ -6,6 +6,8 @@ extends RefCounted
 ## with the greatest (rev, writer key); a chooser writes rev = (greatest rev it has seen) + 1. Two picks made at the same
 ## time carry the same rev, so the higher writer key wins on every client and they converge. Only room members can write
 ## state at all (the daemon rejects others), so membership is the authority, as it is for choosing what the room watches.
+## Known limit: a member whose rev reaches the u32 maximum cannot be outvoted by a later pick. Rooms are invite-only among friends,
+## so removing that member un-sticks the room.
 
 const VER := 1
 const NAME := "world"

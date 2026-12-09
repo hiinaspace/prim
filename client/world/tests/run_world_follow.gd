@@ -13,6 +13,20 @@ class Model extends RefCounted:
 		return ""
 
 
+class FakeClient extends Node:
+	signal state_value(sub: int, path: String, writer: String, live: bool, value: PackedByteArray)
+	signal state_removed(sub: int, path: String)
+	signal state_reset(sub: int)
+	signal snapshot_done(sub: int)
+	signal reply(req: int, data: Dictionary)
+
+	func subscribe(_p: String) -> int:
+		return 7
+
+	func write_state(_a, _b, _c, _d, _e) -> int:
+		return 1
+
+
 func check(name: String, ok: bool, detail := "") -> void:
 	print("%s  %s %s" % ["PASS" if ok else "FAIL", name, detail])
 	if not ok:
@@ -88,8 +102,46 @@ func _run() -> void:
 	await process_frame
 	check("the old screen is gone and nothing holds it", not is_instance_valid(old_screen))
 
-	# with no room again, a person's pick is local and remembered
+	# the room-driven switches said so, and a refused write is visible too
+	r.room_moved = ""
+	r.follow_room_world("x")
+	await _until(func(): return r.switcher.current_id == "x")
+	check("a room-driven switch shows 'The room moved to X.'", str(r.worlds_report().status).begins_with("The room moved to ")
+		and str(r.worlds_report().status).ends_with("."), str(r.worlds_report().status))
+	r.world_write_failed("The room did not accept the change (denied).")
+	check("a refused world write shows on the Worlds page", str(r.worlds_report().status) == "The room did not accept the change (denied).", str(r.worlds_report().status))
+
+	# leaving the room restores the saved local world, and room switches never rewrote the saved choice
+	r.follow_room_world("y")
+	await _until(func(): return r.switcher.current_id == "y")
+	check("room-driven switches leave the saved choice alone", Catalog.load_choice() == "x", Catalog.load_choice())
 	r.leave_room()
+	check("leaving the room restores the saved local world", await _until(func(): return r.switcher.current_id == "x"), r.switcher.current_id)
+	check("with no room the room's notices are gone", str(r.worlds_report().status) == "", str(r.worlds_report().status))
+
+	# the winner's writer is removed: the room moves to the earlier record, and the Worlds page says so
+	var fc := FakeClient.new()
+	get_root().add_child(fc)
+	var ws = preload("res://world/world_sync.gd").new()
+	ws.settle_s = 0.0
+	get_root().add_child(ws)
+	ws.setup(fc, func(): return true)
+	ws.set_status({"me": "me", "synced": true, "members": []})
+	r.follow_room_world("x") # the view is in room world x already
+	await _until(func(): return r.switcher.current_id == "x")
+	ws.room_world_changed.connect(r.follow_room_world)
+	fc.state_value.emit(7, "member/p1/world", "p1", false, preload("res://world/world_state.gd").encode(5, "x"))
+	fc.state_value.emit(7, "member/p2/world", "p2", false, preload("res://world/world_state.gd").encode(7, "y"))
+	fc.snapshot_done.emit(7)
+	await _until(func(): return r.switcher.current_id == "y")
+	r.room_moved = ""
+	fc.state_removed.emit(7, "member/p2/world")
+	check("removing the winner's writer moves the view to the next record", await _until(func(): return r.switcher.current_id == "x"), r.switcher.current_id)
+	check("and the Worlds page says the room moved", str(r.worlds_report().status).begins_with("The room moved to "), str(r.worlds_report().status))
+	ws.queue_free()
+	fc.queue_free()
+
+	# with no room again, a person's pick is local and remembered
 	r.choose_world("y")
 	check("a local choice is remembered", Catalog.load_choice() == "y")
 	OS.execute("rm", ["-rf", base])

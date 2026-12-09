@@ -142,6 +142,7 @@ func _ready() -> void:
 	add_child(world_sync)
 	world_sync.setup(client, func(): return session.phase == "in_room" and session.lifecycle == "open" and session.me != "")
 	world_sync.room_world_changed.connect(_on_room_world)
+	world_sync.write_failed.connect(func(m): if view != null: view.world_write_failed(m))
 	world_sync.room_left.connect(func(): if view != null: view.leave_room())
 	if xr_active:
 		xr_move = preload("res://xr_move.gd").new()
@@ -197,6 +198,12 @@ func _ready() -> void:
 		add_child(mt)
 		mt.run(self, str(args["menu-test"]), args.has("menu-host"))
 	if args.has("world-test"):
+		# The role scripts drop invite tokens into --test-dir: it must be a directory the harness made, never the current one.
+		var wdir := str(args.get("test-dir", ""))
+		if wdir == "" or not DirAccess.dir_exists_absolute(wdir):
+			printerr("prim: --world-test needs --test-dir naming an existing directory")
+			get_tree().quit(2)
+			return
 		var wt = preload("res://net/world_test.gd").new()
 		wt.name = "WorldTest"
 		add_child(wt)
@@ -431,6 +438,8 @@ func _on_reply(_req: int, data: Dictionary) -> void:
 	if data.get("kind", "") != "status":
 		return
 	var st: Dictionary = data["status"]
+	if world_sync != null:
+		world_sync.set_status(st)
 	model.me = st.get("me", "")
 	model.lifecycle = st.get("lifecycle", "dead")
 	var coord = st.get("coordinator")

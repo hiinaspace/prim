@@ -17,7 +17,7 @@ on exit, failure and SIGINT/SIGTERM (tools/harness_teardown.py). The Godot clien
 re-check of the parent after the prctl, so a harness killed with SIGKILL leaves no client behind; the daemons it cannot
 reach that way are reaped by the next run (`reap_stale`).
 """
-import argparse, ctypes, json, os, shutil, signal, socket, subprocess, sys, time
+import argparse, ctypes, json, os, shutil, signal, socket, subprocess, sys, tempfile, time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -30,9 +30,13 @@ ap.add_argument("--godot")
 ap.add_argument("--out", default=None)
 ap.add_argument("--timeout", type=int, default=240)
 a = ap.parse_args()
-OUT = Path(a.out) if a.out else Path(os.environ.get("TMPDIR", "/tmp")) / f"prim-world-switch-{os.getuid()}"
-shutil.rmtree(OUT, ignore_errors=True)
-OUT.mkdir(parents=True)
+if a.out:
+    OUT = Path(a.out)
+    if OUT.exists() and (not OUT.is_dir() or any(OUT.iterdir())):
+        sys.exit(f"--out {OUT} exists and is not an empty directory; this script only writes into directories it creates or that are empty")
+    OUT.mkdir(parents=True, exist_ok=True)
+else:
+    OUT = Path(tempfile.mkdtemp(prefix="prim-world-switch-"))  # 0700, ours
 
 
 def die_with_parent():
@@ -40,6 +44,20 @@ def die_with_parent():
     ctypes.CDLL(None, use_errno=True).prctl(1, signal.SIGKILL)  # PR_SET_PDEATHSIG
     if os.getppid() != _TEST_PID:  # the parent died between fork and the prctl: its signal will never come
         os._exit(1)
+
+
+def kill_daemon(rd):
+    """SIGKILL the `prim room ...` daemon whose runtime dir is `rd` (the harness's own, found by environment)."""
+    for d in Path("/proc").iterdir():
+        if not d.name.isdigit():
+            continue
+        try:
+            argv = (d / "cmdline").read_bytes().split(b"\0")
+            env = (d / "environ").read_bytes().split(b"\0")
+        except OSError:
+            continue
+        if len(argv) > 2 and argv[0].endswith(b"/prim") and argv[1] == b"room" and f"XDG_RUNTIME_DIR={rd}".encode() in env:
+            os.kill(int(d.name), signal.SIGKILL)
 
 
 godot = a.godot or os.environ.get("PRIM_GODOT")
@@ -69,18 +87,22 @@ try:
         rd = rig.rt / role  # short paths: unix sockets have a length limit
         (rd / "data").mkdir(parents=True)
         (rd / "state").mkdir()
+        (rd / "home").mkdir()
         worlds = OUT / f"worlds-{role}"
         worlds.mkdir()
         for wid in ("x", "y") if role == "d" else ("x", "y", "z"):
             (worlds / f"{wid}.gltf").write_bytes(fixture)
         env = os.environ.copy()
         env.update(
+            HOME=str(rd / "home"), XDG_CONFIG_HOME=str(rd / "cfg"), XDG_CACHE_HOME=str(rd / "cache"),
+            DBUS_SESSION_BUS_ADDRESS=f"unix:path={rd}/no-bus",
             XDG_DATA_HOME=str(rd / "data"), XDG_STATE_HOME=str(rd / "state"), XDG_RUNTIME_DIR=str(rd),
             PRIM_BIN=str(prim), PRIM_WORLDS_DIR=str(worlds), PRIM_AUDIO_SETTINGS=str(rd / "audio.json"),
             PRIM_DAEMON_ARGS="--relay none --bind " + (f"127.0.0.1:{port}" if role == "a" else "127.0.0.1:0"),
             ROOM_TEST_PORT=str(port),
         )
-        for k in ("PRIM_SOCKET", "PRIM_EVENT_LOG", "PRIM_WORLD"):
+        for k in ("PRIM_SOCKET", "PRIM_EVENT_LOG", "PRIM_WORLD", "PULSE_SERVER", "PIPEWIRE_REMOTE", "PIPEWIRE_RUNTIME_DIR",
+                  "PULSE_RUNTIME_PATH", "ALSA_CONFIG_PATH", "ALSA_PLUGIN_DIR"):
             env.pop(k, None)
         rig.sessions.append((rd / "room.sock", env))
         cmd = [godot, "--headless", "--path", str(ROOT / "client"), "--xr-mode", "off", "--", "--desktop",
@@ -90,11 +112,16 @@ try:
                                        start_new_session=True, preexec_fn=die_with_parent)
         rig.procs.append(procs[role])
     deadline = time.time() + a.timeout
+    killed = False
+    while time.time() < deadline and any(p.poll() is None for p in procs.values()):
+        # Role b asks for its room daemon to be killed (a reconnect: it resumes the room afterwards).
+        if not killed and (OUT / "kill-b.json").exists():
+            killed = True
+            kill_daemon(rig.rt / "b")
+            (OUT / "killed-b.json").write_text("{}")
+        time.sleep(0.2)
     for role, p in procs.items():
-        try:
-            codes[role] = p.wait(timeout=max(1, deadline - time.time()))
-        except subprocess.TimeoutExpired:
-            codes[role] = "timeout"
+        codes[role] = p.poll() if p.poll() is not None else "timeout"
 finally:
     rig.teardown(prim=prim)
 

@@ -1018,3 +1018,49 @@ fn h_expiry_drops_connected_peers_and_self() {
         );
     }
 }
+
+/// `Status::synced`: true at founding, false on resume and while no connection is up, true again at a peer's SnapshotEnd.
+#[test]
+fn status_synced_follows_the_peer_snapshot() {
+    for seed in 0..SEEDS {
+        // Founding: synced from the start.
+        let mut sim = Sim::new(seed, 2);
+        assert!(sim.status(0).synced, "seed {seed}: a founder is synced");
+        sim.join(1, 0);
+        // A joiner has no state until a peer's snapshot ends.
+        assert!(!sim.status(1).synced, "seed {seed}: a joiner starts unsynced");
+        assert!(
+            sim.run_until(60_000, |s| s.status(1).synced),
+            "seed {seed}: joiner never synced"
+        );
+        sim.run_for(5_000);
+        // Resume with a peer up: unsynced at once, synced again once the peer's snapshot ends.
+        sim.stop(1, true);
+        sim.run_for(2_000);
+        sim.restart(1);
+        assert!(!sim.status(1).synced, "seed {seed}: a resumed node starts unsynced");
+        assert!(
+            sim.run_until(60_000, |s| s.status(1).synced),
+            "seed {seed}: resumed node never synced"
+        );
+        // Losing every connection makes it unsynced again (what it holds may go stale).
+        sim.stop(0, true);
+        assert!(
+            sim.run_until(60_000, |s| !s.status(1).synced),
+            "seed {seed}: still synced with no peer connection"
+        );
+    }
+}
+
+/// A resumed node alone never gets a peer snapshot: room-core keeps `synced` false, so a client must not wait on it
+/// when no other member can answer (the client rule lives in client/world/world_sync.gd).
+#[test]
+fn a_lone_resumed_node_stays_unsynced() {
+    let mut sim = Sim::bootstrap(1, 2);
+    sim.run_for(3_000);
+    sim.stop(1, true);
+    sim.stop(0, true);
+    sim.restart(1);
+    sim.run_for(30_000);
+    assert!(!sim.status(1).synced);
+}

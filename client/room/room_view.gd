@@ -11,6 +11,7 @@ const PrimWorld := preload("res://world/prim_world.gd")
 const ScaleMarks := preload("res://world/scale_marks.gd")
 const Switcher := preload("res://world/world_switcher.gd")
 const Catalog := preload("res://world/world_catalog.gd")
+const MOVED_NOTICE_MS := 10000
 const WORLD_FILE := "res://room/greybox.glb"
 
 signal world_replacing # the old world is about to be freed: nothing may keep its nodes
@@ -25,6 +26,8 @@ var switcher # WorldSwitcher: loads on a thread, swaps on completion
 var catalog := [] # world_catalog.gd entries
 var _badge: Label3D # "Loading ..." in front of the eyes while a world loads
 var room_world := "" # the id the room is in, "" while no room is followed
+var room_moved := "" # "The room moved to X.": shown for a few seconds after a room-driven switch
+var _moved_until_ms := 0
 var room_note := "" # why this client is not in the room's world ("this room is in world X, which you don't have")
 
 
@@ -93,6 +96,8 @@ func worlds_report() -> Dictionary:
 	var status: String = switcher.status
 	if status == "" and room_note != "":
 		status = room_note
+	elif status == "" and room_moved != "" and Time.get_ticks_msec() < _moved_until_ms:
+		status = room_moved
 	return {"current": switcher.current_id, "loading": switcher.loading_id if loading else "",
 		"status": status, "entries": list}
 
@@ -120,6 +125,9 @@ func follow_room_world(id: String) -> void:
 		switcher.state_changed.emit()
 		return
 	room_note = ""
+	if id != switcher.current_id:
+		room_moved = "The room moved to %s." % str(e.get("name", id))
+		_moved_until_ms = Time.get_ticks_msec() + MOVED_NOTICE_MS
 	if switcher.state == "loading" and switcher.loading_id == id:
 		return
 	if id != switcher.current_id or switcher.state == "loading":
@@ -128,10 +136,23 @@ func follow_room_world(id: String) -> void:
 		switcher.state_changed.emit()
 
 
-## No room any more: the world on screen stays, and choices are local again.
+## The room refused our world write: say so on the Worlds page.
+func world_write_failed(message: String) -> void:
+	room_note = message
+	room_moved = ""
+	switcher.state_changed.emit()
+
+
+## No room any more: choices are local again and the world goes back to the saved local choice (the default when there is none).
 func leave_room() -> void:
 	room_world = ""
 	room_note = ""
+	room_moved = ""
+	var want := Catalog.find(catalog, Catalog.load_choice())
+	if want.is_empty():
+		want = Catalog.DEFAULT
+	if str(want.id) != switcher.current_id or switcher.state == "loading":
+		switcher.request(want)
 	switcher.state_changed.emit()
 
 

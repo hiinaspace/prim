@@ -128,13 +128,23 @@ func _host() -> void:
 	var wd: Dictionary = await _read("d.s3.json", 30.0)
 	_check("a: a, b and d converge on one world after simultaneous picks", wa != "" and wa == wb.get("world", "?") and wa == wd.get("world", "!"),
 		{"a": wa, "b": wb.get("world", ""), "d": wd.get("world", "")})
-	_check("a: d's note is gone once it can follow", str(wd.get("status", "?")) == "", wd)
+	_check("a: d's 'you don't have it' note is gone once it can follow (a 'room moved' notice may show)", not str(wd.get("status", "?")).contains("don't have"), wd)
 	_check("a: the room's state holds each chooser's record", app.world_sync.records.size() >= 2, {"records": app.world_sync.records.size()})
 
 	# 4. a late joiner
 	_drop("late.json", {"world": wa})
 	var c: Dictionary = await _read("c.s4.json", 60.0)
 	_check("a: a late joiner landed in the room's current world", c.get("world", "") == wa and wa != "", {"c": c, "room": wa})
+	# 5. b's daemon dies and b resumes the room while a picks a new world: b must land in it, no stale or default bounce
+	_drop("rc.start.json", {})
+	await _read("b.rc.down.json", 60.0)
+	app.choose_world("x" if wa != "x" else "z")
+	var want: String = "x" if wa != "x" else "z"
+	_check("a: picks again while b is away", await _wait(func(): return _world() == want, 20.0), {"world": _world()})
+	_drop("rc.pick.json", {"world": want})
+	var rb: Dictionary = await _read("b.rc.json", 90.0)
+	_check("a: b came back and landed in the room's current world", rb.get("world", "") == want, rb)
+	_check("a: b saw only that world after it came back (no stale record, no default)", rb.get("history", []) == [want] or rb.get("history", []) == [wa, want], rb)
 	_drop("done.json", {})
 	await get_tree().create_timer(1.0).timeout
 
@@ -172,7 +182,37 @@ func _member() -> void:
 		app.choose_world("x")
 	var w: String = await _settled(4.0)
 	_drop(role + ".s3.json", {"world": w, "status": _status()})
+	if role == "b":
+		await _reconnect(h)
 	await _read("done.json", 120.0)
+
+
+## b: kill my room daemon, wait until I am out, resume the room, and report what the room showed me meanwhile.
+func _reconnect(h: Dictionary) -> void:
+	await _read("rc.start.json", 120.0)
+	var rm := [""]
+	var grab := func(_req: int, data: Dictionary):
+		if data.get("kind", "") == "status" and str(data["status"].get("room", "")) != "":
+			rm[0] = str(data["status"]["room"])
+	app.client.reply.connect(grab)
+	await _wait(func(): return rm[0] != "", 10.0)
+	app.client.reply.disconnect(grab)
+	var room: String = rm[0]
+	_drop("kill-b.json", {})
+	await _read("killed-b.json", 20.0)
+	await _wait(func(): return session.phase != "in_room", 30.0)
+	_drop("b.rc.down.json", {})
+	var want: String = (await _read("rc.pick.json", 60.0)).get("world", "")
+	var history := []
+	app.world_sync.room_world_changed.connect(func(id): history.append(id))
+	var ready := [false]
+	session.call_session("resume", room, ["--peer-addr", "%s=127.0.0.1:%d" % [h["key"], h["port"]]], func(_r): ready[0] = true)
+	await _wait(func(): return session.phase == "in_room" and session.me != "", 60.0)
+	var landed: bool = await _wait(func(): return _world() == want, 40.0)
+	await get_tree().create_timer(2.0).timeout
+	_check("b: resumed the room and landed in the room's current world", landed and session.phase == "in_room", {"world": _world(), "want": want, "phase": session.phase})
+	_check("b: no bounce through the default world", not history.has("greybox"), {"history": history})
+	_drop("b.rc.json", {"world": _world(), "history": history})
 
 
 func _finish() -> void:

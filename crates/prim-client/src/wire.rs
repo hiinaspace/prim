@@ -375,6 +375,9 @@ pub struct StatusJson {
     pub durable_bytes_room: usize,
     #[serde(default)]
     pub durable_bytes_mine: usize,
+    /// None: the daemon predates the field (not known).
+    #[serde(default)]
+    pub synced: Option<bool>,
     #[serde(default)]
     pub routes: Vec<RouteJson>,
     #[serde(default)]

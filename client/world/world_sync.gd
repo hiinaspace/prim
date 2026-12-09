@@ -12,6 +12,7 @@ extends Node
 const WorldState := preload("res://world/world_state.gd")
 
 signal room_world_changed(id: String)
+signal write_failed(message: String) # the daemon refused a world write: say so, the pick is not pending any more
 signal room_left # was in a room, is not now: the world on screen stays and choices are local again
 
 ## How long a room with no world record must stay quiet before it counts as "the default": a joiner's first snapshot can be
@@ -22,7 +23,10 @@ var default_id := "greybox"
 var client
 var in_room := Callable() # () -> bool
 var records := {} # writer -> {rev, id}
-var synced := false
+var synced := false # the local view of the state is complete (the subscription's SnapshotDone)
+var peer_synced = null # the daemon's word, as of the last status: true / false, or null (no status yet)
+var peers_expected := false # some other member looks reachable (connected, or online with a fresh presence)
+var legacy_daemon := false # the daemon's status has no `synced` field: fall back to the local snapshot alone
 var announced := ""
 var last_error := ""
 var _sub := -1
@@ -43,13 +47,40 @@ func setup(c, in_room_fn: Callable) -> void:
 	_sub = client.subscribe(WorldState.PATTERN)
 
 
+## Feed each status reply (the dictionary under "status"). The room is synced when the daemon says it holds a peer's
+## snapshot (`synced`), when the daemon predates that field, or when no other member could answer (a lone member who
+## resumed a room has nobody to sync from, and must still be able to pick).
+func set_status(st: Dictionary) -> void:
+	var me := str(st.get("me", ""))
+	var expected := false
+	for m in st.get("members", []):
+		if str(m.get("key", "")) == me:
+			continue
+		if bool(m.get("connected", false)) or (bool(m.get("online", false)) and bool(m.get("fresh", false))):
+			expected = true
+	peers_expected = expected
+	legacy_daemon = not st.has("synced")
+	peer_synced = null if legacy_daemon else bool(st["synced"])
+
+
+## True when what this client holds is the room's state, not just its own store's.
+func room_synced() -> bool:
+	if not synced:
+		return false
+	if legacy_daemon:
+		return true
+	if peer_synced == null:
+		return false # no status yet
+	return bool(peer_synced) or not peers_expected
+
+
 func is_in_room() -> bool:
 	return in_room.is_valid() and bool(in_room.call())
 
 
 ## The id the room is in right now ("" before its state has arrived).
 func current() -> String:
-	if not synced:
+	if not room_synced():
 		return ""
 	var w := WorldState.resolve(records)
 	return str(w.id) if not w.is_empty() else default_id
@@ -61,8 +92,8 @@ func choose(id: String) -> String:
 		return "You are not in a room."
 	if not WorldState.valid_id(id):
 		return "That world cannot be shared with a room."
-	if not synced:
-		return "Still connecting to the room; try again in a moment."
+	if not room_synced():
+		return "Picking a world is not available yet: still syncing with the room."
 	var rev := WorldState.next_rev(records)
 	var req: int = client.write_state("member", WorldState.NAME, false, true, WorldState.encode(rev, id))
 	if req < 0:
@@ -115,6 +146,7 @@ func _on_reply(req: int, data: Dictionary) -> void:
 	if req == _write_req and data.get("kind", "") == "error":
 		last_error = "The room did not accept the change (%s)." % str(data.get("code", "error"))
 		_write_req = -1
+		write_failed.emit(last_error)
 
 
 func _process(dt: float) -> void:
@@ -127,14 +159,15 @@ func _process(dt: float) -> void:
 			room_left.emit()
 			records.clear() # the next room has its own world
 			synced = false
+			peer_synced = null
 		_quiet = 0.0
-	if now_in and synced:
+	if now_in and room_synced():
 		_quiet += dt
 		_evaluate()
 
 
 func _evaluate() -> void:
-	if not is_in_room() or not synced:
+	if not is_in_room() or not room_synced():
 		return
 	var w := WorldState.resolve(records)
 	var id := str(w.id) if not w.is_empty() else default_id
