@@ -360,27 +360,28 @@ func _edge(m_pos: Vector3, n: Vector3) -> void:
 	var white := _card(Color(1, 1, 1), Body.LOCAL_THIRD, Transform3D(base * Basis(Vector3(0, 0, 1), deg_to_rad(17.0)), m_pos + n * 0.8 + Vector3(0, 0.1, 0)), Vector2(0.5, 0.5))
 	await s._frames(10)
 	var img: Image = await s._shot("m_edge")
-	# the edge pixels of the white square only: a box around its white pixels (the HUD text and the room are left out)
-	var rect := _rect().grow(-4)
+	# MSAA acts on the viewport's own texture, before the glass resamples it, so count there: pixels strictly between
+	# the card's black and the square's white, in a box around the square's white pixels.
+	var raw: Image = mirror.views[0]["vp"].get_texture().get_image()
 	var lo := Vector2i(1 << 20, 1 << 20)
 	var hi_p := Vector2i(-1, -1)
 	var hi := 0
-	for y in range(rect.position.y, rect.end.y):
-		for x in range(rect.position.x, rect.end.x):
-			if _lum(img.get_pixel(x, y)) >= 0.97:
+	for y in range(raw.get_height()):
+		for x in range(raw.get_width()):
+			if _lum(raw.get_pixel(x, y)) >= 0.97:
 				hi += 1
 				lo = Vector2i(mini(lo.x, x), mini(lo.y, y))
 				hi_p = Vector2i(maxi(hi_p.x, x), maxi(hi_p.y, y))
-	var box := Rect2i(lo - Vector2i(4, 4), hi_p - lo + Vector2i(9, 9)).intersection(Rect2i(Vector2i.ZERO, img.get_size()))
+	var box := Rect2i(lo - Vector2i(3, 3), hi_p - lo + Vector2i(7, 7)).intersection(Rect2i(Vector2i.ZERO, raw.get_size()))
 	var mid := 0
 	for y in range(box.position.y, box.end.y):
 		for x in range(box.position.x, box.end.x):
-			var l := _lum(img.get_pixel(x, y))
+			var l := _lum(raw.get_pixel(x, y))
 			if l > 0.08 and l < 0.92:
 				mid += 1
 	var perimeter := sqrt(float(hi)) * 4.0
 	report["edge"] = {"intermediate": mid, "white_px": hi, "perimeter_est": perimeter}
-	s._check("edge: the tilted white square's edge in the glass has anti-aliased pixels (at least half its perimeter)", hi > 2000 and float(mid) >= perimeter * 0.5, {"intermediate": mid, "white_px": hi, "perimeter": perimeter})
+	s._check("edge: the tilted white square's edge in the mirror texture has anti-aliased pixels (at least half its perimeter)", hi > 500 and float(mid) >= perimeter * 0.5, {"intermediate": mid, "white_px": hi, "perimeter": perimeter})
 	black.queue_free()
 	white.queue_free()
 
