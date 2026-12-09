@@ -5,14 +5,19 @@
 # ///
 """Fit tools oracle (the menu's Fit page): no headset, no window, no daemon, no audio, no session bus.
 
-  tools/test-fit.py [--fault ik-off|fit-source-noop|fit-no-flip] [--godot BIN] [--bundle DIR] [--out DIR]
+  tools/test-fit.py [--fault ik-off|fit-source-noop|fit-no-flip|fit-roll-snap|fit-offset-noop|fit-no-mirror|fit-no-table|wire-changed|gate-off-faults|gate-off-entry] [--godot BIN] [--bundle DIR] [--out DIR]
 
 Runs client/avatar/fit_test.gd under `godot --headless` with `--fit-report FILE`: scripted controller poses
 (XRControllerTrackers in the XRServer, no XR runtime), the real LocalBody on the bundled avatar, FitDebug on top.
 It checks the mirror, the triads, the wrist-source switch and the hand-data probe (see that file's header). This
 script then reads the report FILE and checks the numbers again from outside, with the scripted poses restated
-here in plain Python: the wrist target for each source is the pose plus 6 cm along its own Y, the hand bone
-is within 5 cm of it for grip and palm (15 for aim, which falls short of the wrist), and switching the source moves the target by the difference of the poses.
+here in plain Python. The scripted hand is one ideal hand: its palm pose is the grip turned -90 degrees about X and its
+aim pose the palm pose with the origin a profile's tip distance ahead along the fingers (OpenXR 1.1 pose definitions;
+Index 5 cm, Touch 7 cm, generic 6 cm), and the default pose is the aim pose. Expected: grip, aim and palm all put the wrist at the
+grip pose plus 6 cm along its Y (within 2 mm, whatever the profile; the bone within 4 cm), Today's puts it at the aim pose plus 6 cm
+along the aim Y (5 cm or more away; bone within 15). The offsets (round 2): geometry per profile and source (palm and finger direction
+of the drawn hand), the 90 degree roll sweeps by controller and by slider with no jump, the settings round trip, and the 248-byte
+wire on 0xA701; and the wire code file itself must hash to the pinned value (wire-changed shows that check can fail).
 
 With no --fault it runs the control (must pass), the three faults (each must fail) and the two gate runs (gate-off-faults:
 a fault set while the native library says 'not a debug build' must be ignored, so it passes; gate-off-entry: the entry
@@ -21,12 +26,12 @@ Without --out the work goes in a fresh mkdtemp; --out must be absent or an empty
 Every helper process dies with this script (PDEATHSIG plus a parent re-check), and nothing here touches the
 real profile: HOME, XDG_* and the runtime directory are scratch, PRIM_AVATAR is removed.
 """
-import argparse, ctypes, json, math, os, shutil, signal, subprocess, sys
+import argparse, ctypes, hashlib, json, math, os, shutil, signal, subprocess, sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 ap = argparse.ArgumentParser()
-ap.add_argument("--fault", choices=["ik-off", "fit-source-noop", "fit-no-flip", "gate-off-faults", "gate-off-entry"])
+ap.add_argument("--fault", choices=["ik-off", "fit-source-noop", "fit-no-flip", "fit-roll-snap", "fit-offset-noop", "fit-no-mirror", "fit-no-table", "wire-changed", "gate-off-faults", "gate-off-entry"])
 ap.add_argument("--godot")
 ap.add_argument("--bundle", default=str(ROOT))
 ap.add_argument("--out", default=None)
@@ -82,13 +87,21 @@ def compose(t1, t2):
 
 
 ORIGIN = (rot_y(30.0), [0.5, 0.0, -1.0])
-D = {"aim": (rot_x(-40.0), [0.0, 0.01, -0.05]), "palm": (rot_x(10.0), [0.0, 0.02, 0.03]), "grip": (rot_x(0.0), [0, 0, 0])}
-D["default"] = D["aim"]  # the action map binds the default pose to aim
+AHEAD = {"left": 0.05, "right": 0.07}  # the aim pose's distance ahead of the palm: the table's Index (left) and Touch (right) values
 GRIP = {"left": (rot_x(-20.0), [-0.30, 1.15, -0.35]), "right": (rot_x(-20.0), [0.30, 1.15, -0.35])}
+WIRE_SHA256 = "d2f21eb66113f1de51ea3615060b2c5250f1f54b75fc84cbbdf5486e4eed4702"  # client/avatar/body_wire.gd, as of round 1
+
+
+def src_pose(side, src):
+    """The pose the runtime delivers for `src`, in the origin's frame."""
+    palm = compose(GRIP[side], (rot_x(-90.0), [0, 0, 0]))
+    aim = compose(palm, (rot_x(0.0), [0, 0, -AHEAD[side]]))
+    return {"grip": GRIP[side], "palm": palm, "aim": aim, "default": aim}[src]
 
 
 def wrist_target(side, src):
-    w = compose(ORIGIN, compose(GRIP[side], D[src]))
+    """Today's mapping on `default`; on the others the wrist of the ideal hand (the grip pose plus 6 cm along its Y)."""
+    w = compose(ORIGIN, GRIP[side] if src != "default" else src_pose(side, "default"))
     y = [w[0][0][1], w[0][1][1], w[0][2][1]]
     return [w[1][i] + 0.06 * y[i] for i in range(3)]
 
@@ -126,28 +139,55 @@ def run(fault):
     bad = [f"godot: {c['name']}  {json.dumps(c['detail'])[:160]}" for c in r["checks"] if not c["pass"]]
     # the same numbers, checked from outside
     src = r["sources"]
-    for s in ("default", "grip", "aim", "palm"):
-        if s not in src:
-            bad.append(f"report lacks source {s}")
+    for s_ in ("default", "grip", "aim", "palm"):
+        if s_ not in src:
+            bad.append(f"report lacks source {s_}")
             continue
         for side in ("left", "right"):
-            h = src[s]["hands"][side]
-            want = wrist_target(side, s)
+            h = src[s_]["hands"][side]
+            want = wrist_target(side, s_)
             if not h.get("tracked"):
-                bad.append(f"{s}/{side}: not tracked")
+                bad.append(f"{s_}/{side}: not tracked")
                 continue
             if dist(h["target"], want) > 0.002:
-                bad.append(f"{s}/{side}: wrist target {h['target']} is not the scripted pose's {want}")
-            if not (0.0 <= h["pos_cm"] <= (5.0 if s in ("grip", "palm") else 15.0)) or not math.isfinite(h["rot_deg"]):
-                bad.append(f"{s}/{side}: error {h['pos_cm']} cm {h['rot_deg']} deg")
+                bad.append(f"{s_}/{side}: wrist target {h['target']} is not the scripted pose's {want}")
+            if not (0.0 <= h["pos_cm"] <= (15.0 if s_ == "default" else 4.0)) or not math.isfinite(h["rot_deg"]):
+                bad.append(f"{s_}/{side}: error {h['pos_cm']} cm {h['rot_deg']} deg")
             if abs(dist(h["bone"], h["target"]) * 100 - h["pos_cm"]) > 0.01:
-                bad.append(f"{s}/{side}: pos_cm is not the distance between bone and target")
-    for s, t in (("grip", "aim"), ("aim", "palm"), ("palm", "grip")):
-        if s in src and t in src:
-            got = dist(src[s]["hands"]["left"]["target"], src[t]["hands"]["left"]["target"])
-            want = dist(wrist_target("left", s), wrist_target("left", t))
-            if abs(got - want) > 0.002 or got < 0.005:
-                bad.append(f"switching {s} to {t} moved the left wrist by {got:.4f} m, expected {want:.4f}")
+                bad.append(f"{s_}/{side}: pos_cm is not the distance between bone and target")
+    for side in ("left", "right"):
+        if all(s_ in src for s_ in ("default", "grip", "aim", "palm")):
+            g = src["grip"]["hands"][side]["target"]
+            if dist(src["default"]["hands"][side]["target"], g) < 0.05:
+                bad.append(f"{side}: Today's wrist should be 5 cm or more from the ideal one, it is {dist(src['default']['hands'][side]['target'], g) * 100:.1f}")
+            for s_ in ("aim", "palm"):
+                if dist(src[s_]["hands"][side]["target"], g) > 0.002:
+                    bad.append(f"{side}: {s_} and grip disagree on the wrist")
+    geo = r.get("geometry", {})
+    if len(geo) != 24:
+        bad.append(f"geometry: {len(geo)} of 24 profile/source/hand cases in the report")
+    for tag, g in geo.items():
+        if g["target_cm"] >= 0.2 or g["bone_cm"] >= 4.0 or g["palm_deg"] > 20.0 or g["finger_deg"] > 20.0:
+            bad.append(f"geometry {tag}: {g}")
+    for k in ("roll_controller", "roll_slider"):
+        rr = r.get(k)
+        if not rr:
+            bad.append(f"report lacks {k}")
+            continue
+        if max(rr["worst_step_deg"].values()) > 9.0 or rr["wrist_target_drift_mm"] > 2.0:
+            bad.append(f"{k}: a step or the wrist moved too much: {rr}")
+        for side in ("left", "right"):
+            if abs(rr[side + "_total_deg"] - 90.0) > 20.0:
+                bad.append(f"{k}: {side} turned {rr[side + '_total_deg']:.0f} degrees, not about 90")
+    # the wire is the same file as round 1's: nothing about offsets may change it
+    wire = (Path(a.bundle) / "client/avatar/body_wire.gd").read_bytes()
+    if fault == "wire-changed":
+        wire += b"\n"
+    if hashlib.sha256(wire).hexdigest() != WIRE_SHA256:
+        bad.append("client/avatar/body_wire.gd is not the pinned wire codec (channel 0xA701, 248 bytes): offsets must not change what peers are sent")
+    for needle in (b"const CHANNEL := 0xA701", b"const SIZE := 28 + 4 * N # 248"):
+        if needle not in wire:
+            bad.append(f"body_wire.gd lacks `{needle.decode()}`")
     print(f"[{label}] {len(r['checks'])} godot checks, {len(bad)} failed")
     for b in bad[:10]:
         print("   FAIL " + b)
@@ -158,7 +198,7 @@ rc = 0
 if a.fault:
     r, bad = run(a.fault)
     sys.exit(2 if r is None else (1 if bad else 0))
-for label, want_pass in (("", True), ("ik-off", False), ("fit-source-noop", False), ("fit-no-flip", False), ("gate-off-faults", True), ("gate-off-entry", True)):
+for label, want_pass in (("", True), ("ik-off", False), ("fit-source-noop", False), ("fit-no-flip", False), ("fit-roll-snap", False), ("fit-offset-noop", False), ("fit-no-mirror", False), ("fit-no-table", False), ("wire-changed", False), ("gate-off-faults", True), ("gate-off-entry", True)):
     r, bad = run(label)
     ok = r is not None and ((not bad) == want_pass)
     print(("OK   " if ok else "WRONG ") + f"{label or 'control'}: expected {'pass' if want_pass else 'fail'}")

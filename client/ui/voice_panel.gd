@@ -317,6 +317,21 @@ func _exec(i: Dictionary) -> void:
 		"fit_source":
 			if fit != null:
 				fit.set_source(str(i["source"]))
+		"fit_edit_side":
+			if fit != null:
+				fit.set_edit_side(str(i["side"]))
+		"fit_link":
+			if fit != null:
+				fit.set_link(bool(i["on"]))
+		"fit_roll":
+			if fit != null:
+				fit.set_roll(float(i["deg"]))
+		"fit_nudge":
+			if fit != null:
+				fit.set_nudge(str(i["axis"]), float(i["cm"]))
+		"fit_reset":
+			if fit != null:
+				fit.reset_offsets()
 		"fit_probe":
 			if fit != null:
 				fit.set_probe_next(bool(i["on"]))

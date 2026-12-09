@@ -162,6 +162,16 @@ fn slider(id: &str, label: &str, v: f64, max: f64, notches: Vec<f64>) -> Node {
     n
 }
 
+/// A slider with its own range, step and unit (the Fit page's offsets); 0 is marked.
+fn range_slider(id: &str, label: &str, v: f64, min: f64, max: f64, step: f64, unit: &str, decimals: usize) -> Node {
+    let mut n = Node::new(id, Role::Slider, label);
+    n.actions = vec![Action::SetValue];
+    n.value = Value::Number(v);
+    n.range = Some(Range { min, max, step, unit: unit.into(), notches: vec![0.0] });
+    n.text = format!("{:+.*} {}", decimals, v, unit);
+    n
+}
+
 /// The devices the panel offers: voice's own list when it has published one, else what the host
 /// found.
 pub fn devices_of(r: &Reports) -> Devices {
@@ -486,8 +496,23 @@ fn fit_rows(r: &Reports) -> Vec<Node> {
     } else {
         "Hand-data probe off".to_string()
     };
-    rows.push(row(4, vec![(on_off("fit.probe", "Hand probe (next start)", f.probe_next, Tone::Info), 1)]));
-    rows.push(row(5, vec![(label_node("fit.probe.state", &probe_text, if f.probe_now { Tone::Info } else { Tone::Normal }), 1)]));
+    rows.push(row(4, vec![(on_off("fit.probe", "Hand probe (next start)", f.probe_next, Tone::Info), 1), (label_node("fit.probe.state", &probe_text, if f.probe_now { Tone::Info } else { Tone::Normal }), 1)]));
+    // Wrist offsets: which hand, linked or not, the roll and the three nudges, and back to the defaults.
+    let left = f.edit_side != "right";
+    let mut hl = button("fit.edit.left", "Left hand");
+    hl.role = Role::Tab;
+    hl.value = Value::Bool(left);
+    let mut hr = button("fit.edit.right", "Right hand");
+    hr.role = Role::Tab;
+    hr.value = Value::Bool(!left);
+    if left { hl.tone = Tone::Live } else { hr.tone = Tone::Live }
+    rows.push(row(5, vec![(hl, 1), (hr, 1), (on_off("fit.link", "Mirror to other hand", f.link, Tone::Live), 2)]));
+    let roll = range_slider("fit.roll", "Wrist roll", f.roll_deg, -FIT_ROLL_MAX, FIT_ROLL_MAX, 1.0, "deg", 0);
+    rows.push(row(6, vec![(roll, 2), (button("fit.reset", "Reset to default"), 1)]));
+    let nudge = |axis: &str, label: &str, v: f64| range_slider(&format!("fit.nudge.{axis}"), label, v, -FIT_NUDGE_MAX, FIT_NUDGE_MAX, 0.5, "cm", 1);
+    rows.push(row(7, vec![(nudge("along", "Forward", f.along_cm), 1), (nudge("across", "Thumb side", f.across_cm), 1), (nudge("out", "Palm side", f.out_cm), 1)]));
+    let prof = if f.profile.is_empty() { "Controller: unknown (generic values)".to_string() } else { format!("Controller: {}", f.profile) };
+    rows.push(row(8, vec![(label_node("fit.profile", &prof, Tone::Normal), 1)]));
     rows
 }
 

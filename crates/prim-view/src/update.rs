@@ -163,6 +163,10 @@ fn activate(ui: &mut UiState, r: &Reports, id: &str, out: &mut Vec<Intent>) {
         "fit.mirror" => out.push(Intent::FitMirror { on: !r.fit.as_ref().is_some_and(|f| f.mirror) }),
         "fit.overlay" => out.push(Intent::FitOverlay { on: !r.fit.as_ref().is_some_and(|f| f.overlay) }),
         "fit.probe" => out.push(Intent::FitProbe { on: !r.fit.as_ref().is_some_and(|f| f.probe_next) }),
+        "fit.link" => out.push(Intent::FitLink { on: !r.fit.as_ref().is_some_and(|f| f.link) }),
+        "fit.reset" => out.push(Intent::FitReset),
+        "fit.edit.left" => out.push(Intent::FitEditSide { side: "left".into() }),
+        "fit.edit.right" => out.push(Intent::FitEditSide { side: "right".into() }),
         _ if id.starts_with("fit.source.") => out.push(Intent::FitSource { source: id["fit.source.".len()..].to_string() }),
         _ if id.starts_with("world.pick.") => out.push(Intent::WorldChoose { id: id["world.pick.".len()..].to_string() }),
         _ => {
@@ -222,6 +226,19 @@ fn set_value(ui: &mut UiState, r: &Reports, id: &str, value: f64, out: &mut Vec<
     if !node.enabled {
         let why = node.disabled_reason.clone().unwrap_or_default();
         explain(ui, r, why);
+        return;
+    }
+    // The Fit page's offset sliders have their own ranges (negative too) and steps.
+    if let Some(g) = node.range.as_ref().filter(|_| id.starts_with("fit.")) {
+        let v = (value.clamp(g.min, g.max) / g.step).round() * g.step;
+        match id {
+            "fit.roll" => out.push(Intent::FitRoll { deg: v }),
+            _ => {
+                if let Some(axis) = id.strip_prefix("fit.nudge.") {
+                    out.push(Intent::FitNudge { axis: axis.to_string(), cm: v });
+                }
+            }
+        }
         return;
     }
     let max = node.range.as_ref().map_or(100.0, |g| g.max);

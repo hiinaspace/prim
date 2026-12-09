@@ -10,7 +10,14 @@ extends SceneTree
 ## wrist target and the solved hand bone for each hand, the eye point against the tracked head, and the wrist
 ## target itself. Checks (the scripted poses and the expected transforms are restated here):
 ##   default    nothing changes for anyone who does not touch it: the hand nodes keep pose "default" and drive today's target
-##   source     grip / aim / palm each move the wrist target to wrist_of(that pose), live, and by the expected transform
+##   source     grip / aim / palm each move the wrist target to the wrist of the same ideal hand (the scripted aim and palm
+##              poses are the grip's by the OpenXR definitions, aim shifted ahead by the profile's tip distance), live;
+##              Today's (the aim pose read as a grip) stays 5 cm or more away from it
+##   offsets    per controller profile (Valve Index, Touch, generic, none bound): every source lands the wrist on the ideal
+##              hand and the drawn palm faces and fingers point where the controller's do; the roll and nudge sliders move the
+##              wrist by exactly what they say, mirrored between hands; a 90 degree wrist roll (controller and slider) turns the
+##              drawn hand without a jump; offsets round-trip through the settings file, corrupt or out-of-range files fall back
+##              to defaults; peers' datagram follows the offset and is still 248 bytes on 0xA701
 ##   errors     finite; with a reachable pose the hand bone is within 5 cm of its target
 ##   untracked  a hand with no pose reports untracked and zeros, never NaN
 ##   mirror     off until asked; then a quad on its own layer facing the player, 1.5 m ahead and upright; a camera behind
@@ -26,6 +33,8 @@ const LocalAvatar := preload("res://avatar/local_avatar.gd")
 const Body := preload("res://avatar/body.gd")
 const FitDebug := preload("res://avatar/fit_debug.gd")
 const TestHook := preload("res://avatar/test_hook.gd")
+const WristFit := preload("res://avatar/wrist_fit.gd")
+const Wire := preload("res://avatar/body_wire.gd")
 
 class Rig extends Node3D:
 	var camera: Camera3D
@@ -42,8 +51,10 @@ var trackers := {}
 var scripted := {} # side -> {pose name -> origin-local Transform3D}
 var lost := {"left": false, "right": false} # the runtime has lost this controller
 var origin_tf := Transform3D(Basis(Vector3.UP, deg_to_rad(30.0)), Vector3(0.5, 0.0, -1.0))
-var d_aim := Transform3D(Basis(Vector3.RIGHT, deg_to_rad(-40.0)), Vector3(0.0, 0.01, -0.05))
-var d_palm := Transform3D(Basis(Vector3.RIGHT, deg_to_rad(10.0)), Vector3(0.0, 0.02, 0.03))
+const PROFILES := {"index": "/interaction_profiles/valve/index_controller", "touch": "/interaction_profiles/oculus/touch_controller", "generic": "/interaction_profiles/htc/vive_controller", "none": ""}
+## How far ahead of the palm the controller's aim pose sits, by profile family: restated here (cm), the table's own numbers
+const AIM_AHEAD_CM := {"index": 5.0, "touch": 7.0, "generic": 6.0, "none": 6.0}
+var profile_of := {"left": "index", "right": "touch"} # side -> family the scripted tracker reports
 
 
 func _check(n: String, ok: bool, detail := {}) -> void:
@@ -81,14 +92,20 @@ func _publish() -> void:
 				trackers[side].set_pose(StringName(p), scripted[side][p], Vector3.ZERO, Vector3.ZERO, XRPose.XR_TRACKING_CONFIDENCE_HIGH)
 
 
+## One ideal hand, three poses of it by the OpenXR definitions: the palm pose is the grip turned -90 degrees about X (the
+## same for both hands), the aim pose is the palm pose with the origin `AIM_AHEAD_CM` ahead along the fingers (-Z of the palm
+## pose). The action map binds the default pose to aim.
 func _script_hand(side: String, grip: Transform3D) -> void:
-	scripted[side] = {"grip": grip, "aim": grip * d_aim, "palm": grip * d_palm, "default": grip * d_aim} # the action map binds default to aim
+	var palm := grip * Transform3D(Basis(Vector3.RIGHT, deg_to_rad(-90.0)), Vector3.ZERO)
+	var aim := palm * Transform3D(Basis.IDENTITY, Vector3(0, 0, -AIM_AHEAD_CM[profile_of[side]] * 0.01))
+	scripted[side] = {"grip": grip, "aim": aim, "palm": palm, "default": aim}
 
 
 func _tracker(side: String) -> void:
 	var t := XRControllerTracker.new()
 	t.name = &"%s_hand" % side
 	t.hand = XRPositionalTracker.TRACKER_HAND_LEFT if side == "left" else XRPositionalTracker.TRACKER_HAND_RIGHT
+	t.profile = PROFILES[profile_of[side]]
 	XRServer.add_tracker(t)
 	trackers[side] = t
 	var c := XRController3D.new()
@@ -151,6 +168,8 @@ func _run() -> void:
 	root.add_child(fit)
 	fit.override_path = "user://fit-test-override.cfg" # the runner's scratch HOME
 	fit.override_path = ProjectSettings.globalize_path(fit.override_path)
+	fit.wrist_path = ProjectSettings.globalize_path("user://fit-test-wrist.json")
+	DirAccess.remove_absolute(fit.wrist_path)
 	if args.has("gate-off-faults"):
 		fit.debug_gate = false # as a shipped build: PRIM_FAULT must be ignored by Fit
 	fit.setup(rig, lb)
@@ -168,6 +187,9 @@ func _run() -> void:
 	_check("default: the wrist target is today's (wrist_of the default pose)", _near(lb.body.hand_targets[0].global_transform, Body.wrist_of(left_default, true)), {})
 
 	# each source
+	var ideal := {}
+	for side in ["left", "right"]:
+		ideal[side] = Body.wrist_of(origin_tf * scripted[side]["grip"], side == "left") # the wrist of the hand the poses describe
 	var prev := {}
 	for src in ["default", "grip", "aim", "palm"]:
 		fit.set_source(src)
@@ -175,22 +197,18 @@ func _run() -> void:
 		var r: Dictionary = fit.report()
 		report["sources"][src] = r
 		for side in ["left", "right"]:
-			var want: Transform3D = Body.wrist_of(origin_tf * scripted[side][src], side == "left")
+			var want: Transform3D = Body.wrist_of(origin_tf * scripted[side]["default"], side == "left") if src == "default" else ideal[side]
 			var got: Transform3D = lb.body.hand_targets[0 if side == "left" else 1].global_transform
-			_check("source %s: the %s wrist target is wrist_of(%s pose)" % [src, side, src], _near(got, want), {"got": got.origin, "want": want.origin})
+			_check("source %s: the %s wrist target is %s" % [src, side, "wrist_of(the default pose), today's" if src == "default" else "the ideal hand's wrist"], _near(got, want), {"got": got.origin, "want": want.origin})
 			var h: Dictionary = r["hands"][side]
 			_check("source %s: %s numbers are finite and tracked" % [src, side], h["tracked"] and _finite(h["pos_cm"]) and _finite(h["rot_deg"]) and _finite(h["target"]) and _finite(h["bone"]), h)
-			# Grip and palm poses are where a hand is held: the bone must reach them. The aim pose (today's) is pitched about
-			# 40 degrees from the grip; the avatar's wrist falls short of it by about 10 cm in this scripted pose, which is what
-			# the Fit page exists to show. It is held to 15 cm here (the faults are metres off).
-			var limit := 5.0 if src in ["grip", "palm"] else 15.0
+			# Every source but Today's lands on the ideal hand, so the bone must reach it. Today's reads the aim pose as a grip: it
+			# falls short of the wrist by about 10 cm here, which is what the Fit page exists to show (held to 15 cm: the faults are metres off).
+			var limit := 15.0 if src == "default" else 4.0
 			_check("source %s: %s hand bone within %.0f cm of its target (reach)" % [src, side, limit], h["pos_cm"] <= limit, {"pos_cm": h["pos_cm"], "rot_deg": h["rot_deg"]})
-			if prev.has(side) and src != "default":
-				var moved: float = (got.origin - (prev[side] as Transform3D).origin).length()
-				var expect: float = (Body.wrist_of(origin_tf * scripted[side][src], side == "left").origin - Body.wrist_of(origin_tf * scripted[side][prev[side + "_src"]], side == "left").origin).length()
-				_check("source %s: switching moved the %s wrist target by the expected amount" % [src, side], absf(moved - expect) < 0.002 and moved > 0.005, {"moved": moved, "expect": expect})
+			if src == "default":
+				_check("source default: %s: Today's is far from the ideal wrist (it is the aim pose read as a grip, >= 5 cm)" % side, got.origin.distance_to((ideal[side] as Transform3D).origin) >= 0.05, {"cm": got.origin.distance_to((ideal[side] as Transform3D).origin) * 100.0})
 			prev[side] = got
-			prev[side + "_src"] = src
 		var e: Dictionary = r["eye"]
 		_check("source %s: the eye numbers are finite and the eye point is near the head (5 cm)" % src, _finite(e["error_cm"]) and _finite(e["avatar_m"]) and e["error_cm"] <= 5.0, e)
 	var info: Dictionary = fit.info()
@@ -206,11 +224,310 @@ func _run() -> void:
 	fit.set_source("default")
 	await _frames(20)
 
+	await _offset_checks(report)
 	await _mirror_checks()
 	await _overlay_checks()
 	await _lazy_checks()
 	await _probe_checks()
 	_finish(report)
+
+
+
+# ---- wrist offsets (round 2) ----------------------------------------------------------------
+
+func _drawn_hand(side: String) -> Dictionary:
+	# The drawn hand from bone positions only: finger direction wrist -> middle knuckle, palm normal from the knuckle line, signed by the rest pose (palms down).
+	var b = lb.body
+	var w: Vector3 = b.bone_global(side + "Hand").origin
+	var mid: Vector3 = b.bone_global(side + "MiddleProximal").origin
+	var idx: Vector3 = b.bone_global(side + "IndexProximal").origin
+	var lit: Vector3 = b.bone_global(side + "LittleProximal").origin
+	var f := (mid - w).normalized()
+	var n := f.cross(idx - lit).normalized()
+	var sk: Skeleton3D = b.skeleton
+	var r := func(n_: String) -> Vector3: return sk.get_bone_global_rest(sk.find_bone(side + n_)).origin
+	var rf: Vector3 = ((r.call("MiddleProximal") as Vector3) - (r.call("Hand") as Vector3)).normalized()
+	var rn := rf.cross((r.call("IndexProximal") as Vector3) - (r.call("LittleProximal") as Vector3)).normalized()
+	if rn.y > 0.0:
+		n = -n
+	return {"f": f, "n": n, "wrist": w}
+
+
+func _deg(a: Vector3, b: Vector3) -> float:
+	return rad_to_deg(acos(clampf(a.normalized().dot(b.normalized()), -1.0, 1.0)))
+
+
+func _grip_world(side: String) -> Transform3D:
+	return origin_tf * scripted[side]["grip"]
+
+
+func _target(side: String) -> Transform3D:
+	return lb.body.hand_targets[0 if side == "left" else 1].global_transform
+
+
+func _set_profiles(left: String, right: String) -> void:
+	profile_of = {"left": left, "right": right}
+	for side in ["left", "right"]:
+		(trackers[side] as XRControllerTracker).profile = PROFILES[profile_of[side]]
+	_script_hand("left", Transform3D(Basis(Vector3.RIGHT, deg_to_rad(-20.0)), Vector3(-0.30, 1.15, -0.35)))
+	_script_hand("right", Transform3D(Basis(Vector3.RIGHT, deg_to_rad(-20.0)), Vector3(0.30, 1.15, -0.35)))
+
+
+## The anatomical directions of a hand in the world, from its grip pose by the OpenXR definition: fingers -Y, thumb -Z,
+## palm normal +X (left) / -X (right).
+func _anatomy(side: String) -> Dictionary:
+	var g := _grip_world(side)
+	var sx := 1.0 if side == "left" else -1.0
+	return {"fingers": g.basis * Vector3(0, -1, 0), "thumb": g.basis * Vector3(0, 0, -1), "palm": g.basis * Vector3(sx, 0, 0)}
+
+
+func _offset_checks(report: Dictionary) -> void:
+	var W := WristFit
+	_set_profiles("index", "touch")
+	var wf = fit.wrist
+	# profiles are read from what is bound
+	_check("profile: each hand reports the interaction profile its tracker has", wf.profile_of("left") == PROFILES["index"] and wf.profile_of("right") == PROFILES["touch"], {"l": wf.profile_of("left"), "r": wf.profile_of("right")})
+	var fam := {"/interaction_profiles/valve/index_controller": "index", "/interaction_profiles/oculus/touch_controller": "touch", "/interaction_profiles/meta/touch_controller_plus": "touch",
+		"/interaction_profiles/meta/touch_pro_controller": "touch", "/interaction_profiles/facebook/touch_controller_pro": "touch", "/interaction_profiles/htc/vive_controller": "generic", "": "generic", "/interaction_profiles/valve/frame_controller_valve": "generic"}
+	var fam_ok := true
+	for k in fam:
+		fam_ok = fam_ok and W.family_of(k) == fam[k]
+	_check("profile: Index, the Touch family and anything else (generic) are told apart", fam_ok and W.key_of("") == "generic", {})
+	_check("default: nothing set, the default source is the shipped one and the offsets are all zero",
+		W.DEFAULT_SOURCE == "default" and wf.is_default("left") and wf.is_default("right") and wf.link, {"src": W.DEFAULT_SOURCE})
+	# Today's stays the plain grip mapping, whatever the profile: the frame is the very transform it was given
+	var today_same := true
+	for side in ["left", "right"]:
+		var node: XRController3D = rig.hand_nodes[side]
+		wf.source = "default"
+		today_same = today_same and wf.grip_for(side, node.global_transform) == node.global_transform
+	_check("default: with nothing touched the grip frame handed to the body is the hand node's own transform (main's behaviour)", today_same, {})
+
+	# every profile, every source: the wrist is the ideal hand's, the drawn palm and fingers point where the controller's do
+	var sweep := {}
+	for family in ["index", "touch", "generic", "none"]:
+		_set_profiles(family, family)
+		for src in ["grip", "aim", "palm"]:
+			fit.set_source(src)
+			await _frames(40)
+			for side in ["left", "right"]:
+				var ideal: Transform3D = Body.wrist_of(_grip_world(side), side == "left")
+				var got := _target(side)
+				var an := _anatomy(side)
+				var g := _drawn_hand(side)
+				var tag := "%s/%s/%s" % [family, src, side]
+				var d_cm := got.origin.distance_to(ideal.origin) * 100.0
+				var bone_cm: float = (g["wrist"] as Vector3).distance_to(ideal.origin) * 100.0
+				var pn := _deg(g["n"], an["palm"])
+				var fd := _deg(g["f"], an["fingers"])
+				sweep[tag] = {"target_cm": d_cm, "bone_cm": bone_cm, "palm_deg": pn, "finger_deg": fd}
+				_check("geometry %s: the wrist target is the ideal hand's wrist (2 mm)" % tag, d_cm < 0.2, {"cm": d_cm})
+				_check("geometry %s: the drawn wrist is within 4 cm of it" % tag, bone_cm < 4.0, {"cm": bone_cm})
+				_check("geometry %s: the drawn palm normal points where the controller's palm does (20 deg)" % tag, pn <= 20.0, {"deg": pn})
+				_check("geometry %s: the drawn fingers point where the controller's do (20 deg)" % tag, fd <= 20.0, {"deg": fd})
+	report["geometry"] = sweep
+	_set_profiles("index", "touch")
+	fit.set_source("grip")
+	await _frames(30)
+
+	# nudges move the wrist by what they say, along the hand's own directions, mirrored
+	var axes := {"along": "fingers", "across": "thumb", "out": "palm"}
+	fit.set_link(false)
+	for axis in axes:
+		for cm in [3.0, -2.5]:
+			fit.set_edit_side("left")
+			fit.set_nudge(axis, cm)
+			await _frames(3)
+			var l_ideal: Transform3D = Body.wrist_of(_grip_world("left"), true)
+			var r_ideal: Transform3D = Body.wrist_of(_grip_world("right"), false)
+			var want_l: Vector3 = l_ideal.origin + (_anatomy("left")[axes[axis]] as Vector3) * cm * 0.01
+			_check("nudge %s %+.1f cm: the left wrist target moves that far in the hand's own direction" % [axis, cm], _target("left").origin.distance_to(want_l) < 0.001, {"got": _target("left").origin.distance_to(l_ideal.origin) * 100.0})
+			_check("nudge %s %+.1f cm: unlinked, the right hand does not move" % [axis, cm], _target("right").origin.distance_to(r_ideal.origin) < 0.001, {})
+			fit.reset_offsets()
+	fit.set_link(true)
+	fit.set_edit_side("left")
+	fit.set_nudge("out", 2.0)
+	fit.set_nudge("along", -1.0)
+	await _frames(3)
+	var both := true
+	for side in ["left", "right"]:
+		var ideal2: Transform3D = Body.wrist_of(_grip_world(side), side == "left")
+		var an2 := _anatomy(side)
+		var want2: Vector3 = ideal2.origin + (an2["palm"] as Vector3) * 0.02 + (an2["fingers"] as Vector3) * -0.01
+		both = both and _target(side).origin.distance_to(want2) < 0.001
+	_check("link: one edit on the left sets both wrists the same anatomical way (mirrored)", both and wf.user_of("right")["out"] == 2.0 and wf.user_of("right")["along"] == -1.0, {"r": wf.user_of("right")})
+	var peers_before: PackedByteArray = Wire.encode(lb.body.read_snapshot(1))
+	fit.reset_offsets()
+	await _frames(40)
+	var peers_zero: PackedByteArray = Wire.encode(lb.body.read_snapshot(1))
+	_check("reset: back to the defaults for both hands (linked)", wf.is_default("left") and wf.is_default("right") and _target("left").origin.distance_to(Body.wrist_of(_grip_world("left"), true).origin) < 0.001, {})
+
+	# roll: by the slider, the wrist stays and the hand turns about the forearm by that angle, palm up for a positive number
+	var n0 := {"left": (_drawn_hand("left")["n"] as Vector3), "right": (_drawn_hand("right")["n"] as Vector3)}
+	var base_tf := {"left": _target("left"), "right": _target("right")}
+	fit.set_roll(30.0)
+	await _frames(40)
+	var roll_ok := true
+	var roll_detail := {}
+	for side in ["left", "right"]:
+		var tf := _target(side)
+		var ang := rad_to_deg((base_tf[side].basis.orthonormalized().inverse() * tf.basis.orthonormalized()).get_rotation_quaternion().get_angle())
+		var axis_world: Vector3 = _grip_world(side).basis.y
+		var q := (base_tf[side].basis.orthonormalized().inverse() * tf.basis.orthonormalized()).get_rotation_quaternion()
+		var ax: Vector3 = (base_tf[side].basis * q.get_axis()).normalized()
+		var n1: Vector3 = _drawn_hand(side)["n"]
+		roll_detail[side] = {"deg": ang, "axis_dot": ax.dot(axis_world), "wrist_moved_mm": tf.origin.distance_to(base_tf[side].origin) * 1000.0, "n_dy": n1.y - n0[side].y}
+		roll_ok = roll_ok and absf(ang - 30.0) < 0.5 and absf(ax.dot(axis_world)) > 0.999 and tf.origin.distance_to(base_tf[side].origin) < 0.001 and n1.y - n0[side].y > 0.1
+	_check("roll +30: both wrists turn 30 degrees about the forearm axis without moving, and both palms turn up", roll_ok, roll_detail)
+	var peers_roll: PackedByteArray = Wire.encode(lb.body.read_snapshot(1))
+	fit.reset_offsets()
+	await _frames(5)
+	_check("peers: the body datagram follows the offset (it changes with the roll) and is 248 bytes on channel 0xA701 either way",
+		peers_roll != peers_zero and peers_roll.size() == 248 and peers_zero.size() == 248 and peers_before.size() == 248 and Wire.CHANNEL == 0xA701 and Wire.SIZE == 248, {"sizes": [peers_roll.size(), peers_zero.size()]})
+
+	await _roll_sweeps(report)
+	_persistence_checks()
+
+
+## A hand's drawn orientation turned from one pose to the next must change by about the step, never jump.
+func _sweep_turn(label: String, steps: Array, apply: Callable, total_expect: float, step_limit: float, report: Dictionary) -> void:
+	var worst := {"left": 0.0, "right": 0.0}
+	var first := {}
+	var last := {}
+	var prev := {}
+	var wrist0 := {}
+	var wrist_drift := 0.0
+	for st in steps:
+		apply.call(st)
+		await _frames(3)
+		for side in ["left", "right"]:
+			var b: Basis = lb.body.bone_global(("Left" if side == "left" else "Right") + "Hand").basis.orthonormalized()
+			var w: Vector3 = _target(side).origin
+			if not first.has(side):
+				first[side] = b
+				wrist0[side] = w
+			if prev.has(side):
+				worst[side] = maxf(worst[side], rad_to_deg((prev[side].inverse() * b).get_rotation_quaternion().get_angle()))
+			wrist_drift = maxf(wrist_drift, w.distance_to(wrist0[side]))
+			prev[side] = b
+			last[side] = b
+	var detail := {"worst_step_deg": worst, "wrist_target_drift_mm": wrist_drift * 1000.0}
+	var total_ok := true
+	for side in ["left", "right"]:
+		var tot := rad_to_deg((first[side].inverse() * last[side]).get_rotation_quaternion().get_angle())
+		detail[side + "_total_deg"] = tot
+		total_ok = total_ok and absf(tot - total_expect) < 20.0
+	report["roll_" + label] = detail
+	_check("roll sweep (%s): the drawn hand turns about %d degrees in all, in steps no bigger than %d degrees (no jump)" % [label, int(total_expect), int(step_limit)], total_ok and worst["left"] <= step_limit and worst["right"] <= step_limit, detail)
+
+
+func _roll_sweeps(report: Dictionary) -> void:
+	var steps_c := []
+	for i in 31: # 0 to 90 degrees in 3 degree steps
+		steps_c.append(i * 3.0)
+	var g0 := {"left": scripted["left"]["grip"], "right": scripted["right"]["grip"]}
+	var turn_c := func(deg: float) -> void:
+		for side in ["left", "right"]:
+			scripted[side]["grip"] = (g0[side] as Transform3D) * Transform3D(Basis(Vector3.UP, deg_to_rad(deg)), Vector3.ZERO)
+	fit.set_source("grip")
+	await _frames(20)
+	# the person turns their wrist: the controller rolls about its forearm axis; the wrist target keeps its place
+	await _sweep_turn("controller", steps_c, turn_c, 90.0, 9.0, report)
+	for side in ["left", "right"]:
+		scripted[side]["grip"] = g0[side]
+	await _frames(20)
+	var steps_s := []
+	for i in 31: # -45 to 45 degrees by the slider, 3 degree steps
+		steps_s.append(-45.0 + i * 3.0)
+	await _sweep_turn("slider", steps_s, func(deg: float) -> void: fit.set_roll(deg), 90.0, 9.0, report)
+	fit.reset_offsets()
+	await _frames(10)
+	fit.set_source("default")
+	await _frames(10)
+
+
+func _persistence_checks() -> void:
+	var W := WristFit
+	var tmp := ProjectSettings.globalize_path("user://fit-test-persist.json")
+	DirAccess.remove_absolute(tmp)
+	var a = W.new()
+	a.path = tmp
+	a.profile_override = {"left": PROFILES["index"], "right": PROFILES["touch"]}
+	a.link = false
+	a.set_field("left", "roll", 12.0)
+	a.set_field("left", "along", 1.5)
+	a.set_field("right", "out", -2.5)
+	a.set_field("right", "roll", 99.0) # clamps
+	_check("settings: a set value is clamped to the range and snapped to its step", a.user_of("right")["roll"] == 45.0 and a.user_of("left")["roll"] == 12.0 and W.clamp_field("along", 1.26) == 1.5 and W.clamp_field("out", 9.0) == 5.0, {})
+	_check("settings: saved as it is set", FileAccess.file_exists(tmp), {})
+	var b = W.new()
+	b.path = tmp
+	b.profile_override = a.profile_override
+	b.load_saved()
+	var same := true
+	for side in ["left", "right"]:
+		for k in W.FIELDS:
+			same = same and b.user_of(side)[k] == a.user_of(side)[k]
+	_check("settings: every offset round-trips (per hand), and the link flag", same and b.link == false and b.user_of("left")["along"] == 1.5 and b.user_of("right")["out"] == -2.5, {"left": b.user_of("left"), "right": b.user_of("right")})
+	var c = W.new()
+	c.path = tmp
+	c.profile_override = {"left": PROFILES["touch"], "right": PROFILES["index"]}
+	c.load_saved()
+	_check("settings: kept per controller profile: the same hand on another profile starts at the defaults", c.is_default("left") and c.is_default("right"), {})
+	b.reset("left")
+	var d = W.new()
+	d.path = tmp
+	d.profile_override = a.profile_override
+	d.load_saved()
+	_check("settings: reset is saved too", d.is_default("left") and d.user_of("right")["out"] == -2.5, {})
+	# corrupt and out-of-range files: defaults, no crash
+	var junk := {
+		"not json": "{{{ not json",
+		"empty": "",
+		"array": "[1, 2, 3]",
+		"offsets string": '{"v": 1, "offsets": "x"}',
+		"entry not object": '{"offsets": {"%s": 7}}' % PROFILES["index"],
+		"text value": '{"offsets": {"%s": {"left": {"roll": "ninety"}}}}' % PROFILES["index"],
+		"out of range": '{"offsets": {"%s": {"left": {"roll": 500, "along": 1}}}}' % PROFILES["index"],
+		"nudge too far": '{"offsets": {"%s": {"left": {"out": -9}}}}' % PROFILES["index"],
+		"bool and null": '{"offsets": {"%s": {"left": {"roll": true, "along": null}}}}' % PROFILES["index"],
+		"huge": '{"offsets": {"%s": {"left": {"roll": 1e999}}}}' % PROFILES["index"],
+	}
+	var all_default := true
+	var names := []
+	for k in junk:
+		var f := FileAccess.open(tmp, FileAccess.WRITE)
+		f.store_string(junk[k])
+		f.close()
+		var e = W.new()
+		e.path = tmp
+		e.profile_override = {"left": PROFILES["index"], "right": PROFILES["index"]}
+		e.load_saved()
+		var ok: bool = e.is_default("left") and e.is_default("right") and e.link == true
+		all_default = all_default and ok
+		if not ok:
+			names.append(k)
+	_check("settings: corrupt or out-of-range stored values fall back to defaults and never crash", all_default, {"not defaulted": names})
+	# a good entry beside a bad one survives; the bad one is the default
+	var f2 := FileAccess.open(tmp, FileAccess.WRITE)
+	f2.store_string('{"offsets": {"%s": {"left": {"roll": 10}, "right": {"roll": 400}}}}' % PROFILES["index"])
+	f2.close()
+	var g = W.new()
+	g.path = tmp
+	g.profile_override = {"left": PROFILES["index"], "right": PROFILES["index"]}
+	g.load_saved()
+	_check("settings: one bad entry does not take a good one with it", g.user_of("left")["roll"] == 10.0 and g.is_default("right"), {})
+	# the live page saves where it was told and the file has the offsets
+	fit.set_link(true)
+	fit.set_edit_side("right")
+	fit.set_nudge("across", 1.0)
+	var live = W.new()
+	live.path = fit.wrist_path
+	live.profile_override = {"left": PROFILES["index"], "right": PROFILES["touch"]}
+	live.load_saved()
+	_check("settings: an edit on the page is in the file the next start reads", live.user_of("right")["across"] == 1.0 and live.user_of("left")["across"] == 1.0 and live.link, {})
+	fit.reset_offsets()
+	DirAccess.remove_absolute(tmp)
 
 
 func _near(a: Transform3D, b: Transform3D) -> bool:

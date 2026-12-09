@@ -451,6 +451,60 @@ fn the_fit_page_shows_the_tools_and_each_control_asks_for_its_change() {
 }
 
 #[test]
+fn the_fit_offset_controls_show_the_edited_hand_and_ask_for_each_change() {
+    let mut r = in_room(1);
+    let mut f = fit_info();
+    f.edit_side = "right".into();
+    f.link = true;
+    f.profile = "Valve Index controller".into();
+    f.roll_deg = -12.0;
+    f.along_cm = 1.5;
+    f.across_cm = -0.5;
+    f.out_cm = 0.0;
+    r.fit = Some(f);
+    let t = tree(&r, &at_tab(Tab::Fit, 0));
+    assert_eq!(t.pages, 1, "everything stays on the one page");
+    assert_eq!(t.find("fit.edit.right").unwrap().value, Value::Bool(true));
+    assert_eq!(t.find("fit.edit.left").unwrap().value, Value::Bool(false));
+    assert_eq!(prim_view::dump::text_of(t.find("fit.link").unwrap()), "Mirror to other hand: on");
+    // the numeric readout is the slider's own text
+    assert_eq!(t.find("fit.roll").unwrap().text, "-12 deg");
+    assert_eq!(t.find("fit.nudge.along").unwrap().text, "+1.5 cm");
+    assert_eq!(t.find("fit.nudge.across").unwrap().text, "-0.5 cm");
+    assert_eq!(t.find("fit.nudge.out").unwrap().text, "+0.0 cm");
+    assert_eq!(t.find("fit.profile").unwrap().text, "Controller: Valve Index controller");
+    let g = t.find("fit.roll").unwrap().range.clone().unwrap();
+    assert_eq!((g.min, g.max, g.step), (-45.0, 45.0, 1.0));
+    let g = t.find("fit.nudge.out").unwrap().range.clone().unwrap();
+    assert_eq!((g.min, g.max, g.step), (-5.0, 5.0, 0.5));
+    // each control asks for its own change; values are clamped to the range and snapped to the step (negative included)
+    let set = |id: &str, v: f64| update(at_tab(Tab::Fit, 0), &r, Event::SetValue { id: id.into(), value: v }).1;
+    assert_eq!(set("fit.roll", -30.4), vec![Intent::FitRoll { deg: -30.0 }]);
+    assert_eq!(set("fit.roll", 99.0), vec![Intent::FitRoll { deg: 45.0 }]);
+    assert_eq!(set("fit.nudge.along", 1.26), vec![Intent::FitNudge { axis: "along".into(), cm: 1.5 }]);
+    assert_eq!(set("fit.nudge.out", -9.0), vec![Intent::FitNudge { axis: "out".into(), cm: -5.0 }]);
+    let ask = |id: &str| update(at_tab(Tab::Fit, 0), &r, Event::Activate { id: id.into() }).1;
+    assert_eq!(ask("fit.reset"), vec![Intent::FitReset]);
+    assert_eq!(ask("fit.link"), vec![Intent::FitLink { on: false }]);
+    assert_eq!(ask("fit.edit.left"), vec![Intent::FitEditSide { side: "left".into() }]);
+    // the controls stay in their slots whatever the numbers say
+    let mut g2 = fit_info();
+    g2.roll_deg = 45.0;
+    g2.along_cm = -5.0;
+    let a = tree(&r, &at_tab(Tab::Fit, 0));
+    r.fit = Some(g2);
+    let b = tree(&r, &at_tab(Tab::Fit, 0));
+    for id in ["fit.edit.left", "fit.link", "fit.roll", "fit.reset", "fit.nudge.along", "fit.nudge.across", "fit.nudge.out", "fit.profile"] {
+        assert_eq!(a.find(id).unwrap().rect, b.find(id).unwrap().rect, "{id} moved");
+    }
+    // other pages carry no fit control
+    assert!(tree(&r, &at_tab(Tab::Own, 0)).find("fit.roll").is_none());
+    // a volume slider still snaps to 5 (the fit branch does not leak)
+    let (_, out) = update(at_tab(Tab::Volumes, 0), &r, Event::SetValue { id: "volume.media".into(), value: 47.0 });
+    assert_eq!(out, vec![Intent::SetMediaVolume { percent: 45.0 }]);
+}
+
+#[test]
 fn the_fit_page_has_one_page_in_fixed_slots_and_reads_the_probe() {
     let mut r = in_room(1);
     r.fit = Some(fit_info());
