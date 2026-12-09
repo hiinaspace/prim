@@ -775,6 +775,10 @@ impl<T: Transport> Driver<T> {
         }
         self.cfg.persist_path = Some(to.join("room.bin"));
         self.dirty_since = None;
+        if crate::test_fault("invite-no-persist") {
+            // Test fault: the promotion looks done but the room is not on disk.
+            let _ = std::fs::remove_dir_all(&to);
+        }
         self.promotion = Some(Promotion { orig, dir: to, committed: false });
         Ok(())
     }
@@ -802,6 +806,12 @@ impl<T: Transport> Driver<T> {
         // A promotion that was never committed (an Invite was interrupted by the shutdown): no
         // token can exist for it, so the room goes back to where it was.
         self.unpromote();
+        if crate::test_fault("leave-deletes") {
+            // Test fault: ending a promoted room deletes the saved room.
+            if let Some(p) = self.promotion.as_ref().filter(|p| p.committed) {
+                let _ = std::fs::remove_dir_all(&p.dir);
+            }
+        }
         if self.dirty_since.is_some() {
             self.persist_now();
         }

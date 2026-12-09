@@ -158,7 +158,10 @@ async fn bind_endpoint(secret: &[u8; 32], cfg: &IrohConfig, closed: bool) -> Res
     if !closed && cfg.bind.is_some_and(|a| a.ip().is_loopback()) {
         b = b.portmapper_config(iroh::endpoint::PortmapperConfig::Disabled);
     }
-    let bind = if closed {
+    let bind = if closed && crate::test_fault("closed-reachable") {
+        // Test fault: the closed endpoint listens on every address (the solo harness must see it).
+        Some(SocketAddr::from(([0, 0, 0, 0], 0)))
+    } else if closed {
         Some(SocketAddr::from(([127, 0, 0, 1], 0)))
     } else {
         cfg.bind

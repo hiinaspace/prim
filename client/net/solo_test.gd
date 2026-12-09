@@ -5,7 +5,7 @@ extends Node
 ## Host button; then presses Load on the Theater page like a person and records what happened:
 ## with a rendering device and `--solo-media`, the video plays with one member in the room; without
 ## one (headless) the theater says why nothing happened. Last, it presses Invite and records that
-## an invite appeared. The report is JSON; the driver judges.
+## an invite appeared (after the harness has looked at the room from outside). The report is JSON; the driver judges.
 
 var _main
 
@@ -50,6 +50,13 @@ func _go(out_path: String, media: String) -> void:
 		r["members_while_playing"] = session.members.size()
 	else:
 		r["says_why"] = video.status_text.contains("did nothing") or video.status_text.begins_with("Video unavailable")
+	# Before the Invite the harness looks at the session from outside (sockets, saved rooms): it
+	# reads OUT.pre, and answers with OUT.go.
+	var pre := FileAccess.open(out_path + ".pre", FileAccess.WRITE)
+	if pre != null:
+		pre.store_string("ready")
+		pre.close()
+	r["harness_looked"] = await _until(func(): return FileAccess.file_exists(out_path + ".go"), 30.0)
 	# Invite people.
 	vp._do(vp.menu.activate("room.invite"))
 	r["invite_shown"] = await _until(func(): return session.invite.begins_with("prim1"), 30.0)

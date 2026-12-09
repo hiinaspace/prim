@@ -79,6 +79,8 @@ def main() -> int:
     ap.add_argument("--root", required=True)
     ap.add_argument("--godot", required=True)
     ap.add_argument("--media", default="")
+    ap.add_argument("--fault", choices=["control", "closed-reachable", "invite-no-persist", "leave-deletes"], default="control",
+                    help="plant one fault in the room daemon (debug builds only); the run must then fail")
     a = ap.parse_args()
     root = Path(a.root)
     prim = root / "target/debug/prim"
@@ -99,6 +101,7 @@ def main() -> int:
         "XDG_STATE_HOME": str(tmp / "state"),
         "XDG_RUNTIME_DIR": str(tmp / "xdg"),
         "PRIM_BIN": str(prim),
+        **({} if a.fault == "control" else {"PRIM_ROOM_TEST_FAULT": a.fault}),
         # The opened endpoint (the first Invite opens the closed one) binds loopback only, with no
         # relay: nothing of this test reaches a real network, before or after the Invite.
         "PRIM_SESSION_DAEMON_ARGS": "--relay=none --bind=127.0.0.1:0",
@@ -117,10 +120,22 @@ def main() -> int:
         if a.media:
             cmd += ["--solo-media", a.media]
         log = open(tmp / "client.log", "w")
+        client = subprocess.Popen(cmd, cwd=root, env=env, stdout=log, stderr=subprocess.STDOUT, preexec_fn=die_with_parent)
+        pre_stray, pre_rooms = None, None
         try:
-            subprocess.run(cmd, cwd=root, env=env, stdout=log, stderr=subprocess.STDOUT, timeout=180, preexec_fn=die_with_parent)
+            # The client is in the room and about to press Invite: nobody has been invited yet.
+            deadline = time.time() + 150
+            while time.time() < deadline and not Path(str(out) + ".pre").exists() and client.poll() is None:
+                time.sleep(0.2)
+            if Path(str(out) + ".pre").exists():
+                pre_stray = non_loopback_sockets(descendants(session.pid) | {session.pid})
+                pre_rooms = list((tmp / "state/prim/rooms").glob("*"))
+                Path(str(out) + ".go").write_text("go")
+            client.wait(timeout=max(5, deadline + 30 - time.time()))
         except subprocess.TimeoutExpired:
-            print("FAIL the client did not finish in 180 s")
+            client.kill()
+            client.wait()
+            print("FAIL the client did not finish in time")
         try:
             r = json.loads(out.read_text())
         except (OSError, ValueError):
@@ -129,13 +144,19 @@ def main() -> int:
         # The Invite has opened the endpoint by now: the session's processes still hold no socket
         # beyond loopback.
         stray = non_loopback_sockets(descendants(session.pid) | {session.pid})
+        kept_after_invite = list((tmp / "state/prim/rooms").glob("*/room.bin"))
+        # Leave the invited room: it stays saved (Leave is not Delete), and the session goes back to a
+        # private room of one.
+        subprocess.run([str(prim), "ctl", f"--socket={sock}", "session", "leave"], env=env, capture_output=True, timeout=30)
+        time.sleep(3)
+        kept_after_leave = list((tmp / "state/prim/rooms").glob("*/room.bin"))
     finally:
         subprocess.run([str(prim), "ctl", f"--socket={sock}", "session", "quit"], env=env, capture_output=True, timeout=30)
         try:
             session.wait(timeout=20)
         except subprocess.TimeoutExpired:
             session.kill()
-    kept = list((tmp / "state/prim/rooms").glob("*/room.bin"))
+    kept = kept_after_invite
     leftover = list((tmp / "xdg/prim").glob("solo-*"))
     checks = [
         ("in a room of one with no host or join step", r.get("in_room_unprompted") and r.get("members") == 1 and r.get("solo")),
@@ -143,10 +164,16 @@ def main() -> int:
         ("the Room page offers Invite and Join, no Host", r["room_page"]["invite"] and r["room_page"]["join"] and not r["room_page"]["host"]),
         ("Load played, alone" if r.get("video_available") and a.media else "Load said why it did nothing",
          (r.get("playing") and r.get("members_while_playing") == 1) if r.get("video_available") and a.media else r.get("says_why")),
+        # The property: until Invite is pressed nobody can reach the room, and nothing of it is saved.
+        ("before the Invite the session's processes hold no socket beyond loopback" + (f" ({pre_stray})" if pre_stray else ""),
+         pre_stray is not None and not pre_stray),
+        ("before the Invite no room is saved", pre_rooms is not None and not pre_rooms),
+        ("the harness looked before the Invite was pressed", r.get("harness_looked")),
         ("Invite people produced an invite", r.get("invite_shown")),
         # An invited room is kept like any room: in the rooms directory, and the runtime directory the
         # solo room started in is gone again.
         ("the invited room is kept in the rooms directory", bool(kept)),
+        ("Leave of the invited room keeps the saved room", bool(kept_after_leave)),
         ("the runtime directory of the solo room is gone after the Invite", not leftover),
         ("after the Invite the session's processes hold no socket beyond loopback" + (f" ({stray})" if stray else ""), not stray),
     ]
