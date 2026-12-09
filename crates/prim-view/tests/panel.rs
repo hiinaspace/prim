@@ -456,14 +456,17 @@ fn the_fit_offset_controls_show_the_edited_hand_and_ask_for_each_change() {
     let mut f = fit_info();
     f.edit_side = "right".into();
     f.link = true;
+    f.bound = true;
     f.profile = "Valve Index controller".into();
     f.roll_deg = -12.0;
     f.along_cm = 1.5;
     f.across_cm = -0.5;
     f.out_cm = 0.0;
     r.fit = Some(f);
-    let t = tree(&r, &at_tab(Tab::Fit, 0));
-    assert_eq!(t.pages, 1, "everything stays on the one page");
+    let p2 = || at_tab(Tab::Fit, 1);
+    let t = tree(&r, &p2());
+    assert_eq!(t.pages, 2, "the tools on the first page, the offsets on the second");
+    assert!(tree(&r, &at_tab(Tab::Fit, 0)).find("fit.roll").is_none(), "no offset control on the first page");
     assert_eq!(t.find("fit.edit.right").unwrap().value, Value::Bool(true));
     assert_eq!(t.find("fit.edit.left").unwrap().value, Value::Bool(false));
     assert_eq!(prim_view::dump::text_of(t.find("fit.link").unwrap()), "Mirror to other hand: on");
@@ -478,12 +481,18 @@ fn the_fit_offset_controls_show_the_edited_hand_and_ask_for_each_change() {
     let g = t.find("fit.nudge.out").unwrap().range.clone().unwrap();
     assert_eq!((g.min, g.max, g.step), (-5.0, 5.0, 0.5));
     // each control asks for its own change; values are clamped to the range and snapped to the step (negative included)
-    let set = |id: &str, v: f64| update(at_tab(Tab::Fit, 0), &r, Event::SetValue { id: id.into(), value: v }).1;
+    let set = |id: &str, v: f64| update(p2(), &r, Event::SetValue { id: id.into(), value: v }).1;
     assert_eq!(set("fit.roll", -30.4), vec![Intent::FitRoll { deg: -30.0 }]);
     assert_eq!(set("fit.roll", 99.0), vec![Intent::FitRoll { deg: 45.0 }]);
     assert_eq!(set("fit.nudge.along", 1.26), vec![Intent::FitNudge { axis: "along".into(), cm: 1.5 }]);
     assert_eq!(set("fit.nudge.out", -9.0), vec![Intent::FitNudge { axis: "out".into(), cm: -5.0 }]);
-    let ask = |id: &str| update(at_tab(Tab::Fit, 0), &r, Event::Activate { id: id.into() }).1;
+    // NaN and infinity are no value: nothing is emitted (it would serialize as null)
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        for id in ["fit.roll", "fit.nudge.along", "fit.nudge.across", "fit.nudge.out"] {
+            assert_eq!(set(id, bad), vec![], "{id} {bad}");
+        }
+    }
+    let ask = |id: &str| update(p2(), &r, Event::Activate { id: id.into() }).1;
     assert_eq!(ask("fit.reset"), vec![Intent::FitReset]);
     assert_eq!(ask("fit.link"), vec![Intent::FitLink { on: false }]);
     assert_eq!(ask("fit.edit.left"), vec![Intent::FitEditSide { side: "left".into() }]);
@@ -491,11 +500,24 @@ fn the_fit_offset_controls_show_the_edited_hand_and_ask_for_each_change() {
     let mut g2 = fit_info();
     g2.roll_deg = 45.0;
     g2.along_cm = -5.0;
-    let a = tree(&r, &at_tab(Tab::Fit, 0));
+    g2.bound = true;
+    let a = tree(&r, &p2());
     r.fit = Some(g2);
-    let b = tree(&r, &at_tab(Tab::Fit, 0));
-    for id in ["fit.edit.left", "fit.link", "fit.roll", "fit.reset", "fit.nudge.along", "fit.nudge.across", "fit.nudge.out", "fit.profile"] {
+    let b = tree(&r, &p2());
+    let ids = ["fit.edit.left", "fit.link", "fit.roll", "fit.reset", "fit.nudge.along", "fit.nudge.across", "fit.nudge.out", "fit.profile"];
+    for id in ids {
         assert_eq!(a.find(id).unwrap().rect, b.find(id).unwrap().rect, "{id} moved");
+    }
+    // no control's rectangle overlaps another's, and the sliders each have a whole row
+    for (i, x) in ids.iter().enumerate() {
+        for y in &ids[i + 1..] {
+            let (p, q) = (a.find(x).unwrap().rect, a.find(y).unwrap().rect);
+            let apart = p.x + p.w <= q.x || q.x + q.w <= p.x || p.y + p.h <= q.y || q.y + q.h <= p.y;
+            assert!(apart, "{x} overlaps {y}");
+        }
+    }
+    for id in ["fit.roll", "fit.nudge.along", "fit.nudge.across", "fit.nudge.out"] {
+        assert!(a.find(id).unwrap().rect.w >= 700, "{id} has a full-width row");
     }
     // other pages carry no fit control
     assert!(tree(&r, &at_tab(Tab::Own, 0)).find("fit.roll").is_none());
@@ -505,11 +527,31 @@ fn the_fit_offset_controls_show_the_edited_hand_and_ask_for_each_change() {
 }
 
 #[test]
-fn the_fit_page_has_one_page_in_fixed_slots_and_reads_the_probe() {
+fn the_fit_offset_controls_are_off_until_the_controller_is_bound() {
+    let mut r = in_room(1);
+    r.fit = Some(fit_info()); // bound: false
+    let t = tree(&r, &at_tab(Tab::Fit, 1));
+    for id in ["fit.roll", "fit.nudge.along", "fit.nudge.across", "fit.nudge.out", "fit.reset"] {
+        let n = t.find(id).unwrap();
+        assert!(!n.enabled, "{id} is off");
+        assert_eq!(n.disabled_reason.as_deref(), Some("Pick up the controller to adjust."));
+    }
+    assert_eq!(t.find("fit.profile").unwrap().text, "Pick up the controller to adjust");
+    // and a value sent anyway (a stale caller) emits no intent
+    let (_, out) = update(at_tab(Tab::Fit, 1), &r, Event::SetValue { id: "fit.roll".into(), value: 10.0 });
+    assert_eq!(out, vec![]);
+    let mut f = fit_info();
+    f.bound = true;
+    r.fit = Some(f);
+    assert!(tree(&r, &at_tab(Tab::Fit, 1)).find("fit.roll").unwrap().enabled);
+}
+
+#[test]
+fn the_fit_page_has_two_pages_in_fixed_slots_and_reads_the_probe() {
     let mut r = in_room(1);
     r.fit = Some(fit_info());
     let a = tree(&r, &at_tab(Tab::Fit, 0));
-    assert_eq!(a.pages, 1);
+    assert_eq!(a.pages, 2);
     assert_eq!(node(&a, "voice.page").children.len(), ROWS);
     assert_eq!(a.find("fit.probe.state").unwrap().text, "Hand-data probe off");
     let mut f = fit_info();

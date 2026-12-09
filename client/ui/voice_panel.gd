@@ -325,10 +325,14 @@ func _exec(i: Dictionary) -> void:
 				fit.set_link(bool(i["on"]))
 		"fit_roll":
 			if fit != null:
-				fit.set_roll(float(i["deg"]))
+				var deg = i.get("deg") # null (a non-finite number serialised) or anything not a number is ignored
+				if deg is float or deg is int:
+					fit.set_roll(float(deg))
 		"fit_nudge":
 			if fit != null:
-				fit.set_nudge(str(i["axis"]), float(i["cm"]))
+				var cm = i.get("cm")
+				if cm is float or cm is int:
+					fit.set_nudge(str(i.get("axis", "")), float(cm))
 		"fit_reset":
 			if fit != null:
 				fit.reset_offsets()
@@ -707,17 +711,30 @@ func _update_slider(c: Control, n: Dictionary, on: bool) -> void:
 	var h := c.size.y
 	var txt: Label = c.get_node("Text")
 	txt.text = "%s %s" % [n["label"], n["text"]]
-	txt.position = Vector2(0, 0)
-	txt.size = Vector2(w, _k(22))
 	var dec: Button = c.get_node("Dec")
 	var inc: Button = c.get_node("Inc")
 	var bar: ProgressBar = c.get_node("Bar")
-	dec.position = Vector2(0, _k(24))
-	dec.size = Vector2(_k(32), h - _k(24))
-	inc.position = Vector2(w - _k(32), _k(24))
-	inc.size = Vector2(_k(32), h - _k(24))
-	bar.position = Vector2(_k(36), _k(24))
-	bar.size = Vector2(w - _k(72), h - _k(24))
+	if str(n["id"]).begins_with("fit.") and w > _k(500):
+		# The Fit offsets have a row each: the label and number on the left, then - bar +, all at the row's height.
+		var lw := _k(250)
+		txt.position = Vector2(0, 0)
+		txt.size = Vector2(lw, h)
+		txt.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+		dec.position = Vector2(lw, 0)
+		dec.size = Vector2(_k(40), h)
+		inc.position = Vector2(w - _k(40), 0)
+		inc.size = Vector2(_k(40), h)
+		bar.position = Vector2(lw + _k(44), _k(6))
+		bar.size = Vector2(w - lw - _k(88), h - _k(12))
+	else:
+		txt.position = Vector2(0, 0)
+		txt.size = Vector2(w, _k(22))
+		dec.position = Vector2(0, _k(24))
+		dec.size = Vector2(_k(32), h - _k(24))
+		inc.position = Vector2(w - _k(32), _k(24))
+		inc.size = Vector2(_k(32), h - _k(24))
+		bar.position = Vector2(_k(36), _k(24))
+		bar.size = Vector2(w - _k(72), h - _k(24))
 	var rg: Dictionary = n["range"]
 	bar.min_value = float(rg["min"])
 	bar.max_value = float(rg["max"])

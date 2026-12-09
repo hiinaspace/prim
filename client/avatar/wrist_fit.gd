@@ -23,9 +23,22 @@ extends RefCounted
 ## It is the profile's default for that source (the table below) plus what the person set, which is what is saved.
 ## Roll turns about the grip's Y axis, and the wrist lies on that axis, so a roll never moves the wrist.
 ##
+## "default" (Today's) reads the hand node's pose, which the action map binds to aim, as a grip. Its offsets still
+## act on the anatomical axes: the offset is conjugated by the same Rx(+90) as aim's, so with nothing set the very
+## transform it was given comes back, and with something set Forward is along the fingers whatever the source.
+##
 ## Saved beside the profile's prim-menu.json and prim-world.json as prim-fit.json, keyed by the controller profile
-## actually bound (the OpenXR interaction profile path) and the hand. A file that does not parse, or a value that is
-## missing, not a number or out of range, gives the defaults for that entry and never an error.
+## actually bound (the OpenXR interaction profile path) and the hand, together with the wrist source chosen for that
+## profile (so offsets tuned on Grip are not applied to Today's after a restart). Nothing is saved, and the offsets
+## cannot be edited, while a hand's profile is unbound ("" or /interaction_profiles/none): the Fit page asks the person
+## to pick the controller up. Writes are atomic (a temp file in the same directory, then a rename), skipped when
+## nothing changed, and debounced while a slider is dragged (see tick and flush). A file that does not parse gives the
+## defaults; within a readable file a bad field is clamped (out of range) or dropped (not a number), never the whole hand.
+##
+## Per frame: LocalBody reads `active` (one cached boolean) and goes on with main's code when it is false (the source is
+## Today's and the hand has no offset set); the cache is recomputed only on a profile change, a setting change or a load.
+
+signal source_changed
 
 const Body := preload("res://avatar/body.gd")
 
@@ -38,9 +51,19 @@ const NUDGE_MAX := 5.0 # cm
 const ROLL_STEP := 1.0
 const NUDGE_STEP := 0.5
 const FIELDS := ["roll", "along", "across", "out"]
-const FILE_VERSION := 1
+const FILE_VERSION := 2
+const UNBOUND := "/interaction_profiles/none" # what a runtime reports for a hand with no controller bound
+const DEBOUNCE_IDLE_MSEC := 400 # a changed setting is written once the slider has been still this long...
+const DEBOUNCE_MAX_MSEC := 1000 # ...or at least this often while it keeps moving
 
-## Profile families by what the bound interaction profile path contains, with the words the page shows.
+## Interaction profile families by their exact paths. Anything else that is bound is "generic".
+const FAMILIES := {
+	"/interaction_profiles/valve/index_controller": "index",
+	"/interaction_profiles/oculus/touch_controller": "touch",
+	"/interaction_profiles/meta/touch_controller_plus": "touch",
+	"/interaction_profiles/meta/touch_pro_controller": "touch",
+	"/interaction_profiles/facebook/touch_controller_pro": "touch",
+}
 const FAMILY_NAMES := {"index": "Valve Index controller", "touch": "Oculus/Meta Touch controller", "generic": "Generic controller"}
 
 ## Starting values (cm of along/across/out and roll degrees) added to the person's offset, per family and source. They are
@@ -59,9 +82,27 @@ var link := true # an edit sets both hands
 var edit_side := "left"
 var path := "" # where it is saved ("" = beside prim-menu.json); tests point it elsewhere
 var last_error := "" # why the last load fell back (for tests and the log)
-var fault := "" # PRIM_FAULT as FitDebug read it (debug builds only): fit-roll-snap, fit-offset-noop, fit-no-mirror, fit-no-table
-var profile_override := {} # test hook: side -> profile path, instead of asking the XRServer
+var fault := "" # PRIM_FAULT as FitDebug read it (debug builds only): fit-roll-snap, fit-offset-noop, fit-no-mirror, fit-no-table, fit-default-axes,
+# fit-idle-recompute, fit-unbound-save, fit-save-always, fit-save-follow, fit-load-whole, fit-source-unsaved
+var profile_override := {}: # test hook: side -> profile path, instead of asking the XRServer
+	set(v):
+		profile_override = v
+		refresh()
+var active := false # false: the source is Today's and neither hand has an offset set, so the pose goes to the body untouched
+var writes := 0 # how many times the file was written (tests)
+var computed := 0 # how many times grip_for did real work (tests: zero while idle)
+var refreshes := 0 # how many times the cache was recomputed (tests)
+var clock := -1 # test hook: a fixed time in msec instead of the engine's
 var _user := {} # profile -> side -> {roll, along, across, out}: what the person set
+var _src := {} # profile -> the wrist source chosen for it
+var _choice := "" # a source chosen while no hand had a bound profile: stored under the real key once one binds
+var _profiles := {"left": "", "right": ""}
+var _dirty := false
+var _dirty_at := 0
+var _last_write := 0
+var _last_json := ""
+var _warned := false
+var _watching := {}
 
 
 static func default_path() -> String:
@@ -74,34 +115,125 @@ func file_path() -> String:
 
 # ---- profiles ---------------------------------------------------------------------------------
 
-## The interaction profile bound to a hand ("/interaction_profiles/valve/index_controller"), "" when none is known yet.
-func profile_of(side: String) -> String:
+## Listen for controllers coming and going and for a profile being bound, so the cached profiles stay right.
+func watch() -> void:
+	if not XRServer.tracker_added.is_connected(_on_tracker_added):
+		XRServer.tracker_added.connect(_on_tracker_added)
+		XRServer.tracker_removed.connect(_on_tracker_removed)
+	for side in ["left", "right"]:
+		_watch_tracker(XRServer.get_tracker(StringName(side + "_hand")))
+	refresh()
+
+
+func _watch_tracker(t) -> void:
+	if t is XRPositionalTracker and not _watching.has(t.get_instance_id()):
+		_watching[t.get_instance_id()] = true
+		t.profile_changed.connect(func(_p): refresh())
+
+
+func _on_tracker_added(tracker_name: StringName, _type: int, _t = null) -> void:
+	_watch_tracker(XRServer.get_tracker(tracker_name))
+	refresh()
+
+
+func _on_tracker_removed(_n: StringName, _type: int) -> void:
+	refresh()
+
+
+func _lookup(side: String) -> String:
 	if profile_override.has(side):
 		return str(profile_override[side])
 	var t := XRServer.get_tracker(StringName(side + "_hand")) as XRPositionalTracker
 	return t.profile if t != null else ""
 
 
+## The interaction profile bound to a hand ("/interaction_profiles/valve/index_controller"), "" when none is known yet
+## (cached; `refresh` re-reads it).
+func profile_of(side: String) -> String:
+	return _profiles[side]
+
+
+static func is_bound_profile(profile: String) -> bool:
+	return profile != "" and profile != UNBOUND
+
+
+func is_bound(side: String) -> bool:
+	return is_bound_profile(_profiles[side]) or fault == "fit-unbound-save"
+
+
 static func family_of(profile: String) -> String:
-	if profile.contains("valve/index"):
-		return "index"
-	if profile.contains("touch"): # oculus/touch_controller, meta/touch_controller_plus, meta/touch_pro_controller, facebook/touch_controller_pro
-		return "touch"
-	return "generic"
-
-
-static func key_of(profile: String) -> String:
-	return profile if profile != "" else "generic"
+	return FAMILIES.get(profile, "generic")
 
 
 func profile_name(side: String) -> String:
 	var p := profile_of(side)
+	if not is_bound_profile(p):
+		return ""
 	var fam := family_of(p)
-	if p == "":
-		return "unknown (generic values)"
 	if fam == "generic":
 		return "generic (%s)" % p.trim_prefix("/interaction_profiles/")
 	return FAMILY_NAMES[fam]
+
+
+## Re-read the profiles and everything derived from them (the saved source, the `active` cache). Called on a
+## profile-changed signal, a tracker coming or going, a setting change and a load: never per frame.
+func refresh() -> void:
+	refreshes += 1
+	for side in ["left", "right"]:
+		_profiles[side] = _lookup(side)
+	_commit_choice()
+	var want := _derive_source()
+	if want != source:
+		source = want
+		source_changed.emit()
+	_recompute()
+
+
+func _derive_source() -> String:
+	for side in ["left", "right"]:
+		if is_bound(side):
+			var s: String = _src.get(_profiles[side], "")
+			if s != "":
+				return s
+	return _choice if _choice != "" else DEFAULT_SOURCE
+
+
+## A source chosen before any profile was bound is stored under the real key once there is one.
+func _commit_choice() -> void:
+	if _choice == "":
+		return
+	var done := false
+	for side in ["left", "right"]:
+		if is_bound(side):
+			_src[_profiles[side]] = _choice
+			done = true
+	if done:
+		_choice = ""
+		_mark_dirty()
+
+
+func _recompute() -> void:
+	var on := source != "default"
+	for side in ["left", "right"]:
+		if not on and not is_default(side):
+			on = true
+	active = on or fault == "fit-idle-recompute"
+
+
+# ---- the source -------------------------------------------------------------------------------
+
+func set_source(s: String) -> bool:
+	if not SOURCES.has(s):
+		return false
+	_choice = s
+	_commit_choice()
+	var changed := source != s
+	source = s
+	_recompute()
+	if changed:
+		source_changed.emit()
+	_mark_dirty()
+	return true
 
 
 # ---- offsets ----------------------------------------------------------------------------------
@@ -110,10 +242,12 @@ static func zero() -> Dictionary:
 	return {"roll": 0.0, "along": 0.0, "across": 0.0, "out": 0.0}
 
 
-## What the person set for this hand on its controller profile (zeros where nothing was set).
+## What the person set for this hand on its controller profile (zeros where nothing was set, or the hand is unbound).
 func user_of(side: String) -> Dictionary:
-	var e: Dictionary = _user.get(key_of(profile_of(side)), {}).get(side, {})
 	var out := zero()
+	if not is_bound(side):
+		return out
+	var e: Dictionary = _user.get(_profiles[side], {}).get(side, {})
 	for k in FIELDS:
 		out[k] = float(e.get(k, 0.0))
 	return out
@@ -135,34 +269,60 @@ static func clamp_field(field: String, v: float) -> float:
 	return clampf(snappedf(v, NUDGE_STEP), -NUDGE_MAX, NUDGE_MAX)
 
 
-func _put(side: String, field: String, v: float) -> void:
-	var key := key_of(profile_of(side))
+## Returns whether the stored value changed.
+func _put(side: String, field: String, v: float) -> bool:
+	if not is_bound(side):
+		return false
+	var key: String = _profiles[side]
+	var nv := clamp_field(field, v)
+	var cur := float(_user.get(key, {}).get(side, {}).get(field, 0.0))
+	if nv == cur:
+		return false
 	if not _user.has(key):
 		_user[key] = {}
 	if not _user[key].has(side):
 		_user[key][side] = zero()
-	_user[key][side][field] = clamp_field(field, v)
+	_user[key][side][field] = nv
+	return true
 
 
-## Set one field on the edited hand (and the other when linked, with the same numbers: they are anatomical), and save.
+## Set one field on the edited hand (and the other when linked, with the same numbers: they are anatomical). Does nothing
+## for a hand whose controller is not bound, and nothing is written when the value is the one already there.
 func set_field(side: String, field: String, v: float) -> void:
 	if not FIELDS.has(field) or not is_finite(v):
 		return
-	_put(side, field, v)
+	var changed := _put(side, field, v)
 	if link:
-		_put(_other(side), field, v)
-	save()
+		changed = _put(_other(side), field, v) or changed
+	if fault == "fit-save-always":
+		changed = true # the fault: every motion is a write
+	if changed:
+		_recompute()
+		_mark_dirty()
+		if fault == "fit-save-always":
+			flush()
 
 
-## Back to the defaults for this hand (and the other when linked), and save.
+## Back to the defaults for this hand (and the other when linked): offsets and the saved wrist source.
 func reset(side: String) -> void:
 	for s in ([side, _other(side)] if link else [side]):
-		var key := key_of(profile_of(s))
+		if not is_bound(s):
+			continue
+		var key: String = _profiles[s]
 		if _user.has(key):
 			(_user[key] as Dictionary).erase(s)
 			if (_user[key] as Dictionary).is_empty():
 				_user.erase(key)
-	save()
+	for s in ["left", "right"]: # the source is one choice for both hands: it goes whichever hand was reset
+		if is_bound(s):
+			_src.erase(_profiles[s])
+	_choice = ""
+	var changed := source != DEFAULT_SOURCE
+	source = DEFAULT_SOURCE
+	_recompute()
+	if changed:
+		source_changed.emit()
+	_mark_dirty()
 
 
 ## Link on: the other hand takes this hand's numbers now (one edit sets both from here on).
@@ -172,7 +332,8 @@ func set_link(on: bool, side: String) -> void:
 		var u := user_of(side)
 		for k in FIELDS:
 			_put(_other(side), k, u[k])
-	save()
+	_recompute()
+	_mark_dirty()
 
 
 func _other(side: String) -> String:
@@ -190,14 +351,18 @@ func is_default(side: String) -> bool:
 # ---- the mapping ------------------------------------------------------------------------------
 
 ## Rotation from the pose's own frame to the grip frame (see the header): palm and aim are a grip turned -90 about X.
+## Today's pose is the aim pose, so the offsets are expressed through it too (see grip_for).
 static func source_rotation(src: String) -> Basis:
-	if src == "palm" or src == "aim":
+	if src == "palm" or src == "aim" or src == "default":
 		return Basis(Vector3.RIGHT, PI / 2.0)
 	return Basis.IDENTITY
 
 
 ## The grip frame for this hand: what `Body.wrist_of` is given. With the default source and nothing set, `pose` itself.
 func grip_for(side: String, pose: Transform3D) -> Transform3D:
+	if not active:
+		return pose
+	computed += 1
 	var b := base_of(side)
 	var u := user_of(side)
 	if fault == "fit-no-table":
@@ -209,7 +374,7 @@ func grip_for(side: String, pose: Transform3D) -> Transform3D:
 	var along: float = (b["along"] + u["along"]) * 0.01
 	var across: float = (b["across"] + u["across"]) * 0.01
 	var out: float = (b["out"] + u["out"]) * 0.01
-	if rot == Basis.IDENTITY and roll == 0.0 and along == 0.0 and across == 0.0 and out == 0.0:
+	if source == "default" and roll == 0.0 and along == 0.0 and across == 0.0 and out == 0.0:
 		return pose
 	if fault == "fit-roll-snap":
 		roll = snappedf(roll, 30.0) # a roll that jumps in 30 degree lumps
@@ -218,6 +383,10 @@ func grip_for(side: String, pose: Transform3D) -> Transform3D:
 		sx = 1.0 # the right hand rolls and nudges as if it were the left
 	var g := Transform3D(rot, Vector3.ZERO)
 	var offset := Transform3D(Basis(Vector3.UP, sx * deg_to_rad(roll)), Vector3(sx * out, -along, -across))
+	if source == "default" and fault == "fit-default-axes":
+		return pose * offset # the old behaviour: Today's offsets in the aim pose's own axes
+	if source == "default":
+		return pose * g * offset * g.affine_inverse() # the offset in the aim frame's anatomical axes, handed back as the grip Today's reads
 	return pose * g * offset
 
 
@@ -228,67 +397,159 @@ func wrist_for(side: String, pose: Transform3D) -> Transform3D:
 
 # ---- saving ------------------------------------------------------------------------------------
 
+func _serialize() -> String:
+	return JSON.stringify({"v": FILE_VERSION, "link": link, "offsets": _user, "sources": {} if fault == "fit-source-unsaved" else _src})
+
+
+func _now() -> int:
+	return clock if clock >= 0 else Time.get_ticks_msec()
+
+
+func _mark_dirty() -> void:
+	_dirty = true
+	_dirty_at = _now()
+
+
+## Called every frame by FitDebug: one boolean while nothing changed. Writes once a slider has been still for a moment,
+## or about once a second while it keeps moving.
+func tick() -> void:
+	if not _dirty:
+		return
+	var now := _now()
+	if now - _dirty_at >= DEBOUNCE_IDLE_MSEC or now - _last_write >= DEBOUNCE_MAX_MSEC:
+		flush()
+
+
+## Write now if anything changed since the last write (a slider released, the page closed, the client exiting).
+func flush() -> bool:
+	if not _dirty:
+		return true
+	_dirty = false
+	_last_write = _now()
+	return _write()
+
+
+## Save now whatever changed (kept for callers that want an unconditional write; it still skips an identical file).
 func save() -> bool:
+	_dirty = true
+	return flush()
+
+
+func _warn(why: String) -> bool:
+	if not _warned:
+		_warned = true
+		push_warning("fit offsets not saved: %s" % why)
+	return false
+
+
+## Atomic: a temp file beside the destination, then a rename over it. Refuses a destination that is a directory or a symlink.
+func _write() -> bool:
+	var json := _serialize()
+	if json == _last_json and fault != "fit-save-always":
+		return true
 	var p := file_path()
+	var base := p.get_base_dir()
+	var fname := p.get_file()
 	if not p.begins_with("user://"):
-		DirAccess.make_dir_recursive_absolute(p.get_base_dir())
-	var f := FileAccess.open(p, FileAccess.WRITE)
+		DirAccess.make_dir_recursive_absolute(base)
+	var d := DirAccess.open(base)
+	if d == null:
+		return _warn("no directory " + base)
+	if fault == "fit-save-follow": # the fault: write through whatever is at the destination
+		var ff := FileAccess.open(p, FileAccess.WRITE)
+		if ff != null:
+			ff.store_string(json)
+			ff.close()
+		return ff != null
+	if d.dir_exists(fname) or d.is_link(fname):
+		return _warn("%s is a directory or a link" % p)
+	var tmp := fname + ".tmp"
+	if d.dir_exists(tmp) or d.is_link(tmp):
+		return _warn("%s.tmp is in the way" % p)
+	var f := FileAccess.open(base.path_join(tmp), FileAccess.WRITE)
 	if f == null:
-		push_warning("fit offsets not saved: %s" % p)
-		return false
-	f.store_string(JSON.stringify({"v": FILE_VERSION, "link": link, "offsets": _user}))
+		return _warn(p)
+	f.store_string(json)
+	f.flush()
 	f.close()
+	if d.rename(tmp, fname) != OK:
+		d.remove(tmp)
+		return _warn("rename failed for " + p)
+	_last_json = json
+	writes += 1
 	return true
 
 
 ## Read the file. Anything unusable gives the defaults for that part; this never fails.
 func load_saved() -> void:
 	_user = {}
+	_src = {}
+	_choice = ""
 	last_error = ""
 	var p := file_path()
-	if not FileAccess.file_exists(p):
-		return
-	var d = JSON.parse_string(FileAccess.get_file_as_string(p))
-	if not d is Dictionary:
-		last_error = "not a JSON object"
-		return
+	if FileAccess.file_exists(p):
+		var d = JSON.parse_string(FileAccess.get_file_as_string(p))
+		if d is Dictionary:
+			_load_dict(d)
+		else:
+			last_error = "not a JSON object"
+	_last_json = _serialize()
+	_dirty = false
+	refresh()
+
+
+func _load_dict(d: Dictionary) -> void:
 	if d.get("link") is bool:
 		link = d["link"]
 	var offs = d.get("offsets")
-	if not offs is Dictionary:
-		if d.has("offsets"):
-			last_error = "offsets is not an object"
-		return
-	for key in offs:
-		if not key is String or not offs[key] is Dictionary:
-			last_error = "bad entry"
-			continue
-		for side in ["left", "right"]:
-			var e = offs[key].get(side)
-			if e == null:
+	if offs is Dictionary:
+		for key in offs:
+			if not key is String or not offs[key] is Dictionary:
+				last_error = "bad entry"
 				continue
-			var clean := _clean(e)
-			if clean.is_empty():
-				last_error = "bad values for %s" % key
-				continue
-			if not _user.has(key):
-				_user[key] = {}
-			_user[key][side] = clean
+			for side in ["left", "right"]:
+				var e = offs[key].get(side)
+				if e == null:
+					continue
+				var clean := _clean(e)
+				if clean.is_empty():
+					last_error = "bad values for %s" % key
+					continue
+				if not _user.has(key):
+					_user[key] = {}
+				_user[key][side] = clean
+	elif d.has("offsets"):
+		last_error = "offsets is not an object"
+	var srcs = d.get("sources")
+	if srcs is Dictionary:
+		for key in srcs:
+			if key is String and srcs[key] is String and SOURCES.has(srcs[key]):
+				_src[key] = srcs[key]
+			else:
+				last_error = "bad source"
 
 
-## One stored entry as clean numbers, or {} when any value is not a finite number inside its range.
-static func _clean(e) -> Dictionary:
+## One stored entry as clean numbers: a field that is not a finite number is dropped (zero), one out of range is clamped,
+## the others stay. {} when the entry holds nothing but zeros (or is not an object).
+func _clean(e) -> Dictionary:
 	if not e is Dictionary:
 		return {}
 	var out := zero()
+	var any := false
 	for k in FIELDS:
 		if not e.has(k):
 			continue
 		var v = e[k]
 		if not (v is float or v is int) or not is_finite(float(v)):
-			return {}
+			last_error = "bad field %s" % k
+			if fault == "fit-load-whole":
+				return {} # the fault: one bad field takes the whole hand with it
+			continue
 		var lim := ROLL_MAX if k == "roll" else NUDGE_MAX
 		if absf(float(v)) > lim:
-			return {}
-		out[k] = float(v)
-	return out
+			last_error = "field %s out of range" % k
+			if fault == "fit-load-whole":
+				return {}
+		out[k] = clampf(float(v), -lim, lim)
+		any = any or out[k] != 0.0
+	return out if any else {}

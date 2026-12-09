@@ -219,6 +219,10 @@ pub fn adopt(ui: &mut UiState, r: &Reports) {
 }
 
 fn set_value(ui: &mut UiState, r: &Reports, id: &str, value: f64, out: &mut Vec<Intent>) {
+    // NaN or infinity (a broken pointer, a bad caller) is no value: it would clamp to nothing sensible and serialize as null.
+    if rule!(finite) && !value.is_finite() {
+        return;
+    }
     // The microphone toggle works from any page (a controller button presses it with another page
     // showing), so its node is looked up as the Your voice page lays it out.
     let tree = if id == "voice.mic" { view(r, &UiState { tab: Tab::Own, ..ui.clone() }) } else { view(r, ui) };

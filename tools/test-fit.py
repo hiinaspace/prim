@@ -5,7 +5,7 @@
 # ///
 """Fit tools oracle (the menu's Fit page): no headset, no window, no daemon, no audio, no session bus.
 
-  tools/test-fit.py [--fault control|ik-off|fit-source-noop|fit-no-flip|fit-roll-snap|fit-offset-noop|fit-no-mirror|fit-no-table|wire-changed|gate-off-faults|gate-off-entry] [--godot BIN] [--bundle DIR] [--out DIR]
+  tools/test-fit.py [--fault control|ik-off|fit-source-noop|fit-source-on-hands|fit-no-flip|fit-roll-snap|fit-offset-noop|fit-no-mirror|fit-no-table|fit-default-axes|fit-idle-recompute|fit-unbound-save|fit-save-always|fit-save-follow|fit-load-whole|fit-source-unsaved|wire-changed|gate-off-faults|gate-off-entry] [--godot BIN] [--bundle DIR] [--out DIR]
 
 Runs client/avatar/fit_test.gd under `godot --headless` with `--fit-report FILE`: scripted controller poses
 (XRControllerTrackers in the XRServer, no XR runtime), the real LocalBody on the bundled avatar, FitDebug on top.
@@ -31,7 +31,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 ap = argparse.ArgumentParser()
-ap.add_argument("--fault", choices=["control", "ik-off", "fit-source-noop", "fit-no-flip", "fit-roll-snap", "fit-offset-noop", "fit-no-mirror", "fit-no-table", "wire-changed", "gate-off-faults", "gate-off-entry"])
+ap.add_argument("--fault", choices=["control", "ik-off", "fit-source-noop", "fit-source-on-hands", "fit-no-flip", "fit-roll-snap", "fit-offset-noop", "fit-no-mirror", "fit-no-table", "fit-default-axes", "fit-idle-recompute", "fit-unbound-save", "fit-save-always", "fit-save-follow", "fit-load-whole", "fit-source-unsaved", "wire-changed", "gate-off-faults", "gate-off-entry"])
 ap.add_argument("--godot")
 ap.add_argument("--bundle", default=str(ROOT))
 ap.add_argument("--out", default=None)
@@ -169,6 +169,22 @@ def run(fault):
     for tag, g in geo.items():
         if g["target_cm"] >= 0.2 or g["bone_cm"] >= 4.0 or g["palm_deg"] > 20.0 or g["finger_deg"] > 20.0:
             bad.append(f"geometry {tag}: {g}")
+    # the axes, from the scripted grip alone: for every source, +Forward is along the fingers (grip -Y), +Thumb side toward the thumb
+    # (-Z), +Palm side out of the palm (+X for the left hand, -X for the right); a roll turns about the forearm (grip Y) by 30 degrees
+    ax = r.get("axes", {})
+    for s_ in ("default", "grip", "aim", "palm"):
+        for side in ("left", "right"):
+            gm = mm(ORIGIN[0], GRIP[side][0])
+            sx = 1.0 if side == "left" else -1.0
+            want = {"along": [-c for c in (gm[0][1], gm[1][1], gm[2][1])], "across": [-c for c in (gm[0][2], gm[1][2], gm[2][2])],
+                    "out": [sx * c for c in (gm[0][0], gm[1][0], gm[2][0])]}
+            for axis, v in want.items():
+                got = ax.get(s_, {}).get(f"{side}.{axis}")
+                if not got or dist(got["delta_cm"], [3.0 * c for c in v]) > 0.2:
+                    bad.append(f"axes {s_}/{side}/{axis}: the wrist moved {got and got['delta_cm']}, not 3 cm along {[round(c, 3) for c in v]}")
+            rr = ax.get(s_, {}).get(f"{side}.roll")
+            if not rr or abs(rr["deg"] - 30.0) > 0.5 or abs(rr["axis_dot"]) < 0.999:
+                bad.append(f"axes {s_}/{side}/roll: {rr}")
     for k in ("roll_controller", "roll_slider"):
         rr = r.get(k)
         if not rr:
@@ -198,7 +214,7 @@ rc = 0
 if a.fault:
     r, bad = run("" if a.fault == "control" else a.fault)
     sys.exit(2 if r is None else (1 if bad else 0))
-for label, want_pass in (("", True), ("ik-off", False), ("fit-source-noop", False), ("fit-no-flip", False), ("fit-roll-snap", False), ("fit-offset-noop", False), ("fit-no-mirror", False), ("fit-no-table", False), ("wire-changed", False), ("gate-off-faults", True), ("gate-off-entry", True)):
+for label, want_pass in (("", True), ("ik-off", False), ("fit-source-noop", False), ("fit-source-on-hands", False), ("fit-no-flip", False), ("fit-roll-snap", False), ("fit-offset-noop", False), ("fit-no-mirror", False), ("fit-no-table", False), ("fit-default-axes", False), ("fit-idle-recompute", False), ("fit-unbound-save", False), ("fit-save-always", False), ("fit-save-follow", False), ("fit-load-whole", False), ("fit-source-unsaved", False), ("wire-changed", False), ("gate-off-faults", True), ("gate-off-entry", True)):
     r, bad = run(label)
     ok = r is not None and ((not bad) == want_pass)
     print(("OK   " if ok else "WRONG ") + f"{label or 'control'}: expected {'pass' if want_pass else 'fail'}")

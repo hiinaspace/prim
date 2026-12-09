@@ -197,6 +197,9 @@ pub struct FitInfo {
     pub link: bool,
     /// The controller profile in words ("Valve Index controller"), for the hand being edited.
     pub profile: String,
+    /// The edited hand's controller is bound to a known interaction profile, so its offsets can be saved. False until the
+    /// controller is picked up: the offset controls are then off ("Pick up the controller to adjust").
+    pub bound: bool,
     /// The edited hand's offsets: roll about the forearm in degrees (positive turns the palm up), and the position
     /// nudge in centimetres along the fingers, toward the thumb, out of the palm.
     pub roll_deg: f64,
