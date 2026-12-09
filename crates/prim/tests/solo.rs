@@ -497,7 +497,7 @@ fn a_restart_is_a_fresh_room_and_leaves_nothing_behind() {
         // The room's state is in the runtime dir, which the OS cleans; nothing in the state home.
         let solo_dir = dir_of_runtime.join("prim");
         let mine = |d: &Path| std::fs::read_dir(d).map(|r| r.flatten().filter(|e| e.file_name().to_string_lossy().starts_with("solo-")).count()).unwrap_or(0);
-        assert_eq!(mine(&solo_dir), 1);
+        assert_eq!(mine(&solo_dir), 2, "the neighbour and this session's room");
         assert!(!state.join("prim/solo").exists(), "solo state went to the state home");
         let _ = s.invite(); // an invited room is not kept either
         // Quit and start again in the same state directory.
