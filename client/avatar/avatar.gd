@@ -67,14 +67,12 @@ func setup(member_key: String, _color: Color) -> void:
 	label.layers = Body.REMOTE
 	label.position = Vector3(0, 0.34, 0)
 	head.add_child(label)
-	body = Body.new()
-	body.name = "Body"
-	if not body.setup(false, 1.6):
+	body = preload("res://avatar/local_avatar.gd").body_for(false, 1.6, preload("res://avatar/local_avatar.gd").choice()["remote"])
+	if body == null:
 		failed = true
-		push_error("avatar: Alicia did not load: %s" % preload("res://avatar/alicia_loader.gd").last_error)
-		body.free()
-		body = null
+		push_error("avatar: no avatar loaded: %s" % preload("res://avatar/alicia_loader.gd").last_error)
 	else:
+		body.name = "Body"
 		add_child(body)
 		body.mirror_lr = OS.get_environment("PRIM_FAULT") == "mirror-lr"
 	visible = false

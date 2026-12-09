@@ -19,6 +19,7 @@ extends Node3D
 ## variant (head-less / complete) on LOCAL_FIRST / LOCAL_THIRD; a remote copy is complete on REMOTE.
 
 const Wire := preload("res://avatar/body_wire.gd")
+const Guard := preload("res://avatar/avatar_guard.gd")
 const Loader := preload("res://avatar/alicia_loader.gd")
 const Spine := preload("res://addons/renik/renik_spine.gd")
 const Limb := preload("res://addons/renik/renik_limb.gd")
@@ -64,7 +65,14 @@ var skeleton: Skeleton3D
 var mode := Mode.IK
 var is_local := false
 var model_scale := 1.0
+var view_offset := VIEW_OFFSET # head bone to eye, in the model's own frame at scale 1 (per avatar; Alicia's by default)
 var eye_height := 1.6
+var hips_rest := Vector3(0, 1.0, 0) # rest position of the Hips bone (its parent is the skeleton root), this rig, scale 1
+var fit_ref := 1.0 # head bone height plus eye offset of THIS rig at scale 1: model_scale = eye_height / fit_ref
+static var _alicia_ref := 0.0
+static var _alicia_hips := Vector3.ZERO
+static var _alicia_legs: Array = [] # per side: [UpperLeg, LowerLeg, Foot] rest origins in their parents' frames; empty if the chain is not direct
+static var _alicia_foot_y := 0.0 # rest height of Alicia's toe bones (where the sole meets the floor) (skeleton units, scale 1)
 var bone_idx := PackedInt32Array() # per Wire.BONES; -1 when this model lacks it
 var head_target: Node3D
 var hips_target: Node3D
@@ -91,12 +99,24 @@ var rest_curls := PackedFloat32Array([0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
 
 ## Builds the avatar. `local`: first/third-person layer split for the owner; else complete on REMOTE.
 ## Returns false (and `Loader.last_error` says why) when the model will not load.
-func setup(local: bool, height: float, path: String = Loader.ALICIA) -> bool:
+func setup(local: bool, height: float, path: String = Loader.ALICIA, opts: Dictionary = {}) -> bool:
 	is_local = local
 	eye_height = height
-	model = Loader.instantiate(path)
-	if model == null:
+	var m := Loader.instantiate(path, opts)
+	if m == null:
 		return false
+	if not adopt_model(m, local, height, path == Loader.ALICIA):
+		Loader.forget(path, opts) # a rejected avatar is not kept
+		return false
+	return true
+
+
+## The rest of setup, for a model already instantiated (tests hand in rigs built in code). Takes ownership: frees
+## the model and returns false (Loader.last_error says why) when the rig cannot be fitted.
+func adopt_model(m: Node3D, local: bool, height: float, is_alicia: bool) -> bool:
+	is_local = local
+	eye_height = height
+	model = m
 	skeleton = Loader.find_skeleton(model)
 	if skeleton == null:
 		model.free()
@@ -104,8 +124,31 @@ func setup(local: bool, height: float, path: String = Loader.ALICIA) -> bool:
 		return false
 	# The normalised VRM humanoid faces +Z; the room's forward is -Z.
 	model.rotation.y = PI
+	view_offset = model.get_meta("prim_view_offset", VIEW_OFFSET)
+	if not is_alicia and not model.has_meta("prim_view_offset"):
+		# a local avatar without a sidecar: the midpoint of its own eye bones (Alicia's constant is hers alone)
+		var mo: Variant = Guard.eye_mid_offset(skeleton)
+		if mo != null:
+			view_offset = mo
 	var head_rest := skeleton.get_bone_global_rest(skeleton.find_bone("Head"))
-	model_scale = height / (head_rest.origin.y + VIEW_OFFSET.y)
+	var why := Guard.view_problem(view_offset, head_rest.origin.y)
+	if why == "" and (not is_finite(height) or height <= 0.0):
+		why = "the eye height is not usable"
+	if why != "":
+		Loader.last_error = why
+		model.free()
+		model = null
+		skeleton = null
+		return false
+	fit_ref = head_rest.origin.y + view_offset.y
+	hips_rest = skeleton.get_bone_rest(skeleton.find_bone("Hips")).origin
+	if not hips_rest.is_finite() or hips_rest.y < 0.025:
+		Loader.last_error = "the avatar's hips height is not usable"
+		model.free()
+		model = null
+		skeleton = null
+		return false
+	model_scale = height / fit_ref
 	model.scale = Vector3.ONE * model_scale
 	_prepare_meshes(model)
 	add_child(model)
@@ -265,7 +308,7 @@ func drive(head: Transform3D, left_grip: Transform3D, right_grip: Transform3D, t
 	last_head = head
 	global_position = Vector3(head.origin.x, 0.0, head.origin.z)
 	var head_basis := head.basis * Basis(Vector3.UP, PI)
-	head_target.global_transform = Transform3D(head_basis.scaled(Vector3.ONE * model_scale), head.origin - head_basis * (VIEW_OFFSET * model_scale))
+	head_target.global_transform = Transform3D(head_basis.scaled(Vector3.ONE * model_scale), head.origin - head_basis * (view_offset * model_scale))
 	var grips := [left_grip, right_grip]
 	for i in 2:
 		var target: Transform3D
@@ -323,9 +366,80 @@ func read_snapshot(seq: int) -> Dictionary:
 		var b := bone_idx[i]
 		rots[i] = _lpose(b).basis.get_rotation_quaternion() if b >= 0 else Quaternion.IDENTITY
 	var hips := bone_idx[0]
-	return {"seq": seq, "scale": model_scale, "root_pos": global_position,
+	# What goes on the wire is what the DEFAULT avatar (Alicia) needs for the same person: her scale for the tracked
+	# eye height, and her hips: the sideways and fore-aft motion of the sender's hips relative to its own standing hips,
+	# normalised by the sender's rest hip height, and the HEIGHT that puts her own toes on the floor with the leg
+	# rotations being sent (_alicia_hips_y). That is the property peers see (her feet on the floor, any rig), where
+	# a ratio of hip heights would depend on how each rig's solver places its pelvis. For Alicia herself it is her own
+	# solved hips.
+	var a_scale := eye_height / alicia_ref()
+	var a_hips := alicia_hips_rest()
+	var hp := a_hips
+	if hips >= 0:
+		var d := _lpose(hips).origin - hips_rest
+		hp = a_hips + d * (a_hips.y / hips_rest.y)
+	if not hp.is_finite():
+		hp = a_hips
+	hp.y = _alicia_hips_y(rots, hp.y)
+	return {"seq": seq, "scale": a_scale, "root_pos": global_position,
 		"root_rot": global_transform.basis.get_rotation_quaternion(),
-		"hips_pos": _lpose(hips).origin if hips >= 0 else Vector3.ZERO, "rots": rots}
+		"hips_pos": hp, "rots": rots}
+
+
+## The default avatar's hip height that puts her lower toe bone at its standing height with the leg rotations that
+## are being sent (forward kinematics on her own proportions): feet on the floor whatever the sender's legs are, and a
+## crouch of any rig lands as the same bend on her. `fallback` is used if the chain is not usable.
+static func _alicia_hips_y(rots: Array, fallback: float) -> float:
+	alicia_ref()
+	if _alicia_legs.is_empty():
+		return fallback
+	var names := ["Hips", "LeftUpperLeg", "LeftLowerLeg", "LeftFoot", "LeftToes", "RightUpperLeg", "RightLowerLeg", "RightFoot", "RightToes"]
+	var q := {}
+	for n in names:
+		var i: int = Wire.BONES.find(n)
+		if i < 0 or i >= rots.size():
+			return fallback
+		q[n] = rots[i]
+	var lowest := INF
+	for si in 2:
+		var side: String = ["Left", "Right"][si]
+		var m := Transform3D(Basis(q["Hips"]), Vector3.ZERO)
+		var o: Array = _alicia_legs[si]
+		for bi in 4:
+			var nm: String = side + ["UpperLeg", "LowerLeg", "Foot", "Toes"][bi]
+			m = Transform3D(m.basis * Basis(q[nm]), m.origin + m.basis * o[bi])
+		lowest = minf(lowest, m.origin.y)
+	var y := _alicia_foot_y - lowest
+	return y if is_finite(y) and y > 0.025 else fallback
+
+
+## Head bone height plus eye offset of the default avatar (Alicia) at scale 1.
+static func alicia_ref() -> float:
+	_alicia_load()
+	return _alicia_ref
+
+
+## Rest position of Alicia's Hips bone at scale 1.
+static func alicia_hips_rest() -> Vector3:
+	_alicia_load()
+	return _alicia_hips
+
+
+static func _alicia_load() -> void:
+	if _alicia_ref <= 0.0:
+		var m := Loader.instantiate()
+		var sk := Loader.find_skeleton(m)
+		_alicia_ref = sk.get_bone_global_rest(sk.find_bone("Head")).origin.y + VIEW_OFFSET.y
+		_alicia_hips = sk.get_bone_rest(sk.find_bone("Hips")).origin
+		_alicia_legs = []
+		for side in ["Left", "Right"]:
+			var ids: Array = [sk.find_bone(side + "UpperLeg"), sk.find_bone(side + "LowerLeg"), sk.find_bone(side + "Foot"), sk.find_bone(side + "Toes")]
+			if ids[3] < 0 or sk.get_bone_parent(ids[0]) != sk.find_bone("Hips") or sk.get_bone_parent(ids[1]) != ids[0] or sk.get_bone_parent(ids[2]) != ids[1] or sk.get_bone_parent(ids[3]) != ids[2]:
+				_alicia_legs = []
+				break
+			_alicia_legs.append([sk.get_bone_rest(ids[0]).origin, sk.get_bone_rest(ids[1]).origin, sk.get_bone_rest(ids[2]).origin, sk.get_bone_rest(ids[3]).origin])
+			_alicia_foot_y = sk.get_bone_global_rest(ids[3]).origin.y
+		m.free()
 
 
 ## SNAPSHOT mode: put the bones where the sender solved them.
@@ -334,7 +448,12 @@ func apply_snapshot(s: Dictionary, reset: bool = false) -> void:
 		return
 	if mode != Mode.SNAPSHOT:
 		set_mode(Mode.SNAPSHOT)
-	model_scale = s["scale"]
+	var in_scale: float = s["scale"]
+	if not is_finite(in_scale) or in_scale <= 0.0 or in_scale > 100.0:
+		return
+	# the sender's scale and hips are in the default avatar's terms; this rig converts to its own
+	var own_scale := in_scale * alicia_ref() / fit_ref
+	model_scale = own_scale
 	model.scale = Vector3.ONE * model_scale
 	global_transform = Transform3D(Basis(s["root_rot"] as Quaternion), s["root_pos"])
 	var rots: Array = s["rots"]
@@ -344,7 +463,7 @@ func apply_snapshot(s: Dictionary, reset: bool = false) -> void:
 			skeleton.set_bone_pose_rotation(b, rots[i])
 	var hips := bone_idx[0]
 	if hips >= 0:
-		skeleton.set_bone_pose_position(hips, s["hips_pos"])
+		skeleton.set_bone_pose_position(hips, hips_rest + ((s["hips_pos"] as Vector3) - alicia_hips_rest()) * (hips_rest.y / alicia_hips_rest().y))
 	if reset:
 		reset_springs()
 	ready_pose = true
@@ -378,7 +497,11 @@ func bone_global(bone: String) -> Transform3D:
 ## Refit the model to a different eye height (the person's own): scale only; IK targets follow.
 func refit(height: float) -> void:
 	var head_rest := skeleton.get_bone_global_rest(skeleton.find_bone("Head"))
+	var ref := head_rest.origin.y + view_offset.y
+	if Guard.eye_problem(ref) != "" or not is_finite(height) or height <= 0.0:
+		return # keep the fit we have
 	eye_height = height
-	model_scale = height / (head_rest.origin.y + VIEW_OFFSET.y)
+	fit_ref = ref
+	model_scale = height / ref
 	model.scale = Vector3.ONE * model_scale
 	reset_pending = true
