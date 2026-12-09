@@ -31,9 +31,15 @@ render_mode unshaded, cull_back, fog_disabled, depth_draw_opaque;
 // The eye's own pixel: the texture holds the picture flipped left to right (see mirror_planar.gd), so flip it back.
 uniform sampler2D tex_left : filter_linear, repeat_disable;
 uniform sampler2D tex_right : filter_linear, repeat_disable;
+// 1.0 while that eye's view rendered this frame; 0.0 for an eye that is not drawn (too close to the glass, or looking away):
+// its texture is then stale, so the glass shows a neutral dark fill for it instead.
+uniform float live_left = 1.0;
+uniform float live_right = 1.0;
 void fragment() {
 	vec2 uv = vec2(1.0 - SCREEN_UV.x, SCREEN_UV.y);
 	vec3 c = (VIEW_INDEX == 0) ? texture(tex_left, uv).rgb : texture(tex_right, uv).rgb;
+	float live = (VIEW_INDEX == 0) ? live_left : live_right;
+	c = mix(vec3(0.02), c, live);
 	ALBEDO = c;
 }
 "
@@ -71,7 +77,9 @@ var _eye_sizes: Array = [] # per view: the eye's own size, before resolution_sca
 var _warned := false
 ## Test-only (PRIM_FAULT, gated): "mirror-msaa-off", "mirror-no-oblique", "mirror-no-flip", "mirror-srgb-twice", "mirror-upside-down",
 ## "mirror-no-offset" (no plane offset, no clearance), "mirror-no-eye-gating", "mirror-ignore-visibility", "mirror-scale-3d",
-## "mirror-ui-visible", "mirror-env-frozen", "mirror-symmetric-projection", "mirror-swap-eyes", "mirror-light-scale", "mirror-early-eyes" (reads the eyes at frame_pre_draw)
+## "mirror-ui-visible", "mirror-env-frozen", "mirror-symmetric-projection", "mirror-swap-eyes", "mirror-light-scale", "mirror-early-eyes" (reads the eyes at frame_pre_draw),
+## "mirror-stale-eye" (a dead eye still shows its last texture), "mirror-fallback-env" (the world's fallback environment is not resolved),
+## "mirror-thread-signal" (subscribes to the signal even with a render thread)
 var fault := ""
 ## Test-only: eyes from here instead of the camera or the headset ([{"transform", "projection", "size"}]).
 var eyes_source: Callable
@@ -125,11 +133,25 @@ static func views_signal_available() -> bool:
 	return RenderingServer.has_signal(LOCATED)
 
 
+## True when the renderer has a thread of its own (project setting). The located-views signal is not emitted then.
+static func thread_separate() -> bool:
+	return int(ProjectSettings.get_setting("rendering/driver/threads/thread_model", 1)) == 2
+
+
+## Where the mirror updates: the located-views signal when the engine has it and it is emitted (a renderer without a
+## thread of its own), else `frame_pre_draw`. A desktop session does not mind the one-period-old pose there, so it keeps
+## drawing; a headset session with a render thread is refused in `_watch`.
+static func update_point(has_signal: bool, separate: bool, flt := "") -> StringName:
+	if flt == "mirror-thread-signal": # the fault: subscribe to the signal whenever it exists, though it is not emitted with a render thread
+		return LOCATED if has_signal else &"frame_pre_draw"
+	return LOCATED if has_signal and not separate else &"frame_pre_draw"
+
+
 ## The mirror updates from the located-views signal when the engine has it, else from `frame_pre_draw` (which reads
 ## the previous frame's headset poses). The fault "mirror-early-eyes" takes the early point on purpose.
 func resume_updates() -> void:
 	pause_updates()
-	_signal_mode = views_signal_available() and fault != "mirror-early-eyes"
+	_signal_mode = update_point(views_signal_available(), thread_separate(), fault) == LOCATED and fault != "mirror-early-eyes"
 	RenderingServer.connect(LOCATED if _signal_mode else &"frame_pre_draw", update_views)
 
 
@@ -152,7 +174,7 @@ func _watch() -> void:
 	if not _active or not use_xr.call():
 		_quiet = 0
 		return
-	var separate := int(ProjectSettings.get_setting("rendering/driver/threads/thread_model", 1)) == 2
+	var separate := thread_separate()
 	if _signal_mode:
 		_quiet += 1
 	if (_signal_mode and _quiet > 3) or (not _signal_mode and separate and fault != "mirror-early-eyes"):
@@ -456,6 +478,9 @@ func _set_updates(render: Array) -> void:
 	for i in views.size():
 		var on: bool = i < render.size() and render[i]
 		(views[i]["vp"] as SubViewport).render_target_update_mode = SubViewport.UPDATE_ALWAYS if on else SubViewport.UPDATE_DISABLED
+		if _material != null:
+			var first := (i == 0) != (fault == "mirror-swap-eyes")
+			_material.set_shader_parameter("live_left" if first else "live_right", 1.0 if (on or fault == "mirror-stale-eye") else 0.0)
 
 
 ## The environment the mirror cameras draw with: the main view's, with what the main view applies to the glass left
@@ -466,8 +491,11 @@ func _view_environment() -> Environment:
 	var src: Environment = null
 	if source_camera != null:
 		src = source_camera.environment
-		if src == null and source_camera.get_world_3d() != null:
-			src = source_camera.get_world_3d().environment
+		var world := source_camera.get_world_3d()
+		if src == null and world != null:
+			src = world.environment
+		if src == null and world != null and fault != "mirror-fallback-env":
+			src = world.fallback_environment # the renderer resolves this one when the camera and the world have none
 	if src != _env_src:
 		_env_src = src
 		_env_copy = null

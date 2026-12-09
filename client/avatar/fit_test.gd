@@ -818,6 +818,13 @@ func _mirror_checks() -> void:
 	_check("mirror: an eye that does not see the glass gets no render and no matrix while the other eye renders",
 		(m.views[0]["vp"] as SubViewport).render_target_update_mode == SubViewport.UPDATE_DISABLED and (m.views[1]["vp"] as SubViewport).render_target_update_mode == SubViewport.UPDATE_ALWAYS
 		and not m.last[0]["visible"] and m.last[1]["visible"] and _proj_same(ov0, Projection(Vector4(), Vector4(), Vector4(), Vector4())) and m.visible_now, {"last0": m.last[0].has("override")})
+	# the glass shows a neutral fill for the eye that does not render, never its stale texture
+	_check("mirror: a dead eye's live uniform is 0 (the glass shows the dark fill, not its stale texture), the live eye's is 1",
+		tl.get_shader_parameter("live_left") == 0.0 and tl.get_shader_parameter("live_right") == 1.0, {"left": tl.get_shader_parameter("live_left"), "right": tl.get_shader_parameter("live_right")})
+	# where the mirror updates: the located-views signal where the renderer has none of its own thread, else frame_pre_draw
+	var MP = m.get_script()
+	_check("mirror: update point: signal when the engine has it and no render thread; frame_pre_draw without the signal, with a render thread (desktop keeps drawing)",
+		MP.update_point(true, false, m.fault) == &"frame_views_located" and MP.update_point(false, false, m.fault) == &"frame_pre_draw" and MP.update_point(true, true, m.fault) == &"frame_pre_draw" and MP.update_point(false, true, m.fault) == &"frame_pre_draw", {})
 	# the eye on the glass plane, almost on it, and a normal distance
 	var gp: Vector3 = m.global_position
 	var gn: Vector3 = m.plane_normal()

@@ -23,7 +23,7 @@ from fit_runner import fresh_out, die_with  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 ap = argparse.ArgumentParser()
-ap.add_argument("--fault", choices=["fit-no-flip", "no-wrist-path", "mirror-msaa-off", "mirror-no-oblique", "mirror-no-flip", "mirror-srgb-twice", "mirror-upside-down", "mirror-override-noop", "mirror-env-frozen", "mirror-symmetric-projection", "mirror-light-scale", "mirror-ui-visible", "mirror-swap-eyes", "mirror-scale-3d", "mirror-early-eyes"])
+ap.add_argument("--fault", choices=["fit-no-flip", "no-wrist-path", "mirror-msaa-off", "mirror-no-oblique", "mirror-no-flip", "mirror-srgb-twice", "mirror-upside-down", "mirror-override-noop", "mirror-env-frozen", "mirror-symmetric-projection", "mirror-light-scale", "mirror-ui-visible", "mirror-swap-eyes", "mirror-scale-3d", "mirror-early-eyes", "mirror-stale-eye", "mirror-fallback-env"])
 ap.add_argument("--godot")
 ap.add_argument("--bundle", default=str(ROOT))
 ap.add_argument("--out", default=None)

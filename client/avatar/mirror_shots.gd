@@ -10,7 +10,10 @@ extends Node
 ##   sky        the sky's gradient in the glass points the way it does in a direct view, flat and rolled 20 degrees.
 ##                                                                                          fault: mirror-upside-down
 ##   brightness an unshaded grey card seen in the glass is within 3% of the same card seen directly, under the linear
-##              and the filmic tonemapper.                                                  fault: mirror-srgb-twice
+##              and the filmic tonemapper, and with the filmic one only as World3D.fallback_environment.
+##                                                                    faults: mirror-srgb-twice, mirror-fallback-env
+##   dead eye   an eye inside the clearance is not drawn and the glass shows a dark fill, not its last picture.
+##                                                                                          fault: mirror-stale-eye
 ##   edge       a tilted white square on black has anti-aliased edge pixels in the glass.   fault: mirror-msaa-off
 ##   leak       a ball behind the glass does not show in the reflection.                    fault: mirror-no-oblique
 ##   stereo     (above) uses two different asymmetric frusta at the window's size and also checks the final sampled eye;
@@ -162,6 +165,7 @@ func run(shots, main_fault: String) -> Dictionary:
 	await s._frames(10)
 	await _geometry(m_pos, n, tang)
 	await _stereo(m_pos, n, tang)
+	await _dead_eye(m_pos, n, tang)
 	await _timing(m_pos, n, tang)
 	await _sky(m_pos, n)
 	await _brightness(m_pos, n, tang)
@@ -300,6 +304,41 @@ func _stereo(m_pos: Vector3, n: Vector3, tang: Vector3) -> void:
 	await s._frames(4)
 
 
+# ---- an eye that is not drawn shows a neutral fill, not its last picture ---------------------------------------------
+
+## The glass of a mono main view samples eye 0's texture. With a live eye the marker is on the glass; the eye then moves to
+## 1 cm from the glass (inside the clearance, so its view stops rendering) while the player's camera stays put: the glass
+## must show the dark fill, uniformly, and no trace of the marker its texture still holds.
+func _dead_eye(m_pos: Vector3, n: Vector3, tang: Vector3) -> void:
+	var eye_c: Vector3 = m_pos + n * 1.5 + Vector3(0, 0.2, 0)
+	_view(eye_c, m_pos)
+	var cb: Basis = look.global_transform.basis
+	var sz := Vector2i(s.get_viewport().get_visible_rect().size)
+	var proj := Projection.create_perspective(look.fov, float(sz.x) / sz.y, look.near, look.far)
+	var a_v: Vector3 = eye_c - cb.z * 2.5 + cb.y * 0.05
+	var na := _unit(MAG, Body.LOCAL_THIRD, MirrorPlanar.reflect_point(a_v, m_pos, n), 0.06)
+	_explicit([{"transform": Transform3D(cb, eye_c), "projection": proj, "size": sz}])
+	await s._frames(8)
+	var img_l: Image = await s._shot("m_dead_live")
+	var rect := _rect()
+	var bl: Dictionary = s._blob(img_l, MAG, rect)
+	_explicit([{"transform": Transform3D(cb, m_pos + n * 0.01 + Vector3(0, 0.2, 0)), "projection": proj, "size": sz}])
+	await s._frames(8)
+	var img_d: Image = await s._shot("m_dead_dead")
+	var bd: Dictionary = s._blob(img_d, MAG, rect)
+	var c := Vector2(rect.get_center())
+	var p0 := _patch_mean(img_d, c + Vector2(rect.size) * Vector2(0.0, 0.1)) # below the status text that the main view draws over the glass
+	var p1 := _patch_mean(img_d, c + Vector2(rect.size) * Vector2(0.2, 0.25))
+	var p2 := _patch_mean(img_d, c + Vector2(rect.size) * Vector2(-0.2, 0.25))
+	var rendered: bool = mirror.last.size() > 0 and bool(mirror.last[0].get("visible", false))
+	report["dead_eye"] = {"live_marker_px": bl["n"], "dead_marker_px": bd["n"], "patches": [p0, p1, p2], "eye_rendered_when_dead": rendered}
+	s._check("dead eye: with a live eye the marker is in the glass (control for the next check)", bl["n"] >= 8, {"n": bl["n"]})
+	s._check("dead eye: an eye within the clearance is not drawn and the glass shows a uniform dark fill, not that eye's last picture", not rendered and bd["n"] < 2 and p0 < 0.3 and absf(p0 - p1) < 0.02 and absf(p0 - p2) < 0.02, {"marker_px": bd["n"], "patches": [p0, p1, p2], "rendered": rendered})
+	_release()
+	na.queue_free()
+	await s._frames(4)
+
+
 # ---- the eyes are read after the views are located, and used by the same frame ----------------------------------
 
 var _t_pose := Transform3D.IDENTITY
@@ -427,9 +466,19 @@ func _patch_mean(img: Image, c: Vector2, half := 6) -> float:
 func _brightness(m_pos: Vector3, n: Vector3, tang: Vector3) -> void:
 	var out := {}
 	var eye: Vector3 = m_pos + n * 2.5 + Vector3(0, 0.2, 0)
-	for tm in [["linear", Environment.TONE_MAPPER_LINEAR], ["filmic", Environment.TONE_MAPPER_FILMIC]]:
+	# the "fallback" row: no environment on the camera or the world, a filmic one as the world's fallback_environment
+	var fb0: Environment = look.get_world_3d().fallback_environment
+	var world_envs := []
+	for we in s.app.find_children("*", "WorldEnvironment", true, false):
+		world_envs.append([we, (we as WorldEnvironment).environment])
+		(we as WorldEnvironment).environment = null
+	for tm in [["linear", Environment.TONE_MAPPER_LINEAR], ["filmic", Environment.TONE_MAPPER_FILMIC], ["fallback", Environment.TONE_MAPPER_FILMIC]]:
 		var e := _env(tm[1])
-		look.environment = e
+		if tm[0] == "fallback":
+			look.environment = null
+			look.get_world_3d().fallback_environment = e
+		else:
+			look.environment = e
 		_view(eye, m_pos + Vector3(0.5, 0.0, 0.0) * 0.0)
 		# the direct card: visible to everyone, beside the glass; the reflected card: only in the mirror
 		var grey := Color(0.5, 0.5, 0.5)
@@ -445,9 +494,13 @@ func _brightness(m_pos: Vector3, n: Vector3, tang: Vector3) -> void:
 		var lm := _patch_mean(img, mpx)
 		var rel := absf(lm - ld) / maxf(ld, 0.001)
 		out[tm[0]] = {"direct": ld, "mirror": lm, "rel": rel}
-		s._check("brightness (%s tonemap): the grey card in the glass is within 3%% of the same card seen directly" % tm[0], ld > 0.05 and rel <= 0.03, {"direct": ld, "mirror": lm, "rel": rel})
+		var what: String = "%s tonemap" % tm[0] if tm[0] != "fallback" else "filmic tonemap, set as the world's fallback environment only"
+		s._check("brightness (%s): the grey card in the glass is within 3%% of the same card seen directly" % what, ld > 0.05 and rel <= 0.03, {"direct": ld, "mirror": lm, "rel": rel})
 		direct.queue_free()
 		refl.queue_free()
+	look.get_world_3d().fallback_environment = fb0
+	for we in world_envs:
+		(we[0] as WorldEnvironment).environment = we[1]
 	report["brightness"] = out
 	look.environment = _env(Environment.TONE_MAPPER_LINEAR)
 
