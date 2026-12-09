@@ -32,7 +32,7 @@ var last_error := ""
 var _sub := -1
 var _was_in_room := false
 var _quiet := 0.0
-var _write_req := -1
+var _pending := {} # request id -> world id, for every pick the daemon has not answered yet
 
 
 func setup(c, in_room_fn: Callable) -> void:
@@ -98,7 +98,7 @@ func choose(id: String) -> String:
 	var req: int = client.write_state("member", WorldState.NAME, false, true, WorldState.encode(rev, id))
 	if req < 0:
 		return "Could not reach the room."
-	_write_req = req
+	_pending[req] = id
 	last_error = ""
 	return ""
 
@@ -143,9 +143,11 @@ func _on_snapshot_done(sub: int) -> void:
 
 
 func _on_reply(req: int, data: Dictionary) -> void:
-	if req == _write_req and data.get("kind", "") == "error":
+	if not _pending.has(req):
+		return # not a pick of ours, or one from a room we have left
+	_pending.erase(req)
+	if data.get("kind", "") == "error":
 		last_error = "The room did not accept the change (%s)." % str(data.get("code", "error"))
-		_write_req = -1
 		write_failed.emit(last_error)
 
 
@@ -158,6 +160,7 @@ func _process(dt: float) -> void:
 		if not now_in:
 			room_left.emit()
 			records.clear() # the next room has its own world
+			_pending.clear() # a late reply for a pick in the room we left is not ours to show
 			synced = false
 			peer_synced = null
 		_quiet = 0.0

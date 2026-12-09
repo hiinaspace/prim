@@ -60,6 +60,13 @@ func request(entry: Dictionary) -> void:
 	_start(entry)
 
 
+## Forget a failed load's message (the world on screen is unchanged).
+func dismiss_failure() -> void:
+	if state == "idle" and status != "":
+		status = ""
+		state_changed.emit()
+
+
 func _start(entry: Dictionary) -> void:
 	_job = entry
 	loading_id = str(entry.id)
