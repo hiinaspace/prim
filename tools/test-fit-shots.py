@@ -111,6 +111,14 @@ def cleanup(env):
                 os.killpg(p.pid, signal.SIGKILL)
             except Exception:
                 pass
+    # the session daemon detaches from `session ensure`; whatever still runs with this run's private directory in its command line is ours
+    me = os.getpid()
+    for pid in [int(x) for x in os.listdir("/proc") if x.isdigit()]:
+        try:
+            if pid != me and str(RT) in Path(f"/proc/{pid}/cmdline").read_bytes().decode(errors="replace"):
+                os.kill(pid, signal.SIGTERM)
+        except Exception:
+            pass
     shutil.rmtree(RT, ignore_errors=True)
 
 
@@ -129,6 +137,7 @@ def display(env):
 
 
 def main():
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))  # a timeout still runs the cleanup below
     env = private_env()
     penv = dict(env)
     penv.update(PRIM_SOCKET=str(RT / "room.sock"), PRIM_BIN=str(prim), PRIM_NAME="fitshots")
@@ -143,6 +152,12 @@ def main():
                             "--test-dir", OUT], genv)
         end = time.time() + 600
         while p.poll() is None and time.time() < end:
+            if (OUT / "fit.report.json").exists():  # written last: the client is only quitting
+                try:
+                    p.wait(30)
+                except subprocess.TimeoutExpired:
+                    pass
+                break
             time.sleep(0.5)
         if p.poll() is None:
             print("FAIL godot did not finish in 600 s; see godot.log")

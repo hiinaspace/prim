@@ -283,8 +283,11 @@ func _overlay_checks() -> void:
 	var layers_ok := true
 	for t in fit.overlay_root.get_children():
 		for m in t.get_children():
-			layers_ok = layers_ok and (m as MeshInstance3D).layers == FitDebug.OVERLAY_LAYERS
-	_check("overlay: drawn on the local layers only", layers_ok and (FitDebug.OVERLAY_LAYERS & Body.REMOTE) == 0, {})
+			# the head triad sits at the player's own eye: only the third-person layer (the mirror's), never the player's camera
+			var want: int = Body.LOCAL_THIRD if t.name == "Triad_head" else FitDebug.OVERLAY_LAYERS
+			var ml: int = (m as MeshInstance3D).layers
+			layers_ok = layers_ok and ml == want and (t.name != "Triad_head" or (ml & rig.camera.cull_mask) == 0)
+	_check("overlay: drawn on the local layers only; the head triad (at the player's eye) not in the player's own camera", layers_ok and (FitDebug.OVERLAY_LAYERS & Body.REMOTE) == 0, {})
 	fit.set_overlay(false)
 	_check("overlay: off again", not fit.overlay_root.visible and not fit.info()["overlay"], {})
 

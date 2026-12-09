@@ -12,7 +12,7 @@ extends Node
 ##              size and renders only while the mirror is on.
 ##   overlay    axis triads (X red, Y green, Z blue) at each controller's grip, aim and palm pose (long, medium,
 ##              short) and at the avatar's Head and Hand bones (thick). Drawn without depth test on both local
-##              layers, so the player and the mirror see them.
+##              layers, so the player and the mirror see them (the head triad only in the mirror: it sits at the eye).
 ##   source     which OpenXR pose drives each wrist target: "default" (the hand nodes' own pose, as before),
 ##              "grip", "aim" or "palm". Applied by setting `pose` on the hand nodes main.gd made, so
 ##              LocalBody.sample() and the body are untouched. The action map's default pose is bound to aim.
@@ -309,7 +309,7 @@ func _triad(key: String, kind: String) -> void:
 		o[k] = ln * 0.5
 		m.position = o
 		m.material_override = _axis_mats[k]
-		m.layers = OVERLAY_LAYERS
+		m.layers = Body.LOCAL_THIRD if kind == "head" else OVERLAY_LAYERS # the head triad is at the player's own eye: the mirror shows it, their own camera must not
 		m.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 		n.add_child(m)
 	overlay_root.add_child(n)

@@ -156,9 +156,9 @@ func _closeup(source: String, n: String) -> void:
 	var cam := Camera3D.new()
 	cam.cull_mask = 0xFFFFF
 	cam.near = 0.02
-	cam.fov = 50.0
+	cam.fov = 34.0
 	app.add_child(cam)
-	cam.global_position = hand + _yaw_basis() * Vector3(0.38, 0.12, -0.12) # from the player's right, along the forearm's side
+	cam.global_position = hand + _yaw_basis() * Vector3(0.46, 0.16, -0.10) # from the player's right, along the forearm's side
 	cam.look_at(hand + Vector3(0, 0.02, 0), Vector3.UP)
 	cam.current = true
 	await _frames(3)
@@ -219,7 +219,16 @@ func _go() -> void:
 	look.current = true
 	await _frames(30)
 	var img: Image = await _shot("b_mirror")
+	var where := {}
+	for k in app.fit._triads:
+		var t: Node3D = app.fit._triads[k]
+		where[k] = {"visible": t.visible, "screen": [look.unproject_position(t.global_position).x, look.unproject_position(t.global_position).y], "dist": look.global_position.distance_to(t.global_position)}
+	report["triads_on_screen"] = where
 	_judge_mirror(img, look, report)
+	app.fit.set_overlay(false) # the same mirror with no triads: what it is without the overlay
+	await _frames(30)
+	await _shot("b2_mirror_no_triads")
+	app.fit.set_overlay(true)
 	look.queue_free()
 	app.camera.current = true
 	var tex: Image = app.fit.mirror_viewport.get_texture().get_image()
