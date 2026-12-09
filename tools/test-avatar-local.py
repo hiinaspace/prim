@@ -91,7 +91,11 @@ try:
     r = json.loads(out.read_text())
     for c in r["checks"]:
         print(("PASS " if c["pass"] else "FAIL ") + c["name"] + ("" if c["pass"] else "  " + json.dumps(c["detail"])))
-    print(f"{len(r['checks'])} checks, {r['failures']} failed")
-    sys.exit(1 if r["failures"] else 0)
+    # a plain start with the sample avatar must not make the loader log an engine ERROR (e.g. a missing-meta lookup)
+    noisy = [l for l in (p.stdout + p.stderr).splitlines() if "ERROR" in l and "meta" in l]
+    print(("PASS " if not noisy else "FAIL ") + "the loader logs no ERROR line about a missing meta key with the sample avatar" + ("" if not noisy else "  " + json.dumps(noisy[:3])))
+    fails = r["failures"] + (1 if noisy else 0)
+    print(f"{len(r['checks']) + 1} checks, {fails} failed")
+    sys.exit(1 if fails else 0)
 finally:
     shutil.rmtree(scratch, ignore_errors=True)
