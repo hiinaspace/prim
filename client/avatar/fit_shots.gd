@@ -16,6 +16,7 @@ extends Node
 
 const Body := preload("res://avatar/body.gd")
 const TestHook := preload("res://avatar/test_hook.gd")
+const Loader := preload("res://avatar/alicia_loader.gd")
 
 var app
 var dir := ""
@@ -209,7 +210,19 @@ func _go() -> void:
 	await _frames(4)
 	await _click("tab.fit")
 	await _frames(30)
-	await _shot("a_fit_page")
+	await _shot("a_fit_page_height")
+	report["page_height"] = app.fit.info()
+	# the height page's controls through the panel: the toggle and a typed height (scratch settings), then the numbers it shows
+	await _click("fit.armfit")
+	_check("the Arm fit toggle on the Fit page turns it off (it is on by default)", not app.fit.wrist.arm_fit, {})
+	await _click("fit.armfit")
+	app.fit.set_height_cm(172.0)
+	await _frames(20)
+	_check("a typed height lands on the Fit page and in the settings", app.fit.info()["height_cm"] == 172.0 and app.fit.info()["height_set"], app.fit.info())
+	await _shot("a1_fit_page_height_172")
+	await _click("pager.next") # the tools are on the page's second page
+	await _frames(20)
+	await _shot("a_fit_page_tools")
 	report["page_default"] = app.fit.report()
 
 	# (b) the mirror, switched on from the page; then the page closed so the picture is the mirror's
@@ -224,7 +237,7 @@ func _go() -> void:
 	app.fit.set_roll(20.0)
 	app.fit.set_nudge("along", 1.5)
 	await _frames(30)
-	await _click("pager.next") # the offsets are on the page's second page
+	await _click("pager.next") # the offsets are on the page's third page
 	await _frames(30)
 	await _shot("a3_fit_page_offsets_set")
 	report["page_offsets"] = app.fit.info()
@@ -240,6 +253,7 @@ func _go() -> void:
 	ev.pressed = false
 	vp._bar_input(ev, "fit.roll")
 	_check("a slider released on the Fit page writes the settings file at once (not on the press)", not on_press and FileAccess.file_exists(scratch), {"on_press": on_press})
+	await _click("pager.prev")
 	await _click("pager.prev")
 	app.fit.reset_offsets()
 	await _frames(10)
@@ -281,11 +295,65 @@ func _go() -> void:
 	await _closeup("aim", "d_triads_aim")
 	report["closeup_aim"] = app.fit.report()
 	app.fit.set_source("default")
+	# a short and a tall avatar, on the desktop (world scale 1 there): each keeps its own size next to a 1.7 m person's marker
+	await _size_shot(1.2, "e_short_avatar_1_2m", report)
+	await _size_shot(1.9, "e_tall_avatar_1_9m", report)
 	report["checks"] = checks
 	var f := FileAccess.open(dir.path_join("fit.shots.json"), FileAccess.WRITE)
 	f.store_string(JSON.stringify(report, "  "))
 	f.close()
 	_finish()
+
+
+## Wear Alicia scaled so her eye height is `eye` and photograph her from the front with a 1.7 m pole beside her.
+func _size_shot(eye: float, n: String, report: Dictionary) -> void:
+	var lb = app.local_body
+	var nb := Body.new()
+	var m := Loader.instantiate()
+	var sk := Loader.find_skeleton(m)
+	var f: float = eye / lb.avatar_eye_height()
+	for bi in sk.get_bone_count():
+		var rest := sk.get_bone_rest(bi)
+		sk.set_bone_rest(bi, Transform3D(rest.basis, rest.origin * f))
+		sk.set_bone_pose_position(bi, rest.origin * f)
+	if not nb.adopt_model(m, true, 1.6, true):
+		_check("%s: the synthetic avatar was worn" % n, false)
+		return
+	nb.name = "Body"
+	nb.use_native_size()
+	var old = lb.body
+	lb.remove_child(old)
+	old.free()
+	lb.add_child(nb)
+	lb.body = nb
+	await _frames(60)
+	for m2 in markers.values():
+		m2.visible = false
+	var pos: Vector3 = nb.global_position
+	var yaw := _yaw_basis()
+	var pole := MeshInstance3D.new()
+	var box := BoxMesh.new()
+	box.size = Vector3(0.04, 1.7, 0.04)
+	pole.mesh = box
+	app.add_child(pole)
+	pole.global_position = pos + yaw * Vector3(0.9, 0.85, -0.2)
+	var cam := Camera3D.new()
+	cam.cull_mask = 0xFFFFF & ~Body.LOCAL_FIRST
+	cam.fov = 40.0
+	app.add_child(cam)
+	cam.global_position = pos + yaw * Vector3(0.45, 0.95, -4.2)
+	cam.look_at(pos + yaw * Vector3(0.45, 0.85, 0.0), Vector3.UP)
+	cam.current = true
+	await _frames(4)
+	await _shot(n)
+	app.camera.current = true
+	cam.queue_free()
+	pole.queue_free()
+	for m2 in markers.values():
+		m2.visible = true
+	var ae: float = lb.avatar_eye_height()
+	_check("%s: the avatar wears its own size (eye height %.2f m, wanted %.2f)" % [n, ae, eye], absf(ae - eye) < 0.04, {"eye": ae})
+	report[n] = {"eye": ae, "world_scale": lb.scale_k}
 
 
 ## The picture the player sees: the balls (third-person layer only) are in the quad's picture, the right hand's on the

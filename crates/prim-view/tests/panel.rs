@@ -406,17 +406,17 @@ fn the_fit_page_shows_the_tools_and_each_control_asks_for_its_change() {
     let mut r = in_room(1);
     // no fit tools on this client: no tab, and a stale "fit" tab falls back to the room page
     assert!(tree(&r, &UiState::default()).find("tab.fit").is_none());
-    assert_eq!(tree(&r, &at_tab(Tab::Fit, 0)).tab, "room");
+    assert_eq!(tree(&r, &at_tab(Tab::Fit, 1)).tab, "room");
     let mut bound = fit_info();
     bound.bound = true;
     r.fit = Some(bound);
-    let t = tree(&r, &at_tab(Tab::Fit, 0));
+    let t = tree(&r, &at_tab(Tab::Fit, 1));
     assert_eq!(t.tab, "fit");
     assert!(t.find("tab.fit").is_some());
     // the numbers the person judges by, in words
     assert_eq!(t.find("fit.left").unwrap().text, "Left hand: 2.0 cm off, 12 deg");
     assert_eq!(t.find("fit.right").unwrap().text, "Right hand: no controller pose");
-    assert_eq!(t.find("fit.eye").unwrap().text, "Eye height: you 1.62 m, avatar 1.60 m (-2.0 cm)");
+    assert_eq!(t.find("fit.eye").unwrap().text, "Eye height now: you 1.62 m, avatar 1.60 m (world scale 1.00)");
     // a toggle is shown as "label: state": the state alone, not the label twice (seen in a rendered picture)
     assert_eq!(prim_view::dump::text_of(t.find("fit.mirror").unwrap()), "Mirror: off");
     assert_eq!(prim_view::dump::text_of(t.find("fit.probe").unwrap()), "Hand probe (next start): off");
@@ -427,7 +427,7 @@ fn the_fit_page_shows_the_tools_and_each_control_asks_for_its_change() {
     assert_eq!(t.find("fit.source.default").unwrap().role, Role::Tab);
     assert_eq!(t.find("fit.source.default").unwrap().value, Value::Bool(true));
     assert_eq!(t.find("fit.source.aim").unwrap().value, Value::Bool(false));
-    let ask = |id: &str, r: &Reports| update(at_tab(Tab::Fit, 0), r, Event::Activate { id: id.into() }).1;
+    let ask = |id: &str, r: &Reports| update(at_tab(Tab::Fit, 1), r, Event::Activate { id: id.into() }).1;
     assert_eq!(ask("fit.mirror", &r), vec![Intent::FitMirror { on: true }]);
     assert_eq!(ask("fit.overlay", &r), vec![Intent::FitOverlay { on: true }]);
     assert_eq!(ask("fit.probe", &r), vec![Intent::FitProbe { on: true }]);
@@ -445,7 +445,7 @@ fn the_fit_page_shows_the_tools_and_each_control_asks_for_its_change() {
     assert_eq!(ask("fit.mirror", &r), vec![Intent::FitMirror { on: false }]);
     assert_eq!(ask("fit.overlay", &r), vec![Intent::FitOverlay { on: false }]);
     assert_eq!(ask("fit.probe", &r), vec![Intent::FitProbe { on: false }]);
-    let t = tree(&r, &at_tab(Tab::Fit, 0));
+    let t = tree(&r, &at_tab(Tab::Fit, 1));
     assert_eq!(t.find("fit.source.palm").unwrap().value, Value::Bool(true));
     assert_eq!(t.find("fit.source.default").unwrap().value, Value::Bool(false));
     // the tab is reachable from another tab
@@ -466,10 +466,10 @@ fn the_fit_offset_controls_show_the_edited_hand_and_ask_for_each_change() {
     f.across_cm = -0.5;
     f.out_cm = 0.0;
     r.fit = Some(f);
-    let p2 = || at_tab(Tab::Fit, 1);
+    let p2 = || at_tab(Tab::Fit, 2);
     let t = tree(&r, &p2());
-    assert_eq!(t.pages, 2, "the tools on the first page, the offsets on the second");
-    assert!(tree(&r, &at_tab(Tab::Fit, 0)).find("fit.roll").is_none(), "no offset control on the first page");
+    assert_eq!(t.pages, 3, "the height on the first page, the tools on the second, the offsets on the third");
+    assert!(tree(&r, &at_tab(Tab::Fit, 1)).find("fit.roll").is_none(), "no offset control on the tools page");
     assert_eq!(t.find("fit.edit.right").unwrap().value, Value::Bool(true));
     assert_eq!(t.find("fit.edit.left").unwrap().value, Value::Bool(false));
     assert_eq!(prim_view::dump::text_of(t.find("fit.link").unwrap()), "Mirror to other hand: on");
@@ -683,4 +683,63 @@ fn a_row_is_about_basis_sized_at_a_76_percent_panel() {
     let row = ROW_H as f64 * scale;
     assert!((row - 48.0).abs() <= 3.0, "row {row} px at 1080p");
     assert!(ROWS >= 9, "about nine rows per page");
+}
+
+
+#[test]
+fn the_fit_height_page_sets_the_height_measures_and_toggles_the_arm_fit() {
+    let mut r = in_room(1);
+    let mut f = fit_info();
+    f.height_cm = 172.0;
+    f.height_set = true;
+    f.arm_fit = true;
+    f.world_scale = 0.8;
+    f.arm_scale = 1.07;
+    r.fit = Some(f);
+    let p1 = || at_tab(Tab::Fit, 0);
+    let t = tree(&r, &p1());
+    assert_eq!((t.page, t.pages), (0, 3), "the height is the first page of Fit");
+    let h = t.find("fit.height").unwrap();
+    assert_eq!(h.text, "172 cm");
+    let g = h.range.clone().unwrap();
+    assert_eq!((g.min, g.max, g.step), (100.0, 220.0, 1.0));
+    assert!(t.find("fit.mirror").is_none() && t.find("fit.roll").is_none(), "tools and offsets are on the other pages");
+    assert_eq!(t.find("fit.scale").unwrap().text, "World scale 0.80: a shorter avatar than you, so the room looks bigger.");
+    assert_eq!(t.find("fit.arms").unwrap().text, "Arms x1.07 (0.90 to 1.10): the hands reach the controllers.");
+    assert_eq!(prim_view::dump::text_of(t.find("fit.armfit").unwrap()), "Arm fit: on");
+    // each control asks for its change; the height is snapped to whole centimetres and clamped to the range
+    let set = |v: f64| update(p1(), &r, Event::SetValue { id: "fit.height".into(), value: v }).1;
+    assert_eq!(set(171.4), vec![Intent::FitHeight { cm: 171.0 }]);
+    assert_eq!(set(300.0), vec![Intent::FitHeight { cm: 220.0 }]);
+    assert_eq!(set(3.0), vec![Intent::FitHeight { cm: 100.0 }]);
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert_eq!(set(bad), vec![], "{bad}");
+    }
+    let ask = |id: &str| update(p1(), &r, Event::Activate { id: id.into() }).1;
+    assert_eq!(ask("fit.measure"), vec![Intent::FitMeasure]);
+    assert_eq!(ask("fit.armfit"), vec![Intent::FitArmFit { on: false }]);
+    // an install that never set a height says so, and offers the default
+    let mut u = fit_info();
+    u.height_cm = 160.0;
+    u.world_scale = 1.0;
+    r.fit = Some(u);
+    let t = tree(&r, &p1());
+    assert!(t.find("fit.scale").unwrap().text.starts_with("Height not set: using 160 cm"));
+    assert_eq!(ask("fit.armfit"), vec![Intent::FitArmFit { on: true }]);
+    // while it measures the button says so and refuses a second press
+    let mut m = fit_info();
+    m.height_cm = 160.0;
+    m.measuring = true;
+    r.fit = Some(m);
+    let t = tree(&r, &p1());
+    assert!(!t.find("fit.measure").unwrap().enabled);
+    // every control keeps a rectangle of its own
+    let ids = ["fit.height", "fit.measure", "fit.armfit", "fit.scale", "fit.measure.note", "fit.arms"];
+    for (i, x) in ids.iter().enumerate() {
+        for y in &ids[i + 1..] {
+            let (p, q) = (t.find(x).unwrap().rect, t.find(y).unwrap().rect);
+            let apart = p.x + p.w <= q.x || q.x + q.w <= p.x || p.y + p.h <= q.y || q.y + q.h <= p.y;
+            assert!(apart, "{x} overlaps {y}");
+        }
+    }
 }

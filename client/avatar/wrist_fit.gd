@@ -42,6 +42,7 @@ extends RefCounted
 signal source_changed
 
 const Body := preload("res://avatar/body.gd")
+const FitScale := preload("res://avatar/fit_scale.gd")
 
 ## The one place the shipped wrist source is chosen: "grip", "aim", "palm" or "default" (the old mapping: the hand node's
 ## own pose, which the action map binds to aim, read as a grip; the Fit page calls it "Old (aim)"). Grip since the first
@@ -54,7 +55,7 @@ const NUDGE_MAX := 5.0 # cm
 const ROLL_STEP := 1.0
 const NUDGE_STEP := 0.5
 const FIELDS := ["roll", "along", "across", "out"]
-const FILE_VERSION := 2
+const FILE_VERSION := 3
 const UNBOUND := "/interaction_profiles/none" # what a runtime reports for a hand with no controller bound
 
 ## Interaction profile families by their exact paths. Anything else that is bound is "generic".
@@ -79,12 +80,16 @@ const PROFILE_SOURCE_NUDGE_CM := {
 }
 
 var source := DEFAULT_SOURCE
+var height_cm := FitScale.DEFAULT_EYE_CM # the person's standing eye height (saved; the default until they set it)
+var height_set := false # the person set it (so the file holds it)
+var arm_fit := true # the arm fit (avatar/fit_scale.gd), saved
+var scale_k := 1.0 # world scale (avatar space per real metre): the centimetre offsets below are on the person's real hand, so they act k times as far in avatar space
 var link := true # an edit sets both hands
 var edit_side := "left"
 var path := "" # where it is saved ("" = beside prim-menu.json); tests point it elsewhere
 var last_error := "" # why the last load fell back (for tests and the log)
 var fault := "" # PRIM_FAULT as FitDebug read it (debug builds only): fit-roll-snap, fit-offset-noop, fit-no-mirror, fit-no-table, fit-default-axes,
-# fit-idle-recompute, fit-unbound-save, fit-save-always, fit-save-follow, fit-load-whole, fit-source-unsaved, fit-no-commit-save, fit-fixed-tmp, fit-roll-moves-wrist, fit-unbound-mirror
+# fit-unbound-edit, fit-offset-unscaled, fit-height-unsaved, fit-height-noclamp, fit-idle-recompute, fit-unbound-save, fit-save-always, fit-save-follow, fit-load-whole, fit-source-unsaved, fit-no-commit-save, fit-fixed-tmp, fit-roll-moves-wrist, fit-unbound-mirror
 var profile_override := {}: # test hook: side -> profile path, instead of asking the XRServer
 	set(v):
 		profile_override = v
@@ -283,6 +288,8 @@ func _put(side: String, field: String, v: float) -> bool:
 func set_field(side: String, field: String, v: float) -> void:
 	if not FIELDS.has(field) or not is_finite(v):
 		return
+	if not is_bound(side) and fault != "fit-unbound-edit":
+		return # an edit from a hand with no controller bound must not reach the other hand through the link
 	var changed := _put(side, field, v)
 	if link:
 		changed = _put(_other(side), field, v) or changed
@@ -297,6 +304,8 @@ func set_field(side: String, field: String, v: float) -> void:
 
 ## Back to the defaults for this hand (and the other when linked): offsets and the saved wrist source.
 func reset(side: String) -> void:
+	if not is_bound(side) and fault != "fit-unbound-edit":
+		return # the same: resetting an unbound hand must not erase a bound hand's calibration through the link
 	for s in ([side, _other(side)] if link else [side]):
 		if not is_bound(s):
 			continue
@@ -321,6 +330,8 @@ func reset(side: String) -> void:
 ## Refused (and nothing copied) when either hand has no bound controller: copying from an unbound hand would overwrite the
 ## other hand's calibration with zeros.
 func set_link(on: bool, side: String) -> bool:
+	if not is_bound(side) and fault != "fit-unbound-edit":
+		return false
 	if on and not (is_bound(side) and is_bound(_other(side))) and fault != "fit-unbound-mirror":
 		return false
 	link = on
@@ -346,6 +357,30 @@ func is_default(side: String) -> bool:
 	return true
 
 
+# ---- standing height and the arm fit ------------------------------------------------------------
+
+## The person's standing eye height in cm. Clamped to the page's range (100 to 220) and whole centimetres; a value that is not a
+## number is refused. Only saved on a commit (`flush`), like every other setting here. Returns whether it changed.
+func set_height_cm(cm: float) -> bool:
+	if not is_finite(cm):
+		return false
+	var v := cm if fault == "fit-height-noclamp" else FitScale.clamp_cm(cm)
+	if height_set and v == height_cm:
+		return false
+	height_cm = v
+	height_set = true
+	_mark_dirty()
+	return true
+
+
+func set_arm_fit(on: bool) -> void:
+	if on == arm_fit:
+		return
+	arm_fit = on
+	_mark_dirty()
+	flush() # a switch: saved now
+
+
 # ---- the mapping ------------------------------------------------------------------------------
 
 ## Rotation from the pose's own frame to the grip frame (see the header): palm and aim are a grip turned -90 about X.
@@ -368,10 +403,12 @@ func grip_for(side: String, pose: Transform3D) -> Transform3D:
 	if fault == "fit-offset-noop":
 		u = zero() # the person's offsets never reach the body
 	var rot := source_rotation(source)
+	# the nudges are centimetres on the person's real hand: in avatar space (the tracked space is scaled by k) they are k times as far
+	var kk := 1.0 if fault == "fit-offset-unscaled" else scale_k
 	var roll: float = b["roll"] + u["roll"]
-	var along: float = (b["along"] + u["along"]) * 0.01
-	var across: float = (b["across"] + u["across"]) * 0.01
-	var out: float = (b["out"] + u["out"]) * 0.01
+	var along: float = (b["along"] + u["along"]) * 0.01 * kk
+	var across: float = (b["across"] + u["across"]) * 0.01 * kk
+	var out: float = (b["out"] + u["out"]) * 0.01 * kk
 	if source == "default" and roll == 0.0 and along == 0.0 and across == 0.0 and out == 0.0:
 		return pose
 	if fault == "fit-roll-snap":
@@ -392,20 +429,23 @@ func grip_for(side: String, pose: Transform3D) -> Transform3D:
 			return rolled
 		var left := side == "left"
 		var untwisted := pose * g * Transform3D(Basis.IDENTITY, offset.origin) * g.affine_inverse()
-		rolled.origin += Body.wrist_of(untwisted, left).origin - Body.wrist_of(rolled, left).origin
+		rolled.origin += Body.wrist_of(untwisted, left, kk).origin - Body.wrist_of(rolled, left, kk).origin
 		return rolled
 	return pose * g * offset
 
 
 ## The wrist target for a pose of this hand.
 func wrist_for(side: String, pose: Transform3D) -> Transform3D:
-	return Body.wrist_of(grip_for(side, pose), side == "left")
+	return Body.wrist_of(grip_for(side, pose), side == "left", 1.0 if fault == "fit-offset-unscaled" else scale_k)
 
 
 # ---- saving ------------------------------------------------------------------------------------
 
 func _serialize() -> String:
-	return JSON.stringify({"v": FILE_VERSION, "link": link, "offsets": _user, "sources": {} if fault == "fit-source-unsaved" else _src})
+	var d := {"v": FILE_VERSION, "link": link, "offsets": _user, "sources": {} if fault == "fit-source-unsaved" else _src, "arm_fit": arm_fit}
+	if height_set and fault != "fit-height-unsaved":
+		d["height_cm"] = height_cm
+	return JSON.stringify(d)
 
 
 func _mark_dirty() -> void:
@@ -489,6 +529,9 @@ func _write() -> bool:
 func load_saved() -> void:
 	_user = {}
 	_src = {}
+	height_cm = FitScale.DEFAULT_EYE_CM
+	height_set = false
+	arm_fit = true
 	last_error = ""
 	var p := file_path()
 	if FileAccess.file_exists(p):
@@ -505,6 +548,17 @@ func load_saved() -> void:
 func _load_dict(d: Dictionary) -> void:
 	if d.get("link") is bool:
 		link = d["link"]
+	if d.get("arm_fit") is bool:
+		arm_fit = d["arm_fit"]
+	var h = d.get("height_cm")
+	if h is float or h is int:
+		if is_finite(float(h)) and float(h) >= FitScale.MIN_EYE_CM and float(h) <= FitScale.MAX_EYE_CM:
+			height_cm = float(h)
+			height_set = true
+		else:
+			last_error = "height out of range" # a value that cannot be a person's eye height is dropped: the default stays
+	elif h != null:
+		last_error = "bad height"
 	var offs = d.get("offsets")
 	if offs is Dictionary:
 		for key in offs:

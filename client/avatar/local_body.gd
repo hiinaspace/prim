@@ -20,6 +20,8 @@ const Wire := preload("res://avatar/body_wire.gd")
 const Body := preload("res://avatar/body.gd")
 const Motion := preload("res://avatar/motion.gd")
 const LocalAvatar := preload("res://avatar/local_avatar.gd")
+const FitScale := preload("res://avatar/fit_scale.gd")
+const TestHook := preload("res://avatar/test_hook.gd")
 
 const SEND_HZ := 20.0
 const MAX_AGE_MS := 100 # the daemon drops a body datagram that has waited this long to leave
@@ -41,7 +43,11 @@ var log_path := "" # test hook: one JSON line per datagram sent (the snapshot it
 var fault_bone_order := OS.get_environment("PRIM_FAULT") == "bone-order"
 var fault_swap_hands := OS.get_environment("PRIM_FAULT") == "swap-hands"
 var _acc := 0.0
-var _fitted := false
+var scale_k := 1.0 # the world scale now applied to the tracked space (fit_scale.gd); 1 on the desktop
+var measure := FitScale.Measure.new() # the Fit page's "Measure now"
+var _fitted := false # the avatar is posed and scaled (tests wait for it)
+var _fault := "" # PRIM_FAULT, only where the native library says debug (avatar/test_hook.gd)
+var debug_gate: bool = TestHook.native_debug()
 var chase: Camera3D # F3: a camera in front of me, looking back, to see my own body
 var send_enabled := true # test hook: stop sending the body (the log still records what would be sent)
 var wrist_nodes := {} # side -> XRController3D on the chosen wrist source's pose (FitDebug); empty = the hand nodes' own (aim) pose
@@ -59,10 +65,14 @@ func setup(r, c: PrimClient, mgr, ready_callable: Callable) -> void:
 	ready_fn = ready_callable
 	name = "LocalBody"
 	process_priority = 1000
+	_fault = TestHook.get_hook("PRIM_FAULT", debug_gate)
+	measure.fault = _fault
 	body = LocalAvatar.body_for(true, 1.6, true)
 	if body != null:
 		body.name = "Body"
+		body.use_native_size() # the avatar keeps its own size; the person's tracked space is scaled to it (fit_scale.gd)
 		add_child(body)
+		_apply_scale()
 	else:
 		push_error("local body: no avatar loaded: %s" % preload("res://avatar/alicia_loader.gd").last_error)
 	if LocalAvatar.notice != "":
@@ -178,17 +188,80 @@ func wrist_pose(side: String, fallback: Transform3D) -> Transform3D:
 	return fallback
 
 
+## The avatar's standing eye height, which is where a desktop camera goes and what the person's eyes are mapped to in a headset.
+func avatar_eye_height() -> float:
+	return body.native_eye_height() if body != null else 1.6
+
+
+## The head in the person's own metres: the origin-local camera position over the world scale (the tracked space is scaled by k).
+func real_head() -> Vector3:
+	var o = rig.get("xr_origin")
+	var cam: Camera3D = rig.camera
+	if o is Node3D and cam != null:
+		return (o as Node3D).to_local(cam.global_position) / maxf(scale_k, 0.001)
+	return cam.global_position if cam != null else Vector3.ZERO
+
+
+## Work out the world scale and the arm scale from the avatar and the saved standing height, and apply them if they changed: the XR
+## origin's world scale (tracked head, hands and the stereo separation), the near plane, the wrist's real-hand offsets, the arm fit.
+## Never from the live head height: seated or standing, a start never decides the scale.
+func _apply_scale() -> void:
+	if body == null or body.skeleton == null:
+		return
+	var cm: float = wrist_fit.height_cm if wrist_fit != null else FitScale.DEFAULT_EYE_CM
+	var k := FitScale.world_scale(body.native_eye_height(), cm)
+	if _fault == "scale-live-head" and tracking.has("head"): # the old behaviour: the live head decides
+		k = FitScale.world_scale(body.native_eye_height(), maxf((tracking["head"] as Transform3D).origin.y, 0.5) * 100.0)
+	if not bool(rig.get("xr_active")) or _fault == "scale-off":
+		k = 1.0
+	var arm := 1.0
+	if wrist_fit == null or wrist_fit.arm_fit:
+		arm = body.arm_fit_scale()
+		if _fault == "arm-fit-noclamp":
+			arm = clampf(FitScale.ARM_HALF_SPAN_PER_EYE * body.native_eye_height() - 0.5 * body.shoulder_w_ref, 0.1, 10.0) / maxf(body.arm_len_ref, 0.001)
+		elif _fault == "arm-fit-noop":
+			arm = 1.0
+	if k != scale_k:
+		scale_k = k
+		body.hand_k = k
+		var o = rig.get("xr_origin")
+		if o is XROrigin3D:
+			(o as XROrigin3D).world_scale = k
+		if bool(rig.get("xr_active")) and rig.camera != null:
+			rig.camera.near = clampf(FitScale.NEAR_PLANE * k, 0.01, 0.2)
+	if body.hand_k != k:
+		body.hand_k = k # also for a body that was swapped in after the scale was applied
+	if wrist_fit != null and wrist_fit.scale_k != k: # also when the settings object arrives after the first scale was applied
+		wrist_fit.scale_k = k
+	if arm != body.arm_scale:
+		if _fault == "arm-fit-noclamp":
+			for i in body.limbs.size():
+				if i % 2 == 0:
+					body.limbs[i].length_scale = arm
+			body.arm_scale = arm
+		else:
+			body.set_arm_scale(arm)
+
+
+## "Measure now" from the Fit page: a short run that averages the head height while it is steady.
+func measure_now() -> void:
+	measure.start()
+
+
+func _measure_done() -> void:
+	if measure.result == "ok" and wrist_fit != null:
+		wrist_fit.set_height_cm(measure.cm)
+		wrist_fit.flush()
+
+
 func _process(dt: float) -> void:
 	tracking = sample()
 	if body == null:
 		return
-	if not _fitted:
-		# Fit the body to the eye height this person actually has (desktop 1.7 m; a headset, its
-		# first valid head), once; a crouch later must not shrink them.
-		var y: float = (tracking["head"] as Transform3D).origin.y
-		if y > 0.8:
-			body.refit(clampf(y, 1.0, 2.2))
-			_fitted = true
+	_apply_scale()
+	_fitted = true
+	if measure.running and measure.tick(dt, real_head()):
+		_measure_done()
 	var flags: int = tracking["flags"]
 	var tracked := (1 if flags & PrimPose.FLAG_LEFT != 0 else 0) | (2 if flags & PrimPose.FLAG_RIGHT != 0 else 0)
 	var lg: Transform3D = tracking["left"]

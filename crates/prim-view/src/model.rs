@@ -206,11 +206,27 @@ pub struct FitInfo {
     pub along_cm: f64,
     pub across_cm: f64,
     pub out_cm: f64,
+    /// The person's standing eye height in centimetres (what the avatar is scaled to: the tracked space is scaled by the
+    /// avatar's eye height over this), and whether they set it (else the default, 160).
+    pub height_cm: f64,
+    pub height_set: bool,
+    /// The arm fit (up to 10 percent longer or shorter arms so the hands reach the controllers) is on.
+    pub arm_fit: bool,
+    /// "Measure now" is running; `measure_note` is the line it (or its last result) has for the person.
+    pub measuring: bool,
+    pub measure_note: String,
+    /// The world scale now applied (avatar eye height over the standing height; 1 on the desktop) and the arm scale (1 = none).
+    pub world_scale: f64,
+    pub arm_scale: f64,
 }
 
 /// The range the Fit page's offset controls offer.
 pub const FIT_ROLL_MAX: f64 = 45.0;
 pub const FIT_NUDGE_MAX: f64 = 5.0;
+/// The standing eye height the page offers, in centimetres (the same limits as client/avatar/fit_scale.gd), and an untouched install's.
+pub const FIT_HEIGHT_MIN: f64 = 100.0;
+pub const FIT_HEIGHT_MAX: f64 = 220.0;
+pub const FIT_HEIGHT_DEFAULT: f64 = 160.0;
 
 /// One world the client can show (local to this client).
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
@@ -483,6 +499,12 @@ pub enum Intent {
     FitNudge { axis: String, cm: f64 },
     /// Back to the profile's default offsets (the edited hand; both when linked).
     FitReset,
+    /// The person's standing eye height, centimetres (whole, within the page's range).
+    FitHeight { cm: f64 },
+    /// Measure the standing eye height from the headset now (a one second average while the head is steady).
+    FitMeasure,
+    /// The arm fit, on or off.
+    FitArmFit { on: bool },
     /// Show this world (local to this client).
     WorldChoose { id: String },
 }

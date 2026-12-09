@@ -170,6 +170,8 @@ var mirror_factor: float = 1
 @export var target_position_influence: Vector3 = Vector3(2.0, -1.5, -1.0)
 
 @export_range(0.0,10.0,0.01) var stretchiness: float = 0.0
+## Prim: both segments (upper and lower) are this much longer than the rig's rest lengths (the arm fit); the leaf is as it was.
+var length_scale: float = 1.0
 
 # STATE: We're keeping a little bit of state now... kinda goes against the design, but it makes life easier so fuck it.
 var overflow_state: int = 0 # 0 means no twist overflow. -1 means underflow. 1 means overflow.
@@ -290,8 +292,8 @@ func get_joint_axis(root: Transform3D, target: Transform3D, has_pole: bool, targ
 	#.translated_local(Vector3(0, limb.lower_extra_bones.origin.length(), 0))
 
 	# The Triangle
-	var upperVector: Vector3 = (self.upper_extra_bones * self.lower).origin
-	var lowerVector: Vector3 = (self.lower_extra_bones * self.leaf).origin
+	var upperVector: Vector3 = (self.upper_extra_bones * self.lower).origin * length_scale
+	var lowerVector: Vector3 = (self.lower_extra_bones * self.leaf).origin * length_scale
 	var targetVector: Vector3 = localTarget.origin
 	var normalizedTargetVector: Vector3 = targetVector.normalized()
 	var limbLength: float = upperVector.length() + lowerVector.length()
@@ -401,8 +403,8 @@ func solve_trig_ik_redux(root: Transform3D, target: Transform3D, jointAxis: Vect
 	#.translated_local(Vector3(0, limb.lower_extra_bones.origin.length(), 0))
 
 	# The Triangle
-	var upperVector: Vector3 = (self.upper_extra_bones * self.lower).origin
-	var lowerVector: Vector3 = (self.lower_extra_bones * self.leaf).origin
+	var upperVector: Vector3 = (self.upper_extra_bones * self.lower).origin * length_scale
+	var lowerVector: Vector3 = (self.lower_extra_bones * self.leaf).origin * length_scale
 	var targetVector: Vector3 = localTarget.origin
 	var normalizedTargetVector: Vector3 = targetVector.normalized()
 	var limbLength: float = upperVector.length() + lowerVector.length()
@@ -661,5 +663,6 @@ func _process_modification_with_delta(_delta: float) -> void: # Godot 4.7: the d
 			1.0, 1.0 + stretchiness)
 		if not is_finite(scl):
 			scl = 1.0
+		scl *= length_scale
 		skeleton.set_bone_pose_scale(upper_id, Vector3(1, scl, 1))
 		skeleton.set_bone_pose_scale(leaf_id, Vector3(1, 1 /scl, 1))

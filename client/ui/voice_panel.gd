@@ -336,6 +336,17 @@ func _exec(i: Dictionary) -> void:
 		"fit_reset":
 			if fit != null:
 				fit.reset_offsets()
+		"fit_height":
+			if fit != null:
+				var cm = i.get("cm")
+				if cm is float or cm is int:
+					fit.set_height_cm(float(cm))
+		"fit_measure":
+			if fit != null:
+				fit.measure_now()
+		"fit_arm_fit":
+			if fit != null:
+				fit.set_arm_fit(bool(i["on"]))
 		"fit_probe":
 			if fit != null:
 				fit.set_probe_next(bool(i["on"]))

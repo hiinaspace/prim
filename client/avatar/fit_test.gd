@@ -173,6 +173,10 @@ func _run() -> void:
 	if args.has("gate-off-faults"):
 		fit.debug_gate = false # as a shipped build: PRIM_FAULT must be ignored by Fit
 	fit.setup(rig, lb)
+	# this probe runs at world scale 1: the person is the avatar's height (the scale test, scale_test.gd, covers the others)
+	fit.wrist.height_cm = lb.avatar_eye_height() * 100.0
+	fit.wrist.height_set = true
+	cam.position.y = lb.avatar_eye_height()
 	_check("lazy: an untouched session has exactly two extra tracking nodes (the shipped source's, one per hand) and none of the overlay or mirror", fit._pose_nodes.size() == 2 and fit._pose_nodes["left"].size() == 1 and fit._pose_nodes["left"].has("grip") and fit.overlay_root == null and fit.mirror_viewport == null and origin.get_child_count() == 1 + 2 + 2, {"n": origin.get_child_count()})
 	await _frames(60)
 	_check("the local body is wearing the avatar and posed", lb.body != null and lb.body.ready_pose, {})
@@ -658,6 +662,26 @@ func _persistence_checks() -> void:
 	bound_pair.link = false
 	bound_pair.set_field("left", "roll", 9.0)
 	_check("unbound: with both hands bound the mirror is accepted and copies", bound_pair.set_link(true, "left") and bound_pair.link and bound_pair.user_of("right")["roll"] == 9.0, {})
+	# is_bound guard (round 3): with the hands linked, an edit, a reset or a mirror from the UNBOUND hand must not touch the bound hand's calibration
+	var g = _mkw(dir.path_join("g.json"), {"left": PROFILES["index"], "right": ""})
+	g.link = false
+	g.set_field("left", "roll", 9.0)
+	g.set_field("left", "along", 3.0)
+	g.link = true
+	g.set_field("right", "roll", 25.0)
+	var a1: bool = g.user_of("left")["roll"] == 9.0 and g.user_of("left")["along"] == 3.0
+	g.set_field("right", "out", -4.0)
+	var a2: bool = g.user_of("left")["out"] == 0.0
+	g.reset("right")
+	var a3: bool = g.user_of("left")["roll"] == 9.0 and g.user_of("left")["along"] == 3.0
+	var a4: bool = not g.set_link(true, "right") and g.user_of("left")["roll"] == 9.0
+	g.flush()
+	var a5: bool = _mkw(dir.path_join("g.json"), {"left": PROFILES["index"], "right": ""}).user_of("left")["roll"] == 9.0
+	_check("is_bound guard: with the hands linked, set_field from the unbound hand does not change the bound one", a1 and a2, {"roll": g.user_of("left")["roll"], "out": g.user_of("left")["out"]})
+	_check("is_bound guard: reset and set_link from the unbound hand leave the bound hand's saved calibration alone, in memory and on disk", a3 and a4 and a5, {"a3": a3, "a4": a4, "a5": a5})
+	g.reset("left")
+	_check("is_bound guard: the bound hand can still reset itself", g.is_default("left"), {})
+	DirAccess.remove_absolute(dir.path_join("g.json"))
 	DirAccess.remove_absolute(dir.path_join("h.json"))
 	u.profile_override = P
 	u.flush()

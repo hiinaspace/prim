@@ -313,7 +313,7 @@ pub fn pages_of(tab: Tab, r: &Reports) -> usize {
         Tab::Own => 1,
         Tab::Volumes => volume_pages(r.people.len()),
         Tab::Theater => 1,
-        Tab::Fit => 2, // page 1: the tools and readouts; page 2: the wrist offsets
+        Tab::Fit => 3, // page 1: standing height and scale; page 2: the tools and readouts; page 3: the wrist offsets
         Tab::Worlds => r.worlds.as_ref().map_or(1, |w| w.entries.len().div_ceil(ROWS).max(1)),
         Tab::Room => {
             if r.room.phase == "in_room" && !r.room.members.is_empty() && rule!(room_pages) {
@@ -440,6 +440,41 @@ fn theater_rows(r: &Reports, ui: &UiState) -> Vec<Node> {
     rows
 }
 
+/// The Fit page's first page: the standing eye height (set it, or measure it), the world scale that follows from it, and the arm fit.
+fn fit_height_rows(f: &FitInfo) -> Vec<Node> {
+    let mut rows = vec![];
+    let cm = if f.height_cm > 0.0 { f.height_cm } else { FIT_HEIGHT_DEFAULT };
+    let mut h = range_slider("fit.height", "Eye height", cm, FIT_HEIGHT_MIN, FIT_HEIGHT_MAX, 1.0, "cm", 0);
+    h.text = format!("{:.0} cm", cm); // a height has no sign
+    if let Some(g) = h.range.as_mut() {
+        g.notches = vec![FIT_HEIGHT_DEFAULT];
+    }
+    rows.push(row(0, vec![(h, 1)]));
+    let mut measure = button("fit.measure", if f.measuring { "Measuring..." } else { "Measure now" });
+    if f.measuring {
+        disable(&mut measure, Some("Hold still: it is measuring.".to_string()));
+    }
+    let mut arm = on_off("fit.armfit", "Arm fit", f.arm_fit, Tone::Live);
+    arm.tone = if f.arm_fit { Tone::Live } else { Tone::Normal };
+    rows.push(row(1, vec![(measure, 1), (arm, 1)]));
+    let k = if f.world_scale > 0.0 { f.world_scale } else { 1.0 };
+    let (scale, tone) = if !f.height_set {
+        (format!("Height not set: using {:.0} cm. Stand up and press Measure now, or set it above.", FIT_HEIGHT_DEFAULT), Tone::Warn)
+    } else if k < 0.98 {
+        (format!("World scale {:.2}: a shorter avatar than you, so the room looks bigger.", k), Tone::Normal)
+    } else if k > 1.02 {
+        (format!("World scale {:.2}: a taller avatar than you, so the room looks smaller.", k), Tone::Normal)
+    } else {
+        (format!("World scale {:.2}: the avatar and you are the same size.", k), Tone::Normal)
+    };
+    rows.push(row(2, vec![(label_node("fit.scale", &scale, tone), 1)]));
+    let note = if f.measure_note.is_empty() { "Measure while standing straight and looking ahead (100 to 220 cm).".to_string() } else { f.measure_note.clone() };
+    rows.push(row(3, vec![(label_node("fit.measure.note", &note, if f.measuring { Tone::Info } else { Tone::Normal }), 1)]));
+    let armtxt = if f.arm_fit { format!("Arms x{:.2} (0.90 to 1.10): the hands reach the controllers.", if f.arm_scale > 0.0 { f.arm_scale } else { 1.0 }) } else { "Arm fit off: the avatar's arms keep their own length.".to_string() };
+    rows.push(row(4, vec![(label_node("fit.arms", &armtxt, Tone::Normal), 1)]));
+    rows
+}
+
 /// The wrist-source choices, in the order they are offered: id suffix and label.
 pub const FIT_SOURCES: [(&str, &str); 4] = [("default", "Old (aim)"), ("grip", "Grip"), ("aim", "Aim"), ("palm", "Palm")];
 
@@ -469,6 +504,10 @@ fn fit_rows(r: &Reports, page: usize) -> Vec<Node> {
     let f = r.fit.clone().unwrap_or_default();
     let mut rows = vec![];
     if page == 0 {
+        return fit_height_rows(&f);
+    }
+    let page = page - 1; // the tools and the offsets keep their own numbering below
+    if page == 0 {
         rows.push(row(0, vec![(on_off("fit.mirror", "Mirror", f.mirror, Tone::Live), 1), (on_off("fit.overlay", "Pose triads", f.overlay, Tone::Live), 1)]));
         let mut srcs = vec![];
         // A source is saved under the selected hand's controller profile: with no controller bound there is nothing to save it under.
@@ -489,7 +528,7 @@ fn fit_rows(r: &Reports, page: usize) -> Vec<Node> {
         let (rt_text, rt) = hand_line(&f.right, "Right hand");
         rows.push(row(2, vec![(label_node("fit.left", &l, lt), 1), (label_node("fit.right", &rt_text, rt), 1)]));
         let eye = match (f.eye_tracked_m, f.eye_avatar_m) {
-            (Some(t), Some(a)) => (format!("Eye height: you {:.2} m, avatar {:.2} m ({:+.1} cm)", t, a, (a - t) * 100.0), if (a - t).abs() > 0.05 { Tone::Warn } else { Tone::Normal }),
+            (Some(t), Some(a)) => (format!("Eye height now: you {:.2} m, avatar {:.2} m (world scale {:.2})", t, a, if f.world_scale > 0.0 { f.world_scale } else { 1.0 }), Tone::Normal),
             _ => ("Eye height: no head yet".to_string(), Tone::Normal),
         };
         rows.push(row(3, vec![(label_node("fit.eye", &eye.0, eye.1), 1)]));
