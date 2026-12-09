@@ -784,7 +784,7 @@ func _mirror_checks() -> void:
 	_check("mirror: the views render while the glass can be seen", vp.render_target_update_mode == SubViewport.UPDATE_ALWAYS and m.visible_now, {"visible": m.visible_now})
 	var sh: String = (q.material_override as ShaderMaterial).shader.code
 	_check("mirror: the glass samples the eye's own pixel by SCREEN_UV, per eye by VIEW_INDEX, flipped back in x",
-		sh.contains("1.0 - SCREEN_UV.x") and sh.contains("VIEW_INDEX") and sh.contains("tex_left") and sh.contains("tex_right") and not sh.contains("source_color"), {})
+		sh.contains("1.0 - SCREEN_UV.x") and sh.contains("VIEW_INDEX") and sh.contains("tex_left") and sh.contains("tex_right") and not sh.contains("source_color") and not sh.contains("pow("), {})
 	_check("mirror: Camera3D.override_projection exists (engine patch 0008) and is set", "override_projection" in c and not _proj_same(c.get("override_projection") as Projection, Projection(Vector4(), Vector4(), Vector4(), Vector4())), {})
 	_mirror_math(m)
 	# the player looks away: the glass is behind them, nothing renders

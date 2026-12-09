@@ -360,18 +360,25 @@ func _edge(m_pos: Vector3, n: Vector3) -> void:
 	var white := _card(Color(1, 1, 1), Body.LOCAL_THIRD, Transform3D(base * Basis(Vector3(0, 0, 1), deg_to_rad(17.0)), m_pos + n * 0.8 + Vector3(0, 0.1, 0)), Vector2(0.5, 0.5))
 	await s._frames(10)
 	var img: Image = await s._shot("m_edge")
+	# the edge pixels of the white square only: a box around its white pixels (the HUD text and the room are left out)
 	var rect := _rect().grow(-4)
-	var mid := 0
+	var lo := Vector2i(1 << 20, 1 << 20)
+	var hi_p := Vector2i(-1, -1)
 	var hi := 0
 	for y in range(rect.position.y, rect.end.y):
 		for x in range(rect.position.x, rect.end.x):
-			var l := _lum(img.get_pixel(x, y))
-			if l > 0.15 and l < 0.85:
-				mid += 1
-			if l >= 0.85:
+			if _lum(img.get_pixel(x, y)) >= 0.97:
 				hi += 1
-	var side_px := sqrt(float(hi))
-	var perimeter := side_px * 4.0
+				lo = Vector2i(mini(lo.x, x), mini(lo.y, y))
+				hi_p = Vector2i(maxi(hi_p.x, x), maxi(hi_p.y, y))
+	var box := Rect2i(lo - Vector2i(4, 4), hi_p - lo + Vector2i(9, 9)).intersection(Rect2i(Vector2i.ZERO, img.get_size()))
+	var mid := 0
+	for y in range(box.position.y, box.end.y):
+		for x in range(box.position.x, box.end.x):
+			var l := _lum(img.get_pixel(x, y))
+			if l > 0.08 and l < 0.92:
+				mid += 1
+	var perimeter := sqrt(float(hi)) * 4.0
 	report["edge"] = {"intermediate": mid, "white_px": hi, "perimeter_est": perimeter}
 	s._check("edge: the tilted white square's edge in the glass has anti-aliased pixels (at least half its perimeter)", hi > 2000 and float(mid) >= perimeter * 0.5, {"intermediate": mid, "white_px": hi, "perimeter": perimeter})
 	black.queue_free()
@@ -476,14 +483,26 @@ func _off() -> void:
 func _cost(m_pos: Vector3, n: Vector3) -> void:
 	_view(m_pos + n * 2.0 + Vector3(0, 0.2, 0), m_pos + Vector3(0, 0.2, 0))
 	var out := {}
+	var root_rid: RID = s.get_viewport().get_viewport_rid()
+	RenderingServer.viewport_set_measure_render_time(root_rid, true)
 	for cfg in [["off", false, 1.0], ["on_1.0", true, 1.0], ["on_0.5", true, 0.5]]:
 		s.app.fit.set_mirror(cfg[1])
 		s.app.fit.set_mirror_scale(cfg[2])
 		await s._frames(10)
-		var t0 := Time.get_ticks_usec()
-		for _i in 40:
+		for v in mirror.views:
+			RenderingServer.viewport_set_measure_render_time(v["vp"].get_viewport_rid(), true)
+		await s._frames(4)
+		var cpu := 0.0
+		var gpu := 0.0
+		var k := 30
+		for _i in k:
 			await RenderingServer.frame_post_draw
-		out[cfg[0]] = float(Time.get_ticks_usec() - t0) / 40000.0
+			cpu += RenderingServer.viewport_get_measured_render_time_cpu(root_rid)
+			gpu += RenderingServer.viewport_get_measured_render_time_gpu(root_rid)
+			for v in mirror.views:
+				cpu += RenderingServer.viewport_get_measured_render_time_cpu(v["vp"].get_viewport_rid())
+				gpu += RenderingServer.viewport_get_measured_render_time_gpu(v["vp"].get_viewport_rid())
+		out[cfg[0]] = {"render_cpu_ms": cpu / k, "render_gpu_ms": gpu / k, "views": mirror.views.size(), "size": [mirror.views[0]["vp"].size.x, mirror.views[0]["vp"].size.y] if mirror.views.size() > 0 else []}
 	report["frame_ms_software"] = out
 	s.app.fit.set_mirror(true)
 	s.app.fit.set_mirror_scale(1.0)

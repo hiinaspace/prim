@@ -120,7 +120,7 @@ func _build_quad() -> void:
 	if fault == "mirror-no-flip":
 		code = code.replace("1.0 - SCREEN_UV.x", "SCREEN_UV.x")
 	if fault == "mirror-srgb-twice":
-		code = code.replace("filter_linear, repeat_disable;", "source_color, filter_linear, repeat_disable;")
+		code = code.replace("ALBEDO = c;", "ALBEDO = pow(c, vec3(2.2)); // the fault: a second colour-space conversion")
 	sh.code = code
 	_material = ShaderMaterial.new()
 	_material.shader = sh
