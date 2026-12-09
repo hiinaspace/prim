@@ -45,6 +45,8 @@ var _fitted := false
 var fitted_height := 1.6 # the eye height the body was fitted to (a body worn later is refitted to it)
 var chase: Camera3D # F3: a camera in front of me, looking back, to see my own body
 var send_enabled := true # test hook: stop sending the body (the log still records what would be sent)
+var wrist_nodes := {} # side -> XRController3D on the chosen wrist source's pose (FitDebug); empty = the hand nodes' own (aim) pose
+var wrist_fit # wrist_fit.gd or null: the wrist source's frame and the per-controller offsets (set by FitDebug); null = the plain grip mapping
 var script_override := {}
 func jump_seq(n: int) -> void: # test knob: advance the counter as a long pause would
 	seq = (seq + n) & 0xffff
@@ -187,6 +189,14 @@ func sample() -> Dictionary:
 	return {"head": head, "left": l, "right": r, "flags": flags, "curls": curls}
 
 
+## The pose the wrist is built from: the source's own node when it has data, else the hand node's (aim) pose.
+func wrist_pose(side: String, fallback: Transform3D) -> Transform3D:
+	var n = wrist_nodes.get(side)
+	if n != null and is_instance_valid(n) and (n as XRController3D).get_has_tracking_data():
+		return (n as XRController3D).global_transform
+	return fallback
+
+
 func _process(dt: float) -> void:
 	tracking = sample()
 	if body == null:
@@ -203,6 +213,11 @@ func _process(dt: float) -> void:
 	var tracked := (1 if flags & PrimPose.FLAG_LEFT != 0 else 0) | (2 if flags & PrimPose.FLAG_RIGHT != 0 else 0)
 	var lg: Transform3D = tracking["left"]
 	var rg: Transform3D = tracking["right"]
+	if wrist_fit != null and wrist_fit.active: # one cached boolean (false until a source other than Today's or an offset is set: then main's code runs unchanged); what the body is given is the grip frame after the source's geometry and the offsets; `tracking` (and what peers get as the head-and-hands record) stays the raw pose
+		if tracked & 1 != 0:
+			lg = wrist_fit.grip_for("left", wrist_pose("left", lg))
+		if tracked & 2 != 0:
+			rg = wrist_fit.grip_for("right", wrist_pose("right", rg))
 	if fault_swap_hands:
 		var tmp := lg
 		lg = rg

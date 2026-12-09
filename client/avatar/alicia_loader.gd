@@ -235,7 +235,11 @@ static func _load_locked(path: String, opts: Dictionary, preset: Array) -> Node3
 		model.set_meta("prim_view_offset", (model.get_meta("prim_view_offset", Vector3(0, 0.023, -0.015)) as Vector3) + Vector3(0, 0.12, 0))
 	# Validate once, before any IK runs. Eye offset: the sidecar's, the fault's, or (no sidecar, VRM's own eye bones) 0 here;
 	# Body.setup checks the eye-bone case again once it has computed it.
-	var vo: Variant = model.get_meta("prim_view_offset", Guard.eye_mid_offset(sk) if path != ALICIA else null)
+	var vo: Variant = null
+	if model.has_meta("prim_view_offset"):
+		vo = model.get_meta("prim_view_offset")
+	elif path != ALICIA:
+		vo = Guard.eye_mid_offset(sk)
 	var rig_why := Guard.rig_problem(sk, REQUIRED, vo if vo != null else Vector3.ZERO)
 	if rig_why != "":
 		model.free()
