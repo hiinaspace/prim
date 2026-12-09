@@ -23,7 +23,7 @@ from fit_runner import fresh_out, die_with  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 ap = argparse.ArgumentParser()
-ap.add_argument("--fault", choices=["fit-no-flip", "no-wrist-path"])
+ap.add_argument("--fault", choices=["fit-no-flip", "no-wrist-path", "mirror-msaa-off", "mirror-no-oblique", "mirror-no-flip", "mirror-srgb-twice", "mirror-upside-down", "mirror-override-noop"])
 ap.add_argument("--godot")
 ap.add_argument("--bundle", default=str(ROOT))
 ap.add_argument("--out", default=None)
@@ -144,7 +144,8 @@ def main():
         wl = display(env)
         genv = dict(penv)
         genv["WAYLAND_DISPLAY"] = wl
-        genv["PRIM_FAULT"] = a.fault if a.fault == "fit-no-flip" else ""
+        genv["XR_RUNTIME_JSON"] = "/nonexistent"
+        genv["PRIM_FAULT"] = a.fault if a.fault and a.fault != "no-wrist-path" else ""
         if a.fault != "no-wrist-path":
             genv["PRIM_FIT_WRIST_PATH"] = str(RT / "fit-wrist.json")  # the scenario edits and resets offsets: only ever a scratch file
         p = spawn("godot", [godot_bin(), "--display-driver", "wayland", "--audio-driver", "Dummy", "--path", BUNDLE / "client", "--xr-mode", "off",

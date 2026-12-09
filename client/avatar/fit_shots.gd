@@ -214,6 +214,15 @@ func _go() -> void:
 
 	# (b) the mirror, switched on from the page; then the page closed so the picture is the mirror's
 	await _click("fit.mirror")
+	if not ClassDB.class_has_method(&"Camera3D", &"set_override_projection"):
+		# A stock engine (no patch 0008): the mirror hides itself and nothing crashes.
+		await _frames(30)
+		var shown: bool = app.fit.mirror_root != null and app.fit.mirror_root.quad != null and app.fit.mirror_root.quad.visible
+		_check("stock engine: the mirror knows it cannot draw and hides its glass", app.fit.mirror_root != null and not app.fit.mirror_root.override_supported and not shown, {"supported": app.fit.mirror_root.override_supported if app.fit.mirror_root != null else null})
+		_check("stock engine: no mirror viewport renders", app.fit.mirror_root.views.all(func(v): return v["vp"].render_target_update_mode == SubViewport.UPDATE_DISABLED), {})
+		await _shot("b_stock_engine")
+		_finish()
+		return
 	await _click("fit.overlay")
 	await _click("fit.source.grip")
 	await _frames(40)
@@ -252,6 +261,7 @@ func _go() -> void:
 	app.add_child(look)
 	look.global_transform = Transform3D(app.camera.global_transform.basis * Basis(Vector3.RIGHT, deg_to_rad(-18.0)), app.camera.global_transform.origin)
 	look.current = true
+	app.fit.mirror_root.source_camera = look # the mirror draws for the camera that looks at it
 	await _frames(30)
 	var img: Image = await _shot("b_mirror")
 	var where := {}
@@ -266,9 +276,15 @@ func _go() -> void:
 	app.fit.set_overlay(true)
 	look.queue_free()
 	app.camera.current = true
+	app.fit.mirror_root.source_camera = app.camera
 	var tex: Image = app.fit.mirror_root.views[0]["vp"].get_texture().get_image()
 	tex.save_png(dir.path_join("b_mirror_texture_raw.png"))
 	_judge_texture(tex, report)
+	# the mirror's own oracles (mirror_shots.gd): geometry, stereo, sky, brightness, edges, leak, off, override
+	var ms = load("res://avatar/mirror_shots.gd").new()
+	add_child(ms)
+	await ms.run(self, OS.get_environment("PRIM_FAULT"))
+	app.fit.set_mirror(false)
 
 	# (c) and (d) the pose triads at the right wrist, under each wrist source, without the mirror in the way
 	app.fit.set_mirror(false)

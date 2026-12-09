@@ -59,7 +59,7 @@ var _material: ShaderMaterial
 var _env_src: Environment
 var _env_copy: Environment
 var _warned := false
-## Test-only (PRIM_FAULT, gated): "mirror-msaa-off", "mirror-no-oblique", "mirror-no-flip", "mirror-srgb-twice"
+## Test-only (PRIM_FAULT, gated): "mirror-msaa-off", "mirror-no-oblique", "mirror-no-flip", "mirror-srgb-twice", "mirror-upside-down"
 var fault := ""
 
 
@@ -196,13 +196,15 @@ static func flip_x() -> Projection:
 ## reflected camera's transform, the override projection, and the culling frustum for Camera3D.set_frustum
 ## (size = height at the near plane for KEEP_HEIGHT, offset, near, far), widened by `margin` and fitted to an
 ## image of aspect `aspect`.
-static func reflected_view(eye: Transform3D, proj: Projection, p: Vector3, n: Vector3, aspect: float, use_oblique := true, margin := 1.15) -> Dictionary:
+static func reflected_view(eye: Transform3D, proj: Projection, p: Vector3, n: Vector3, aspect: float, use_oblique := true, margin := 1.15, upside_down := false) -> Dictionary:
 	# The camera: at the reflected eye, the eye's axes reflected, then x flipped to make them a right-handed rotation.
 	var refl := Basis(
 		Vector3(1.0 - 2.0 * n.x * n.x, -2.0 * n.x * n.y, -2.0 * n.x * n.z),
 		Vector3(-2.0 * n.y * n.x, 1.0 - 2.0 * n.y * n.y, -2.0 * n.y * n.z),
 		Vector3(-2.0 * n.z * n.x, -2.0 * n.z * n.y, 1.0 - 2.0 * n.z * n.z))
 	var basis_t := refl * eye.basis * Basis.from_scale(Vector3(-1, 1, 1))
+	if upside_down:
+		basis_t = basis_t * Basis(Vector3(0, 0, 1), PI)
 	var xf := Transform3D(basis_t, reflect_point(eye.origin, p, n))
 	# The plane in the eye's own (unreflected) space, kept side = behind the glass as the eye sees it.
 	var inv := eye.affine_inverse()
@@ -292,7 +294,7 @@ func apply_eyes(eyes: Array) -> void:
 			vp.size = sz
 		var seen := glass_visible(e["transform"], e["projection"], corners, p, n)
 		visible_now = visible_now or seen
-		var rv := reflected_view(e["transform"], e["projection"], p, n, float(sz.x) / maxf(sz.y, 1), fault != "mirror-no-oblique")
+		var rv := reflected_view(e["transform"], e["projection"], p, n, float(sz.x) / maxf(sz.y, 1), fault != "mirror-no-oblique", 1.15, fault == "mirror-upside-down")
 		var fr: Dictionary = rv["frustum"]
 		cam.cull_mask = cull_mask
 		cam.environment = env
@@ -301,12 +303,18 @@ func apply_eyes(eyes: Array) -> void:
 			cam.compositor = source_camera.compositor
 		cam.set_frustum(fr["size"], fr["offset"], fr["near"], fr["far"])
 		cam.global_transform = rv["transform"]
-		if "override_projection" in cam:
-			cam.set("override_projection", rv["override"])
-		elif not _warned:
-			_warned = true
+		if not ("override_projection" in cam):
+			# A stock engine (no patch 0008): a mirror drawn without the override would show the wrong picture, so draw none.
+			if not _warned:
+				_warned = true
+				push_warning("mirror_planar: this engine has no Camera3D.override_projection (engine patch 0008): the mirror is off")
 			override_supported = false
-			push_warning("mirror_planar: this engine has no Camera3D.override_projection (engine patch 0008): the mirror will be wrong")
+			quad.visible = false
+			for v in views:
+				(v["vp"] as SubViewport).render_target_update_mode = SubViewport.UPDATE_DISABLED
+			visible_now = false
+			return
+		cam.set("override_projection", rv["override"])
 		last.append({"transform": rv["transform"], "override": rv["override"], "size": sz, "visible": seen})
 	for i in views.size():
 		(views[i]["vp"] as SubViewport).render_target_update_mode = SubViewport.UPDATE_ALWAYS if visible_now else SubViewport.UPDATE_DISABLED
