@@ -66,8 +66,12 @@ def private_env():
         (RT / d).mkdir(parents=True, exist_ok=True)
     (RT / "cfg/pulse/client.conf").write_text("autospawn = no\ndefault-server = unix:/nonexistent-prim-fit\n")
     (RT / "asound.conf").write_text("pcm.!default { type null }\nctl.!default { type null }\n")
-    e = {k: os.environ[k] for k in ("PATH", "LANG", "LC_ALL", "TZ", "SSL_CERT_FILE", "FONTCONFIG_FILE", "FONTCONFIG_PATH", "XDG_DATA_DIRS") if k in os.environ}
-    e.update(HOME=str(h), XDG_CONFIG_HOME=str(RT / "cfg"), XDG_DATA_HOME=str(RT / "data"), XDG_STATE_HOME=str(RT / "state"), XDG_CACHE_HOME=str(RT / "cache"),
+    # Built from an allowlist, not a denylist. Kept: PATH (finds sway), locale/TZ, and the fontconfig file/path (sway's and Godot's
+    # text need a font setup, which on nix is a store path, not the profile). XDG_DATA_DIRS and XDG_CONFIG_DIRS are NOT kept: they
+    # name the caller's real profile (icon themes, portals, desktop entries); sway and Mesa need neither, so both point at scratch.
+    # Mesa itself is found through VK_DRIVER_FILES below, not through any search path.
+    e = {k: os.environ[k] for k in ("PATH", "LANG", "LC_ALL", "TZ", "SSL_CERT_FILE", "FONTCONFIG_FILE", "FONTCONFIG_PATH") if k in os.environ}
+    e.update(HOME=str(h), XDG_CONFIG_HOME=str(RT / "cfg"), XDG_DATA_HOME=str(RT / "data"), XDG_STATE_HOME=str(RT / "state"), XDG_CACHE_HOME=str(RT / "cache"), XDG_CONFIG_DIRS=str(RT / "cfg"), XDG_DATA_DIRS=str(RT / "data"),
              DBUS_SESSION_BUS_ADDRESS=f"unix:path={RT}/no-bus", PULSE_CLIENTCONFIG=str(RT / "cfg/pulse/client.conf"), PULSE_SERVER="unix:/nonexistent-prim-fit",
              ALSA_CONFIG_PATH=str(RT / "asound.conf"), XDG_RUNTIME_DIR=str(RT / "run"))
     (RT / "run").mkdir(exist_ok=True)

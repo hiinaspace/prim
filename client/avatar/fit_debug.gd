@@ -182,7 +182,7 @@ func set_probe_next(on: bool) -> bool:
 			status = "Could not read the existing override.cfg, so the probe setting was not changed."
 			return false
 	if on:
-		var wrote: Array = []
+		var wrote: Array = cf.get_value("prim_fit", "wrote", []) # enabling twice keeps what the first time recorded
 		for k in PROBE_KEYS:
 			if not cf.has_section_key("xr", k):
 				cf.set_value("xr", k, true)
@@ -197,8 +197,9 @@ func set_probe_next(on: bool) -> bool:
 		for k in cf.get_value("prim_fit", "wrote", []):
 			if cf.has_section_key("xr", k):
 				cf.erase_section_key("xr", k)
-		if cf.has_section("prim_fit"):
-			cf.erase_section("prim_fit")
+		for k in ["hand_probe", "wrote"]: # only Fit's own two keys; anything else in the section stays
+			if cf.has_section_key("prim_fit", k):
+				cf.erase_section_key("prim_fit", k)
 	var err := OK
 	if not on and cf.get_sections().is_empty():
 		err = DirAccess.remove_absolute(path)

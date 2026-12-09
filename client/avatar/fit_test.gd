@@ -107,12 +107,13 @@ func _finite(v) -> bool:
 
 
 func _run() -> void:
-	var report := {"fault": OS.get_environment("PRIM_FAULT"), "sources": {}}
+	var report := {"sources": {}}
 	# a test entry runs only in a debug-assertions native build (avatar/test_hook.gd); --gate-off-entry shows it refuses otherwise
 	if not FitDebug.entry_allowed(false if args.has("gate-off-entry") else TestHook.native_debug()):
 		print("fit-test: not a debug build; refusing")
 		quit(2)
 		return
+	report["fault"] = OS.get_environment("PRIM_FAULT")
 	if OS.get_environment("PRIM_AVATAR") != "":
 		print("fit-test: PRIM_AVATAR is set; refusing to run with anything but the bundled avatar")
 		quit(2)
@@ -378,6 +379,22 @@ func _probe_owner_checks() -> void:
 	var before := FileAccess.get_file_as_string(path)
 	fit.set_probe_next(false)
 	_check("probe: off, when Fit never switched it on, changes nothing", FileAccess.get_file_as_string(path) == before, {})
+	# enabling twice keeps what the first time recorded: off then leaves none of the xr keys Fit added
+	cf = ConfigFile.new()
+	cf.set_value("prim_fit", "mine", 3) # an unrelated key in Fit's section
+	cf.save(path)
+	fit.set_probe_next(true)
+	fit.set_probe_next(true)
+	var on_cf := ConfigFile.new()
+	on_cf.load(path)
+	var both: bool = on_cf.get_value("xr", "openxr/extensions/hand_tracking", false) == true and on_cf.get_value("xr", "openxr/extensions/hand_tracking_controller_data_source", false) == true
+	fit.set_probe_next(false)
+	var off_cf := ConfigFile.new()
+	var oerr := off_cf.load(path)
+	_check("probe: enabled twice then off leaves no xr key Fit added", both and oerr == OK and not off_cf.has_section("xr"), {"err": oerr})
+	_check("probe: an unrelated key in Fit's own section survives off, Fit's two keys do not",
+		off_cf.get_value("prim_fit", "mine", 0) == 3 and not off_cf.has_section_key("prim_fit", "hand_probe") and not off_cf.has_section_key("prim_fit", "wrote"), {})
+	DirAccess.remove_absolute(path)
 	# a file that does not load as config is refused, not overwritten
 	var f := FileAccess.open(path, FileAccess.WRITE)
 	f.store_string("[xr\nnot = = config")
