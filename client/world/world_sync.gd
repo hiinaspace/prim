@@ -29,6 +29,7 @@ var peers_expected := false # some other member looks reachable (connected, or o
 var legacy_daemon := false # the daemon's status has no `synced` field: fall back to the local snapshot alone
 var seed_choice := Callable() # () -> world id: what a lone founder of its own (solo) room starts the room in; "" for none
 var seeded := false
+var _seeded_at := 0
 var announced := ""
 var last_error := ""
 var _sub := -1
@@ -158,7 +159,6 @@ func _process(dt: float) -> void:
 	if now_in != _was_in_room:
 		_was_in_room = now_in
 		announced = ""
-		seeded = false
 		last_error = ""
 		if not now_in:
 			room_left.emit()
@@ -166,6 +166,7 @@ func _process(dt: float) -> void:
 			_pending.clear() # a late reply for a pick in the room we left is not ours to show
 			synced = false
 			peer_synced = null
+			seeded = false
 		_quiet = 0.0
 	if now_in and room_synced():
 		_quiet += dt
@@ -181,11 +182,14 @@ func _evaluate() -> void:
 		return
 	if w.is_empty() and _quiet < settle_s:
 		return # maybe the peers' state has not arrived yet
+	if w.is_empty() and seeded and Time.get_ticks_msec() - _seeded_at < 3000:
+		return # our own seed is on its way back
 	if w.is_empty() and not peers_expected and not seeded and seed_choice.is_valid():
 		# A solo room starts in the world this client already chose, not the default.
-		seeded = true
 		var want := str(seed_choice.call())
 		if want != "" and want != default_id and WorldState.valid_id(want) and choose(want) == "":
+			seeded = true
+			_seeded_at = Time.get_ticks_msec()
 			return
 	announced = id
 	room_world_changed.emit(id)

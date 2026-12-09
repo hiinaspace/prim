@@ -262,7 +262,7 @@ func _sync_gate() -> void:
 	deliver(bus_solo)
 	await frames()
 	var sd := WS.decode(ms[1].writes[0][4]) if ms[1].writes.size() > 0 else {}
-	check("a solo room is seeded with the saved world, once", ms[1].writes.size() == 1 and sd.get("id", "") == "x", str(sd))
+	check("a solo room is seeded with the saved world, once", ms[1].writes.size() == 1 and sd.get("id", "") == "x", str(ms[1].writes.size()) + str(sd))
 	check("and the solo client lands in it with no detour through the default", ms[2] == ["x"], str(ms[2]))
 	check("picking in the solo room works at once", ms[0].choose("y") == "")
 	var ms2 := member(Bus.new(), "mm96", inr)
