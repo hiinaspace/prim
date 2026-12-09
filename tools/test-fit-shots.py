@@ -158,6 +158,15 @@ def main():
                 except subprocess.TimeoutExpired:
                     pass
                 break
+            glog = OUT / "godot.log"
+            if glog.exists() and "refusing to touch the real Fit settings" in glog.read_text(errors="replace"):
+                p.terminate()  # the scenario refused (no scratch wrist path); the engine can linger at shutdown, so do not wait it out
+                try:
+                    p.wait(10)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+                print("FAIL the scenario refused to run without a scratch wrist-settings path (as it must); see godot.log")
+                return 2
             time.sleep(0.5)
         if p.poll() is None:
             print("FAIL godot did not finish in 600 s; see godot.log")

@@ -15,6 +15,7 @@ extends Node
 ## other way round. PRIM_FAULT=fit-no-flip makes the mirror not flip: the right-of-centre check must then fail.
 
 const Body := preload("res://avatar/body.gd")
+const TestHook := preload("res://avatar/test_hook.gd")
 
 var app
 var dir := ""
