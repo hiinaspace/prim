@@ -56,6 +56,9 @@ def make_marker(bundle, dest):
     groups.append({"name": "plain", "presetName": "neutral", "isBinary": False, "binds": [],
                    "materialValues": [{"materialName": MARKER + "-unused-material", "propertyName": "_Color",
                                        "targetValue": [1, 1, 1, 1]}]})  # a material bind naming a material no mesh uses
+    v["humanoid"]["humanBones"].append({"bone": MARKER + "-bone", "node": 0, "useDefaultValues": True})  # a bone name no table knows
+    groups.append({"name": "plain2", "presetName": "neutral", "isBinary": False, "materialValues": [],
+                   "binds": [{"mesh": 99999, "index": 0, "weight": 100}]})  # a bind naming a mesh that does not exist
     new = json.dumps(j, separators=(",", ":")).encode()
     new += b" " * (-len(new) % 4)
     rest = src[20 + jlen:]

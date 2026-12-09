@@ -126,7 +126,8 @@ def note_threads(pid):
     except Exception:
         log = ""
     renderer_gone = any(m in log for m in ("were never freed", "Pages in use exist at exit", "Leaked instance dependency"))
-    return "futex" in main_wait and wayland_poll and renderer_gone
+    ours_joined = "avatars: shutdown joined" in log  # printed by the picker once its worker is joined: without it a hang may be ours
+    return "futex" in main_wait and wayland_poll and renderer_gone and ours_joined
 
 
 def cleanup(env):
@@ -282,7 +283,9 @@ def loop_once(i):
         close_window()
         t0 = time.time()
         try:
-            p.wait(QUIT_WAIT)
+            rc = p.wait(QUIT_WAIT)
+            if rc != 0 and not a.gdb:  # a crash or signal on the way out is a failure, not a quick exit
+                return "fail", f"the client exited with status {rc} (a negative one is a signal)"
             return "ok", time.time() - t0
         except subprocess.TimeoutExpired:
             known = note_threads(p.pid if not a.gdb else int(subprocess.run(["pgrep", "-P", str(p.pid)], capture_output=True, text=True).stdout.split()[0]))

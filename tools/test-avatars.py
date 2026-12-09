@@ -38,15 +38,16 @@ FAULTS = {  # fault -> a substring of a check that must go red
     "avatar-arms-out": "both arms hang down from the shoulders",
     "avatar-name-invisible": "invisible characters are dropped from names",
     "avatar-enumerate-first": "a remembered choice starts without listing the folder",
-    "avatar-size-ignored": "a remembered avatar of another size is not worn",
     "avatar-fixed-tmp": "the temporary file name is not shared between writers",
     "avatar-frame-origin": "an avatar off the origin is framed",
     "avatar-id-only": "starts no second load of A",
-    "vrm-unguarded": "the output and the report carry no marker",  # the importer's guard on file-supplied material names is taken out
+    "vrm-unguarded": "the output and the report carry no marker",  # the importer's guards on file-supplied names are switched off by the native-gated fault
     "avatar-log-names": "the output and the report carry no marker",  # a check this runner makes itself (below)
 }
 MARKER = avatar_fixtures.MARKER
 IMPORTER_LINE = "VRM: a material uses an unknown shader"  # the importer's fixed message: proof the marked avatar reached it
+IMPORTER_LINE3 = "VRM: a humanoid bone entry is not a known bone"
+IMPORTER_LINE4 = "VRM: a blend shape bind names a mesh that does not exist"
 IMPORTER_LINE2 = "VRM: a shape binds a material that no mesh uses"  # the unused-material path of the expression binds
 ap = argparse.ArgumentParser()
 ap.add_argument("--fault", choices=sorted(FAULTS))
@@ -109,10 +110,13 @@ def run(fault):
     if timed_out:  # the report is out but the engine hung on the way out: that is a failure, with the log kept
         bad.append("the engine did not exit after writing its report (timed out); see godot.log")
         names_failed.add("the engine exits after its report")
+    if rc is not None and rc != (1 if failed else 0):  # a green report and then a crash (or a signal) is not green
+        bad.append(f"the client's exit status is {rc} (a negative one is a signal), expected {1 if failed else 0}; see godot.log")
+        names_failed.add("the client's exit status")
     if MARKER in out:
         bad.append("the output and the report carry no marker: FOUND " + MARKER)
         names_failed.add("the output and the report carry no marker")
-    for line in (IMPORTER_LINE, IMPORTER_LINE2):
+    for line in (IMPORTER_LINE, IMPORTER_LINE2, IMPORTER_LINE3, IMPORTER_LINE4):
         if line not in text:
             bad.append(f"the marked avatar did not reach the importer (its fixed message is absent: {line})")
     if not fault:  # restated from outside
@@ -137,21 +141,8 @@ def run(fault):
     return r, bad, names_failed
 
 
-GUARD_ON = 'if not material_name_to_mesh_and_surface_idx.has(matbind["materialName"]):'
-
-
 def run_fault(f):
-    """vrm-unguarded needs the importer without its guard: the file is changed for the run and put back after, even on an error."""
-    if f != "vrm-unguarded":
-        return run(f)
-    g = Path(a.bundle) / "client/addons/vrm/vrm_extension.gd"
-    orig = g.read_text()
-    assert GUARD_ON in orig, "the guard is not where the fault expects it"
-    g.write_text(orig.replace(GUARD_ON, "if false:"))
-    try:
-        return run(f)
-    finally:
-        g.write_text(orig)
+    return run(f)
 
 
 rc = 0

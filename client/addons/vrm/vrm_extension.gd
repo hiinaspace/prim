@@ -60,6 +60,15 @@ const FirstPersonParser: Dictionary = {
 }
 
 
+const _TestHook := preload("res://avatar/test_hook.gd")
+
+
+## Test oracle only (the native gate answers nothing in a release build): the oracle's vrm-unguarded fault takes the guards on
+## file-supplied names out, to prove the privacy check goes red without them.
+static func _guards_off() -> bool:
+	return _TestHook.get_hook("PRIM_FAULT") == "vrm-unguarded"
+
+
 func _process_khr_material(orig_mat: StandardMaterial3D, gltf_mat_props: Dictionary) -> Material:
 	# VRM spec requires support for the KHR_materials_unlit extension.
 	if gltf_mat_props.has("extensions"):
@@ -508,7 +517,7 @@ func _create_animation_player(animplayer: AnimationPlayer, vrm_extension: Dictio
 		var anim = Animation.new()
 
 		for matbind in shape["materialValues"]:
-			if not material_name_to_mesh_and_surface_idx.has(matbind["materialName"]): # guard:unused-material
+			if not material_name_to_mesh_and_surface_idx.has(matbind["materialName"]) and not _guards_off(): # guard:unused-material
 				printerr("VRM: a shape binds a material that no mesh uses; skipped") # fixed text: the file's names are never printed
 				continue
 			var mesh_and_surface_idx = material_name_to_mesh_and_surface_idx[matbind["materialName"]]
@@ -555,6 +564,9 @@ func _create_animation_player(animplayer: AnimationPlayer, vrm_extension: Dictio
 				reset_anim.track_insert_key(animtrack, 0.0, origvalue)
 		for bind in shape["binds"]:
 			# FIXME: Is this a mesh_idx or a node_idx???
+			if not mesh_idx_to_meshinstance.has(int(bind["mesh"])) and not _guards_off(): # guard:bind-mesh
+				printerr("VRM: a blend shape bind names a mesh that does not exist; skipped") # fixed text
+				continue
 			var node: ImporterMeshInstance3D = mesh_idx_to_meshinstance[int(bind["mesh"])]
 			var nodeMesh: ImporterMesh = node.mesh
 
@@ -936,7 +948,11 @@ func _import_post(gstate: GLTFState, node: Node) -> Error:
 
 	var vrm_to_human_bone = vrm_constants_class.get_vrm_to_human_bone(is_vrm_0)  # vrm 0.0
 	for humanBoneName in human_bone_to_idx:
-		humanBones.set_skeleton_bone_name(vrm_to_human_bone[humanBoneName], gltfnodes[human_bone_to_idx[humanBoneName]].resource_name)
+		var node_idx: int = human_bone_to_idx[humanBoneName]
+		if (not vrm_to_human_bone.has(humanBoneName) or node_idx < 0 or node_idx >= gltfnodes.size()) and not _guards_off(): # guard:unknown-bone
+			printerr("VRM: a humanoid bone entry is not a known bone or names no node; skipped") # fixed text: the file's names are never printed
+			continue
+		humanBones.set_skeleton_bone_name(vrm_to_human_bone[humanBoneName], gltfnodes[node_idx].resource_name)
 
 	if is_vrm_0:
 		# VRM 0.0 has models facing backwards due to a spec error (flipped z instead of x)

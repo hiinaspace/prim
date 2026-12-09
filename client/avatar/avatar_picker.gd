@@ -99,6 +99,9 @@ func worn_rel() -> String:
 	return Catalog.rel_of(asked, LocalAvatar.worn_path)
 
 
+const SHUTDOWN_LINE := "avatars: shutdown joined"
+
+
 func busy() -> bool:
 	return _running != null
 
@@ -132,6 +135,7 @@ func _shutdown() -> void:
 	if preview != null and is_instance_valid(preview):
 		preview.free()
 	preview = null
+	print(SHUTDOWN_LINE) # the oracle's quit-hang classifier requires this: our worker is joined, so a hang after it is not ours
 
 
 ## Re-reads the folder: names and sizes only (nothing is opened, nothing loaded), bounded (see avatar_catalog.gd).
@@ -427,7 +431,7 @@ func _remember(id: String, req: Dictionary) -> void:
 	var e := Catalog.find(entries, id)
 	var saved := true
 	if TestHook.get_hook("PRIM_FAULT") != "avatar-forget-choice": # oracle fault: nothing is saved
-		saved = Catalog.save_choice(Catalog.CHOICE_DEFAULT if req["is_default"] else str(e.rel), -1 if req["is_default"] else int(e.size))
+		saved = Catalog.save_choice(Catalog.CHOICE_DEFAULT if req["is_default"] else str(e.rel))
 	if req["is_default"]:
 		var c := LocalAvatar.choice().duplicate()
 		c["ok"] = false

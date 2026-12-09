@@ -27,7 +27,7 @@ extends SceneTree
 ##   xr         the headset's turntable is a plain quad beside the menu quad, which takes no pointer
 ## Faults (PRIM_FAULT, native debug builds only; each turns one check red): avatar-list-loads, avatar-preview-keep,
 ## avatar-swap-leak, avatar-double-load, avatar-fail-drops, avatar-forget-choice, avatar-wrong-height, avatar-off-centre,
-## avatar-main-load, avatar-arms-out, avatar-name-invisible, avatar-enumerate-first, avatar-size-ignored, avatar-fixed-tmp, avatar-frame-origin (the arms stay in the T-pose), avatar-id-only (results matched by avatar id), avatar-log-names (the pick is logged by name).
+## avatar-main-load, avatar-arms-out, avatar-name-invisible, avatar-enumerate-first, avatar-fixed-tmp, avatar-frame-origin (the arms stay in the T-pose), avatar-id-only (results matched by avatar id), avatar-log-names (the pick is logged by name).
 
 const LocalBody := preload("res://avatar/local_body.gd")
 const LocalAvatar := preload("res://avatar/local_avatar.gd")
@@ -441,19 +441,26 @@ func _choice_checks() -> void:
 	_check("choice: the remembered avatar is the one worn at the next start", c["ok"] and str(c["path"]).ends_with("Alicia One.vrm"), {"ok": c["ok"]})
 	_check("choice: a remembered choice starts without listing the folder", LocalAvatar.scans == 0, {"scans": LocalAvatar.scans})
 	_check("choice: invisible characters are dropped from names", Catalog.clean_name("a\u034fb\u3164c\ufe0fd\u2060e\u2028f\u00adg") == "abcdefg", {"got": Catalog.clean_name("a\u034fb\u3164c\ufe0fd\u2060e\u2028f\u00adg")})
-	# the size is remembered with the path: another file under the same name is not worn
-	var real_size := int(Catalog.resolve_rel(dir, rel)["size"])
-	Catalog.save_choice(rel, real_size)
+	# the avatar is identified by its path under the folder only: re-exporting it under the same name (another size) is still it
+	var vrm_path := dir.path_join(rel)
+	var orig := FileAccess.get_file_as_bytes(vrm_path)
+	Catalog.save_choice(rel)
+	var f2 := FileAccess.open(vrm_path, FileAccess.WRITE)
+	f2.store_buffer(orig)
+	f2.store_buffer(PackedByteArray([0, 0, 0, 0, 0, 0, 0, 0]))
+	f2.close()
 	LocalAvatar.reset()
 	var cs := LocalAvatar.choice()
-	var same_ok: bool = cs["ok"]
-	Catalog.save_choice(rel, real_size + 1)
-	LocalAvatar.reset()
-	cs = LocalAvatar.choice()
-	_check("choice: a remembered avatar of another size is not worn", same_ok and not cs["ok"] and LocalAvatar.notice == Catalog.NOTICE_GONE, {"same": same_ok, "ok": cs["ok"], "notice": LocalAvatar.notice})
+	var f3 := FileAccess.open(vrm_path, FileAccess.WRITE)
+	f3.store_buffer(orig)
+	f3.close()
+	_check("choice: a re-exported avatar of another size under the same name is still worn, with no notice", cs["ok"] and LocalAvatar.notice == "" and str(cs["path"]).ends_with(rel), {"ok": cs["ok"], "notice": LocalAvatar.notice})
+	# an older or newer choice file that carries a size is read, and the size is ignored
+	_put(cp, JSON.stringify({"avatar": rel, "size": 3}))
+	_check("choice: a choice file with a size field is still read", Catalog.load_choice() == rel, {"got": Catalog.load_choice()})
 	# two writers never share a temporary file: one that is already there is left alone, and none of ours is left behind
 	_put(cp + ".tmp", "keep")
-	var wrote_beside := Catalog.save_choice(rel, real_size)
+	var wrote_beside := Catalog.save_choice(rel)
 	var leftovers := 0
 	for f in DirAccess.get_files_at(cp.get_base_dir()):
 		if f.begins_with("prim-avatar.json.") and f.ends_with(".tmp") and f != "prim-avatar.json.tmp":

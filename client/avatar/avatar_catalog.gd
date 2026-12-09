@@ -366,12 +366,8 @@ static func read_choice() -> Dictionary:
 	var rel: String = d["avatar"]
 	if rel != CHOICE_DEFAULT and not valid_rel(rel):
 		return {"state": "bad", "rel": "", "size": -1}
-	var size := -1 # an older file has none: then any size is accepted
-	if (d as Dictionary).has("size"):
-		if not ((d as Dictionary)["size"] is float or (d as Dictionary)["size"] is int) or float(d["size"]) < 0:
-			return {"state": "bad", "rel": "", "size": -1}
-		size = int(d["size"])
-	return {"state": "ok", "rel": rel, "size": size}
+	# an older or newer file may carry a "size": it is ignored (a re-exported avatar under the same name is still the one chosen)
+	return {"state": "ok", "rel": rel, "size": -1}
 
 
 ## The remembered value ("" for none or unusable), for tests and the picker.
@@ -381,7 +377,7 @@ static func load_choice() -> String:
 
 ## Writes the choice through a temporary file in the same folder and renames it over the old one. Never writes through a link
 ## or onto a directory. False (and a fixed warning) when anything fails; the old choice then stays as it was.
-static func save_choice(rel: String, size: int = -1) -> bool:
+static func save_choice(rel: String) -> bool:
 	if rel != CHOICE_DEFAULT and not valid_rel(rel):
 		return false
 	var p := choice_path()
@@ -403,8 +399,6 @@ static func save_choice(rel: String, size: int = -1) -> bool:
 		push_warning("avatar choice not saved")
 		return false
 	var body := {"avatar": rel}
-	if size >= 0 and rel != CHOICE_DEFAULT:
-		body["size"] = size
 	var wrote := f.store_string(JSON.stringify(body))
 	f.close()
 	if not wrote or DirAccess.rename_absolute(tmp, p) != OK:
@@ -434,8 +428,6 @@ static func apply_remembered(c: Dictionary, asked: String) -> Dictionary:
 		out["ok"] = false
 		return {"choice": out, "notice": ""}
 	var e := resolve_rel(asked, rc["rel"])
-	if not e.is_empty() and int(rc.get("size", -1)) >= 0 and int(e["size"]) != int(rc["size"]) and TestHook.get_hook("PRIM_FAULT") != "avatar-size-ignored":
-		e = {} # the same name now holds another file (another folder, or the file was replaced): it is not what was chosen
 	if e.is_empty():
 		out["ok"] = false
 		return {"choice": out, "notice": NOTICE_GONE}
