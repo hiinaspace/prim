@@ -308,6 +308,7 @@ func _overlay_checks() -> void:
 
 
 func _lazy_checks() -> void:
+	await _frames(3) # the nodes the overlay checks freed are gone
 	var n0 := origin.get_child_count()
 	fit.set_source("grip")
 	_check("lazy: choosing a source builds the six pose nodes", fit._pose_nodes.size() == 2 and origin.get_child_count() == n0 + 6, {"n": origin.get_child_count() - n0})
