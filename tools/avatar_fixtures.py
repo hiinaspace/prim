@@ -2,7 +2,7 @@
 
 Only the bundled sample avatar is used: copies of it under other names, plus a broken file, an oversize one, a link, an empty
 folder and a sidecar. Nothing here is a real person's avatar and nothing is kept in the repository."""
-import os, shutil
+import json, os, shutil, struct
 from pathlib import Path
 
 LONG = "a very long avatar name that goes on and on past the cap"
@@ -27,4 +27,38 @@ def make(bundle, dest):
     (d / "sidecar pal.prim.json").write_text("{}")
     shutil.copyfile(src, d / "gnp‮gpj.vrm")  # a bidi control in the name: dropped from the shown name
     shutil.copyfile(src, d / (LONG + ".vrm"))
+    shutil.copyfile(src, d / "sep\u2028ar\u2060ated.vrm")  # a line separator and a word joiner: dropped from the shown name
     return d
+
+
+MARKER = "ZQMARKERZQ"
+
+
+def make_marker(bundle, dest):
+    """A folder with one avatar whose material, mesh, node and shape names, shader and preset carry MARKER, in a folder that
+    carries it too: the importer's diagnostics (unknown shader, unrecognised preset, invalid blend shape index) fire on it, and
+    none of them may print the marker. Returns the folder."""
+    src = (Path(bundle) / "client/avatar/models/alicia.vrm").read_bytes()
+    jlen = struct.unpack_from("<I", src, 12)[0]
+    j = json.loads(src[20:20 + jlen])
+    for key in ("materials", "meshes", "nodes"):
+        for i, o in enumerate(j[key]):
+            o["name"] = f"{MARKER}-{key}-{i}"
+    v = j["extensions"]["VRM"]
+    v["meta"]["title"] = MARKER + "-title"
+    v["meta"]["author"] = MARKER + "-author"
+    for m in v["materialProperties"]:
+        m["name"] = MARKER + "-mat"
+    v["materialProperties"][0]["shader"] = "VRM/Bogus-" + MARKER  # an unknown shader on a named material
+    groups = v["blendShapeMaster"]["blendShapeGroups"]
+    groups.append({"name": MARKER + "-shape", "presetName": MARKER + "-preset", "isBinary": False, "materialValues": [],
+                   "binds": [{"mesh": 0, "index": 9999, "weight": 100}]})  # an invalid blend shape index, an unrecognised preset
+    new = json.dumps(j, separators=(",", ":")).encode()
+    new += b" " * (-len(new) % 4)
+    rest = src[20 + jlen:]
+    total = 12 + 8 + len(new) + len(rest)
+    out = struct.pack("<III", 0x46546C67, 2, total) + struct.pack("<II", len(new), 0x4E4F534A) + new + rest
+    d = Path(dest) / (MARKER + "-folder")
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "avatar.vrm").write_bytes(out)
+    return Path(dest)

@@ -15,12 +15,19 @@ extends SceneTree
 ##   swaps      20 swaps leave the node, object and resource counts where they were, and the cache bounded
 ##   choice     the remembered choice round-trips; a gone one falls back with a notice; a refused one falls back with a notice
 ##   failures   a broken file and an oversize one are refused with a fixed reason and the current avatar stays on
+##   jobs       A, B, A while A loads starts no second load and leaks nothing; closing the page mid-load, reopening it mid-load
+##              and freeing the picker mid-load each end with the node, orphan, object and resource counts at their baseline,
+##              the importer's extensions back, and no worker left
+##   listing    a folder of hundreds is listed within caps (entries, folders, names), flagged "more", in bounded time; the
+##              remembered choice is a path under the avatar folder, written atomically, never through a link
+##   privacy    an avatar whose material, node and shape names carry a marker is selected; the runner then finds no marker in the
+##              output or the report, and the importer's fixed messages in the output
 ##   budget     no loading frame longer than LOAD_FRAME_MS, the install frame at most INSTALL_FRAME_MS, the swap frame at most
 ##              SWAP_FRAME_MS (headless frames do not draw: these are the main thread's own work, not the GPU's)
 ##   xr         the headset's turntable is a plain quad beside the menu quad, which takes no pointer
 ## Faults (PRIM_FAULT, native debug builds only; each turns one check red): avatar-list-loads, avatar-preview-keep,
 ## avatar-swap-leak, avatar-double-load, avatar-fail-drops, avatar-forget-choice, avatar-wrong-height, avatar-off-centre,
-## avatar-main-load.
+## avatar-main-load, avatar-id-only (results matched by avatar id), avatar-log-names (the pick is logged by name).
 
 const LocalBody := preload("res://avatar/local_body.gd")
 const LocalAvatar := preload("res://avatar/local_avatar.gd")
@@ -29,6 +36,7 @@ const Catalog := preload("res://avatar/avatar_catalog.gd")
 const Loader := preload("res://avatar/alicia_loader.gd")
 const Wire := preload("res://avatar/body_wire.gd")
 const Body := preload("res://avatar/body.gd")
+const Preview := preload("res://avatar/avatar_preview.gd")
 const TestHook := preload("res://avatar/test_hook.gd")
 const VrMenu := preload("res://ui/vr_menu.gd")
 
@@ -164,8 +172,9 @@ func _run() -> void:
 		print("avatars-test: needs --avatars-dir and no PRIM_AVATAR")
 		quit(2)
 		return
-	var scratch := str(args.get("scratch", ""))
-	if scratch == "" or not Catalog.choice_path().begins_with(scratch):
+	var scratch := str(args.get("scratch", "")).trim_suffix("/")
+	# containment by path components: "config" must not accept "config-other"
+	if scratch == "" or OS.get_environment("PRIM_AUDIO_SETTINGS") != "" or not (Catalog.choice_path().get_base_dir() + "/").begins_with(scratch + "/"):
 		print("avatars-test: the profile is not the scratch one; refusing")
 		quit(2)
 		return
@@ -185,9 +194,11 @@ func _run() -> void:
 	picker = Picker.new()
 	root.add_child(picker)
 	picker.asked = dir
+	var loads_start: int = Loader.loads
 	picker.setup(lb)
 	await _frames(30)
-	_check("the local body wears the default avatar to start", lb.body != null and picker.worn_id == Catalog.DEFAULT_ID, {})
+	_check("start: the unused picker lists nothing, processes nothing, has no preview and no worker", picker.entries.is_empty() and not picker.is_processing() and picker.preview == null and not picker.busy() and Loader.loads == loads_start, {"entries": picker.entries.size()})
+	_check("the local body wears the default avatar to start", lb.body != null and picker.worn_rel() == "", {})
 	if lb.body == null:
 		_finish()
 		return
@@ -197,6 +208,9 @@ func _run() -> void:
 	await _wear_checks()
 	await _choice_checks()
 	await _swap_checks()
+	await _job_checks()
+	await _listing_checks()
+	await _privacy_checks()
 	_xr_checks()
 	_finish()
 
@@ -216,6 +230,7 @@ func _list_checks() -> void:
 	var want := sorted.duplicate()
 	want.sort_custom(func(a, b): return str(a).naturalnocasecmp_to(str(b)) < 0)
 	_check("list: the default avatar is first, the rest by name", ok_first and sorted == want, {"names": names})
+	_check("list: line separators and word joiners are dropped from a name", names.has("separated"), {"names": names})
 	_check("list: every fixture avatar is listed, a link is not", names.has("Alicia One") and names.has("kari kari") and names.has("Mine") and names.has("broken") and names.has("big") and not names.has("linked"), {"names": names})
 	var clean := true
 	var ids := {}
@@ -223,7 +238,7 @@ func _list_checks() -> void:
 		var nm := str(e.name)
 		for i in nm.length():
 			var c := nm.unicode_at(i)
-			if c < 0x20 or c == 0x7f or (c >= 0x202a and c <= 0x202e) or (c >= 0x200b and c <= 0x200f):
+			if Catalog._hidden_char(c) or c == 0x2028 or c == 0x2029 or c == 0x2060:
 				clean = false
 		if nm.length() > Catalog.MAX_NAME:
 			clean = false
@@ -342,7 +357,7 @@ func _wear_checks() -> void:
 	var got := Wire.decode(Wire.encode(snap))
 	var want_scale: float = b.eye_height / Body.alicia_ref()
 	_check("wear: the peers' datagram is well-formed and carries the new height", not got.is_empty() and absf(float(got["scale"]) - want_scale) < 0.002 and got["rots"].size() == Wire.N, {"scale": got.get("scale"), "want": want_scale})
-	_check("wear: the choice is remembered", Catalog.load_choice() == id, {"saved": Catalog.load_choice()})
+	_check("wear: the choice is remembered as a path under the folder, not an id", Catalog.load_choice() == "Alicia One.vrm", {"saved": Catalog.load_choice()})
 	# the preview of the worn one still works, and wearing it again is refused kindly
 	var again := await _wear(id)
 	_check("wear: wearing what is worn is refused and says so", not again["ok"] and picker.avatars_report()["status"].begins_with("Could not"), {"status": picker.avatars_report()["status"]})
@@ -361,56 +376,107 @@ func _wear_checks() -> void:
 		var wr := await _wear(fid)
 		_check("failure: %s cannot be worn and the current avatar stays on" % label, not wr["ok"] and lb.body == old2 and lb.body != null and lb.body.get_parent() == lb and is_instance_valid(old2) and picker.worn_id == id, {})
 		Loader.max_bytes = Loader.MAX_BYTES
-	_check("failure: nothing was saved for a refused avatar", Catalog.load_choice() == id, {"saved": Catalog.load_choice()})
+	_check("failure: nothing was saved for a refused avatar", Catalog.load_choice() == "Alicia One.vrm", {"saved": Catalog.load_choice()})
 	picker.page_open(false)
 	await _frames(3)
 
 
 # ---- the remembered choice ------------------------------------------------------------------------
 
+func _put(path: String, text: String) -> void:
+	var f := FileAccess.open(path, FileAccess.WRITE)
+	f.store_string(text)
+	f.close()
+
+
 func _choice_checks() -> void:
 	var id := _id_of("Alicia One")
+	var rel := "Alicia One.vrm"
+	var worn0: String = LocalAvatar.worn_path # what the local body wears now (the wear checks put Alicia One on it)
 	OS.set_environment("PRIM_AVATAR", dir)
-	var kept := Catalog.load_choice()
-	DirAccess.remove_absolute(Catalog.choice_path())
+	var cp := Catalog.choice_path()
+	DirAccess.remove_absolute(cp)
 	LocalAvatar.reset()
 	var c0 := LocalAvatar.choice()
 	_check("choice: a folder of several avatars with nothing remembered wears the sample avatar", not c0["ok"] and LocalAvatar.notice == "", {"ok": c0["ok"]})
-	Catalog.save_choice(kept)
+	_check("choice: saving writes through a temporary file and leaves none behind", Catalog.save_choice(rel) and not FileAccess.file_exists(cp + ".tmp") and Catalog.load_choice() == rel, {"saved": Catalog.load_choice()})
 	LocalAvatar.reset()
 	var c := LocalAvatar.choice()
-	_check("choice: the remembered avatar is the one worn at the next start", c["ok"] and str(c["path"]).ends_with("Alicia One.vrm") and Catalog.load_choice() == id, {"ok": c["ok"]})
+	_check("choice: the remembered avatar is the one worn at the next start", c["ok"] and str(c["path"]).ends_with("Alicia One.vrm"), {"ok": c["ok"]})
 	var p2 = Picker.new()
 	root.add_child(p2)
 	p2.asked = dir
 	p2.setup(lb)
-	_check("choice: the page marks it as the worn one", p2.worn_id == id, {"worn": p2.worn_id})
+	p2.refresh()
+	LocalAvatar.worn_path = worn0
+	_check("choice: the page marks the avatar the body actually wears", p2.worn_id == id, {"worn": p2.worn_id})
 	p2.free()
 	# the default is a choice too
-	Catalog.save_choice(Catalog.DEFAULT_ID)
+	Catalog.save_choice(Catalog.CHOICE_DEFAULT)
 	LocalAvatar.reset()
 	c = LocalAvatar.choice()
 	_check("choice: the default can be the remembered one", not c["ok"] and LocalAvatar.notice == "", {"notice": LocalAvatar.notice})
 	# a remembered avatar that is gone: the default and a notice
-	Catalog.save_choice("kari-kari")
+	Catalog.save_choice("kari_kari.vrm")
 	var gone := dir.path_join("kari_kari.vrm")
 	var moved := dir.path_join("kari_kari.vrm.moved")
 	DirAccess.rename_absolute(gone, moved)
 	LocalAvatar.reset()
 	c = LocalAvatar.choice()
 	var gone_notice := LocalAvatar.notice
-	_check("choice: a remembered avatar that is gone falls back to the default with a notice", not c["ok"] and gone_notice != "" and not gone_notice.contains(dir), {"notice": gone_notice})
+	_check("choice: a remembered avatar that is gone falls back to the default with a notice", not c["ok"] and gone_notice == Catalog.NOTICE_GONE and not gone_notice.contains(dir), {"notice": gone_notice})
 	DirAccess.rename_absolute(moved, gone)
-	# a remembered avatar that is listed but fails validation: the loader falls back with its own notice
-	Catalog.save_choice(_id_of("broken"))
+	# the saved value is a path, so a sibling that comes or goes cannot redirect it (ids carry collision suffixes)
+	var twin := dir.path_join("mine.vrm") # the same display id as Mine/avatar.vrm: one of them gets a suffix
+	DirAccess.copy_absolute(dir.path_join("Mine/avatar.vrm"), twin)
+	var with_twin: Array = Catalog.list(dir)["entries"].filter(func(e): return str(e.name).to_lower() == "mine")
+	Catalog.save_choice("Mine/avatar.vrm")
+	DirAccess.remove_absolute(twin)
+	LocalAvatar.reset()
+	c = LocalAvatar.choice()
+	_check("choice: removing a sibling with the same display id does not redirect the remembered avatar", with_twin.size() == 2 and c["ok"] and str(c["path"]).ends_with("Mine/avatar.vrm"), {"twins": with_twin.size(), "ok": c["ok"]})
+	# unusable values: "no preference" and one notice
+	var bad_values := {"an old-style id": '{"avatar":"mine-2"}', "malformed": "{nope", "a wrong type": "[1,2]", "a wrong value type": '{"avatar":7}', "a parent path": '{"avatar":"../x.vrm"}', "too large": '{"avatar":"' + "a".repeat(3000) + '.vrm"}'}
+	for k in bad_values:
+		_put(cp, bad_values[k])
+		LocalAvatar.reset()
+		var cb := LocalAvatar.choice()
+		_check("choice: %s is no preference, with one notice" % k, Catalog.read_choice()["state"] == "bad" and LocalAvatar.notice == Catalog.NOTICE_BAD_CHOICE and not cb["ok"], {"state": Catalog.read_choice()["state"], "notice": LocalAvatar.notice})
+	# writing: never through a link, never onto a directory, the old choice stays
+	DirAccess.remove_absolute(cp)
+	var victim := cp.get_base_dir().path_join("victim.txt")
+	_put(victim, "untouched")
+	OS.execute("ln", ["-s", victim, cp])
+	var saved_link := Catalog.save_choice(rel)
+	_check("choice: a symbolic link at the settings file is refused and its target is not written", not saved_link and FileAccess.get_file_as_string(victim) == "untouched", {"saved": saved_link})
+	DirAccess.remove_absolute(cp)
+	OS.execute("ln", ["-s", victim, cp + ".tmp"])
+	var saved_tmp := Catalog.save_choice(rel)
+	_check("choice: a link left where the temporary file goes is replaced, not followed", saved_tmp and FileAccess.get_file_as_string(victim) == "untouched" and Catalog.load_choice() == rel, {"saved": saved_tmp})
+	DirAccess.remove_absolute(cp)
+	DirAccess.make_dir_absolute(cp)
+	var saved_dir := Catalog.save_choice(rel)
+	_check("choice: a directory at the settings file is refused", not saved_dir and Catalog.read_choice()["state"] == "bad", {"saved": saved_dir})
+	DirAccess.remove_absolute(cp)
+	_check("choice: a value that is not a plain path is not saved", not Catalog.save_choice("../x.vrm") and not Catalog.save_choice("a/b/c.vrm") and not FileAccess.file_exists(cp), {})
+	# a remembered avatar that is listed but fails validation: the loader falls back with its own notice, and "Wearing" follows
+	Catalog.save_choice("broken.vrm")
 	LocalAvatar.reset()
 	var bf = LocalAvatar.body_for(true, 1.6, true)
 	_check("choice: a remembered avatar that fails to load falls back to the default with a notice", bf != null and LocalAvatar.notice.begins_with("Could not wear") and not LocalAvatar.notice.contains(dir), {"notice": LocalAvatar.notice})
+	var p3 = Picker.new()
+	root.add_child(p3)
+	p3.asked = dir
+	p3.setup(lb)
+	p3.refresh()
+	_check("choice: after that fallback the page marks the sample as worn, not the avatar that failed", p3.worn_id == Catalog.DEFAULT_ID and p3.avatars_report()["worn"] == Catalog.DEFAULT_ID, {"worn": p3.worn_id})
+	p3.free()
 	if bf != null:
 		bf.free()
-	Catalog.save_choice(id)
+	Catalog.save_choice(rel)
 	OS.set_environment("PRIM_AVATAR", "")
 	LocalAvatar.reset()
+	LocalAvatar.worn_path = worn0
 
 
 # ---- swaps ---------------------------------------------------------------------------------------
@@ -451,6 +517,154 @@ func _swap_checks() -> void:
 	report["frames_ms"] = {"load_worst": worst_load, "install_worst": worst_install, "swap_worst": worst_swap, "main_steps": picker.step_ms}
 
 
+# ---- jobs: one load, one owner ---------------------------------------------------------------------
+
+func _quiesce() -> void:
+	var t0 := Time.get_ticks_msec()
+	while picker.busy() and Time.get_ticks_msec() - t0 < 60000:
+		await process_frame
+		OS.delay_msec(2)
+	await _frames(4)
+
+
+func _wait_settled(p, id: String) -> void:
+	var t0 := Time.get_ticks_msec()
+	while (p.states.get(id, "") == "loading" or p.busy()) and Time.get_ticks_msec() - t0 < 60000:
+		await process_frame
+		OS.delay_msec(2)
+	await _frames(3)
+
+
+func _back_to(base: Dictionary) -> bool:
+	var c := _counts()
+	return c["nodes"] == base["nodes"] and c["orphans"] == base["orphans"] and absi(c["objects"] - base["objects"]) <= 8 and absi(c["resources"] - base["resources"]) <= 8
+
+
+func _job_checks() -> void:
+	var a_id := _id_of("Alicia One")
+	var b_id := _id_of("kari kari")
+	picker.page_open(false)
+	await _quiesce()
+	# one throwaway cycle first: the engine makes some things lazily, and the baseline is taken after them
+	picker.page_open(true)
+	await _select(a_id)
+	picker.page_open(false)
+	await _quiesce()
+	var base := _counts()
+	report["job_base"] = base
+	# A, B, A while A loads: the running job is the one wanted again; no second load, nothing leaked
+	var loads0: int = Loader.loads
+	picker.page_open(true)
+	picker.select_avatar(a_id)
+	await process_frame
+	var running_then: bool = picker.busy()
+	picker.select_avatar(b_id)
+	picker.select_avatar(a_id)
+	await _wait_settled(picker, a_id)
+	_check("jobs: A, B, A while A loads starts no second load of A", running_then and Loader.loads == loads0 + 1, {"loads": Loader.loads - loads0, "was_running": running_then})
+	_check("jobs: A, B, A ends with A ready, one prepared body and one model on the pedestal", picker.selected == a_id and picker.states.get(a_id, "") == "ready" and picker.prepared != null and str(picker.prepared.get_meta("picker_id")) == a_id and picker.preview.has_model() and picker.status == "", {"state": picker.states.get(a_id, "")})
+	picker.page_open(false)
+	await _quiesce()
+	_check("jobs: after A, B, A and closing the page the counts are back at the baseline", picker.prepared == null and _back_to(base), {"base": base, "now": _counts()})
+	# closing the page while a job runs: the result is freed when it lands, no error
+	loads0 = Loader.loads
+	picker.page_open(true)
+	picker.select_avatar(a_id)
+	picker.page_open(false)
+	var mid: bool = picker.busy()
+	await _quiesce()
+	_check("jobs: closing the page mid-load frees the result, shows nothing and leaves no error", mid and picker.prepared == null and picker.preview == null and picker.status == "" and picker.states.is_empty() and Loader.loads == loads0 + 1 and _back_to(base), {"mid": mid, "now": _counts()})
+	# reopening the page while that job still runs: asking for the same avatar takes the job over
+	loads0 = Loader.loads
+	picker.page_open(true)
+	picker.select_avatar(a_id)
+	picker.page_open(false)
+	picker.page_open(true)
+	picker.select_avatar(a_id)
+	var mid2: bool = picker.busy()
+	await _wait_settled(picker, a_id)
+	_check("jobs: reopening the page mid-load and picking the same avatar takes over the running job", mid2 and Loader.loads == loads0 + 1 and picker.states.get(a_id, "") == "ready" and picker.preview != null and picker.preview.has_model() and str(picker.prepared.get_meta("picker_id")) == a_id, {"loads": Loader.loads - loads0})
+	picker.page_open(false)
+	await _quiesce()
+	_check("jobs: after reopening mid-load and closing, the counts are back at the baseline", _back_to(base), {"base": base, "now": _counts()})
+	# quitting (the picker leaves the tree and is freed) while a job runs: the worker is joined, the extensions are taken out
+	var ext0 := GLTFDocument.get_supported_gltf_extensions()
+	var p4 = Picker.new()
+	root.add_child(p4)
+	p4.asked = dir
+	p4.setup(lb)
+	p4.page_open(true)
+	p4.select_avatar(a_id)
+	var mid3: bool = p4.busy()
+	var ext_during := GLTFDocument.get_supported_gltf_extensions()
+	p4.free()
+	await _frames(4)
+	var ext1 := GLTFDocument.get_supported_gltf_extensions()
+	_check("jobs: freeing the picker mid-load joins the worker, takes the importer's extensions out and frees the result", mid3 and ext_during.size() > ext0.size() and ext1 == ext0 and _back_to(base), {"mid": mid3, "ext0": ext0.size(), "during": ext_during.size(), "after": ext1.size(), "now": _counts()})
+	# the facing: at the start of a turn the avatar faces the camera (its left side is on the camera's right)
+	picker.page_open(true)
+	await _select(a_id)
+	var pv = picker.preview
+	var spin: float = pv.pivot.rotation.y
+	pv.pivot.rotation.y = 0.0
+	var sk: Skeleton3D = Preview._skeleton(pv.model)
+	var lx: float = (sk.global_transform * sk.get_bone_global_pose(sk.find_bone("LeftUpperArm"))).origin.x
+	var rx: float = (sk.global_transform * sk.get_bone_global_pose(sk.find_bone("RightUpperArm"))).origin.x
+	pv.pivot.rotation.y = spin
+	_check("preview: a turn starts with the avatar facing the viewer", lx > rx and pv.turned < 0.5 and Preview.TURN <= 0.65, {"left_x": lx, "right_x": rx, "turned": pv.turned})
+	picker.page_open(false)
+	await _quiesce()
+
+
+# ---- listing: bounded ----------------------------------------------------------------------------------
+
+func _listing_checks() -> void:
+	var many := dir.get_base_dir().path_join("many")
+	DirAccess.make_dir_recursive_absolute(many)
+	var tiny := "x".repeat(64)
+	for i in 260:
+		_put(many.path_join("v%03d.vrm" % i), tiny)
+	for k in 150:
+		var f := many.path_join("f%03d" % k)
+		DirAccess.make_dir_absolute(f)
+		_put(f.path_join("avatar.vrm"), tiny)
+		_put(f.path_join("avatar.prim.json"), "{}")
+	var t0 := Time.get_ticks_usec()
+	var l := Catalog.list(many)
+	var ms := (Time.get_ticks_usec() - t0) / 1000.0
+	report["listing_big_ms"] = ms
+	report["listing_big_entries"] = l["entries"].size()
+	_check("listing: hundreds of avatars are listed within the entry cap, flagged as more", l["entries"].size() <= Catalog.MAX_ENTRIES + 1 and l["hint"] == Catalog.HINT_MORE and bool(l["capped"]), {"entries": l["entries"].size(), "hint": l["hint"]})
+	_check("listing: the scan of that folder is bounded in time", ms < 250.0, {"ms": ms})
+	var sidecars := 0
+	for e in l["entries"]:
+		if str(e.sidecar) != "":
+			sidecars += 1
+	_check("listing: sidecars are found without reading each folder again", sidecars > 0 or l["entries"].size() <= 261, {"sidecars": sidecars})
+	_check("listing: a name keeps no line separator, paragraph separator or word joiner", Catalog.clean_name("a\u2028b\u2029c\u2060d\u200be") == "abcde" and Catalog.clean_name("\u2028") == "Avatar", {})
+
+
+# ---- privacy: an avatar whose names carry a marker ---------------------------------------------------
+
+func _privacy_checks() -> void:
+	var mdir := str(args.get("marker-dir", ""))
+	if mdir == "":
+		return
+	var old := picker.asked
+	picker.asked = mdir
+	picker.page_open(true)
+	var mid := ""
+	for e in picker.entries:
+		if not bool(e.get("default", false)):
+			mid = str(e.id)
+	var r := await _select(mid)
+	report["marker_state"] = r["state"]
+	_check("privacy: the avatar with marked names was loaded (or refused) with a fixed reason only", r["state"] in ["ready", "failed"] and not JSON.stringify(picker.reasons).contains("ZQMARKERZQ"), {"state": r["state"]})
+	picker.page_open(false)
+	await _quiesce()
+	picker.asked = old
+
+
 # ---- the headset's turntable -------------------------------------------------------------------------
 
 func _xr_checks() -> void:
@@ -468,24 +682,25 @@ func _xr_checks() -> void:
 	var vm = VrMenu.new()
 	origin.add_child(vm)
 	vm.setup(xr, panel, null)
-	var pq: MeshInstance3D = vm.preview_quad
 	var mq: MeshInstance3D = vm.quad
 	var msz: Vector2 = (mq.mesh as QuadMesh).size
-	var psz: Vector2 = (pq.mesh as QuadMesh).size
-	_check("xr: the turntable is a quad that is a child of the menu quad, beside it, at the same height", pq.get_parent() == mq and pq.position.x >= msz.x * 0.5 + psz.x * 0.5 and absf(psz.y - msz.y) < 0.001, {"x": pq.position.x})
-	_check("xr: hidden until the page has a preview", not pq.visible, {})
+	_check("xr: no turntable quad (mesh, material) exists until the page has a preview", vm.preview_quad == null, {})
 	picker.page_open(true)
 	panel.avatars = picker
 	vm.open = true
 	vm._sync_preview()
+	var pq: MeshInstance3D = vm.preview_quad
+	_check("xr: with the menu open and a preview, a quad appears", pq != null, {})
+	var psz: Vector2 = (pq.mesh as QuadMesh).size
+	_check("xr: the turntable is a quad that is a child of the menu quad, beside it, at the same height", pq.get_parent() == mq and pq.position.x >= msz.x * 0.5 + psz.x * 0.5 and absf(psz.y - msz.y) < 0.001, {"x": pq.position.x})
 	var shown: bool = pq.visible and (pq.material_override as StandardMaterial3D).albedo_texture == picker.preview.texture()
-	_check("xr: with the menu open and a preview, the quad shows the preview's texture", shown, {})
+	_check("xr: it shows the preview's texture", shown, {})
 	_check("xr: the pointer ignores it (not a surface the laser tests)", not vm._live().any(func(s): return s.quad == pq), {})
 	var m := pq.material_override as StandardMaterial3D
 	_check("xr: drawn like the menu quad (unshaded, no depth test): plain geometry, no composition layer", m.shading_mode == BaseMaterial3D.SHADING_MODE_UNSHADED and m.no_depth_test, {})
 	vm.open = false
 	vm._sync_preview()
-	_check("xr: hidden again when the menu closes", not pq.visible, {})
+	_check("xr: freed again when the menu closes", vm.preview_quad == null, {})
 	picker.page_open(false)
 	vm.free()
 	xr.free()

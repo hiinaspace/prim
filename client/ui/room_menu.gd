@@ -135,6 +135,12 @@ func _preview_texture() -> Texture2D:
 
 
 func _place_preview(on: bool) -> void:
+	if not on:
+		if _pv != null: # freed with the page: nothing is kept for a page that is not open
+			_pv.free()
+			_pv = null
+			_pv_tex = null
+		return
 	if _pv == null:
 		_pv = ColorRect.new()
 		_pv.name = "AvatarPreviewPanel"
@@ -148,12 +154,10 @@ func _place_preview(on: bool) -> void:
 		_pv_tex.set_anchors_preset(Control.PRESET_FULL_RECT)
 		_pv.add_child(_pv_tex)
 		add_child(_pv)
-	_pv.visible = on
-	if on:
-		var w: float = voice_panel.size.x
-		_pv.size = Vector2(w * PREVIEW_SHARE, voice_panel.size.y)
-		_pv.position = Vector2(voice_panel.position.x + w * (1.0 + PREVIEW_GAP), voice_panel.position.y)
-		_pv_tex.texture = _preview_texture()
+	var w: float = voice_panel.size.x
+	_pv.size = Vector2(w * PREVIEW_SHARE, voice_panel.size.y)
+	_pv.position = Vector2(voice_panel.position.x + w * (1.0 + PREVIEW_GAP), voice_panel.position.y)
+	_pv_tex.texture = _preview_texture()
 
 
 ## The window's size in pixels (zero before the menu is in the tree).
@@ -205,7 +209,7 @@ func set_open(on: bool) -> void:
 		return
 	_shade.visible = on
 	if not on and _pv != null:
-		_pv.visible = false
+		_place_preview(false)
 	_hint.visible = not on
 	_hud_holder.visible = not on
 	if on:

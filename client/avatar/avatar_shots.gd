@@ -13,6 +13,7 @@ const Body := preload("res://avatar/body.gd")
 var app
 var dir := ""
 var checks: Array = []
+var extra := {} # measured here: the worker's own time in this windowed run, the rendering thread model
 
 
 func run(main, d: String) -> void:
@@ -65,15 +66,16 @@ func _go() -> void:
 	await _click("tab.avatars")
 	await _frames(20)
 	await _shot("a_avatars_page")
-	var names := []
+	var have := {}
 	for e in picker.entries:
-		names.append(str(e.name))
-	_check("the page lists the default and the fixtures", names.size() >= 4, {"names": names})
+		have[str(e.name)] = true
+	# counts and fixture-name flags only: the live list of names is never printed or written
+	_check("the page lists the default and the fixtures", picker.entries.size() >= 4 and have.has("Alicia One"), {"entries": picker.entries.size()})
 	var pick := "alicia-one"
 	await _click("avatar.pick." + pick)
 	var ok: bool = await _wait(func(): return picker.states.get(pick, "") == "ready", 120.0)
 	_check("the pick is previewed", ok and picker.preview != null and picker.preview.has_model(), {"state": picker.states.get(pick, "")})
-	await _frames(60)
+	await _frames(6) # a moment after the pick lands: the turn has hardly begun, so the avatar still faces the viewer
 	var shot_b: Image = await _shot("b_turntable_beside_menu")
 	var tex: Image = picker.preview.texture().get_image()
 	tex.save_png(dir.path_join("e_turntable_texture.png"))
@@ -81,6 +83,8 @@ func _go() -> void:
 	var panel: Control = app.menu._pv
 	_check("the turntable panel is beside the menu window, inside the screen", panel != null and panel.visible and panel.position.x >= app.menu.voice_panel.position.x + app.menu.voice_panel.size.x and panel.position.x + panel.size.x <= float(shot_b.get_width()) + 1.0, {"panel": [panel.position.x, panel.size.x] if panel != null else []})
 	var old = app.local_body.body
+	extra["job_ms"] = picker.last_job_ms
+	extra["thread_model"] = ProjectSettings.get_setting("rendering/driver/threads/thread_model", "unset")
 	await _click("avatar.wear")
 	await _frames(40)
 	_check("wearing swapped the local body", app.local_body.body != old and picker.worn_id == pick, {"worn": picker.worn_id})
@@ -140,7 +144,7 @@ func _judge(tex: Image) -> void:
 func _finish() -> void:
 	var fails := checks.filter(func(c): return not c["pass"]).size()
 	var f := FileAccess.open(dir.path_join("avatars.report.json"), FileAccess.WRITE)
-	f.store_string(JSON.stringify({"checks": checks, "failures": fails, "fault": OS.get_environment("PRIM_FAULT")}, "  "))
+	f.store_string(JSON.stringify({"checks": checks, "failures": fails, "fault": OS.get_environment("PRIM_FAULT"), "extra": extra}, "  "))
 	f.close()
 	print("avatar-shots: done, failures=%d" % fails)
 	get_tree().quit(1 if fails else 0)

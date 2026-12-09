@@ -24,7 +24,7 @@ class ArmsDown:
 
 const SIZE := Vector2i(480, 640)
 const FOV := 28.0 # vertical, degrees
-const TURN := 0.55 # radians a second: one turn in about 11 s
+const TURN := 0.6 # radians a second: one turn in about 10.5 s; the model starts facing the camera (yaw 0), so the front is what first shows
 const MARGIN := 1.25 # of the avatar's height
 const SIDE_PAD := 0.12 # metres around the bones' extent: hair, sleeves, a skirt
 const BACKGROUND := Color(0.16, 0.17, 0.20)

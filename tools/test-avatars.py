@@ -35,7 +35,11 @@ FAULTS = {  # fault -> a substring of a check that must go red
     "avatar-wrong-height": "at the right eye height",
     "avatar-off-centre": "the meshes' own boxes are centred",
     "avatar-main-load": "no loading frame is longer than",
+    "avatar-id-only": "starts no second load of A",
+    "avatar-log-names": "the output and the report carry no marker",  # a check this runner makes itself (below)
 }
+MARKER = avatar_fixtures.MARKER
+IMPORTER_LINE = "VRM: a material uses an unknown shader"  # the importer's fixed message: proof the marked avatar reached it
 ap = argparse.ArgumentParser()
 ap.add_argument("--fault", choices=sorted(FAULTS))
 ap.add_argument("--godot")
@@ -66,12 +70,15 @@ def run(fault):
     d = OUT / label
     d.mkdir()
     fx = avatar_fixtures.make(a.bundle, d / "avatars")
+    marked = avatar_fixtures.make_marker(a.bundle, d / "marked")
     rpt = d / "avatars.report.json"
     env = scratch_env(os.environ, d)
+    for k in [k for k in env if k.startswith("PRIM_")]:  # no settings-path (PRIM_AUDIO_SETTINGS) or avatar override of the caller's
+        del env[k]
     env["PRIM_FAULT"] = fault or ""
     scratch = str(d / "config")
     cmd = [godot_bin(), "--headless", "--fixed-fps", "60", "--audio-driver", "Dummy", "--path", str(Path(a.bundle) / "client"),
-           "-s", "res://avatar/avatars_test.gd", "--", "--avatars-dir", str(fx), "--scratch", scratch, "--report", str(rpt)]
+           "-s", "res://avatar/avatars_test.gd", "--", "--avatars-dir", str(fx), "--marker-dir", str(marked), "--scratch", scratch, "--report", str(rpt)]
     p = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=900, stdin=subprocess.DEVNULL, preexec_fn=die_with_parent)
     (d / "godot.log").write_text(p.stdout + p.stderr)
     if not rpt.exists():
@@ -80,9 +87,17 @@ def run(fault):
     r = json.loads(rpt.read_text())
     failed = [c for c in r["checks"] if not c["pass"]]
     bad = [f"{c['name']}  {json.dumps(c['detail'])[:160]}" for c in failed]
+    names_failed = {c["name"] for c in failed}
+    # privacy, from outside: everything the process printed and the report; the marked avatar must have reached the importer
+    out = p.stdout + p.stderr + rpt.read_text()
+    if MARKER in out:
+        bad.append("the output and the report carry no marker: FOUND " + MARKER)
+        names_failed.add("the output and the report carry no marker")
+    if IMPORTER_LINE not in p.stdout + p.stderr:
+        bad.append("the marked avatar did not reach the importer (its fixed message is absent)")
     if not fault:  # restated from outside
         names = r.get("names", [])
-        want = ["Sample avatar (default)", "Alicia One", "big", "broken", "gnpgpj", "kari kari", "Mine", "sidecar pal"]
+        want = ["Sample avatar (default)", "Alicia One", "big", "broken", "gnpgpj", "kari kari", "Mine", "sidecar pal", "separated"]
         if names[:1] != want[:1]:
             bad.append(f"list order: {names}")
         for n in want:
@@ -99,7 +114,7 @@ def run(fault):
     print(f"[{label}] {len(r['checks'])} godot checks, {len(bad)} failed; frames {json.dumps(r.get('frames_ms', {}))}")
     for b in bad[:12]:
         print("   FAIL " + b)
-    return r, bad, {c["name"] for c in failed}
+    return r, bad, names_failed
 
 
 rc = 0

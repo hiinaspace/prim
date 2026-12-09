@@ -24,6 +24,7 @@ const Catalog := preload("res://avatar/avatar_catalog.gd")
 static var _choice: Dictionary = {}
 static var _resolved := false
 static var notice := "" # plain-language message about the last resolve/load problem; "" when fine
+static var worn_path := "" # the avatar file actually worn on the local body ("" for the sample): what loaded, not what was asked
 
 
 ## {ok, path, sidecar, name, remote}. ok=false: wear Alicia (notice says why, unless nothing was asked for).
@@ -49,11 +50,13 @@ static func asked_path() -> String:
 static func set_worn(c: Dictionary) -> void:
 	_choice = c
 	_resolved = true
+	worn_path = str(c["path"]) if c.get("ok", false) else ""
 
 
 static func reset() -> void: # tests
 	_resolved = false
 	notice = ""
+	worn_path = ""
 
 
 static func _settings_path() -> String:
@@ -152,6 +155,8 @@ static func body_for(local: bool, height: float, chosen: bool) -> Node3D:
 	var c := choice()
 	if chosen and c["ok"]:
 		if b.setup(local, height, c["path"], load_options(c)):
+			if local:
+				worn_path = str(c["path"])
 			notice = skipped_notice(b.model)
 			if notice != "":
 				print("avatar: " + notice)
@@ -162,6 +167,8 @@ static func body_for(local: bool, height: float, chosen: bool) -> Node3D:
 		b.free()
 		b = BodyScript.new()
 	if b.setup(local, height):
+		if local:
+			worn_path = ""
 		return b
 	b.free()
 	return null

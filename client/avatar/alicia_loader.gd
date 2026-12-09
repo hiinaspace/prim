@@ -62,22 +62,6 @@ static func forget(path: String, opts: Dictionary = {}) -> void:
 			(t as Node).free()
 
 
-## Drops every cached template except those of `keep`, a list of [path, opts] pairs (the cache stays bounded).
-static func trim(keep: Array) -> int:
-	var keys := {}
-	for k in keep:
-		keys[_key(k[0], k[1])] = true
-	var dropped := 0
-	for key in _cache.keys():
-		if not keys.has(key):
-			var t: Variant = _cache[key]
-			_cache.erase(key)
-			if t is Node and is_instance_valid(t):
-				(t as Node).free()
-			dropped += 1
-	return dropped
-
-
 static func cache_size() -> int:
 	return _cache.size()
 
@@ -124,8 +108,8 @@ static func unregister_plugins(plugins: Array) -> void:
 
 
 ## A template for the file, parsed here and now (any thread), the importer's extensions `plugins` having been registered by
-## the caller on the main thread (`register_plugins`). Returns {model, error}: nothing is cached; the main thread hands the
-## model to `adopt` (the cache) or frees it.
+## the caller on the main thread (`register_plugins`). Returns {model, error}: nothing is cached and the cache is not read; the
+## caller owns the model and frees it.
 static func load_template(path: String, opts: Dictionary, plugins: Array) -> Dictionary:
 	_lock.lock()
 	var m := _load_locked(path, opts, plugins)
@@ -134,29 +118,22 @@ static func load_template(path: String, opts: Dictionary, plugins: Array) -> Dic
 	return {"model": m, "error": err}
 
 
-## Keep a template `load_template` made (the main thread). An existing one for the key stays and the new one is freed.
-static func adopt(path: String, opts: Dictionary, model: Node3D) -> void:
-	var key := _key(path, opts)
-	if _cache.has(key):
-		model.free()
-	else:
-		_cache[key] = model
-
-
-static func has_template(path: String, opts: Dictionary = {}) -> bool:
-	return _cache.has(_key(path, opts))
-
-
-## A fresh instance from the cached template; null when there is none (nothing is loaded).
-static func instantiate_cached(path: String, opts: Dictionary = {}) -> Node3D:
-	var key := _key(path, opts)
-	return (_cache[key] as Node3D).duplicate(Node.DUPLICATE_SCRIPTS) as Node3D if _cache.has(key) else null
+## Runs `fn` while holding the loader's lock: for the code that reads or writes `last_error` (or the importer's flags) from a
+## thread while another may be loading.
+static func locked(fn: Callable) -> Variant:
+	_lock.lock()
+	var r: Variant = fn.call()
+	_lock.unlock()
+	return r
 
 
 static func _load_locked(path: String, opts: Dictionary, preset: Array) -> Node3D:
 	last_error = ""
 	loads += 1
 	var rotate_off: bool = opts.get("skip_rotate", skip_rotate)
+	if not path.begins_with("res://") and (Guard.is_link(path) or not FileAccess.file_exists(path)): # checked again here, at load time
+		last_error = "the avatar file is not a regular file"
+		return null
 	var file := FileAccess.open(path, FileAccess.READ)
 	if file == null:
 		last_error = "the avatar file cannot be opened"

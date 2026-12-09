@@ -51,6 +51,7 @@ var session # RoomSession, or null (headless: reports come from inject())
 var video # RoomVideo or null; media volume is only wired when it can play
 var menu # PrimMenu (native)
 var _fit_stub := false # the one-time empty report that makes the Fit tab appear
+var _avatars_stub := false # the same, for the Avatars tab
 var fit # FitDebug (avatar/fit_debug.gd) or null: the Fit page is absent without it
 var avatars # AvatarPicker (avatar/avatar_picker.gd) or null: the Avatars page is absent without it
 var worlds # main.gd (worlds_report(), choose_world(id)) or null: the Worlds page is absent without it
@@ -213,8 +214,15 @@ func _sync() -> void:
 		elif not _fit_stub:
 			menu.sync_fit("{}")
 			_fit_stub = true
-	if avatars != null and menu.has_method("sync_avatars"):
-		menu.sync_avatars(JSON.stringify(avatars.avatars_report()))
+	if avatars != null and menu.has_method("sync_avatars") and is_visible_in_tree():
+		# The list is serialised and sent only while the Avatars tab is the one shown; the tab itself needs only a stub.
+		var atab = _controls.get("tab.avatars")
+		if atab is Button and atab.button_pressed:
+			menu.sync_avatars(JSON.stringify(avatars.avatars_report()))
+			_avatars_stub = false
+		elif not _avatars_stub:
+			menu.sync_avatars("{}")
+			_avatars_stub = true
 	if worlds != null and menu.has_method("sync_worlds"):
 		menu.sync_worlds(JSON.stringify(worlds.worlds_report()))
 	if session.get("phase") != null:
