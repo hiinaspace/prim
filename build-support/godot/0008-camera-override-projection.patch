@@ -173,7 +173,7 @@ diff --git a/servers/rendering/renderer_rd/shaders/environment/sky.glsl b/server
  }
  sky_scene_data;
  
-@@ -215,9 +215,17 @@
+@@ -215,9 +215,16 @@
  	// Unproject will give us the position between the eyes, need to re-offset
  	cube_normal += sky_scene_data.view_eye_offsets[ViewIndex].xyz;
  #else
@@ -185,7 +185,6 @@ diff --git a/servers/rendering/renderer_rd/shaders/environment/sky.glsl b/server
 +		vec4 unproject = vec4(uv_interp.x, uv_interp.y, 0.0, 1.0);
 +		vec4 unprojected = sky_scene_data.view_inv_projections[0] * unproject;
 +		cube_normal = unprojected.xyz / unprojected.w;
-+		cube_normal.y = -cube_normal.y;
 +	} else {
 +		cube_normal.z = -1.0;
 +		cube_normal.x = (uv_interp.x + params.projection.x) / params.projection.y;
@@ -225,7 +224,7 @@ diff --git a/servers/rendering/renderer_scene_cull.cpp b/servers/rendering/rende
 +void RendererSceneCull::camera_set_override_projection(RID p_camera, const Projection &p_matrix) {
 +	Camera *camera = camera_owner.get_or_null(p_camera);
 +	ERR_FAIL_NULL(camera);
-+	if (p_matrix == Projection()) {
++	if (p_matrix == Projection() || p_matrix == Projection(Vector4(), Vector4(), Vector4(), Vector4())) { // identity or zero: off
 +		camera->has_override_projection = false;
 +	} else {
 +		camera->has_override_projection = true;

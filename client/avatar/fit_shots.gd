@@ -283,7 +283,7 @@ func _go() -> void:
 	# the mirror's own oracles (mirror_shots.gd): geometry, stereo, sky, brightness, edges, leak, off, override
 	var ms = load("res://avatar/mirror_shots.gd").new()
 	add_child(ms)
-	await ms.run(self, OS.get_environment("PRIM_FAULT"))
+	report["mirror_oracles"] = await ms.run(self, OS.get_environment("PRIM_FAULT"))
 	app.fit.set_mirror(false)
 
 	# (c) and (d) the pose triads at the right wrist, under each wrist source, without the mirror in the way

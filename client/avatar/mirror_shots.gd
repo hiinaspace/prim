@@ -131,7 +131,7 @@ func _hide_extras(on: bool) -> void:
 		b.visible = not on
 
 
-func run(shots, main_fault: String) -> void:
+func run(shots, main_fault: String) -> Dictionary:
 	s = shots
 	_fault = main_fault
 	mirror = s.app.fit.mirror_root
@@ -166,7 +166,7 @@ func run(shots, main_fault: String) -> void:
 	s.app.camera.current = true
 	_hide_extras(false)
 	_eyes = []
-	s.report["mirror_oracles"] = report
+	return report
 
 
 # ---- geometry ----------------------------------------------------------------------------------------

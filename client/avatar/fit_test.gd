@@ -797,8 +797,8 @@ func _mirror_checks() -> void:
 	var e1 := Transform3D(head.basis, head.origin + head.basis.x * 0.032)
 	var pr := Projection.create_frustum(-0.052, 0.041, -0.047, 0.058, 0.05, 200.0)
 	m.apply_eyes([{"transform": e0, "projection": pr, "size": Vector2i(640, 720)}, {"transform": e1, "projection": pr, "size": Vector2i(640, 720)}])
-	_check("mirror: two eyes make two views at the eye's size, each with its own override projection",
-		m.views.size() == 2 and (m.views[1]["vp"] as SubViewport).size == Vector2i(640, 720) and m.last.size() == 2 and not _proj_same(m.last[0]["override"] as Projection, m.last[1]["override"] as Projection), {"views": m.views.size()})
+	_check("mirror: two eyes make two views at the eye's size, each with its own reflected camera",
+		m.views.size() == 2 and (m.views[1]["vp"] as SubViewport).size == Vector2i(640, 720) and m.last.size() == 2 and not (m.last[0]["transform"] as Transform3D).origin.is_equal_approx((m.last[1]["transform"] as Transform3D).origin), {"views": m.views.size()})
 	fit.set_mirror_scale(0.3)
 	var lo: float = (m.views[0]["vp"] as SubViewport).scaling_3d_scale
 	fit.set_mirror_scale(0.75)
