@@ -508,6 +508,9 @@ func _create_animation_player(animplayer: AnimationPlayer, vrm_extension: Dictio
 		var anim = Animation.new()
 
 		for matbind in shape["materialValues"]:
+			if not material_name_to_mesh_and_surface_idx.has(matbind["materialName"]): # guard:unused-material
+				printerr("VRM: a shape binds a material that no mesh uses; skipped") # fixed text: the file's names are never printed
+				continue
 			var mesh_and_surface_idx = material_name_to_mesh_and_surface_idx[matbind["materialName"]]
 			var node: ImporterMeshInstance3D = mesh_idx_to_meshinstance[mesh_and_surface_idx[0]]
 			var surface_idx = mesh_and_surface_idx[1]

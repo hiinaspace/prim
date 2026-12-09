@@ -27,7 +27,7 @@ extends SceneTree
 ##   xr         the headset's turntable is a plain quad beside the menu quad, which takes no pointer
 ## Faults (PRIM_FAULT, native debug builds only; each turns one check red): avatar-list-loads, avatar-preview-keep,
 ## avatar-swap-leak, avatar-double-load, avatar-fail-drops, avatar-forget-choice, avatar-wrong-height, avatar-off-centre,
-## avatar-main-load, avatar-arms-out (the arms stay in the T-pose), avatar-id-only (results matched by avatar id), avatar-log-names (the pick is logged by name).
+## avatar-main-load, avatar-arms-out, avatar-name-invisible, avatar-enumerate-first, avatar-size-ignored, avatar-fixed-tmp, avatar-frame-origin (the arms stay in the T-pose), avatar-id-only (results matched by avatar id), avatar-log-names (the pick is logged by name).
 
 const LocalBody := preload("res://avatar/local_body.gd")
 const LocalAvatar := preload("res://avatar/local_avatar.gd")
@@ -334,6 +334,24 @@ func _select_checks() -> void:
 	var mc := mr.get_center()
 	report["mesh_rect"] = [mr.position.x, mr.position.y, mr.size.x, mr.size.y]
 	_check("preview: the meshes' own boxes are centred vertically and fit the picture's height", absf(mc.y - sz.y * 0.5) < 0.12 * sz.y and mr.size.y < sz.y and mr.size.y > 0.5 * sz.y, {"rect": report["mesh_rect"]})
+	# an avatar whose meshes sit far off the origin is still framed (the camera looks at the pivot, not at the origin of the file)
+	var wrap := Node3D.new()
+	var shifted := pv.model.duplicate(Node.DUPLICATE_SCRIPTS) as Node3D
+	shifted.position = Vector3(2.5, 0.0, -1.5)
+	wrap.add_child(shifted)
+	var wb: Dictionary = Preview._bounds(wrap, Preview._skeleton(wrap)) # not `prepare`: the copy is already prepared
+	pv.show_model(wrap, wb)
+	await _frames(20) # it also turns: the centre must stay put while it does
+	var wpts := []
+	for m in wrap.find_children("*", "MeshInstance3D", true, false):
+		var wmi := m as MeshInstance3D
+		var wbox := wmi.get_aabb()
+		for k in 8:
+			wpts.append(wmi.global_transform * wbox.get_endpoint(k))
+	var wr := _projected(pv.camera, wpts)
+	var wc := wr.get_center()
+	report["frame_displaced"] = {"rect": [wr.position.x, wr.position.y, wr.size.x, wr.size.y], "size": [sz.x, sz.y], "bounds": str(wb), "model_at": str(wrap.position), "pivot_at": str(pv.pivot.position), "cam_at": str(pv.camera.position)}
+	_check("preview: an avatar off the origin is framed (centred and inside the picture)", absf(wc.x - sz.x * 0.5) < 0.12 * sz.x and absf(wc.y - sz.y * 0.5) < 0.12 * sz.y and wr.position.x > 0.0 and wr.end.x < sz.x and wr.size.y > 0.5 * sz.y, report["frame_displaced"])
 	# supersede: a second pick before the first has landed wins, one model remains
 	var other := _id_of("kari kari")
 	picker.select_avatar(id)
@@ -418,8 +436,32 @@ func _choice_checks() -> void:
 	_check("choice: a folder of several avatars with nothing remembered wears the sample avatar", not c0["ok"] and LocalAvatar.notice == "", {"ok": c0["ok"]})
 	_check("choice: saving writes through a temporary file and leaves none behind", Catalog.save_choice(rel) and not FileAccess.file_exists(cp + ".tmp") and Catalog.load_choice() == rel, {"saved": Catalog.load_choice()})
 	LocalAvatar.reset()
+	LocalAvatar.scans = 0
 	var c := LocalAvatar.choice()
 	_check("choice: the remembered avatar is the one worn at the next start", c["ok"] and str(c["path"]).ends_with("Alicia One.vrm"), {"ok": c["ok"]})
+	_check("choice: a remembered choice starts without listing the folder", LocalAvatar.scans == 0, {"scans": LocalAvatar.scans})
+	_check("choice: invisible characters are dropped from names", Catalog.clean_name("a\u034fb\u3164c\ufe0fd\u2060e\u2028f\u00adg") == "abcdefg", {"got": Catalog.clean_name("a\u034fb\u3164c\ufe0fd\u2060e\u2028f\u00adg")})
+	# the size is remembered with the path: another file under the same name is not worn
+	var real_size := int(Catalog.resolve_rel(dir, rel)["size"])
+	Catalog.save_choice(rel, real_size)
+	LocalAvatar.reset()
+	var cs := LocalAvatar.choice()
+	var same_ok: bool = cs["ok"]
+	Catalog.save_choice(rel, real_size + 1)
+	LocalAvatar.reset()
+	cs = LocalAvatar.choice()
+	_check("choice: a remembered avatar of another size is not worn", same_ok and not cs["ok"] and LocalAvatar.notice == Catalog.NOTICE_GONE, {"same": same_ok, "ok": cs["ok"], "notice": LocalAvatar.notice})
+	# two writers never share a temporary file: one that is already there is left alone, and none of ours is left behind
+	_put(cp + ".tmp", "keep")
+	var wrote_beside := Catalog.save_choice(rel, real_size)
+	var leftovers := 0
+	for f in DirAccess.get_files_at(cp.get_base_dir()):
+		if f.begins_with("prim-avatar.json.") and f.ends_with(".tmp") and f != "prim-avatar.json.tmp":
+			leftovers += 1
+	_check("choice: the temporary file name is not shared between writers", wrote_beside and FileAccess.get_file_as_string(cp + ".tmp") == "keep" and leftovers == 0 and Catalog.load_choice() == rel, {"wrote": wrote_beside, "left": leftovers})
+	DirAccess.remove_absolute(cp + ".tmp")
+	LocalAvatar.reset()
+	c = LocalAvatar.choice()
 	var p2 = Picker.new()
 	root.add_child(p2)
 	p2.asked = dir

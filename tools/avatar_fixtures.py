@@ -53,6 +53,9 @@ def make_marker(bundle, dest):
     groups = v["blendShapeMaster"]["blendShapeGroups"]
     groups.append({"name": MARKER + "-shape", "presetName": MARKER + "-preset", "isBinary": False, "materialValues": [],
                    "binds": [{"mesh": 0, "index": 9999, "weight": 100}]})  # an invalid blend shape index, an unrecognised preset
+    groups.append({"name": "plain", "presetName": "neutral", "isBinary": False, "binds": [],
+                   "materialValues": [{"materialName": MARKER + "-unused-material", "propertyName": "_Color",
+                                       "targetValue": [1, 1, 1, 1]}]})  # a material bind naming a material no mesh uses
     new = json.dumps(j, separators=(",", ":")).encode()
     new += b" " * (-len(new) % 4)
     rest = src[20 + jlen:]

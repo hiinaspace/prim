@@ -427,7 +427,7 @@ func _remember(id: String, req: Dictionary) -> void:
 	var e := Catalog.find(entries, id)
 	var saved := true
 	if TestHook.get_hook("PRIM_FAULT") != "avatar-forget-choice": # oracle fault: nothing is saved
-		saved = Catalog.save_choice(Catalog.CHOICE_DEFAULT if req["is_default"] else str(e.rel))
+		saved = Catalog.save_choice(Catalog.CHOICE_DEFAULT if req["is_default"] else str(e.rel), -1 if req["is_default"] else int(e.size))
 	if req["is_default"]:
 		var c := LocalAvatar.choice().duplicate()
 		c["ok"] = false

@@ -11,7 +11,8 @@ One windowed Godot client inside a private headless sway (pixman compositor, lav
 `prim session` (our own child) so the client has its daemon. PRIM_AVATAR names a folder of generated fixtures
 (avatar_fixtures.py). `--avatar-test avatars` (client/avatar/avatar_shots.gd) opens the Avatars page, picks an entry, wears it
 and writes PNGs and DIR/avatars.report.json. The pixel check: what the turntable's own camera drew is a body that spans most
-of the picture's height and sits near its middle. A faulted run (--fault avatar-off-centre) must exit non-zero. Everything is
+of the picture's height and sits near its middle. A faulted run (--fault avatar-off-centre) must exit non-zero; so must a client that hangs or crashes on quit even with a green report
+(--fault client-hang-on-quit pretends it did). Everything is
 private to the run: its own runtime dir, HOME, XDG dirs, no session bus, no sound server, no XR runtime; the children die with
 this script (PDEATHSIG) and are stopped by their process group at the end. Heavy: run it through `local-job --cpus 4 -- tools/test-avatar-shots.py`.
 """
@@ -24,7 +25,7 @@ import avatar_fixtures  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 ap = argparse.ArgumentParser()
-ap.add_argument("--fault", choices=["avatar-off-centre"])
+ap.add_argument("--fault", choices=["avatar-off-centre", "client-hang-on-quit"])
 ap.add_argument("--godot")
 ap.add_argument("--bundle", default=str(ROOT))
 ap.add_argument("--out", default=None)
@@ -91,9 +92,29 @@ def spawn(name, argv, env, cwd=None):
     return p
 
 
+QUIT_WAIT = 90  # seconds the client gets to leave after its report is out (software rendering tears down slowly)
+
+
+def note_threads(pid):
+    """Write each thread's name and kernel wait point of a client that will not quit to godot.threads.txt (read-only /proc)."""
+    try:
+        lines = []
+        for t in sorted(Path(f"/proc/{pid}/task").iterdir()):
+            def rd(n):
+                try:
+                    return (t / n).read_text().strip()
+                except Exception:
+                    return "?"
+            lines.append(f"{t.name} {rd('comm')} state={rd('stat').split(') ')[-1][:1]} wchan={rd('wchan')} syscall={rd('syscall')[:40]}")
+        (OUT / "godot.threads.txt").write_text("\n".join(lines) + "\n")
+    except Exception:
+        pass
+
+
 def cleanup(env):
     try:
-        subprocess.run([prim, "ctl", "--socket", env["PRIM_SOCKET"], "session", "quit"], capture_output=True, timeout=20, env=env)
+        subprocess.run([prim, "ctl", "--socket", env["PRIM_SOCKET"], "session", "quit"], capture_output=True, timeout=20, env=env,
+                       stdin=subprocess.DEVNULL, preexec_fn=die_with_parent)  # dies with this script like every other child
     except Exception:
         pass
     for p in reversed(procs):
@@ -151,14 +172,24 @@ def main():
                             "--max-fps", "30", "--resolution", "1280x720", "--", "--desktop", "--name", "avatshots", "--no-publish", "--avatar-test", "avatars",
                             "--test-dir", OUT], genv)
         end = time.time() + 600
+        quit_bad = ""  # a client that hangs or crashes on the way out fails the run, whatever the report says
         while p.poll() is None and time.time() < end:
             if (OUT / "avatars.report.json").exists():  # written last: the client is only quitting
+                t0 = time.time()
                 try:
-                    p.wait(30)
+                    p.wait(QUIT_WAIT)
+                    print(f"the client quit {time.time() - t0:.1f} s after writing its report")
                 except subprocess.TimeoutExpired:
-                    pass
+                    quit_bad = f"the client did not quit within {QUIT_WAIT} s of writing its report"
+                    note_threads(p.pid)  # what each thread waits in, for the diagnosis
                 break
             time.sleep(0.5)
+        rp = OUT / "avatars.report.json"
+        want_rc = (1 if json.loads(rp.read_text())["failures"] else 0) if rp.exists() else None
+        if not quit_bad and p.poll() is not None and want_rc is not None and p.returncode != want_rc:
+            quit_bad = f"the client exited with status {p.returncode}, not {want_rc}"
+        if a.fault == "client-hang-on-quit":  # runner self-test: pretend the client hung
+            quit_bad = f"the client did not quit within {QUIT_WAIT} s of writing its report"
         if p.poll() is None and not (OUT / "avatars.report.json").exists():
             print("FAIL godot did not finish in 600 s; see godot.log")
             return 2
@@ -171,7 +202,9 @@ def main():
         for c in r["checks"]:
             print(("PASS " if c["pass"] else "FAIL ") + c["name"] + ("" if c["pass"] else "  -- " + json.dumps(c["detail"])))
         print(f"{len(r['checks'])} checks, {r['failures']} failed (fault={a.fault or 'none'}); out={OUT}")
-        return 1 if r["failures"] else 0
+        if quit_bad:
+            print("FAIL " + quit_bad + f"; see {OUT}/godot.log")
+        return 1 if (r["failures"] or quit_bad) else 0
     finally:
         cleanup(penv)
 

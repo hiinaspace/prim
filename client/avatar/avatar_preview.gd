@@ -125,8 +125,9 @@ func show_model(m: Node3D, b: Dictionary) -> void:
 	(pedestal.mesh as CylinderMesh).bottom_radius = r
 	pedestal.position = Vector3(c.x, b["floor"] - 0.03, c.z)
 	pedestal.visible = true
-	# the avatar turns about its own vertical axis through the middle of the pedestal
-	pivot.position = Vector3(c.x, 0.0, c.z)
+	# the avatar turns about its own vertical axis through the middle of the pedestal: the pivot stays at the origin (where the
+	# camera looks) and the model is moved so its own centre is there, however far off the origin its meshes sit
+	pivot.position = Vector3(c.x, 0.0, c.z) if TestHook.get_hook("PRIM_FAULT") == "avatar-frame-origin" else Vector3.ZERO # fault: the pivot follows the model
 	model.position -= Vector3(c.x, 0.0, c.z)
 	pedestal.position = Vector3(0.0, b["floor"] - 0.03, 0.0)
 	camera.position = Vector3(0.0, c.y, dist)
@@ -243,6 +244,7 @@ static func _bounds(m: Node3D, sk: Skeleton3D) -> Dictionary:
 	# outside the arms, and the arms hanging a little way out from the shoulder.
 	if sk != null:
 		var skx := _chain(m, sk)
+		var cx := (lo.x + hi.x) * 0.5 # the meshes' middle: the bones are measured from it, so an avatar off the origin keeps its width
 		var half := 0.0
 		for side in ["Left", "Right"]:
 			var up := sk.find_bone(side + "UpperArm")
@@ -250,15 +252,14 @@ static func _bounds(m: Node3D, sk: Skeleton3D) -> Dictionary:
 			if up >= 0 and hand >= 0:
 				var o: Vector3 = sk.get_bone_global_rest(up).origin
 				var len := o.distance_to(sk.get_bone_global_rest(hand).origin)
-				half = maxf(half, absf((skx * o).x) + len * 0.25)
+				half = maxf(half, absf((skx * o).x - cx) + len * 0.25)
 		for i in sk.get_bone_count():
 			var n := sk.get_bone_name(i)
 			if n.contains("Arm") or n.contains("Hand") or n.contains("Thumb") or n.contains("Index") or n.contains("Middle") or n.contains("Ring") or n.contains("Little"):
 				continue
 			var p := skx * sk.get_bone_global_rest(i).origin
 			if p.is_finite():
-				half = maxf(half, absf(p.x))
-		var cx := (lo.x + hi.x) * 0.5
+				half = maxf(half, absf(p.x - cx))
 		lo.x = cx - half - SIDE_PAD
 		hi.x = cx + half + SIDE_PAD
 	var size := hi - lo

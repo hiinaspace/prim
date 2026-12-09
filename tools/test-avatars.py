@@ -36,11 +36,18 @@ FAULTS = {  # fault -> a substring of a check that must go red
     "avatar-off-centre": "the meshes' own boxes are centred",
     "avatar-main-load": "no loading frame is longer than",
     "avatar-arms-out": "both arms hang down from the shoulders",
+    "avatar-name-invisible": "invisible characters are dropped from names",
+    "avatar-enumerate-first": "a remembered choice starts without listing the folder",
+    "avatar-size-ignored": "a remembered avatar of another size is not worn",
+    "avatar-fixed-tmp": "the temporary file name is not shared between writers",
+    "avatar-frame-origin": "an avatar off the origin is framed",
     "avatar-id-only": "starts no second load of A",
+    "vrm-unguarded": "the output and the report carry no marker",  # the importer's guard on file-supplied material names is taken out
     "avatar-log-names": "the output and the report carry no marker",  # a check this runner makes itself (below)
 }
 MARKER = avatar_fixtures.MARKER
 IMPORTER_LINE = "VRM: a material uses an unknown shader"  # the importer's fixed message: proof the marked avatar reached it
+IMPORTER_LINE2 = "VRM: a shape binds a material that no mesh uses"  # the unused-material path of the expression binds
 ap = argparse.ArgumentParser()
 ap.add_argument("--fault", choices=sorted(FAULTS))
 ap.add_argument("--control", action="store_true", help="run only the control")
@@ -81,31 +88,33 @@ def run(fault):
     scratch = str(d / "config")
     cmd = [godot_bin(), "--headless", "--xr-mode", "off", "--fixed-fps", "60", "--audio-driver", "Dummy", "--path", str(Path(a.bundle) / "client"),
            "-s", "res://avatar/avatars_test.gd", "--", "--avatars-dir", str(fx), "--marker-dir", str(marked), "--scratch", scratch, "--report", str(rpt)]
+    timed_out = False
     try:
         p = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=int(os.environ.get("AVATARS_TEST_TIMEOUT", "900")),
                            stdin=subprocess.DEVNULL, preexec_fn=die_with_parent)
-        (d / "godot.log").write_text(p.stdout + p.stderr)
+        text, rc = p.stdout + p.stderr, p.returncode
     except subprocess.TimeoutExpired as e:  # keep what it printed: a hang is read from the log
-        out = (e.stdout or b"") + (e.stderr or b"")
-        (d / "godot.log").write_text(out.decode(errors="replace") if isinstance(out, bytes) else out)
-        if not rpt.exists():
-            print(f"[{label}] FAIL timed out without a report; see {d}/godot.log")
-            return None, ["timed out"], {}
-        print(f"[{label}] the engine did not exit after writing its report; the report is used")  # seen under lavapipe and in headless runs
+        timed_out, rc = True, None
+        text = "".join(x.decode(errors="replace") if isinstance(x, bytes) else (x or "") for x in (e.stdout, e.stderr))
+    (d / "godot.log").write_text(text)
     if not rpt.exists():
-        print(f"[{label}] FAIL no report (rc={p.returncode}); see {d}/godot.log")
-        return None, ["no report"], {}
+        print(f"[{label}] FAIL " + ("timed out without a report" if timed_out else f"no report (rc={rc})") + f"; see {d}/godot.log")
+        return None, ["timed out" if timed_out else "no report"], {}
     r = json.loads(rpt.read_text())
     failed = [c for c in r["checks"] if not c["pass"]]
     bad = [f"{c['name']}  {json.dumps(c['detail'])[:160]}" for c in failed]
     names_failed = {c["name"] for c in failed}
     # privacy, from outside: everything the process printed and the report; the marked avatar must have reached the importer
-    out = p.stdout + p.stderr + rpt.read_text()
+    out = text + rpt.read_text()
+    if timed_out:  # the report is out but the engine hung on the way out: that is a failure, with the log kept
+        bad.append("the engine did not exit after writing its report (timed out); see godot.log")
+        names_failed.add("the engine exits after its report")
     if MARKER in out:
         bad.append("the output and the report carry no marker: FOUND " + MARKER)
         names_failed.add("the output and the report carry no marker")
-    if IMPORTER_LINE not in p.stdout + p.stderr:
-        bad.append("the marked avatar did not reach the importer (its fixed message is absent)")
+    for line in (IMPORTER_LINE, IMPORTER_LINE2):
+        if line not in text:
+            bad.append(f"the marked avatar did not reach the importer (its fixed message is absent: {line})")
     if not fault:  # restated from outside
         names = r.get("names", [])
         want = ["Sample avatar (default)", "Alicia One", "big", "broken", "gnpgpj", "kari kari", "Mine", "sidecar pal", "separated"]
@@ -128,9 +137,26 @@ def run(fault):
     return r, bad, names_failed
 
 
+GUARD_ON = 'if not material_name_to_mesh_and_surface_idx.has(matbind["materialName"]):'
+
+
+def run_fault(f):
+    """vrm-unguarded needs the importer without its guard: the file is changed for the run and put back after, even on an error."""
+    if f != "vrm-unguarded":
+        return run(f)
+    g = Path(a.bundle) / "client/addons/vrm/vrm_extension.gd"
+    orig = g.read_text()
+    assert GUARD_ON in orig, "the guard is not where the fault expects it"
+    g.write_text(orig.replace(GUARD_ON, "if false:"))
+    try:
+        return run(f)
+    finally:
+        g.write_text(orig)
+
+
 rc = 0
 if a.fault:
-    r, bad, names = run(a.fault)
+    r, bad, names = run_fault(a.fault)
     sys.exit(2 if r is None else (1 if bad else 0))
 r, bad, _ = run("")
 ok = r is not None and not bad
@@ -139,7 +165,7 @@ rc |= 0 if ok else 1
 if not ok or a.control:
     sys.exit(rc)  # red-before-green means nothing while the control is red
 for f, needle in FAULTS.items():
-    r, bad, names = run(f)
+    r, bad, names = run_fault(f)
     hit = [n for n in names if needle in n]
     ok = r is not None and bool(hit)
     print(("OK   " if ok else "WRONG ") + f"{f}: expected '{needle}' to fail" + ("" if ok else f" (failed: {sorted(names)})"))

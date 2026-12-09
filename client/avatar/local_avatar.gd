@@ -23,6 +23,7 @@ const Catalog := preload("res://avatar/avatar_catalog.gd")
 
 static var _choice: Dictionary = {}
 static var _resolved := false
+static var scans := 0 # how many times a start looked into the configured avatar path (tests)
 static var notice := "" # plain-language message about the last resolve/load problem; "" when fine
 static var worn_path := "" # the avatar file actually worn on the local body ("" for the sample): what loaded, not what was asked
 
@@ -30,9 +31,16 @@ static var worn_path := "" # the avatar file actually worn on the local body (""
 ## {ok, path, sidecar, name, remote}. ok=false: wear Alicia (notice says why, unless nothing was asked for).
 static func choice() -> Dictionary:
 	if not _resolved:
-		_choice = resolve(OS.get_environment("PRIM_AVATAR"), _settings_path())
-		# The avatar remembered from the menu's Avatars page wins over the configured path when there is one.
-		var r := Catalog.apply_remembered(_choice, asked_path())
+		# The avatar remembered from the menu's Avatars page wins over the configured path when there is one, so it is read first:
+		# with one, the folder is not looked into at all (only the one remembered file is resolved).
+		var asked := asked_path()
+		if Catalog.read_choice()["state"] == "ok" and TestHook.get_hook("PRIM_FAULT") != "avatar-enumerate-first":
+			_choice = {"ok": false, "path": "", "sidecar": "", "name": "", "remote": TestHook.get_hook("PRIM_AVATAR_REMOTE") == "same"}
+			notice = ""
+		else:
+			_choice = resolve(OS.get_environment("PRIM_AVATAR"), _settings_path())
+			scans += 1
+		var r := Catalog.apply_remembered(_choice, asked)
 		_choice = r["choice"]
 		if r["notice"] != null:
 			notice = str(r["notice"])

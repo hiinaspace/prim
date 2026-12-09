@@ -23,6 +23,7 @@ extends RefCounted
 
 const VoicePanel := preload("res://ui/voice_panel.gd")
 const Guard := preload("res://avatar/avatar_guard.gd")
+const TestHook := preload("res://avatar/test_hook.gd")
 
 const DEFAULT_ID := "default"
 const DEFAULT_NAME := "Sample avatar (default)"
@@ -44,13 +45,26 @@ static func default_entry() -> Dictionary:
 	return {"id": DEFAULT_ID, "name": DEFAULT_NAME, "detail": "built in", "path": "", "rel": CHOICE_DEFAULT, "sidecar": "", "size": 0, "default": true}
 
 
-## Characters that never show in a name: controls, the line and paragraph separators, zero-width and bidi controls, word
-## joiners and the other invisible format characters, private use, surrogates, non-characters.
+## Characters that never show in a name: controls, the line and paragraph separators, and every format or default-ignorable
+## character (zero-width and bidi controls, word joiner and the invisible math operators, the combining grapheme joiner,
+## Hangul and Khmer fillers, variation selectors, soft hyphen, the Arabic and Syriac number-sign format characters, the
+## invisible musical formatting), private use, surrogates, non-characters, tag characters. Godot has no category query, so this
+## is the Unicode DerivedCoreProperties Default_Ignorable_Code_Point set plus the Cf blocks, as ranges.
+const HIDDEN_RANGES := [
+	[0x00, 0x1f], [0x7f, 0x9f], [0xad, 0xad], [0x034f, 0x034f], [0x0600, 0x0605], [0x061c, 0x061c], [0x06dd, 0x06dd],
+	[0x070f, 0x070f], [0x0890, 0x0891], [0x08e2, 0x08e2], [0x115f, 0x1160], [0x17b4, 0x17b5], [0x180b, 0x180f],
+	[0x200b, 0x200f], [0x2028, 0x202e], [0x2060, 0x206f], [0x3164, 0x3164], [0xd800, 0xf8ff], [0xfe00, 0xfe0f],
+	[0xfeff, 0xfeff], [0xffa0, 0xffa0], [0xfff0, 0xffff], [0x110bd, 0x110bd], [0x110cd, 0x110cd], [0x13430, 0x1343f],
+	[0x1bca0, 0x1bca3], [0x1d173, 0x1d17a], [0xe0000, 0xe0fff], [0xf0000, 0x10ffff]]
+
+
 static func _hidden_char(c: int) -> bool:
-	return c < 0x20 or c == 0x7f or (c >= 0x80 and c < 0xa0) or c == 0xad or c == 0x61c or c == 0x180e \
-		or (c >= 0x200b and c <= 0x200f) or (c >= 0x2028 and c <= 0x202e) or (c >= 0x2060 and c <= 0x206f) \
-		or (c >= 0xd800 and c <= 0xf8ff) or c == 0xfeff or (c >= 0xfff0 and c <= 0xffff) or (c >= 0xe0000 and c <= 0xe0fff) \
-		or (c >= 0xf0000)
+	if c == 0x34f and TestHook.get_hook("PRIM_FAULT") == "avatar-name-invisible": # oracle fault: the grapheme joiner shows
+		return false
+	for r in HIDDEN_RANGES:
+		if c >= r[0] and c <= r[1]:
+			return true
+	return false
 
 
 ## A display name: printable characters only (see `_hidden_char`), runs of spaces folded, at most MAX_NAME of them; "Avatar"
@@ -336,23 +350,28 @@ static func choice_path() -> String:
 static func read_choice() -> Dictionary:
 	var p := choice_path()
 	if Guard.is_link(p) or DirAccess.dir_exists_absolute(p):
-		return {"state": "bad", "rel": ""}
+		return {"state": "bad", "rel": "", "size": -1}
 	if not FileAccess.file_exists(p):
-		return {"state": "none", "rel": ""}
+		return {"state": "none", "rel": "", "size": -1}
 	var f := FileAccess.open(p, FileAccess.READ)
 	if f == null:
-		return {"state": "bad", "rel": ""}
+		return {"state": "bad", "rel": "", "size": -1}
 	var raw := f.get_buffer(MAX_CHOICE_BYTES + 1)
 	f.close()
 	if raw.size() > MAX_CHOICE_BYTES:
-		return {"state": "bad", "rel": ""}
+		return {"state": "bad", "rel": "", "size": -1}
 	var d: Variant = JSON.parse_string(raw.get_string_from_utf8())
 	if not d is Dictionary or not (d as Dictionary).get("avatar") is String:
-		return {"state": "bad", "rel": ""}
+		return {"state": "bad", "rel": "", "size": -1}
 	var rel: String = d["avatar"]
 	if rel != CHOICE_DEFAULT and not valid_rel(rel):
-		return {"state": "bad", "rel": ""}
-	return {"state": "ok", "rel": rel}
+		return {"state": "bad", "rel": "", "size": -1}
+	var size := -1 # an older file has none: then any size is accepted
+	if (d as Dictionary).has("size"):
+		if not ((d as Dictionary)["size"] is float or (d as Dictionary)["size"] is int) or float(d["size"]) < 0:
+			return {"state": "bad", "rel": "", "size": -1}
+		size = int(d["size"])
+	return {"state": "ok", "rel": rel, "size": size}
 
 
 ## The remembered value ("" for none or unusable), for tests and the picker.
@@ -362,11 +381,14 @@ static func load_choice() -> String:
 
 ## Writes the choice through a temporary file in the same folder and renames it over the old one. Never writes through a link
 ## or onto a directory. False (and a fixed warning) when anything fails; the old choice then stays as it was.
-static func save_choice(rel: String) -> bool:
+static func save_choice(rel: String, size: int = -1) -> bool:
 	if rel != CHOICE_DEFAULT and not valid_rel(rel):
 		return false
 	var p := choice_path()
-	var tmp := p + ".tmp"
+	# one name per writer (process id and random bytes), so two saves at once never share a file
+	var tmp := "%s.%d.%s.tmp" % [p, OS.get_process_id(), Crypto.new().generate_random_bytes(8).hex_encode()]
+	if TestHook.get_hook("PRIM_FAULT") == "avatar-fixed-tmp":
+		tmp = p + ".tmp" # oracle fault: the fixed name
 	DirAccess.make_dir_recursive_absolute(p.get_base_dir())
 	if DirAccess.dir_exists_absolute(p) or DirAccess.dir_exists_absolute(tmp):
 		push_warning("avatar choice not saved: the settings location is not a file")
@@ -375,12 +397,15 @@ static func save_choice(rel: String) -> bool:
 		push_warning("avatar choice not saved: the settings file is a link")
 		return false
 	if Guard.is_link(tmp) or FileAccess.file_exists(tmp):
-		DirAccess.remove_absolute(tmp) # a stale temporary, or a link someone left there: removed, never followed
+		DirAccess.remove_absolute(tmp) # a link someone left at this exact name: removed, never followed
 	var f := FileAccess.open(tmp, FileAccess.WRITE)
 	if f == null:
 		push_warning("avatar choice not saved")
 		return false
-	var wrote := f.store_string(JSON.stringify({"avatar": rel}))
+	var body := {"avatar": rel}
+	if size >= 0 and rel != CHOICE_DEFAULT:
+		body["size"] = size
+	var wrote := f.store_string(JSON.stringify(body))
 	f.close()
 	if not wrote or DirAccess.rename_absolute(tmp, p) != OK:
 		DirAccess.remove_absolute(tmp)
@@ -409,6 +434,8 @@ static func apply_remembered(c: Dictionary, asked: String) -> Dictionary:
 		out["ok"] = false
 		return {"choice": out, "notice": ""}
 	var e := resolve_rel(asked, rc["rel"])
+	if not e.is_empty() and int(rc.get("size", -1)) >= 0 and int(e["size"]) != int(rc["size"]) and TestHook.get_hook("PRIM_FAULT") != "avatar-size-ignored":
+		e = {} # the same name now holds another file (another folder, or the file was replaced): it is not what was chosen
 	if e.is_empty():
 		out["ok"] = false
 		return {"choice": out, "notice": NOTICE_GONE}
