@@ -97,14 +97,19 @@ static func make_plugins() -> Array:
 	return plugins
 
 
+static var registered := 0 # extensions of ours now in the engine's list (the engine's own name list does not show them)
+
+
 static func register_plugins(plugins: Array) -> void:
 	for plugin in plugins:
 		GLTFDocument.register_gltf_document_extension(plugin, true)
+		registered += 1
 
 
 static func unregister_plugins(plugins: Array) -> void:
 	for plugin in plugins:
 		GLTFDocument.unregister_gltf_document_extension(plugin)
+		registered -= 1
 
 
 ## A template for the file, parsed here and now (any thread), the importer's extensions `plugins` having been registered by

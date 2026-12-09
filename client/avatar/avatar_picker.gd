@@ -121,6 +121,10 @@ func _shutdown() -> void:
 		var job := _running
 		_running = null
 		if job.thread != null:
+			# the worker's resource calls wait for the main thread to flush the server's queue: keep flushing while joining
+			while job.thread.is_alive():
+				RenderingServer.force_sync()
+				OS.delay_msec(1)
 			job.thread.wait_to_finish()
 		Loader.unregister_plugins(job.plugins)
 		_free_result(job.result)
@@ -141,7 +145,7 @@ func refresh() -> void:
 		print("avatar list: %d entries, %d skipped" % [entries.size(), int(l["skipped"])])
 	else:
 		print("avatar list: %d entries" % entries.size())
-	if TestHook.get_hook("PRIM_FAULT") == "avatar-list-loads": # oracle fault: listing parses every avatar
+	if TestHook.get_hook("PRIM_FAULT") == "avatar-list-loads" and _running == null: # oracle fault: listing parses every avatar (not while a worker holds the loader's lock and waits on the main thread)
 		for e in entries:
 			if str(e.path) != "":
 				var r := Loader.load_template(str(e.path), LocalAvatar.load_options({"sidecar": e.sidecar}), [])
@@ -294,8 +298,11 @@ func _run(job: Job) -> void:
 			tpl.free()
 		else:
 			r["body"] = body
-			r["bounds"] = Preview.prepare(tpl)
-			r["model"] = tpl # the template itself goes to the pedestal: nothing of it is kept anywhere else
+			# the pedestal gets its own copy: the arms-down modifier does not take on the freshly loaded scene itself (seen in pictures)
+			var shown := tpl.duplicate(Node.DUPLICATE_SCRIPTS) as Node3D
+			tpl.free()
+			r["bounds"] = Preview.prepare(shown)
+			r["model"] = shown
 	r["ms"] = (Time.get_ticks_usec() - t0) / 1000.0
 	job.result = r
 

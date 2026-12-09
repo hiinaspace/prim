@@ -75,7 +75,7 @@ func _go() -> void:
 	await _click("avatar.pick." + pick)
 	var ok: bool = await _wait(func(): return picker.states.get(pick, "") == "ready", 120.0)
 	_check("the pick is previewed", ok and picker.preview != null and picker.preview.has_model(), {"state": picker.states.get(pick, "")})
-	await _frames(6) # a moment after the pick lands: the turn has hardly begun, so the avatar still faces the viewer
+	await _frames(60) # the arms settle into the pose after some drawn frames under software rendering (the first few show the T-pose)
 	var shot_b: Image = await _shot("b_turntable_beside_menu")
 	var tex: Image = picker.preview.texture().get_image()
 	tex.save_png(dir.path_join("e_turntable_texture.png"))

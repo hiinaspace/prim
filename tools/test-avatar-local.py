@@ -82,7 +82,7 @@ try:
     for d in ("data", "config", "cache"):
         (home / d).mkdir(parents=True)
     env = child_env(home, scratch / "run")
-    cmd = [godot_bin(), "--headless", "--audio-driver", "Dummy", "--path", str(Path(a.bundle) / "client"),
+    cmd = [godot_bin(), "--headless", "--xr-mode", "off", "--audio-driver", "Dummy", "--path", str(Path(a.bundle) / "client"),
            "-s", "res://avatar/local_avatar_test.gd", "--", "--dir", str(fx), "--out", str(out)]
     p = subprocess.run(cmd, capture_output=True, text=True, timeout=300, stdin=subprocess.DEVNULL, preexec_fn=die_with_parent, env=env)
     if not out.exists():

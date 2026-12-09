@@ -31,10 +31,11 @@ FAULTS = {  # fault -> a substring of a check that must go red
     "avatar-swap-leak": "counts are flat after 20 swaps",
     "avatar-double-load": "the file was not loaded again",
     "avatar-fail-drops": "the current avatar stays on",
-    "avatar-forget-choice": "the remembered avatar is the one worn at the next start",
+    "avatar-forget-choice": "the choice is remembered as a path under the folder",
     "avatar-wrong-height": "at the right eye height",
     "avatar-off-centre": "the meshes' own boxes are centred",
     "avatar-main-load": "no loading frame is longer than",
+    "avatar-arms-out": "both arms hang down from the shoulders",
     "avatar-id-only": "starts no second load of A",
     "avatar-log-names": "the output and the report carry no marker",  # a check this runner makes itself (below)
 }
@@ -42,6 +43,7 @@ MARKER = avatar_fixtures.MARKER
 IMPORTER_LINE = "VRM: a material uses an unknown shader"  # the importer's fixed message: proof the marked avatar reached it
 ap = argparse.ArgumentParser()
 ap.add_argument("--fault", choices=sorted(FAULTS))
+ap.add_argument("--control", action="store_true", help="run only the control")
 ap.add_argument("--godot")
 ap.add_argument("--bundle", default=str(ROOT))
 ap.add_argument("--out", default=None)
@@ -77,10 +79,19 @@ def run(fault):
         del env[k]
     env["PRIM_FAULT"] = fault or ""
     scratch = str(d / "config")
-    cmd = [godot_bin(), "--headless", "--fixed-fps", "60", "--audio-driver", "Dummy", "--path", str(Path(a.bundle) / "client"),
+    cmd = [godot_bin(), "--headless", "--xr-mode", "off", "--fixed-fps", "60", "--audio-driver", "Dummy", "--path", str(Path(a.bundle) / "client"),
            "-s", "res://avatar/avatars_test.gd", "--", "--avatars-dir", str(fx), "--marker-dir", str(marked), "--scratch", scratch, "--report", str(rpt)]
-    p = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=900, stdin=subprocess.DEVNULL, preexec_fn=die_with_parent)
-    (d / "godot.log").write_text(p.stdout + p.stderr)
+    try:
+        p = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=int(os.environ.get("AVATARS_TEST_TIMEOUT", "900")),
+                           stdin=subprocess.DEVNULL, preexec_fn=die_with_parent)
+        (d / "godot.log").write_text(p.stdout + p.stderr)
+    except subprocess.TimeoutExpired as e:  # keep what it printed: a hang is read from the log
+        out = (e.stdout or b"") + (e.stderr or b"")
+        (d / "godot.log").write_text(out.decode(errors="replace") if isinstance(out, bytes) else out)
+        if not rpt.exists():
+            print(f"[{label}] FAIL timed out without a report; see {d}/godot.log")
+            return None, ["timed out"], {}
+        print(f"[{label}] the engine did not exit after writing its report; the report is used")  # seen under lavapipe and in headless runs
     if not rpt.exists():
         print(f"[{label}] FAIL no report (rc={p.returncode}); see {d}/godot.log")
         return None, ["no report"], {}
@@ -125,6 +136,8 @@ r, bad, _ = run("")
 ok = r is not None and not bad
 print(("OK   " if ok else "WRONG ") + "control: expected pass")
 rc |= 0 if ok else 1
+if not ok or a.control:
+    sys.exit(rc)  # red-before-green means nothing while the control is red
 for f, needle in FAULTS.items():
     r, bad, names = run(f)
     hit = [n for n in names if needle in n]

@@ -22,6 +22,7 @@ class ArmsDown:
 			sk.set_bone_pose_rotation(b, poses[b])
 
 
+const TestHook := preload("res://avatar/test_hook.gd")
 const SIZE := Vector2i(480, 640)
 const FOV := 28.0 # vertical, degrees
 const TURN := 0.6 # radians a second: one turn in about 10.5 s; the model starts facing the camera (yaw 0), so the front is what first shows
@@ -190,6 +191,8 @@ static func _layers(n: Node) -> void:
 ## Swing each upper arm from where the T-pose has it to hanging a little away from the body. The rest pose is read from the
 ## skeleton (arms are along the X axis in a normalised humanoid); nothing about the rig is assumed beyond that.
 static func _relax_arms(sk: Skeleton3D) -> void:
+	if TestHook.get_hook("PRIM_FAULT") == "avatar-arms-out": # oracle fault: the arms stay in the T-pose
+		return
 	var mod := ArmsDown.new()
 	mod.name = "ArmsDown"
 	for side in ["Left", "Right"]:

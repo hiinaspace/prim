@@ -102,7 +102,7 @@ def run(fault):
     d = OUT / label
     d.mkdir()
     rpt = d / "fit.report.json"
-    cmd = [godot_bin(), "--headless", "--fixed-fps", "60", "--audio-driver", "Dummy", "--path", str(Path(a.bundle) / "client"),
+    cmd = [godot_bin(), "--headless", "--xr-mode", "off", "--fixed-fps", "60", "--audio-driver", "Dummy", "--path", str(Path(a.bundle) / "client"),
            "-s", "res://avatar/fit_test.gd", "--", "--fit-report", str(rpt)]
     # gate-off-faults: a shipped build (the test says the native library is not a debug build) must ignore PRIM_FAULT, so a
     # fault that would fail the control leaves it green. gate-off-entry: the same build refuses to run the entry at all.

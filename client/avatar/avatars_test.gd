@@ -27,7 +27,7 @@ extends SceneTree
 ##   xr         the headset's turntable is a plain quad beside the menu quad, which takes no pointer
 ## Faults (PRIM_FAULT, native debug builds only; each turns one check red): avatar-list-loads, avatar-preview-keep,
 ## avatar-swap-leak, avatar-double-load, avatar-fail-drops, avatar-forget-choice, avatar-wrong-height, avatar-off-centre,
-## avatar-main-load, avatar-id-only (results matched by avatar id), avatar-log-names (the pick is logged by name).
+## avatar-main-load, avatar-arms-out (the arms stay in the T-pose), avatar-id-only (results matched by avatar id), avatar-log-names (the pick is logged by name).
 
 const LocalBody := preload("res://avatar/local_body.gd")
 const LocalAvatar := preload("res://avatar/local_avatar.gd")
@@ -103,6 +103,21 @@ func _tick_ms() -> float:
 	var d := (now - _last_us) / 1000.0
 	_last_us = now
 	return d
+
+
+## How far (radians) the arms-down modifier turns each upper arm from its rest: 0 is the T-pose the file has (no modifier is 0 too).
+## Read from the modifier's own table: headless the skeleton's drawn state is not refreshed, so the drawn pose cannot be read.
+func _arm_swing(sk: Skeleton3D) -> Dictionary:
+	var out := {"left": 0.0, "right": 0.0}
+	var mod: Node = sk.get_node_or_null("ArmsDown")
+	if mod == null:
+		return out
+	for side in ["Left", "Right"]:
+		var up := sk.find_bone(side + "UpperArm")
+		var rest := sk.get_bone_rest(up).basis.get_rotation_quaternion()
+		if (mod.poses as Dictionary).has(up):
+			out[side.to_lower()] = rest.angle_to(mod.poses[up])
+	return out
 
 
 ## select_avatar(id) and wait until it is ready or failed; the frames while it loaded and the frame that installed it are timed.
@@ -293,6 +308,8 @@ func _select_checks() -> void:
 	_check("preview: only the third-person meshes are drawn", meshes.size() > 0 and layered, {"meshes": meshes.size()})
 	await _frames(20)
 	_check("preview: it turns", pv.turned > 0.1, {"turned": pv.turned})
+	var swing := _arm_swing(Preview._skeleton(pv.model))
+	_check("preview: both arms hang down from the shoulders (not the T-pose)", swing["left"] > 0.5 and swing["right"] > 0.5, swing)
 	# framing: the head and the feet project into the picture, the middle near its centre
 	var b: Dictionary = pv.bounds
 	var c: Vector3 = b["center"]
@@ -588,7 +605,7 @@ func _job_checks() -> void:
 	await _quiesce()
 	_check("jobs: after reopening mid-load and closing, the counts are back at the baseline", _back_to(base), {"base": base, "now": _counts()})
 	# quitting (the picker leaves the tree and is freed) while a job runs: the worker is joined, the extensions are taken out
-	var ext0 := GLTFDocument.get_supported_gltf_extensions()
+	var ext0: int = Loader.registered
 	var p4 = Picker.new()
 	root.add_child(p4)
 	p4.asked = dir
@@ -596,11 +613,11 @@ func _job_checks() -> void:
 	p4.page_open(true)
 	p4.select_avatar(a_id)
 	var mid3: bool = p4.busy()
-	var ext_during := GLTFDocument.get_supported_gltf_extensions()
+	var ext_during: int = Loader.registered
 	p4.free()
 	await _frames(4)
-	var ext1 := GLTFDocument.get_supported_gltf_extensions()
-	_check("jobs: freeing the picker mid-load joins the worker, takes the importer's extensions out and frees the result", mid3 and ext_during.size() > ext0.size() and ext1 == ext0 and _back_to(base), {"mid": mid3, "ext0": ext0.size(), "during": ext_during.size(), "after": ext1.size(), "now": _counts()})
+	var ext1: int = Loader.registered
+	_check("jobs: freeing the picker mid-load joins the worker, takes the importer's extensions out and frees the result", mid3 and ext_during > ext0 and ext1 == ext0 and _back_to(base), {"mid": mid3, "ext0": ext0, "during": ext_during, "after": ext1, "now": _counts()})
 	# the facing: at the start of a turn the avatar faces the camera (its left side is on the camera's right)
 	picker.page_open(true)
 	await _select(a_id)
@@ -650,7 +667,7 @@ func _privacy_checks() -> void:
 	var mdir := str(args.get("marker-dir", ""))
 	if mdir == "":
 		return
-	var old := picker.asked
+	var old: String = picker.asked
 	picker.asked = mdir
 	picker.page_open(true)
 	var mid := ""
