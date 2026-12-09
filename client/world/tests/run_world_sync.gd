@@ -253,26 +253,26 @@ func _sync_gate() -> void:
 	check("a lone member is not held back by an unsynced daemon", m3[2] == ["greybox"] and m3[0].choose("x") == "", str(m3[2]))
 
 	# a solo room (a lone founder) starts in the world this client had already chosen, and picking works at once
-	var bus5 := Bus.new()
-	var m5 := member(bus5, "mm05", inr)
-	m5[0].seed_choice = func(): return "x"
+	var bus_solo := Bus.new()
+	var ms := member(bus_solo, "mm95", inr)
+	ms[0].seed_choice = func(): return "x"
 	await frames()
-	m5[0].set_status(status("mm05", false, false))
-	m5[1].snapshot()
+	ms[0].set_status(status("mm95", false, false))
+	ms[1].snapshot()
 	await frames()
-	deliver(bus5)
+	deliver(bus_solo)
 	await frames()
-	var sd := WS.decode(m5[1].writes[0][4]) if m5[1].writes.size() > 0 else {}
-	check("a solo room is seeded with the saved world, once", m5[1].writes.size() == 1 and sd.get("id", "") == "x", str(sd))
-	check("and the solo client lands in it with no detour through the default", m5[2] == ["x"], str(m5[2]))
-	check("picking in the solo room works at once", m5[0].choose("y") == "")
-	var m6 := member(Bus.new(), "mm06", inr)
-	m6[0].seed_choice = func(): return "greybox"
+	var sd := WS.decode(ms[1].writes[0][4]) if ms[1].writes.size() > 0 else {}
+	check("a solo room is seeded with the saved world, once", ms[1].writes.size() == 1 and sd.get("id", "") == "x", str(sd))
+	check("and the solo client lands in it with no detour through the default", ms[2] == ["x"], str(ms[2]))
+	check("picking in the solo room works at once", ms[0].choose("y") == "")
+	var ms2 := member(Bus.new(), "mm96", inr)
+	ms2[0].seed_choice = func(): return "greybox"
 	await frames()
-	m6[0].set_status(status("mm06", false, false))
-	m6[1].snapshot()
+	ms2[0].set_status(status("mm96", false, false))
+	ms2[1].snapshot()
 	await frames()
-	check("a saved choice equal to the default writes nothing", m6[1].writes.size() == 0 and m6[2] == ["greybox"], str(m6[2]))
+	check("a saved choice equal to the default writes nothing", ms2[1].writes.size() == 0 and ms2[2] == ["greybox"], str(ms2[2]))
 
 	# an old daemon with no `synced` field: today's behaviour, not blocked forever
 	var bus4 := Bus.new()
