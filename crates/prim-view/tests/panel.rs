@@ -464,6 +464,10 @@ fn the_fit_page_has_one_page_in_fixed_slots_and_reads_the_probe() {
     for id in ["fit.mirror", "fit.overlay", "fit.source.grip", "fit.left", "fit.eye", "fit.probe", "fit.probe.state", "notice.action", "tab.fit"] {
         assert_eq!(a.find(id).unwrap().rect, b.find(id).unwrap().rect, "{id} moved");
     }
+    // the Fit page has one notice slot (its own line), not an empty voice one above it
+    assert!(a.find("notice.voice").is_none() && a.find("notice.action").is_some());
+    assert!(tree(&r, &at_tab(Tab::Room, 0)).find("notice.voice").is_some());
+}
 
 #[test]
 fn the_microphone_toggles_from_any_page() {
