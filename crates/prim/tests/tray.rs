@@ -509,6 +509,23 @@ fn tray_show_starts_a_window_when_none_runs_and_never_two() {
     assert_ne!(third, fourth);
 }
 
+/// A session started with a window program, with no tray and no window up: nothing can be seen or
+/// clicked, so an ordinary unmute is refused by voice itself (the level rule), whatever order things
+/// happened in. With a window process up there is a surface and the same unmute holds.
+#[test]
+fn an_unmute_with_no_tray_and_no_window_is_refused_and_with_a_window_it_holds() {
+    let dir = tmp();
+    let rig = Rig::start(dir, None);
+    assert!(!rig.status().tray_live);
+    rig.call(SessionRequest::SetMic { on: true });
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(!rig.status().voice.mic, "the mic opened with no tray and no window");
+    rig.show();
+    rig.wait_client();
+    rig.call(SessionRequest::SetMic { on: true });
+    wait_for(10, "the unmute holds with a window up", || rig.status().voice.mic.then_some(()));
+}
+
 /// The tray's Mute and Deafen are the same switches the window has.
 #[test]
 fn tray_mute_and_deafen_change_the_voice_state() {
