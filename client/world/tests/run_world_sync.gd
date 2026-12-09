@@ -252,6 +252,27 @@ func _sync_gate() -> void:
 	await frames()
 	check("a lone member is not held back by an unsynced daemon", m3[2] == ["greybox"] and m3[0].choose("x") == "", str(m3[2]))
 
+	# a solo room (a lone founder) starts in the world this client had already chosen, and picking works at once
+	var bus_solo := Bus.new()
+	var ms := member(bus_solo, "mm95", inr)
+	ms[0].seed_choice = func(): return "x"
+	ms[0].set_status(status("mm95", false, false))
+	ms[1].snapshot()
+	await frames()
+	deliver(bus_solo)
+	await frames()
+	var sd := WS.decode(ms[1].writes[0][4]) if ms[1].writes.size() > 0 else {}
+	check("a solo room is seeded with the saved world, once", ms[1].writes.size() == 1 and sd.get("id", "") == "x", str(ms[1].writes.size()) + str(sd))
+	check("and the solo client lands in it with no detour through the default", ms[2] == ["x"], str(ms[2]))
+	check("picking in the solo room works at once", ms[0].choose("y") == "")
+	var ms2 := member(Bus.new(), "mm96", inr)
+	ms2[0].seed_choice = func(): return "greybox"
+	await frames()
+	ms2[0].set_status(status("mm96", false, false))
+	ms2[1].snapshot()
+	await frames()
+	check("a saved choice equal to the default writes nothing", ms2[1].writes.size() == 0 and ms2[2] == ["greybox"], str(ms2[2]))
+
 	# an old daemon with no `synced` field: today's behaviour, not blocked forever
 	var bus4 := Bus.new()
 	var m4 := member(bus4, "mm04", inr)

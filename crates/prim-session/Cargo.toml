@@ -19,6 +19,9 @@ anyhow = "1"
 libc = "0.2"
 prim-sys = { path = "../prim-sys" }
 prim-client = { path = "../prim-client" }
+room-core = { path = "../room-core" }
+prim-room = { path = "../prim-room" }
+getrandom = "0.4"
 serde_json = "1"
 
 # The tray: a StatusNotifierItem on D-Bus, pure Rust (no GTK). Linux only for now; Windows has no

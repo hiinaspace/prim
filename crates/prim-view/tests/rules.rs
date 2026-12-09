@@ -220,3 +220,19 @@ fn mic_test_starts_and_cancels() {
 fn vol_tab() -> UiState {
     UiState { tab: Tab::Volumes, ..Default::default() }
 }
+
+#[test]
+fn rule_finite_a_non_number_from_a_slider_emits_nothing() {
+    let mut r = ready();
+    r.fit = Some(FitInfo { bound: true, ..Default::default() });
+    let ui = UiState { tab: Tab::Fit, page: 1, ..Default::default() };
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        for id in ["fit.roll", "fit.nudge.along", "fit.nudge.across", "fit.nudge.out"] {
+            let (_ui, out) = update(ui.clone(), &r, Event::SetValue { id: id.into(), value: bad });
+            assert!(out.is_empty(), "{id} {bad}: {out:?}");
+        }
+    }
+    // a real value still goes out
+    let (_ui, out) = update(ui, &r, Event::SetValue { id: "fit.roll".into(), value: 10.0 });
+    assert_eq!(out, vec![Intent::FitRoll { deg: 10.0 }]);
+}

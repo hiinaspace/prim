@@ -15,6 +15,7 @@ extends Node
 ## other way round. PRIM_FAULT=fit-no-flip makes the mirror not flip: the right-of-centre check must then fail.
 
 const Body := preload("res://avatar/body.gd")
+const TestHook := preload("res://avatar/test_hook.gd")
 
 var app
 var dir := ""
@@ -83,6 +84,7 @@ func _script_hand(side: String, grip: Transform3D) -> void:
 
 func _tracker(side: String) -> void:
 	var t := XRControllerTracker.new()
+	t.profile = "/interaction_profiles/oculus/touch_controller" # a bound controller: the offset controls are editable
 	t.name = &"%s_hand" % side
 	t.hand = XRPositionalTracker.TRACKER_HAND_LEFT if side == "left" else XRPositionalTracker.TRACKER_HAND_RIGHT
 	XRServer.add_tracker(t)
@@ -175,9 +177,19 @@ func _go() -> void:
 		print("fit-shots: PRIM_AVATAR is set; refusing to run with anything but the bundled avatar")
 		get_tree().quit(2)
 		return
+	# The scenario sets and resets offsets and sources: it runs only against a scratch wrist-settings file, never the real one.
+	var scratch := TestHook.get_hook("PRIM_FIT_WRIST_PATH")
+	if scratch == "":
+		print("fit-shots: PRIM_FIT_WRIST_PATH is not set (or this is not a debug build); refusing to touch the real Fit settings")
+		get_tree().quit(2)
+		return
 	var ready: bool = await _wait(func(): return app.local_body != null and app.local_body.body != null and app.local_body._fitted and app.fit != null, 90.0)
 	if not _check("the local body is wearing the avatar and fitted", ready):
 		_finish()
+		return
+	if app.fit.wrist.path != scratch:
+		print("fit-shots: the Fit settings are not at the scratch path; refusing")
+		get_tree().quit(2)
 		return
 	_tracker("left")
 	_tracker("right")
@@ -207,6 +219,30 @@ func _go() -> void:
 	await _frames(40)
 	await _shot("a2_fit_page_all_on_grip")
 	report["page_grip"] = app.fit.report()
+	# the offset controls with something set: roll and a nudge on the left hand, then the page as it shows them
+	app.fit.set_edit_side("left")
+	app.fit.set_roll(20.0)
+	app.fit.set_nudge("along", 1.5)
+	await _frames(30)
+	await _click("pager.next") # the offsets are on the page's second page
+	await _frames(30)
+	await _shot("a3_fit_page_offsets_set")
+	report["page_offsets"] = app.fit.info()
+	# a real slider through the panel: the press moves it and writes nothing, the release writes the settings file (scratch)
+	var vp = app.menu.voice_panel
+	DirAccess.remove_absolute(scratch)
+	var ev := InputEventMouseButton.new()
+	ev.button_index = MOUSE_BUTTON_LEFT
+	ev.pressed = true
+	ev.position = Vector2((vp._controls["fit.roll"].get_node("Bar") as Control).size.x * 0.85, 4.0)
+	vp._bar_input(ev, "fit.roll")
+	var on_press := FileAccess.file_exists(scratch)
+	ev.pressed = false
+	vp._bar_input(ev, "fit.roll")
+	_check("a slider released on the Fit page writes the settings file at once (not on the press)", not on_press and FileAccess.file_exists(scratch), {"on_press": on_press})
+	await _click("pager.prev")
+	app.fit.reset_offsets()
+	await _frames(10)
 	app.menu.set_open(false)
 	await _frames(30)
 	# What the player sees looking at it: their own camera (same layers), tipped down 18 degrees so the whole 2 m quad is on screen.

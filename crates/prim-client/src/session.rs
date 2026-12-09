@@ -241,6 +241,18 @@ pub struct SessionStatus {
     /// The package version of the binary running this supervisor ("" from one that predates it).
     #[serde(default)]
     pub version: String,
+    /// The room running now is the implicit private room of one that a `--solo` session founds
+    /// (closed until the first invite). False in any other room, while there is none, from a
+    /// session started without `--solo`, and from one that predates the field.
+    #[serde(default)]
+    pub solo: bool,
+    /// The session keeps you in a room (started with `--solo`), whichever room you are in now.
+    #[serde(default)]
+    pub solo_mode: bool,
+    /// Why the last room joined from the implicit room was refused, once the supervisor has put
+    /// you back in the implicit one; empty otherwise.
+    #[serde(default)]
+    pub refusal: String,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]

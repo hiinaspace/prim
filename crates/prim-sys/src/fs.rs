@@ -24,6 +24,12 @@ pub fn create_private_new(path: &Path) -> io::Result<File> {
     imp::create_private_new(path)
 }
 
+/// Create one directory, failing with `AlreadyExists` if the name is taken by anything (a
+/// directory, a file, a symlink), owner-only from the moment it exists. The parent must exist.
+pub fn create_private_new_dir(path: &Path) -> io::Result<()> {
+    imp::create_private_new_dir(path)
+}
+
 /// Owner-only directory permissions (`0700`).
 pub fn restrict_dir(dir: &Path) -> io::Result<()> {
     imp::set_mode(dir, 0o700)
@@ -71,6 +77,11 @@ mod imp {
 
     pub fn create_private_new(path: &Path) -> io::Result<File> {
         OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)
+    }
+
+    pub fn create_private_new_dir(path: &Path) -> io::Result<()> {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new().mode(0o700).create(path)
     }
 
     pub fn create_mode(o: &mut OpenOptions, mode: u32) -> &mut OpenOptions {
@@ -124,6 +135,10 @@ mod imp {
 
     pub fn create_private_new(path: &Path) -> io::Result<File> {
         acl::create_owner_only_file(path)
+    }
+
+    pub fn create_private_new_dir(path: &Path) -> io::Result<()> {
+        acl::create_owner_only_dir(path)
     }
 
     pub fn create_mode(o: &mut OpenOptions, _: u32) -> &mut OpenOptions {

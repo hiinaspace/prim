@@ -68,6 +68,7 @@ fn run_foreground(socket: &std::path::Path, launch: ClientLaunch) -> Result<Exit
         .arg("session")
         .arg(format!("--socket={}", socket.display()))
         .args(launch.session_args())
+        .arg("--solo")
         .stdout(Io::File(log.try_clone()?))
         .stderr(Io::File(log));
     let mut child = spawn_tied(s)?;
@@ -117,7 +118,9 @@ pub fn open_window(socket: &std::path::Path, launch: Option<ClientLaunch>) -> Re
         // A session started with no way to start a window would sit detached with nothing to show.
         bail!("no Prim session is running, and no window program was given (--client EXE)");
     }
-    let extra = launch.as_ref().map(|l| l.session_args()).unwrap_or_default();
+    // A session started for people to use keeps them in a private room of their own (`--solo`).
+    let mut extra = launch.as_ref().map(|l| l.session_args()).unwrap_or_default();
+    extra.push("--solo".into());
     sc.ensure_running_with(socket, &extra)?;
     let st = match sc.call(&SessionRequest::ShowWindow { launch }) {
         Ok(st) => st,
