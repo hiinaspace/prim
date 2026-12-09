@@ -820,6 +820,9 @@ fn open_cmd(dir: &Path, sock: &Path, with_client: bool) -> Command {
     }
     c.env("PRIM_BIN", PRIM)
         .env("PRIM_SESSION_VOICE_TEST", "1")
+        // `prim open` starts the session detached: tie it to this runner, so a killed runner leaves
+        // nothing (the session ends when the runner does; its children are tied to the session).
+        .env("PRIM_SESSION_TEST_DIE_WITH", format!("{}:{}", std::process::id(), prim_sys::proc::own_start_token().unwrap_or_default()))
         .env("XDG_STATE_HOME", dir.join("state"))
         .env("XDG_RUNTIME_DIR", dir.join("xdg"))
         .env_remove("DBUS_SESSION_BUS_ADDRESS")

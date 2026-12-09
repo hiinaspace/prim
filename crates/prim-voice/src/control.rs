@@ -159,6 +159,13 @@ impl Control {
         self.surface_missing() && self.mic_live.swap(false, Ordering::SeqCst)
     }
 
+    /// The one answer to "may audio leave right now", read where it leaves (the encoder's gate): the
+    /// target is live and, for a supervised client, the level rule allows it at this instant.
+    pub fn mic_gate(&self) -> bool {
+        self.mic_live.load(Ordering::SeqCst)
+            && (!self.supervised || mic_allowed(true, self.tracking_held.load(Ordering::SeqCst), self.tray_fresh()))
+    }
+
     /// A supervised client's microphone is live with no control surface (read only).
     pub fn surface_missing(&self) -> bool {
         self.supervised
@@ -259,6 +266,8 @@ impl Control {
     /// tray only from the session's pipe, so it is ignored here.
     pub fn set_targets(&self, mic: Option<bool>, deaf: Option<bool>, _tray_live: Option<bool>) {
         if let Some(v) = mic {
+            // Never store a live value the rule does not allow: compute it first, store once.
+            let v = if self.supervised { mic_allowed(v, self.tracking_held.load(Ordering::SeqCst), self.tray_fresh()) } else { v };
             self.mic_live.store(v, Ordering::SeqCst);
         }
         if let Some(v) = deaf {
@@ -786,6 +795,30 @@ mod tests {
     }
 
     #[test]
+    fn the_gate_where_audio_leaves_applies_the_rule_itself() {
+        let c = supervised();
+        // The target says live (as if stored a moment before the enforcement ran), nothing allows it.
+        c.mic_live.store(true, Ordering::SeqCst);
+        assert!(!c.mic_gate(), "no surface: the gate is shut though the target is live");
+        tray(&c, true, 0);
+        assert!(c.mic_gate());
+        tray(&c, true, TRAY_FRESH_US + 1_000_000);
+        assert!(!c.mic_gate(), "a stale byte shuts it");
+        c.tracking_held.store(true, Ordering::SeqCst);
+        assert!(c.mic_gate(), "a lease opens it");
+        c.mic_live.store(false, Ordering::SeqCst);
+        assert!(!c.mic_gate());
+        // set_targets never stores a live value that is not allowed.
+        let d = supervised();
+        d.set_targets(Some(true), None, None);
+        assert!(!d.mic_live.load(Ordering::SeqCst));
+        // An unsupervised client is not subject to the rule.
+        let u = Control::new(&Config::default());
+        u.mic_live.store(true, Ordering::SeqCst);
+        assert!(u.mic_gate());
+    }
+
+    #[test]
     fn a_tray_that_goes_silent_or_ends_mutes_a_live_mic_with_no_lease() {
         let c = supervised();
         tray(&c, true, 0);
@@ -836,9 +869,10 @@ mod tests {
             Stale,
             Closed,
             Pass,
+            RawLive,
         }
         const OPS: [Op; 8] = [Op::Unmute, Op::Mute, Op::Lease(true), Op::Lease(false), Op::Byte(true), Op::Byte(false), Op::Stale, Op::Closed];
-        let all: Vec<Op> = OPS.iter().copied().chain([Op::Pass]).collect();
+        let all: Vec<Op> = OPS.iter().copied().chain([Op::Pass, Op::RawLive]).collect();
         let mut n = 0usize;
         fn run(depth: usize, all: &[Op], trail: &mut Vec<Op>, n: &mut usize) {
             if depth == 0 {
@@ -848,6 +882,7 @@ mod tests {
                 // Each branch is rebuilt by replaying its trail.
                 trail.push(op);
                 let c2 = replay(trail);
+                assert!(!c2.mic_gate() || c2.tracking_held.load(Ordering::SeqCst) || c2.tray_fresh());
                 assert!(
                     !c2.mic_live.load(Ordering::SeqCst) || c2.tracking_held.load(Ordering::SeqCst) || c2.tray_fresh(),
                     "a live mic with no surface after {trail:?}"
@@ -878,7 +913,12 @@ mod tests {
                     Op::Pass => {
                         c.enforce_deadline();
                     }
+                    // A target stored live and not yet enforced (the interleaving point between
+                    // "targets received" and "enforced").
+                    Op::RawLive => c.mic_live.store(true, Ordering::SeqCst),
                 }
+                // What the sender would read at this point, before any enforcement.
+                assert!(!c.mic_gate() || c.tracking_held.load(Ordering::SeqCst) || c.tray_fresh(), "the gate is open with no surface after {op:?} in {trail:?}");
                 // Every control message and every encoder pass ends in the level rule; a plain
                 // `Byte`/`Stale`/`Lease` is followed by the pass or the control loop's next turn.
                 c.enforce_deadline();

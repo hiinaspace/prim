@@ -3034,7 +3034,7 @@ def scen_vc(args, res, audio):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("scenario", choices=["baseline", "bulk", "listener", "faults", "stale", "scenes", "loss", "reorder", "drift", "quantum", "idle", "vc", "all"])
-    ap.add_argument("--prim", default=os.path.join(ROOT, "target/release/prim"))
+    ap.add_argument("--prim", default=None, help="the prim binary (default: target/debug/prim for the vc scenarios, which need the debug-only --tray-live; target/release/prim otherwise)")
     ap.add_argument("--out", default=os.path.join(ROOT, ".local/r0-runs"))
     ap.add_argument("--scale", type=float, default=1.0, help="scale the long durations (debug)")
     ap.add_argument("--godot", default=GODOT_DEF)
@@ -3046,6 +3046,11 @@ def main():
     ap.add_argument("--listener-prim", default=None, help="run the listener (node L) voice process from this build, talkers from --prim (proves the new talker faults fail an old receiver)")
     ap.add_argument("--drop-every", type=int, default=0, help="TEST ONLY: talkers drop every Nth media packet (proves 1b can fail)")
     args = ap.parse_args()
+    needs_debug = args.scenario in ("vc", "all")
+    if args.prim is None:
+        args.prim = os.path.join(ROOT, "target/debug/prim" if needs_debug else "target/release/prim")
+    if needs_debug and "/release/" in args.prim:
+        sys.exit("oracles: the vc scenarios pass --tray-live, which only a build with debug assertions accepts; use --prim target/debug/prim (not %s)" % args.prim)
     global SKEWS, CLIP_ORDER, DROP_EVERY
     if args.skews:
         SKEWS = [int(x) for x in args.skews.split(",")]

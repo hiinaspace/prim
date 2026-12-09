@@ -288,6 +288,8 @@ impl Control {
     /// The client's report of its own window (see `window`).
     pub fn window_report(&self, visible: bool, peer: Option<u32>) -> SessionStatus {
         let mut s = self.lock();
+        // A queued tray loss can start a recovery window here: it needs the current room hint.
+        sync_room_hint(&mut s);
         let out = s.window.report(visible, peer);
         perform(&mut s, &out.rest);
         status_of(&s)
@@ -459,6 +461,13 @@ pub fn run(opts: Options) -> Result<()> {
         }
         Err(e) => return Err(e),
     };
+    // Test-only (debug builds): end this session when the test runner that started it ends, however
+    // it ends (`pid:start-token`; `prim open` starts sessions detached, so nothing else ties them).
+    if let Some(v) = test_hook("PRIM_SESSION_TEST_DIE_WITH") {
+        if let Some((pid, token)) = v.to_string_lossy().split_once(':').and_then(|(p, t)| Some((p.parse::<u32>().ok()?, t.to_string()))) {
+            prim_sys::proc::die_with_exact(pid, &token, || std::process::exit(1));
+        }
+    }
     let mut room = Room::new();
     let voice = Voice::new(opts.voice);
     // Nothing is adopted: the room daemon and voice are this session's children and die
