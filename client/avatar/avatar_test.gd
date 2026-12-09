@@ -49,6 +49,10 @@ func run(main, m: String, d: String) -> void:
 		var fs = preload("res://avatar/fit_shots.gd").new() # the Fit tools' pictures (tools/test-fit-shots.py)
 		add_child(fs)
 		fs.run(app, d)
+	elif mode == "avatars" and TestHook.native_debug():
+		var avs = preload("res://avatar/avatar_shots.gd").new() # the Avatars page's pictures (tools/test-avatars-shots.py)
+		add_child(avs)
+		avs.run(app, d)
 
 
 func _check(n: String, ok: bool, detail := {}) -> bool:

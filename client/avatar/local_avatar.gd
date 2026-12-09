@@ -19,6 +19,7 @@ const Loader := preload("res://avatar/alicia_loader.gd")
 const BodyScript := preload("res://avatar/body.gd")
 const Guard := preload("res://avatar/avatar_guard.gd")
 const TestHook := preload("res://avatar/test_hook.gd")
+const Catalog := preload("res://avatar/avatar_catalog.gd")
 
 static var _choice: Dictionary = {}
 static var _resolved := false
@@ -29,8 +30,25 @@ static var notice := "" # plain-language message about the last resolve/load pro
 static func choice() -> Dictionary:
 	if not _resolved:
 		_choice = resolve(OS.get_environment("PRIM_AVATAR"), _settings_path())
+		# The avatar remembered from the menu's Avatars page wins over the configured path when there is one.
+		var r := Catalog.apply_remembered(_choice, asked_path())
+		_choice = r["choice"]
+		if r["notice"] != null:
+			notice = str(r["notice"])
 		_resolved = true
 	return _choice
+
+
+## The avatar path as configured ($PRIM_AVATAR, else the profile's local_avatar.json), "" when there is none.
+static func asked_path() -> String:
+	var env := OS.get_environment("PRIM_AVATAR")
+	return env if env != "" else _settings_path()
+
+
+## The avatar now worn, for what asks `choice()` later (the Avatars page changes it without a restart).
+static func set_worn(c: Dictionary) -> void:
+	_choice = c
+	_resolved = true
 
 
 static func reset() -> void: # tests

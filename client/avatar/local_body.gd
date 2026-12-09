@@ -42,12 +42,31 @@ var fault_bone_order := OS.get_environment("PRIM_FAULT") == "bone-order"
 var fault_swap_hands := OS.get_environment("PRIM_FAULT") == "swap-hands"
 var _acc := 0.0
 var _fitted := false
+var fitted_height := 1.6 # the eye height the body was fitted to (a body worn later is refitted to it)
 var chase: Camera3D # F3: a camera in front of me, looking back, to see my own body
 var send_enabled := true # test hook: stop sending the body (the log still records what would be sent)
 var script_override := {}
 func jump_seq(n: int) -> void: # test knob: advance the counter as a long pause would
 	seq = (seq + n) & 0xffff
  # test hook: a fixed tracking dictionary (the IK oracle), wins over everything
+
+
+signal body_replaced
+
+## Wear another avatar: `nb` is a Body that already adopted its model (avatar_job.gd). The old body leaves the tree and is
+## freed on the spot (its model, skeleton modifiers and materials go with it). `nb` is refitted to the current eye height.
+func replace_body(nb) -> void:
+	var old = body
+	if old != null:
+		remove_child(old)
+	nb.name = "Body"
+	add_child(nb)
+	body = nb
+	if _fitted and nb.eye_height != fitted_height:
+		nb.refit(fitted_height)
+	if old != null:
+		old.free()
+	body_replaced.emit()
 
 
 func setup(r, c: PrimClient, mgr, ready_callable: Callable) -> void:
@@ -177,7 +196,8 @@ func _process(dt: float) -> void:
 		# first valid head), once; a crouch later must not shrink them.
 		var y: float = (tracking["head"] as Transform3D).origin.y
 		if y > 0.8:
-			body.refit(clampf(y, 1.0, 2.2))
+			fitted_height = clampf(y, 1.0, 2.2)
+			body.refit(fitted_height)
 			_fitted = true
 	var flags: int = tracking["flags"]
 	var tracked := (1 if flags & PrimPose.FLAG_LEFT != 0 else 0) | (2 if flags & PrimPose.FLAG_RIGHT != 0 else 0)

@@ -91,6 +91,11 @@ var kb_surf := Surf.new()
 var _hovering := false
 var _hover_surf: Surf
 var summons := 0 # how many times it has been placed (tests)
+## The Avatars page's turntable: a second quad beside the menu quad (a child of it, so it goes where the menu goes). Plain
+## geometry in the room like the menu, not a composition layer; it takes no pointer.
+var preview_quad: MeshInstance3D
+const PREVIEW_SHARE := 0.42 # of the menu's width
+const PREVIEW_GAP := 0.012
 
 
 func setup(r, p, owner_menu) -> void:
@@ -134,6 +139,21 @@ func setup(r, p, owner_menu) -> void:
 	quad.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	quad.visible = false
 	add_child(quad)
+	preview_quad = MeshInstance3D.new()
+	preview_quad.name = "AvatarPreviewQuad"
+	var pq := QuadMesh.new()
+	pq.size = Vector2(WIDTH_M * PREVIEW_SHARE, q.size.y)
+	preview_quad.mesh = pq
+	var pm := StandardMaterial3D.new()
+	pm.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	pm.texture_filter = BaseMaterial3D.TEXTURE_FILTER_LINEAR
+	pm.no_depth_test = true
+	pm.render_priority = 10
+	preview_quad.material_override = pm
+	preview_quad.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	preview_quad.position = Vector3(WIDTH_M * (0.5 + PREVIEW_GAP + PREVIEW_SHARE * 0.5), 0.0, 0.0)
+	preview_quad.visible = false
+	quad.add_child(preview_quad)
 	menu_surf.quad = quad
 	menu_surf.viewport = viewport
 	kb = Keyboard.new()
@@ -293,6 +313,7 @@ func _live() -> Array:
 
 
 func _process(_dt: float) -> void:
+	_sync_preview()
 	if rig == null or rig.xr_camera == null:
 		return
 	if open:
@@ -304,6 +325,20 @@ func _process(_dt: float) -> void:
 			kb.close() # the page changed under it
 	_pointers()
 	_buttons()
+
+
+## The turntable shows while the Avatars page has one and the menu is open.
+func _sync_preview() -> void:
+	var a = panel.avatars if panel != null else null
+	var on: bool = open and a != null and a.preview != null
+	if preview_quad == null:
+		return
+	preview_quad.visible = on
+	if on:
+		var m := preview_quad.material_override as StandardMaterial3D
+		var t: Texture2D = a.preview.texture()
+		if m.albedo_texture != t:
+			m.albedo_texture = t
 
 
 func _field_present(id: String) -> bool:
