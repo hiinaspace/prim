@@ -17,6 +17,8 @@ extends SceneTree
 ##   lifecycle   set_body is the one entry: any pre-scaled rig takes its own size; limits: k is not clamped inside the guard's range
 ##   idle        k and the arm fit are worked out only when an input changed
 ##   mirror      an open Fit mirror follows a body or height change; pointer: the hit cutoff is 120 m x k
+##   floor       one world-scale limit (fit_scale.gd) in the pointer cutoff, the menu and the walking speed, down to k = 0.0227
+##   roll        a rig with rotated twist/roll bones: drawn segments = the solver's, the hand reaches, scales 0.9/1/1.1, both arms
 ##   bends       the arm fit at 45/90/135 degree elbows: hand reaches, bases orthonormal, drawn lengths = the solver's
 ##   persist     the height is saved on commit and loaded; a bad file value is dropped; the setting range is clamped
 ##   arms        the arm fit closes the gap between a T-pose hand and the avatar's reach within 1 +- 10% of the arm and never more
@@ -24,7 +26,7 @@ extends SceneTree
 ## Faults (PRIM_FAULT, debug builds only): scale-live-head, scale-off, loco-unscaled, fit-offset-unscaled, fit-height-unsaved,
 ## fit-height-noclamp, measure-norange, measure-nosteady, measure-shortwindow, measure-untracked, measure-longframe, measure-desktop,
 ## fit-load-fallback, set-body-prescaled, k-clamp-narrow, near-floor, scale-every-frame, mirror-no-refit, pointer-cutoff-unscaled,
-## arm-fit-noclamp, arm-fit-noop, arm-fit-bone-scale.
+## arm-fit-noclamp, arm-fit-noop, arm-fit-bone-scale, measure-from-camera, measure-drive, extra-identity, k-floor-old, scale-key-narrow, emit-each.
 
 const LocalBody := preload("res://avatar/local_body.gd")
 const LocalAvatar := preload("res://avatar/local_avatar.gd")
@@ -57,6 +59,7 @@ var origin_tf := Transform3D(Basis(Vector3.UP, deg_to_rad(30.0)), Vector3(0.5, 0
 var fault := ""
 var scratch := ""
 var head_tracker: XRPositionalTracker
+var cam_skew := 0.0 # test: the camera node sits this far (origin-local metres) off the tracked head pose, as a scripted drive would leave it
 var head_tracking := true # the headset has the head this frame (the "head" tracker's pose has data)
 
 
@@ -82,7 +85,7 @@ func _frames(n: int) -> void:
 
 
 func _publish() -> void:
-	rig.camera.position = head_real * origin.world_scale
+	rig.camera.position = head_real * origin.world_scale + Vector3(0, cam_skew, 0)
 	if head_tracking:
 		head_tracker.set_pose(&"default", Transform3D(Basis.IDENTITY, head_real), Vector3.ZERO, Vector3.ZERO, XRPose.XR_TRACKING_CONFIDENCE_HIGH)
 	else:
@@ -218,8 +221,11 @@ func _run() -> void:
 	await _idle(report)
 	await _mirror(report)
 	await _pointer(report)
+	await _floor(report)
+	await _emits(report)
 	await _arms(report)
 	await _bends(report)
+	await _roll(report)
 	await _peers(report)
 	_finish(report)
 
@@ -454,6 +460,38 @@ func _measure(report: Dictionary) -> void:
 		await _frames(1)
 	_check("measure now: with no tracked head the press is refused and nothing changes", fit.wrist.height_cm == 174.0 and not lb.measure.running and lb.measure.result == "untracked", {"cm": fit.wrist.height_cm})
 	head_tracking = true
+	# the height comes from the tracked head pose, not the camera node: the camera is moved off the pose (as a drive leaves it), the saved height is the pose's
+	fit.wrist.set_height_cm(160.0)
+	await _frames(3)
+	cam_skew = 0.35
+	await _run_measure(func(_i): return 1.74)
+	cam_skew = 0.0
+	_check("measure now: the saved height is the tracked head pose's (174 cm), not the camera node's (which was 35 cm off)", fit.wrist.height_cm == 174.0 and lb.measure.result == "ok", {"cm": fit.wrist.height_cm, "r": lb.measure.result})
+	# a scripted drive (F2 / --drive) moves the head: Measure is refused while it runs, whatever the pose says
+	fit.wrist.set_height_cm(160.0)
+	await _frames(3)
+	lb.start_drive("wave")
+	await _frames(3)
+	_check("measure now: while a scripted drive runs it is not offered (can_measure false)", not lb.can_measure() and not fit.info()["can_measure"], {})
+	await _run_measure(func(_i): return 1.74)
+	_check("measure now: a press during a scripted drive changes nothing", fit.wrist.height_cm == 160.0 and not lb.measure.running and lb.measure.result == "untracked", {"cm": fit.wrist.height_cm, "r": lb.measure.result})
+	lb.stop_drive()
+	await _frames(3)
+	fit.wrist.set_height_cm(174.0)
+	await _frames(3)
+	# losing tracking mid-measure has its own message, not a reading
+	lb.measure_now()
+	for i in 90:
+		head_tracking = i < 40
+		await _frames(1)
+	head_tracking = true
+	var note: String = fit.info()["measure_note"]
+	_check("measure now: tracking lost mid-run says so, with no cm reading", note.to_lower().contains("lost tracking") and not note.contains(" cm") and lb.measure.result == "untracked", {"note": note})
+	var m6 := FitScale.Measure.new()
+	m6.fault = f
+	m6.start()
+	m6.tick(1.0 / 60.0, Vector3(0, 1.6, 0), false)
+	_check("measure: the untracked result's own note (not 'reads 0 cm, outside')", m6.result == "untracked" and not m6.note.contains(" cm") and m6.note.contains("tracking"), {"note": m6.note})
 	# the desktop: not XR, the camera is the avatar's own eye height, and it must never overwrite the saved height
 	rig.xr_active = false
 	await _frames(3)
@@ -620,6 +658,22 @@ func _idle(report: Dictionary) -> void:
 	var n1: int = lb.scale_recalcs
 	await _frames(60)
 	_check("idle: and quiet again after", lb.scale_recalcs == n1, {"before": n1, "after": lb.scale_recalcs})
+	# a refit of the SAME body (its eye reference changed) is an input too: k follows, with one recompute
+	fit.wrist.set_arm_fit(true)
+	fit.wrist.set_height_cm(170.0)
+	_wear(1.0)
+	await _frames(10)
+	var bd = lb.body
+	var k_before: float = origin.world_scale
+	var n2: int = lb.scale_recalcs
+	var head_y: float = bd.skeleton.get_bone_global_rest(bd.skeleton.find_bone("Head")).origin.y
+	bd.view_offset.y += 0.10 # a different eye offset: the same body, a new native eye height
+	bd.refit(head_y + bd.view_offset.y)
+	await _frames(4)
+	var k_want: float = bd.native_eye_height() / 1.7
+	_check("idle: refit on the same body with a new native eye height updates k (%.3f -> %.3f)" % [k_before, k_want], absf(origin.world_scale - k_want) < 0.002 and absf(k_want - k_before) > 0.03, {"k": origin.world_scale, "want": k_want, "before": k_before})
+	_check("idle: ... with exactly one recompute", lb.scale_recalcs == n2 + 1, {"before": n2, "after": lb.scale_recalcs})
+	bd.view_offset.y -= 0.10
 	fit.wrist.set_arm_fit(true)
 	fit.wrist.set_height_cm(170.0)
 	_wear(1.0)
@@ -696,6 +750,92 @@ func _pointer(report: Dictionary) -> void:
 	vm.free()
 	report["pointer"] = {"k": k}
 	_wear(1.0)
+	await _frames(10)
+
+
+# ---- one scale floor: the pointer, the menu and the walk read fit_scale.gd's limit ------------------------------------
+
+## A quad `dist` metres down -Z from the ray origin, hit or not, through a fresh menu.
+func _ray_hits(vm, dist: float) -> bool:
+	(vm.menu_surf.quad as MeshInstance3D).global_transform = Transform3D(Basis.IDENTITY, Vector3(0, 0, -dist))
+	return not (vm.ray_hit(Vector3.ZERO, Vector3.FORWARD) as Dictionary).is_empty()
+
+
+func _floor(report: Dictionary) -> void:
+	_wear(1.0)
+	var base: float = lb.avatar_eye_height()
+	_wear(0.06 / base) # a 6 cm rig for the tallest person (2.2 m): k = 0.0273, below the old second floor of 0.05
+	fit.wrist.set_height_cm(220.0)
+	_hands_for(2.2)
+	head_real = Vector3(0, 2.2, 0)
+	await _frames(40)
+	var k: float = origin.world_scale
+	_check("floor: a 6 cm rig for a 2.2 m person is at k = %.4f (below 0.05, above the guard's limit %.4f)" % [k, FitScale.K_MIN], absf(k - lb.avatar_eye_height() / 2.2) < 0.0005 and k < 0.05 and k >= FitScale.K_MIN, {"k": k, "eye": lb.avatar_eye_height()})
+	var vm = preload("res://ui/vr_menu.gd").new()
+	vm.rig = rig
+	var quad := MeshInstance3D.new()
+	var qm := QuadMesh.new()
+	qm.size = Vector2(400, 400)
+	quad.mesh = qm
+	root.add_child(vm)
+	vm.add_child(quad)
+	vm.menu_surf.quad = quad
+	var vp := SubViewport.new()
+	vp.size = Vector2i(100, 100)
+	vm.add_child(vp)
+	vm.menu_surf.viewport = vp
+	var inside := _ray_hits(vm, 0.9 * 120.0 * k)
+	var outside := _ray_hits(vm, 1.1 * 120.0 * k)
+	_check("floor: the pointer's cutoff is 120 m x k = %.2f m at k = %.4f: a panel at %.2f m is hit, one at %.2f m is not" % [120.0 * k, k, 0.9 * 120.0 * k, 1.1 * 120.0 * k], inside and not outside, {"in": inside, "out": outside, "k": k})
+	_check("floor: the menu's own scale (the stub, sizes) is k, not a floored 0.05", absf(vm.world_k() - k) < 1e-6, {"menu": vm.world_k(), "k": k})
+	vm.free()
+	var mover := XrMove.new()
+	root.add_child(mover)
+	mover.setup(rig)
+	var start := origin.global_position
+	trackers["left"].set_input(&"primary", Vector2(0, 1))
+	await _frames(60)
+	trackers["left"].set_input(&"primary", Vector2.ZERO)
+	var d := origin.global_position - start
+	d.y = 0.0
+	var want := XrMove.SPEED * k
+	_check("floor: a full stick walks 1.6 x k = %.3f m/s at k = %.4f (not 1.6 x 0.05)" % [want, k], absf(d.length() - want) < want * 0.1 and absf(mover.world_k() - k) < 1e-6, {"speed": d.length(), "want": want})
+	await _frames(3)
+	mover.queue_free()
+	report["floor"] = {"k": k, "speed": d.length(), "want": want}
+	_wear(1.0)
+	fit.wrist.set_height_cm(170.0)
+	_hands_for(1.7)
+	head_real = Vector3(0, 1.7, 0)
+	await _frames(20)
+
+
+# ---- one signal per change ------------------------------------------------------------------------------------
+
+func _emits(report: Dictionary) -> void:
+	var count := [0]
+	var cb := func(): count[0] += 1
+	_wear(1.0)
+	fit.wrist.set_height_cm(170.0)
+	await _frames(10)
+	var k0: float = origin.world_scale
+	var a0: float = lb.body.arm_scale
+	lb.fit_changed.connect(cb)
+	_wear(0.7, 1.0, 1.7) # a body swap that changes k and the arm scale
+	var swap_n: int = count[0]
+	_check("emits: a body swap that changes both k (%.3f -> %.3f) and the arm scale (%.3f -> %.3f) emits fit_changed once" % [k0, origin.world_scale, a0, lb.body.arm_scale], swap_n == 1 and absf(origin.world_scale - k0) > 0.05 and absf(lb.body.arm_scale - a0) > 0.05, {"emits": swap_n})
+	count[0] = 0
+	await _frames(20)
+	fit.wrist.set_height_cm(185.0)
+	await _frames(5)
+	_check("emits: a change of height (k only) emits once", count[0] == 1, {"emits": count[0]})
+	count[0] = 0
+	await _frames(20)
+	_check("emits: and nothing while nothing changes", count[0] == 0, {"emits": count[0]})
+	lb.fit_changed.disconnect(cb)
+	report["emits"] = {"swap": swap_n}
+	_wear(1.0)
+	fit.wrist.set_height_cm(170.0)
 	await _frames(10)
 
 
@@ -807,6 +947,90 @@ func _bends(report: Dictionary) -> void:
 			_check("bends (%s, %d deg): (c) the drawn upper arm and forearm (%.3f, %.3f m) equal the solver's (%.3f, %.3f m)" % [entry[0], deg, drawn.x, drawn.y, sol.x, sol.y], absf(drawn.x - sol.x) < 0.002 and absf(drawn.y - sol.y) < 0.002, {"drawn": drawn, "solver": sol})
 			report["bends"]["%s %d" % [entry[0], deg]] = {"miss_m": miss, "drawn": [drawn.x, drawn.y], "solver": [sol.x, sol.y]}
 	_wear(1.0)
+	_hands_for(1.7)
+	head_real = Vector3(0, 1.7, 0)
+	await _frames(10)
+
+
+# ---- twist/roll bones with a rotated rest -------------------------------------------------------------------------
+
+## Alicia with a twist bone halfway along each upper arm and a roll bone halfway along each forearm. Their rest bases are rotated 90 degrees
+## about X, and the offsets after them are written in that rotated frame, so the global rest is Alicia's and the solver's composed offsets
+## line up (a twist bone's rest rotation is the part of the chain a pose writer must keep).
+func _roll_model() -> Node3D:
+	var m := _synthetic(1.0, 1.0, 1.0)
+	var sk := Loader.find_skeleton(m)
+	var rot := Basis(Vector3.RIGHT, deg_to_rad(90.0))
+	for side in ["Left", "Right"]:
+		for pair in [[side + "UpperArm", side + "LowerArm", side + "UpperTwist"], [side + "LowerArm", side + "Hand", side + "ForearmRoll"]]:
+			var parent := sk.find_bone(pair[0])
+			var child := sk.find_bone(pair[1])
+			var cr := sk.get_bone_rest(child)
+			var mid := sk.get_bone_count()
+			sk.add_bone(pair[2])
+			sk.set_bone_parent(mid, parent)
+			var mid_rest := Transform3D(rot, cr.origin * 0.5)
+			sk.set_bone_rest(mid, mid_rest)
+			sk.set_bone_parent(child, mid)
+			var child_rest := mid_rest.affine_inverse() * cr # the child's global rest is unchanged
+			sk.set_bone_rest(child, child_rest)
+			for b in [mid, child]:
+				sk.set_bone_pose_position(b, sk.get_bone_rest(b).origin)
+				sk.set_bone_pose_rotation(b, sk.get_bone_rest(b).basis.get_rotation_quaternion())
+	return m
+
+
+func _roll(report: Dictionary) -> void:
+	report["roll"] = {}
+	var nb := Body.new()
+	if not nb.adopt_model(_roll_model(), true, 1.6, true):
+		_check("roll: the rig with rotated twist and roll bones is adopted", false, {})
+		return
+	lb.set_body(nb)
+	fit.wrist.set_height_cm(round(lb.avatar_eye_height() * 100.0))
+	fit.wrist.set_arm_fit(false) # the arm scale is set by hand below
+	_hands_for(lb.avatar_eye_height())
+	head_real = Vector3(0, lb.avatar_eye_height() / maxf(origin.world_scale, 0.001), 0)
+	await _frames(20)
+	var body = lb.body
+	var sk: Skeleton3D = body.skeleton
+	var turned := true
+	for bn in ["LeftUpperTwist", "LeftForearmRoll", "RightUpperTwist", "RightForearmRoll"]:
+		var bi := sk.find_bone(bn)
+		turned = turned and bi >= 0 and absf(sk.get_bone_rest(bi).basis.get_rotation_quaternion().angle_to(Quaternion.IDENTITY) - deg_to_rad(90.0)) < 0.01
+	_check("roll: the rig really has rotated (90 degree) rest bases on its twist and roll bones, after the loader's normalisation", turned, {})
+	var gbl := Basis(Vector3.RIGHT, deg_to_rad(-20.0))
+	for side_i in [0, 1]:
+		var side := "Left" if side_i == 0 else "Right"
+		var sgn := -1.0 if side_i == 0 else 1.0
+		var limb = body.limbs[0 if side_i == 0 else 2]
+		for sc in [0.9, 1.0, 1.1]:
+			body.set_arm_scale(sc)
+			await _frames(10)
+			var sol: Vector2 = limb.solver_lengths()
+			_check("roll (%s, arm scale %.1f): the solver's segments are the rest chain's x the scale" % [side, sc], absf(sol.x + sol.y - body.arm_len_ref * sc) < 0.003, {"sol": sol, "ref": body.arm_len_ref})
+			var shoulder: Vector3 = body.bone_global(side + "UpperArm").origin
+			for deg in [45.0, 90.0, 135.0]:
+				var dist := sqrt(sol.x * sol.x + sol.y * sol.y + 2.0 * sol.x * sol.y * cos(deg_to_rad(deg)))
+				var dir: Vector3 = origin.global_transform.basis * Vector3(sgn * 0.45, -0.35, -1.0).normalized()
+				var wrist := shoulder + dir * dist
+				var kk: float = body.hand_k
+				var gbw: Basis = origin.global_transform.basis * gbl
+				var gl := Transform3D(gbl, (origin.global_transform.affine_inverse() * (wrist - gbw.y * 0.06 * kk)) / kk)
+				scripted[side.to_lower()] = {"grip": gl, "aim": gl, "palm": gl, "default": gl}
+				await _frames(12)
+				var tgt: Vector3 = body.hand_targets[side_i].global_transform.origin
+				var hand: Transform3D = body.bone_global(side + "Hand")
+				var miss := hand.origin.distance_to(tgt)
+				var drawn := Vector2(body.bone_global(side + "UpperArm").origin.distance_to(body.bone_global(side + "LowerArm").origin), body.bone_global(side + "LowerArm").origin.distance_to(hand.origin))
+				var tag := "roll (%s, scale %.1f, %d deg)" % [side, sc, deg]
+				_check("%s: the hand reaches the target (miss %.1f mm, within 20)" % [tag, miss * 1000.0], miss < 0.02, {"miss_m": miss})
+				_check("%s: drawn upper arm and forearm (%.3f, %.3f m) equal the solver's (%.3f, %.3f m)" % [tag, drawn.x, drawn.y, sol.x, sol.y], absf(drawn.x - sol.x) < 0.002 and absf(drawn.y - sol.y) < 0.002, {"drawn": drawn, "solver": sol})
+				_check("%s: the hand's basis is orthonormal at unit scale" % tag, _is_unit_rotation(hand.basis), {"basis": hand.basis})
+				report["roll"]["%s %.1f %d" % [side, sc, deg]] = {"miss_m": miss, "drawn": [drawn.x, drawn.y], "solver": [sol.x, sol.y]}
+	body.set_arm_scale(1.0)
+	_wear(1.0)
+	fit.wrist.set_arm_fit(true)
 	_hands_for(1.7)
 	head_real = Vector3(0, 1.7, 0)
 	await _frames(10)

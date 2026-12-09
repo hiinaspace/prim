@@ -34,6 +34,13 @@ const NEAR_PLANE := 0.05 # the XR camera's near plane at world scale 1: k x this
 const NEAR_MIN := 0.001 # the smallest near plane the camera takes
 const NEAR_MAX := 1.0
 
+## The world scale as the scene takes it (the pointer's cutoff and the menu's stub, walking speed): the one limit, never a second floor.
+static func scene_k(world_scale_now: float) -> float:
+	if not is_finite(world_scale_now):
+		return 1.0
+	return clampf(world_scale_now, K_MIN, K_MAX)
+
+
 static func near_plane(k: float) -> float:
 	return clampf(NEAR_PLANE * k, NEAR_MIN, NEAR_MAX)
 
@@ -140,6 +147,8 @@ class Measure extends RefCounted:
 				note = "Standing eye height set to %d cm." % roundi(v)
 			"unsteady":
 				note = "Your head moved too much. Hold still and try again."
+			"untracked":
+				note = "Your headset lost tracking during the measurement. Nothing was changed."
 			_:
 				note = "That reads %d cm, outside %d to %d cm. Nothing was changed." % [roundi(v), roundi(MIN_EYE_CM), roundi(MAX_EYE_CM)]
 		return true

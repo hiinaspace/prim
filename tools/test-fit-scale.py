@@ -5,7 +5,7 @@
 # ///
 """Device scaling oracle (Fit round 3): no headset, no window, no daemon, no audio, no session bus.
 
-  tools/test-fit-scale.py [--fault control|scale-live-head|scale-off|loco-unscaled|fit-offset-unscaled|fit-height-unsaved|fit-height-noclamp|measure-norange|measure-nosteady|measure-shortwindow|measure-untracked|measure-longframe|measure-desktop|fit-load-fallback|set-body-prescaled|k-clamp-narrow|near-floor|scale-every-frame|mirror-no-refit|pointer-cutoff-unscaled|arm-fit-noclamp|arm-fit-noop|arm-fit-bone-scale] [--godot BIN] [--bundle DIR] [--out DIR]
+  tools/test-fit-scale.py [--fault control|scale-live-head|scale-off|loco-unscaled|fit-offset-unscaled|fit-height-unsaved|fit-height-noclamp|measure-norange|measure-nosteady|measure-shortwindow|measure-untracked|measure-longframe|measure-desktop|fit-load-fallback|set-body-prescaled|k-clamp-narrow|near-floor|scale-every-frame|mirror-no-refit|pointer-cutoff-unscaled|arm-fit-noclamp|arm-fit-noop|arm-fit-bone-scale|measure-from-camera|measure-drive|extra-identity|k-floor-old|scale-key-narrow|emit-each] [--godot BIN] [--bundle DIR] [--out DIR]
 
 Runs client/avatar/scale_test.gd under `godot --headless` with `--scale-report FILE` (see that file's header for the cases), then
 checks the report's numbers again from outside, restated here in plain Python: the world scale is the avatar's eye height over the
@@ -23,7 +23,8 @@ ROOT = Path(__file__).resolve().parents[1]
 FAULTS = ["scale-live-head", "scale-off", "loco-unscaled", "fit-offset-unscaled", "fit-height-unsaved", "fit-height-noclamp",
           "measure-norange", "measure-nosteady", "measure-shortwindow", "measure-untracked", "measure-longframe", "measure-desktop",
           "fit-load-fallback", "set-body-prescaled", "k-clamp-narrow", "near-floor", "scale-every-frame", "mirror-no-refit",
-          "pointer-cutoff-unscaled", "arm-fit-noclamp", "arm-fit-noop", "arm-fit-bone-scale"]
+          "pointer-cutoff-unscaled", "arm-fit-noclamp", "arm-fit-noop", "arm-fit-bone-scale",
+          "measure-from-camera", "measure-drive", "extra-identity", "k-floor-old", "scale-key-narrow", "emit-each"]
 ap = argparse.ArgumentParser()
 ap.add_argument("--fault", choices=["control"] + FAULTS)
 ap.add_argument("--godot")
@@ -103,8 +104,18 @@ def run(fault):
         near_want = max(0.001, min(1.0, 0.05 * v["k"]))
         if abs(v["near"] - near_want) > 0.001:
             bad.append(f"limits {name}: near {v['near']} for k {v['k']}")
-    if not (r.get("lifecycle") and r.get("idle") and r.get("mirror") and r.get("pointer")):
-        bad.append("report lacks lifecycle/idle/mirror/pointer")
+    for name, v in r.get("roll", {}).items():
+        if v["miss_m"] > 0.02 or abs(v["drawn"][0] - v["solver"][0]) > 0.002 or abs(v["drawn"][1] - v["solver"][1]) > 0.002:
+            bad.append(f"roll {name}: {v}")
+    if r.get("roll") is not None and len(r["roll"]) != 18:
+        bad.append(f"roll: {len(r['roll'])} cases, want 18 (2 arms x 3 scales x 3 bends)")
+    fl = r.get("floor")
+    if fl and (fl["k"] >= 0.05 or not near(fl["speed"], fl["want"], 0.1 * fl["want"])):
+        bad.append(f"floor: {fl}")
+    if r.get("emits") is not None and r["emits"]["swap"] != 1:
+        bad.append(f"emits: {r['emits']}")
+    if not (r.get("lifecycle") and r.get("idle") and r.get("mirror") and r.get("pointer") and r.get("roll") and r.get("floor") and r.get("emits")):
+        bad.append("report lacks lifecycle/idle/mirror/pointer/roll/floor/emits")
     pr = r.get("peers", {})
     if pr and pr["size"] != 248:
         bad.append(f"peers: {pr}")

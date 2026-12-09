@@ -31,6 +31,7 @@ const renik_helper = preload("./renik_helper.gd")
 var upper: Transform3D
 var lower: Transform3D
 var leaf: Transform3D
+var fault_extra_identity := false # test fault (extra-identity, debug builds only): the old identity rotation for the intermediate bones
 var upper_extra_bones: Transform3D # Extra bones between upper and lower
 var lower_extra_bones: Transform3D # Extra bones between lower and leaf
 var upper_extra_bone_ids: PackedInt32Array
@@ -489,16 +490,21 @@ func solve_trig_ik_redux(root: Transform3D, target: Transform3D, jointAxis: Vect
 	lowerBasis = lowerBasis * Basis(Vector3(0, 1, 0), lowerTwist)
 	lowerBasis = lowerBasis.rotated(Vector3(0, 1, 0), -upperTwist)
 
+	# The intermediate (twist/roll) bones keep their rest rotations, as the solver composes them (upper_extra_bones / lower_extra_bones carry
+	# those rotations), and the bones after them take the inverse, so the chain's frames are the solver's: the drawn segments are the solver's.
+	# (fault_extra_identity: the old pose, rotation reset to identity, which draws a rotated rest bone's offsets at right angles.)
+	var eu: Basis = Basis() if fault_extra_identity else self.upper_extra_bones.basis
+	var el: Basis = Basis() if fault_extra_identity else self.lower_extra_bones.basis
 	var upperTransform: Basis = ((full_upper.basis.inverse() * upperBasis).orthonormalized())
-	var lowerTransform: Basis = ((full_lower.basis.inverse() * lowerBasis).orthonormalized())
-	var leafTransform: Basis = (self.leaf.basis.inverse() * (upperBasis * lowerBasis).inverse() * localTarget.basis * self.leaf.basis)
+	var lowerTransform: Basis = ((eu.inverse() * full_lower.basis.inverse() * lowerBasis).orthonormalized())
+	var leafTransform: Basis = (self.leaf.basis.inverse() * el.inverse() * (upperBasis * lowerBasis).inverse() * localTarget.basis * self.leaf.basis)
 	map[self.upper_id] = upperTransform
 	for bone_id in self.upper_extra_bone_ids:
-		map[bone_id] = Basis()
+		map[bone_id] = Basis() if fault_extra_identity else get_skeleton().get_bone_rest(bone_id).basis.orthonormalized()
 
 	map[self.lower_id] = lowerTransform # limb.upper_extra_bones.affine_inverse() * (full_lower.basis.inverse() * lowerBasis)
 	for bone_id in self.lower_extra_bone_ids:
-		map[bone_id] = Basis()
+		map[bone_id] = Basis() if fault_extra_identity else get_skeleton().get_bone_rest(bone_id).basis.orthonormalized()
 
 	map[self.leaf_id] = leafTransform
 

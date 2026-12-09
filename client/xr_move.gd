@@ -24,6 +24,7 @@ var _armed := true
 
 
 const TestHook := preload("res://avatar/test_hook.gd")
+const FitScale := preload("res://avatar/fit_scale.gd")
 
 var debug_gate: bool = TestHook.native_debug() # tests: say the build is not a debug one (avatar/test_hook.gd)
 var _fault := "" # PRIM_FAULT, debug builds only: loco-unscaled
@@ -78,7 +79,9 @@ func world_k() -> float:
 	var o: Node3D = rig.xr_origin
 	if _fault == "loco-unscaled":
 		return 1.0
-	return maxf((o as XROrigin3D).world_scale, 0.05) if o is XROrigin3D else 1.0
+	if not o is XROrigin3D:
+		return 1.0
+	return maxf((o as XROrigin3D).world_scale, 0.05) if _fault == "k-floor-old" else FitScale.scene_k((o as XROrigin3D).world_scale) # one limit, fit_scale.gd's
 
 
 func _turn() -> void:

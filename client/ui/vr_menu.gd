@@ -42,7 +42,9 @@ const PRESS := 0.5
 const RELEASE := 0.4
 const MAX_RAY := 120.0
 const TestHook := preload("res://avatar/test_hook.gd")
+const FitScale := preload("res://avatar/fit_scale.gd")
 var _fault_cut: bool = TestHook.get_hook("PRIM_FAULT", TestHook.native_debug()) == "pointer-cutoff-unscaled" # test fault (debug builds only)
+var _fault_floor: bool = TestHook.get_hook("PRIM_FAULT", TestHook.native_debug()) == "k-floor-old" # test fault: the old second floor at 0.05
 const STUB := 0.6 # the laser's length when it points at nothing
 const OUTSIDE := Vector2(-4096, -4096) # a pointer position off the panel
 const KB_GAP := 0.02 # metres between the menu's lower edge and the keyboard's upper edge
@@ -200,7 +202,9 @@ func set_open(on: bool) -> void:
 ## The origin's world scale. A short avatar has k < 1: the person is shrunk into the world, so the menu is shrunk with them.
 func world_k() -> float:
 	var o = rig.get("xr_origin") if rig != null else null
-	return maxf((o as XROrigin3D).world_scale, 0.05) if o is XROrigin3D else 1.0
+	if not o is XROrigin3D:
+		return 1.0
+	return maxf((o as XROrigin3D).world_scale, 0.05) if _fault_floor else FitScale.scene_k((o as XROrigin3D).world_scale) # one limit, fit_scale.gd's
 
 
 ## Follow a change of world scale: sizes that are fixed metres on the person's own scale.
