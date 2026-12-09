@@ -378,6 +378,74 @@ fn a_room_error_shows_in_the_notice_and_the_voice_notice_stays_on_the_voice_page
     assert_eq!(t.find("notice.action").unwrap().text, "");
 }
 
+fn worlds_info(current: &str, loading: &str, status: &str) -> WorldsInfo {
+    let e = |id: &str, name: &str, detail: &str| WorldEntry { id: id.into(), name: name.into(), detail: detail.into() };
+    WorldsInfo {
+        entries: vec![e("greybox", "Greybox (default)", "plain room"), e("r3", "Rock R3", "125k tris"), e("a8", "Theater 8A", "130k tris")],
+        current: current.into(),
+        loading: loading.into(),
+        status: status.into(),
+    }
+}
+
+#[test]
+fn the_worlds_page_lists_worlds_and_picking_one_asks_for_it() {
+    let mut r = in_room(1);
+    // no world list on this client: no tab, and a stale "worlds" tab falls back to the room page
+    assert!(tree(&r, &UiState::default()).find("tab.worlds").is_none());
+    assert_eq!(tree(&r, &at_tab(Tab::Worlds, 0)).tab, "room");
+    r.worlds = Some(worlds_info("greybox", "", ""));
+    let t = tree(&r, &at_tab(Tab::Worlds, 0));
+    assert_eq!(t.tab, "worlds");
+    assert!(t.find("tab.worlds").is_some());
+    // the world on screen cannot be picked again; the others can
+    assert!(!t.find("world.pick.greybox").unwrap().enabled);
+    assert_eq!(t.find("world.state.greybox").unwrap().text, "Here now");
+    assert!(t.find("world.pick.r3").unwrap().enabled);
+    assert_eq!(t.find("world.state.r3").unwrap().text, "125k tris");
+    let (_, out) = update(at_tab(Tab::Worlds, 0), &r, Event::Activate { id: "world.pick.r3".into() });
+    assert_eq!(out, vec![Intent::WorldChoose { id: "r3".into() }]);
+    let (_, out) = update(at_tab(Tab::Worlds, 0), &r, Event::Activate { id: "world.pick.greybox".into() });
+    assert!(out.is_empty());
+    // the tab is reachable from another tab
+    let (ui, _) = update(at_tab(Tab::Room, 0), &r, Event::Activate { id: "tab.worlds".into() });
+    assert_eq!(ui.tab, Tab::Worlds);
+}
+
+#[test]
+fn the_worlds_page_shows_a_load_and_a_failure_without_moving_anything() {
+    let mut r = in_room(1);
+    r.worlds = Some(worlds_info("greybox", "r3", "Loading Rock R3... 4 s"));
+    let loading = tree(&r, &at_tab(Tab::Worlds, 0));
+    assert_eq!(loading.find("world.state.r3").unwrap().text, "Loading...");
+    assert_eq!(loading.find("notice.action").unwrap().text, "Loading Rock R3... 4 s");
+    // another world can be asked for while one loads (the newest wish wins)
+    assert!(loading.find("world.pick.a8").unwrap().enabled);
+    r.worlds = Some(worlds_info("greybox", "", "Could not load Rock R3: the world file was not found (r3.glb). Still in Greybox (default)."));
+    let failed = tree(&r, &at_tab(Tab::Worlds, 0));
+    assert_eq!(failed.find("notice.action").unwrap().tone, Tone::Error);
+    assert!(failed.find("notice.action").unwrap().text.contains("not found"));
+    // every rectangle is where it was in the loading state
+    for id in ["world.pick.greybox", "world.pick.r3", "notice.action", "tab.worlds"] {
+        assert_eq!(loading.find(id).unwrap().rect, failed.find(id).unwrap().rect, "{id} moved");
+    }
+}
+
+#[test]
+fn more_worlds_than_rows_page() {
+    let mut r = in_room(1);
+    let mut w = worlds_info("greybox", "", "");
+    for i in 0..7 {
+        w.entries.push(WorldEntry { id: format!("w{i}"), name: format!("World {i}"), detail: String::new() });
+    }
+    r.worlds = Some(w);
+    let t0 = tree(&r, &at_tab(Tab::Worlds, 0));
+    assert_eq!(t0.pages, 2);
+    assert!(t0.find("world.pick.w5").is_some() && t0.find("world.pick.w6").is_none());
+    let t1 = tree(&r, &at_tab(Tab::Worlds, 1));
+    assert!(t1.find("world.pick.w6").is_some() && t1.find("world.pick.greybox").is_none());
+}
+
 #[test]
 fn the_microphone_toggles_from_any_page() {
     // A controller button presses "voice.mic" with the Room (or Volumes) page showing: it still

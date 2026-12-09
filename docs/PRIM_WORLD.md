@@ -20,18 +20,38 @@ On the **glTF root** (`extensions.PRIM_world`):
 | `environment.ambient` | `[r,g,b]` | optional: a flat ambient light colour instead of the sky's (a closed room wants this; the default sky tints ambient blue) |
 | `environment.ambient_energy` | number | with `ambient`; default 1 |
 | `environment.shadows` | bool | realtime shadows from directional lights; default `true` (glTF has no flag) |
+| `environment.ssr` | bool | optional, default `false`: screen-space reflections (Forward+ only; costs GPU time) so a glossy floor can mirror the screen |
 | `scale_marks` | object | optional: the client draws metre labels (`x`, `z`: `[min,max]` along the floor axes; `heights`: list of metres up the wall at `wall_x`) |
 
 On a **node** (`nodes[i].extensions.PRIM_world`), one `role` per node:
 
 | role | extra fields | meaning |
 | --- | --- | --- |
-| `screen` | `width`, `height` (m) | the video surface; its mesh gets the picture; one per world |
+| `screen` | `width`, `height` (m); optional `light`: `{energy, range}` | the video surface; its mesh gets the picture; one per world. With `light`, the loader adds an `AreaLight3D` the size of the screen facing the room, and the video drives its `area_texture`, so the film lights the room |
 | `speaker` | `channel`: `left` or `right` | where that channel's audio is placed |
 | `spawn` | none | where a joining member starts; the node's -Z is the way they face |
 
 Lights use `KHR_lights_punctual`, materials use core glTF plus `KHR_materials_unlit` and
 `KHR_materials_emissive_strength`; nothing Prim-specific is needed for them.
+
+## Materials markup (optional, provisional)
+
+glTF has one UV scale per texture slot and no detail layer. A world that wants a low-frequency atlas (strata, colour, baked AO) plus a small
+tiling micro-detail set puts the micro normal in `normalTexture` with `texCoord: 1` (TEXCOORD_1 holds tile-space UVs, wrap repeat), so a plain glTF
+viewer already shows it, and adds `PRIM_world.materials` on the glTF root to say what Godot should do with it. Keys are glTF material names:
+
+| field | meaning |
+| --- | --- |
+| `detail.uv` | which UV set the detail layer reads: `1` (TEXCOORD_1, default) or `0` |
+| `detail.normal` | `"normalTexture"`: the material's glTF normal texture becomes the detail normal and the main normal map is removed (Godot reads `normalTexture` on UV0, which is wrong for a TEXCOORD_1 tile); or a glTF texture index |
+| `detail.albedo` | glTF texture index of a detail albedo (a texture no material slot uses; sRGB) |
+| `detail.blend` | `mul` (default), `mix`, `add`, `sub`: how the detail albedo combines |
+| `albedo_gain` | multiplies the linear albedo colour (offsets the darkening of a multiplied detail albedo) |
+| `clearcoat`, `clearcoat_roughness` | StandardMaterial3D clearcoat |
+
+Everything maps onto built-in `StandardMaterial3D` properties (detail layer, clearcoat); there are no shaders. A material named here that no
+mesh uses is reported in `placement.warnings`. Without the markup the glTF loads as plain PBR (Godot warns that it ignores the normal texture's second UV set).
+Textures in the detail layer get mipmaps on load. Test: `world/tests/run_material_markup.gd`.
 
 ## Example
 

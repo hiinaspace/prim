@@ -572,6 +572,7 @@ impl Room {
                 records: 0,
                 durable_bytes_room: 0,
                 durable_bytes_mine: 0,
+                synced: false,
             };
         };
         let pv = self.presence_views(now.mono_us);
@@ -609,6 +610,7 @@ impl Room {
             records: g.len(),
             durable_bytes_room: self.store.usage(Scope::Room, Key::ZERO).bytes,
             durable_bytes_mine: self.store.usage(Scope::Member, self.my_key).bytes,
+            synced: self.synced,
         }
     }
 
