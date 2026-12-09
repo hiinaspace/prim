@@ -1,4 +1,5 @@
 @tool
+# Prim: diagnostics print fixed messages only; names, paths and strings from the avatar file never reach the log (they are the owner's).
 class_name VRMCollider
 extends Resource
 
@@ -49,7 +50,7 @@ func create_runtime(secondary_node: Node3D, skeleton: Skeleton3D) -> VrmRuntimeC
 	if node == null and bone != "":
 		bone_idx = skeleton.find_bone(bone)
 	if node == null and bone_idx == -1:
-		push_warning("spring collider: Unable to locate bone " + str(bone) + " or node " + str(node_path))
+		push_warning("VRM: a spring collider could not find its bone or node")
 		node = secondary_node
 	if is_capsule:
 		return CapsuleCollider.new(self, bone_idx, node)

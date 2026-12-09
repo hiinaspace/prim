@@ -650,6 +650,124 @@ fn more_worlds_than_rows_page() {
     assert!(t1.find("world.pick.w6").is_some() && t1.find("world.pick.greybox").is_none());
 }
 
+fn avatars_info(selected: &str, worn: &str, state: &str, status: &str) -> AvatarsInfo {
+    let e = |id: &str, name: &str, detail: &str, st: &str| AvatarEntry { id: id.into(), name: name.into(), detail: detail.into(), state: st.into() };
+    AvatarsInfo {
+        entries: vec![
+            e("default", "Sample avatar (default)", "built in", ""),
+            e("mine", "Mine", "7.5 MB", if selected == "mine" { state } else { "" }),
+            e("other", "Other", "12.0 MB, with materials", if selected == "other" { state } else { "" }),
+        ],
+        selected: selected.into(),
+        worn: worn.into(),
+        status: status.into(),
+        hint: String::new(),
+    }
+}
+
+#[test]
+fn the_avatars_page_lists_selects_and_wears() {
+    let mut r = in_room(1);
+    // no avatar list on this client: no tab, and a stale "avatars" tab falls back to the room page
+    assert!(tree(&r, &UiState::default()).find("tab.avatars").is_none());
+    assert_eq!(tree(&r, &at_tab(Tab::Avatars, 0)).tab, "room");
+    r.avatars = Some(avatars_info("", "default", "", ""));
+    let t = tree(&r, &at_tab(Tab::Avatars, 0));
+    assert_eq!(t.tab, "avatars");
+    assert!(t.find("tab.avatars").is_some());
+    // the worn one is marked, the others show their detail
+    assert_eq!(t.find("avatar.state.default").unwrap().text, "Wearing");
+    assert_eq!(t.find("avatar.state.mine").unwrap().text, "7.5 MB");
+    // nothing selected: Wear cannot be pressed and says why
+    let w = t.find("avatar.wear").unwrap();
+    assert!(!w.enabled);
+    assert_eq!(w.disabled_reason.as_deref(), Some("Select an avatar first."));
+    // selecting asks for a preview and nothing else
+    let (_, out) = update(at_tab(Tab::Avatars, 0), &r, Event::Activate { id: "avatar.pick.mine".into() });
+    assert_eq!(out, vec![Intent::AvatarSelect { id: "mine".into() }]);
+    // loading: Wear waits
+    r.avatars = Some(avatars_info("mine", "default", "loading", "Loading Mine... 1 s"));
+    let t = tree(&r, &at_tab(Tab::Avatars, 0));
+    assert_eq!(t.find("avatar.state.mine").unwrap().text, "Loading...");
+    assert_eq!(t.find("notice.action").unwrap().text, "Loading Mine... 1 s");
+    assert!(!t.find("avatar.wear").unwrap().enabled);
+    let (ui, out) = update(at_tab(Tab::Avatars, 0), &r, Event::Activate { id: "avatar.wear".into() });
+    assert!(out.is_empty());
+    assert_eq!(ui.notice.unwrap().text, "Its preview is still loading.");
+    // ready: Wear asks for exactly the selected one
+    r.avatars = Some(avatars_info("mine", "default", "ready", ""));
+    let t = tree(&r, &at_tab(Tab::Avatars, 0));
+    assert_eq!(t.find("avatar.state.mine").unwrap().text, "On the pedestal");
+    assert!(t.find("avatar.wear").unwrap().enabled);
+    let (_, out) = update(at_tab(Tab::Avatars, 0), &r, Event::Activate { id: "avatar.wear".into() });
+    assert_eq!(out, vec![Intent::AvatarWear { id: "mine".into() }]);
+    // once worn, it cannot be worn again
+    r.avatars = Some(avatars_info("mine", "mine", "ready", ""));
+    let t = tree(&r, &at_tab(Tab::Avatars, 0));
+    assert_eq!(t.find("avatar.state.mine").unwrap().text, "Wearing");
+    assert!(!t.find("avatar.wear").unwrap().enabled);
+    // the tab is reachable from another tab
+    let (ui, _) = update(at_tab(Tab::Room, 0), &r, Event::Activate { id: "tab.avatars".into() });
+    assert_eq!(ui.tab, Tab::Avatars);
+}
+
+#[test]
+fn an_avatar_that_failed_shows_the_reason_and_cannot_be_worn() {
+    let mut r = in_room(1);
+    let reason = "Could not load Other: the avatar file is not a binary glTF. Still wearing the sample avatar.";
+    r.avatars = Some(avatars_info("other", "default", "failed", reason));
+    let t = tree(&r, &at_tab(Tab::Avatars, 0));
+    assert_eq!(t.find("avatar.state.other").unwrap().text, "Could not load");
+    assert_eq!(t.find("avatar.state.other").unwrap().tone, Tone::Error);
+    assert_eq!(t.find("notice.action").unwrap().text, reason);
+    assert_eq!(t.find("notice.action").unwrap().tone, Tone::Error);
+    let w = t.find("avatar.wear").unwrap();
+    assert!(!w.enabled);
+    assert_eq!(w.disabled_reason.as_deref(), Some("That avatar could not be loaded."));
+    // a failed entry can be selected again (and tried again)
+    let (_, out) = update(at_tab(Tab::Avatars, 0), &r, Event::Activate { id: "avatar.pick.other".into() });
+    assert_eq!(out, vec![Intent::AvatarSelect { id: "other".into() }]);
+}
+
+#[test]
+fn the_avatars_page_shows_the_hint_and_keeps_every_rectangle_in_place() {
+    let mut r = in_room(1);
+    let mut a = avatars_info("", "default", "", "");
+    a.entries.truncate(1);
+    a.hint = "No avatars found. Put one folder per avatar (or a .vrm file) in the folder PRIM_AVATAR names.".into();
+    r.avatars = Some(a);
+    let t = tree(&r, &at_tab(Tab::Avatars, 0));
+    assert_eq!(t.find("avatar.hint").unwrap().text, "No avatars found. Put one folder per avatar (or a .vrm file) in the folder PRIM_AVATAR names.");
+    assert_eq!(node(&t, "voice.page").children.len(), ROWS);
+    // the hint row and the wear row sit in the last two slots whatever the list holds
+    let full = {
+        let mut r2 = in_room(1);
+        r2.avatars = Some(avatars_info("mine", "default", "ready", ""));
+        tree(&r2, &at_tab(Tab::Avatars, 0))
+    };
+    for id in ["avatar.hint", "avatar.wear", "notice.action", "tab.avatars", "avatar.pick.default"] {
+        assert_eq!(t.find(id).unwrap().rect, full.find(id).unwrap().rect, "{id} moved");
+    }
+}
+
+#[test]
+fn more_avatars_than_rows_page_and_wear_stays_on_every_page() {
+    let mut r = in_room(1);
+    let mut a = avatars_info("", "default", "", "");
+    for i in 0..9 {
+        a.entries.push(AvatarEntry { id: format!("a{i}"), name: format!("Avatar {i}"), detail: String::new(), state: String::new() });
+    }
+    r.avatars = Some(a);
+    let t0 = tree(&r, &at_tab(Tab::Avatars, 0));
+    assert_eq!(t0.pages, 2); // 12 entries, 7 a page
+    assert!(t0.find("avatar.pick.a3").is_some() && t0.find("avatar.pick.a4").is_none());
+    let t1 = tree(&r, &at_tab(Tab::Avatars, 1));
+    assert!(t1.find("avatar.pick.a4").is_some() && t1.find("avatar.pick.default").is_none());
+    assert!(t1.find("avatar.wear").is_some());
+    assert_eq!(node(&t1, "voice.page").children.len(), ROWS);
+    assert_eq!(t0.find("avatar.wear").unwrap().rect, t1.find("avatar.wear").unwrap().rect);
+}
+
 #[test]
 fn the_microphone_toggles_from_any_page() {
     // A controller button presses "voice.mic" with the Room (or Volumes) page showing: it still
@@ -749,4 +867,36 @@ fn the_fit_height_page_sets_the_height_measures_and_toggles_the_arm_fit() {
             assert!(apart, "{x} overlaps {y}");
         }
     }
+}
+
+#[test]
+fn alone_in_a_room_the_page_offers_invite_and_join_not_leave() {
+    // The room you start in has nobody else: there is nothing to leave, but another room to join.
+    let mut r = in_room(1);
+    r.room.implicit = true;
+    let t = tree(&r, &at_tab(Tab::Room, 0));
+    assert!(t.find("room.invite").is_some_and(|n| n.label == "Invite people"));
+    assert!(t.find("room.join").is_some() && t.find("room.token").is_some() && t.find("room.paste").is_some());
+    assert!(t.find("room.leave").is_none() && t.find("room.host").is_none());
+    // Join is off until an invite is pasted, then it joins with what was pasted.
+    assert!(!t.find("room.join").unwrap().enabled);
+    let (ui, _) = update(at_tab(Tab::Room, 0), &r, Event::SetText { id: "room.token".into(), text: " prim1abc ".into() });
+    let (_, out) = update(ui, &r, Event::Activate { id: "room.join".into() });
+    assert_eq!(out, vec![Intent::RoomJoin { token: "prim1abc".into(), name: "Ana".into() }]);
+    // With company the page offers Leave instead.
+    let mut two = in_room(2);
+    two.room.implicit = true;
+    let t = tree(&two, &at_tab(Tab::Room, 0));
+    assert!(t.find("room.leave").is_some() && t.find("room.join").is_none());
+}
+
+#[test]
+fn an_ordinary_room_of_one_keeps_leave_and_offers_no_join() {
+    // A room you made or joined, with nobody else in it yet: Leave as ever, and no Join (the
+    // daemon would refuse it, there is a room already).
+    let r = in_room(1);
+    assert!(!r.room.implicit);
+    let t = tree(&r, &at_tab(Tab::Room, 0));
+    assert!(t.find("room.leave").is_some() && t.find("room.join").is_none() && t.find("room.token").is_none());
+    assert!(t.find("room.invite").is_some());
 }

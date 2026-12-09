@@ -1,4 +1,5 @@
 @tool
+# Prim: diagnostics print fixed messages only; names, paths and strings from the avatar file never reach the log (they are the owner's).
 extends GLTFDocumentExtension
 
 
@@ -269,7 +270,7 @@ func _export_post(state: GLTFState) -> Error:
 		if gltf_materials[i] is StandardMaterial3D:
 			_export_mtoon_properties(gltf_materials[i], json["materials"][i], texture_to_index)
 		else:
-			print("Material index " + str(i) + " has incorrect type " + str(gltf_materials[i].get_class()))
+			print("VRM1: a material has an unexpected type")
 
 	return OK
 
@@ -326,7 +327,7 @@ func _assign_color(new_mat: ShaderMaterial, has_alpha: bool, property_name: Stri
 
 func _process_vrm_material(orig_mat: Material, gltf_images: Array[Texture2D], gltf_tex: Array[GLTFTexture], mat_props: Dictionary, vrm_mat_props: Dictionary) -> Material:
 	if vrm_mat_props.get("specVersion", "") != "1.0":
-		push_warning("Unsupported VRM MToon specVersion " + str(vrm_mat_props.get("specVersion", "")))
+		push_warning("VRM1: unsupported VRM MToon specVersion")
 
 	var blend_extension: String = ""
 	var alpha_mode: String = mat_props.get("alphaMode", "OPAQUE")
@@ -517,7 +518,7 @@ func _import_post(gstate, root):
 			if spatial_to_shader_mat.has(surfmat):
 				mesh.set_surface_material(surf_idx, spatial_to_shader_mat[surfmat])
 			else:
-				printerr("Mesh " + str(i) + " material " + str(surf_idx) + " name " + str(surfmat.resource_name) + " has no replacement material.")
+				printerr("VRM1: a mesh surface has no replacement material")
 
 	# FIXME: due to head duplication, do we now have some meshes which are not in gltf state?
 	return OK

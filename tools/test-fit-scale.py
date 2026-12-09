@@ -5,7 +5,7 @@
 # ///
 """Device scaling oracle (Fit round 3): no headset, no window, no daemon, no audio, no session bus.
 
-  tools/test-fit-scale.py [--fault control|scale-live-head|scale-off|loco-unscaled|fit-offset-unscaled|fit-height-unsaved|fit-height-noclamp|measure-norange|measure-nosteady|measure-shortwindow|measure-untracked|measure-longframe|measure-desktop|fit-load-fallback|set-body-prescaled|k-clamp-narrow|near-floor|scale-every-frame|mirror-no-refit|pointer-cutoff-unscaled|arm-fit-noclamp|arm-fit-noop|arm-fit-bone-scale|measure-from-camera|measure-drive|extra-identity|k-floor-old|scale-key-narrow|emit-each] [--godot BIN] [--bundle DIR] [--out DIR]
+  tools/test-fit-scale.py [--fault control|scale-live-head|scale-off|loco-unscaled|fit-offset-unscaled|fit-height-unsaved|fit-height-noclamp|measure-norange|measure-nosteady|measure-shortwindow|measure-untracked|measure-longframe|measure-desktop|fit-load-fallback|set-body-prescaled|k-clamp-narrow|near-floor|scale-every-frame|mirror-no-refit|pointer-cutoff-unscaled|arm-fit-noclamp|arm-fit-noop|arm-fit-bone-scale|measure-from-camera|measure-drive|extra-identity|k-floor-old|scale-key-narrow|emit-each|refit-no-emit] [--godot BIN] [--bundle DIR] [--out DIR]
 
 Runs client/avatar/scale_test.gd under `godot --headless` with `--scale-report FILE` (see that file's header for the cases), then
 checks the report's numbers again from outside, restated here in plain Python: the world scale is the avatar's eye height over the
@@ -24,7 +24,7 @@ FAULTS = ["scale-live-head", "scale-off", "loco-unscaled", "fit-offset-unscaled"
           "measure-norange", "measure-nosteady", "measure-shortwindow", "measure-untracked", "measure-longframe", "measure-desktop",
           "fit-load-fallback", "set-body-prescaled", "k-clamp-narrow", "near-floor", "scale-every-frame", "mirror-no-refit",
           "pointer-cutoff-unscaled", "arm-fit-noclamp", "arm-fit-noop", "arm-fit-bone-scale",
-          "measure-from-camera", "measure-drive", "extra-identity", "k-floor-old", "scale-key-narrow", "emit-each"]
+          "measure-from-camera", "measure-drive", "extra-identity", "k-floor-old", "scale-key-narrow", "emit-each", "refit-no-emit"]
 ap = argparse.ArgumentParser()
 ap.add_argument("--fault", choices=["control"] + FAULTS)
 ap.add_argument("--godot")

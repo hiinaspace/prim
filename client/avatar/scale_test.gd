@@ -26,7 +26,7 @@ extends SceneTree
 ## Faults (PRIM_FAULT, debug builds only): scale-live-head, scale-off, loco-unscaled, fit-offset-unscaled, fit-height-unsaved,
 ## fit-height-noclamp, measure-norange, measure-nosteady, measure-shortwindow, measure-untracked, measure-longframe, measure-desktop,
 ## fit-load-fallback, set-body-prescaled, k-clamp-narrow, near-floor, scale-every-frame, mirror-no-refit, pointer-cutoff-unscaled,
-## arm-fit-noclamp, arm-fit-noop, arm-fit-bone-scale, measure-from-camera, measure-drive, extra-identity, k-floor-old, scale-key-narrow, emit-each.
+## arm-fit-noclamp, arm-fit-noop, arm-fit-bone-scale, measure-from-camera, measure-drive, extra-identity, k-floor-old, scale-key-narrow, emit-each, refit-no-emit.
 
 const LocalBody := preload("res://avatar/local_body.gd")
 const LocalAvatar := preload("res://avatar/local_avatar.gd")
@@ -832,6 +832,14 @@ func _emits(report: Dictionary) -> void:
 	count[0] = 0
 	await _frames(20)
 	_check("emits: and nothing while nothing changes", count[0] == 0, {"emits": count[0]})
+	# on the desktop the same body refit to a new size (k stays 1) is still a change the mirror must follow
+	rig.xr_active = false
+	await _frames(5)
+	count[0] = 0
+	lb.body.refit(lb.body.native_eye_height() * 0.8)
+	await _frames(5)
+	_check("emits: the same body refit to a new size on the desktop emits once (the mirror re-fits)", count[0] == 1, {"emits": count[0]})
+	rig.xr_active = true
 	lb.fit_changed.disconnect(cb)
 	report["emits"] = {"swap": swap_n}
 	_wear(1.0)

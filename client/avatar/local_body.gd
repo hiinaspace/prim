@@ -46,7 +46,17 @@ var _acc := 0.0
 signal fit_changed # the body, the world scale or the arm scale changed
 var scale_recalcs := 0 # how many times the world scale and arm fit were worked out (they are only when an input changes; the oracle counts)
 var _scale_stale := true
-var _in_key: Array = [] # the inputs of the last calculation: the body (instance id, size, rig measurements), the saved height, XR on, the arm fit switch, the settings object
+# the inputs of the last calculation, as scalars (compared each frame without building anything): the body (instance id, size, rig
+# measurements), the saved height, XR on, the arm fit switch, the settings object
+var _in_body := 0
+var _in_ms := 0.0
+var _in_fit := 0.0
+var _in_sw := 0.0
+var _in_al := 0.0
+var _in_cm := -1.0
+var _in_xr := false
+var _in_arm := false
+var _in_wf := 0
 var scale_k := 1.0 # the world scale now applied to the tracked space (fit_scale.gd); 1 on the desktop
 var measure := FitScale.Measure.new() # the Fit page's "Measure now"
 var _sim_sized: Node3D = null # the body already sized to a stand-in person
@@ -61,6 +71,25 @@ var script_override := {}
 func jump_seq(n: int) -> void: # test knob: advance the counter as a long pause would
 	seq = (seq + n) & 0xffff
  # test hook: a fixed tracking dictionary (the IK oracle), wins over everything
+
+
+signal body_replaced
+
+## The Avatars page's wear path: a thin call to set_body (the one entry), so a worn avatar always ends at its own native size with the
+## world scale and arm fit worked out for it and `fit_changed` emitted once. `nb` is a Body that already adopted its model (avatar_job.gd).
+func replace_body(nb) -> void:
+	if _fault == "wear-bypass": # fault: the old wear path (the body is swapped in by hand: no native size, no scale, no signal)
+		var old = body
+		if old != null:
+			remove_child(old)
+		nb.name = "Body"
+		add_child(nb)
+		body = nb
+		if old != null:
+			old.free()
+	else:
+		set_body(nb)
+	body_replaced.emit()
 
 
 func setup(r, c: PrimClient, mgr, ready_callable: Callable) -> void:
@@ -256,13 +285,22 @@ func _recompute_scale() -> bool:
 	var wfid: int = wrist_fit.get_instance_id() if wrist_fit != null else 0
 	# Only when an input changed (a cheap compare otherwise); the faults that read the live head or want it every frame skip the cache.
 	# The rig measurements are inputs too: a refit of the same body changes its eye height reference and its arm lengths.
-	var key: Array = [body.get_instance_id(), body.model_scale, cm, xr, armfit, wfid]
-	if _fault != "scale-key-narrow":
-		key.append_array([body.fit_ref, body.shoulder_w_ref, body.arm_len_ref])
-	if not _scale_stale and _fault != "scale-live-head" and _fault != "scale-every-frame" and key == _in_key:
+	var fit_ref: float = body.fit_ref if _fault != "scale-key-narrow" else _in_fit
+	var sw_ref: float = body.shoulder_w_ref if _fault != "scale-key-narrow" else _in_sw
+	var al_ref: float = body.arm_len_ref if _fault != "scale-key-narrow" else _in_al
+	if not _scale_stale and _fault != "scale-live-head" and _fault != "scale-every-frame" and body.get_instance_id() == _in_body and body.model_scale == _in_ms and fit_ref == _in_fit and sw_ref == _in_sw and al_ref == _in_al and cm == _in_cm and xr == _in_xr and armfit == _in_arm and wfid == _in_wf:
 		return false
+	var resized: bool = body.get_instance_id() == _in_body and (body.model_scale != _in_ms or fit_ref != _in_fit) and _fault != "refit-no-emit" # the same body refit to a new size (the desktop's mirror must follow)
 	_scale_stale = false
-	_in_key = key
+	_in_body = body.get_instance_id()
+	_in_ms = body.model_scale
+	_in_fit = body.fit_ref
+	_in_sw = body.shoulder_w_ref
+	_in_al = body.arm_len_ref
+	_in_cm = cm
+	_in_xr = xr
+	_in_arm = armfit
+	_in_wf = wfid
 	if _fault == "arm-fit-bone-scale":
 		for l in body.limbs:
 			l.fault_bone_scale = true
@@ -270,7 +308,7 @@ func _recompute_scale() -> bool:
 		for l in body.limbs:
 			l.fault_extra_identity = true
 	scale_recalcs += 1
-	var changed := false
+	var changed := resized
 	var k := FitScale.world_scale(body.native_eye_height(), cm)
 	if _fault == "scale-live-head" and tracking.has("head"): # the old behaviour: the live head decides
 		k = FitScale.world_scale(body.native_eye_height(), maxf((tracking["head"] as Transform3D).origin.y, 0.5) * 100.0)

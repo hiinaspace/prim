@@ -154,6 +154,12 @@ impl PrimMenu {
         self.reports.worlds = if worlds_json.is_empty() { None } else { Some(parse("worlds", &worlds_json)) };
     }
 
+    /// The client's avatar list, the one on the pedestal and the one worn (`avatars_json` is prim-view's `AvatarsInfo`).
+    #[func]
+    fn sync_avatars(&mut self, avatars_json: GString) {
+        self.reports.avatars = if avatars_json.is_empty() { None } else { Some(parse("avatars", &avatars_json)) };
+    }
+
     /// Replace every report at once and freeze the clock at the reports' own time: the headless
     /// tests' way to show one fixture state.
     #[func]

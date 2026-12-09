@@ -138,6 +138,9 @@ pub struct RoomInfo {
     pub phase: String,
     /// Pending, and the request is a join (not a host).
     pub joining: bool,
+    /// This is the implicit room of one a `--solo` session founded (not one you made or joined):
+    /// there is nothing to leave, and another room can be joined from it.
+    pub implicit: bool,
     /// "open", "closed", ... as the room reports.
     pub lifecycle: String,
     pub attached: bool,
@@ -253,6 +256,36 @@ pub struct WorldsInfo {
     pub status: String,
 }
 
+/// One avatar this client can wear (local to this client; nothing here travels to peers).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default)]
+pub struct AvatarEntry {
+    pub id: String,
+    /// The file or folder stem, already cleaned for display.
+    pub name: String,
+    /// One short line: size, sidecar.
+    pub detail: String,
+    /// "" (nothing yet), "loading" (its preview is being made), "ready" (its preview is showing or can show) or
+    /// "failed" (the loader refused it; the reason is in the notice while it is the selected one).
+    pub state: String,
+}
+
+/// The avatar list, the selected entry (previewed) and the worn one. None: this client has no avatar
+/// list, and the page is absent.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default)]
+pub struct AvatarsInfo {
+    pub entries: Vec<AvatarEntry>,
+    /// The entry whose preview is on the pedestal ("" when none).
+    pub selected: String,
+    /// The entry the local body wears now.
+    pub worn: String,
+    /// One line for the notice slot: "Loading X... 2 s", why a load or a swap failed, or "".
+    pub status: String,
+    /// One line about where avatars go, when the list is only the default.
+    pub hint: String,
+}
+
 /// Everything the owners last said, with when. `now_ms` is the host's monotonic clock.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
 #[serde(default)]
@@ -274,6 +307,8 @@ pub struct Reports {
     pub fit: Option<FitInfo>,
     /// None: this client has no world list, and the worlds page is absent.
     pub worlds: Option<WorldsInfo>,
+    /// None: this client has no avatar list, and the avatars page is absent.
+    pub avatars: Option<AvatarsInfo>,
     /// What this host cannot do yet, by name: "devices", "media_volume", "voice_volume",
     /// "person_volume". Those controls are shown off, with the reason.
     pub unwired: Vec<String>,
@@ -365,6 +400,7 @@ pub enum Tab {
     Theater,
     Fit,
     Worlds,
+    Avatars,
 }
 
 impl Tab {
@@ -376,6 +412,7 @@ impl Tab {
             Tab::Theater => "theater",
             Tab::Fit => "fit",
             Tab::Worlds => "worlds",
+            Tab::Avatars => "avatars",
         }
     }
 }
@@ -509,5 +546,9 @@ pub enum Intent {
     FitArmFit { on: bool },
     /// Show this world (local to this client).
     WorldChoose { id: String },
+    /// Show this avatar on the pedestal beside the menu (not worn yet).
+    AvatarSelect { id: String },
+    /// Wear this avatar (the selected one, once its preview is ready).
+    AvatarWear { id: String },
 }
 

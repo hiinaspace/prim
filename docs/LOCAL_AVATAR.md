@@ -6,7 +6,7 @@ or private avatars stay on your machine, never in the tree, a bundle or a packag
     PRIM_AVATAR=/path/to/avatar-folder-or-file.vrm  prim ...        # or {"path": "..."} in local_avatar.json
     PRIM_AVATAR_REMOTE=same                                          # builds with a debug native library only: draw the other windows' members with it
 
-The path is a `.vrm` file or a folder holding one. Optional files beside the VRM:
+The path is a `.vrm` file, a folder holding one, or (for the menu's Avatars page) a folder of avatars. Optional files beside the VRM:
 
 - `<name>.prim.json` (or `prim.json`): the lilToon material sidecar from the avatar exporter. With it the avatar gets
   liltoon-godot toon materials and its own eye point. Texture paths inside it are relative to its folder (`tex/`).
@@ -36,3 +36,23 @@ With `PRIM_AVATAR_REMOTE=same` a second window on the same machine draws everyon
 
 `tools/test-avatar-rig.py` checks how an avatar maps onto the body solver, headless, no headset
 (`--avatar PATH` for a local one); `tools/test-avatar-local.py` checks the limits above with generated fixtures.
+
+## The Avatars page
+
+With PRIM_AVATAR (or `local_avatar.json`) naming a folder of avatars, the menu's Avatars page lists the built-in sample avatar
+first and then every `.vrm` in that folder and every `.vrm` directly inside each of its sub-folders (one level; nothing
+deeper; links are skipped; at most 200). A loose `<name>.vrm` takes `<name>.prim.json` beside it; an avatar in its own folder
+takes the sidecar the single-avatar rules above find. Listing reads names and file sizes only: no avatar is parsed or loaded
+until you pick it. Names are the file or folder name cleaned for display (printable characters, at most 40); an empty or
+missing folder shows only the sample avatar and a one-line hint about where avatars go.
+
+Picking an entry (not wearing it yet) loads it on a worker thread under every limit above and shows it on a slowly turning
+pedestal beside the menu (a panel on the desktop, a quad next to the menu panel in the headset). The pedestal's picture is
+drawn by a camera of its own in a world of its own and exists only while the page is open. "Wear this avatar" swaps your
+body in place at your eye height, using what the preview already loaded. A refused avatar (too big, not a VRM, a rig the
+body cannot use) shows the loader's fixed reason and your current avatar stays on. The avatar you wear is remembered per
+profile (`prim-avatar.json` beside `prim-menu.json`) and worn at the next start; one that has gone from the folder, or no
+longer loads, gives the sample avatar and a notice. Nothing about this travels to peers.
+
+`tools/test-avatars.py` is the headless oracle for the page (generated fixtures, faults that turn each check red);
+`tools/test-avatars-shots.py` renders the pictures and checks the turntable's own image.

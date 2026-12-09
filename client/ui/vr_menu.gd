@@ -96,6 +96,11 @@ var _hovering := false
 var _hover_surf: Surf
 var summons := 0 # how many times it has been placed (tests)
 var _k := 1.0 # the world scale of the tracked space now (the origin's): the menu, keyboard and laser are drawn k times as big and as far, so they look the same to the person whatever the avatar's size
+## The Avatars page's turntable: a second quad beside the menu quad (a child of it, so it goes where the menu goes). Plain
+## geometry in the room like the menu, not a composition layer; it takes no pointer.
+var preview_quad: MeshInstance3D
+const PREVIEW_SHARE := 0.42 # of the menu's width
+const PREVIEW_GAP := 0.012
 
 
 func setup(r, p, owner_menu) -> void:
@@ -326,6 +331,7 @@ func _live() -> Array:
 
 
 func _process(_dt: float) -> void:
+	_sync_preview()
 	if rig == null or rig.xr_camera == null:
 		return
 	_follow_scale()
@@ -338,6 +344,37 @@ func _process(_dt: float) -> void:
 			kb.close() # the page changed under it
 	_pointers()
 	_buttons()
+
+
+## The turntable's quad exists only while the Avatars page has a preview and the menu is open: made when it is wanted (a mesh and a
+## material), freed when it is not. It is a child of the menu quad, so it goes where the menu goes.
+func _sync_preview() -> void:
+	var a = panel.avatars if panel != null else null
+	var on: bool = open and a != null and a.preview != null and quad != null
+	if not on:
+		if preview_quad != null:
+			preview_quad.free()
+			preview_quad = null
+		return
+	if preview_quad == null:
+		preview_quad = MeshInstance3D.new()
+		preview_quad.name = "AvatarPreviewQuad"
+		var pq := QuadMesh.new()
+		pq.size = Vector2(WIDTH_M * PREVIEW_SHARE, (quad.mesh as QuadMesh).size.y)
+		preview_quad.mesh = pq
+		var pm := StandardMaterial3D.new()
+		pm.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+		pm.texture_filter = BaseMaterial3D.TEXTURE_FILTER_LINEAR
+		pm.no_depth_test = true
+		pm.render_priority = 10
+		preview_quad.material_override = pm
+		preview_quad.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		preview_quad.position = Vector3(WIDTH_M * (0.5 + PREVIEW_GAP + PREVIEW_SHARE * 0.5), 0.0, 0.0)
+		quad.add_child(preview_quad)
+	var m := preview_quad.material_override as StandardMaterial3D
+	var t: Texture2D = a.preview.texture()
+	if m.albedo_texture != t:
+		m.albedo_texture = t
 
 
 func _field_present(id: String) -> bool:

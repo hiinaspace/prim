@@ -115,7 +115,7 @@ def godot_bin():
 
 def run(label, avatar=None, scramble=None, fault=""):
     out = OUT / f"{label}.json"
-    cmd = [godot_bin(), "--headless", "--fixed-fps", "60", "--audio-driver", "Dummy", "--path", str(Path(a.bundle) / "client"),
+    cmd = [godot_bin(), "--headless", "--xr-mode", "off", "--fixed-fps", "60", "--audio-driver", "Dummy", "--path", str(Path(a.bundle) / "client"),
            "-s", "res://avatar/rig_probe.gd", "--", "--out", str(out)]
     if avatar:
         cmd += ["--avatar", avatar]

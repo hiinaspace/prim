@@ -42,6 +42,7 @@ pub fn test_hook(name: &str) -> Option<std::ffi::OsString> {
 mod daemon;
 mod lifecycle;
 mod procs;
+mod solo;
 pub mod tray;
 mod voice;
 mod window;
@@ -71,6 +72,10 @@ pub struct Options {
     /// client is this session's child; without it a window is only ever one that started
     /// itself and reports in.
     pub client: Option<ClientLaunch>,
+    /// Keep you in a room of your own: found a private one at start, and found it again whenever
+    /// you are in none (after Leave, Cancel, or a join that failed). The solo room listens on
+    /// loopback only and is opened to the network by the first invite (`prim room found --closed`).
+    pub solo: bool,
 }
 
 pub(crate) struct State {
@@ -79,6 +84,48 @@ pub(crate) struct State {
     pub voice: Voice,
     pub window: Window,
     pub quit: bool,
+    /// A quit has been decided, though its effects may not all have run yet (the room is left on a
+    /// thread of its own first). Set under the same lock as the decision, before the lock is
+    /// dropped or anything is dispatched, so nothing started after that point can outlive it: the
+    /// refound path checks this, not only `quit`.
+    pub quit_wanted: bool,
+    /// The state directory of the implicit room, made by this process in this run and removed by
+    /// it (at the next refound, when a join replaces it, and at exit). Never a computed path.
+    pub solo_dir: Option<solo::Dir>,
+    /// See [`Options::solo`]: the session keeps you in a room. A property of the SESSION.
+    pub solo: bool,
+    /// The room running now is the implicit one this session founded for you (closed until the
+    /// first invite). A property of the CURRENT ROOM: false once you are in any other room, and
+    /// false while there is none.
+    pub implicit: bool,
+    /// When the implicit room is next founded, and how long to wait after the next attempt.
+    pub refound: Refound,
+    /// Why the last room joined from the implicit room was refused (kept so a window that was
+    /// hidden at the time can still say so); cleared when another room starts.
+    pub refusal: String,
+}
+
+/// The one backoff every refound path goes through (spawn error, occupied socket, a daemon that
+/// dies at once, a refused join): 0.4 s, doubling to 5 s; back to 0.4 s after a room has been up
+/// 10 s. The very first founding has no wait.
+pub(crate) struct Refound {
+    delay: Duration,
+    next_at: Option<Instant>,
+    up_since: Option<Instant>,
+}
+
+const REFOUND_BASE: Duration = Duration::from_millis(400);
+const REFOUND_CAP: Duration = Duration::from_secs(5);
+const REFOUND_STABLE: Duration = Duration::from_secs(10);
+
+impl Refound {
+    pub(crate) fn new() -> Refound {
+        Refound { delay: Duration::ZERO, next_at: None, up_since: None }
+    }
+    /// The next wait after an attempt.
+    fn grow(&mut self) {
+        self.delay = if self.delay.is_zero() { REFOUND_BASE } else { (self.delay * 2).min(REFOUND_CAP) };
+    }
 }
 
 /// The handle the control socket, the tray and tests share.
@@ -102,7 +149,42 @@ impl Control {
         {
             let mut s = self.lock();
             let sock = s.room_socket.clone();
-            s.room.start(kind, args, &sock)?;
+            let mut start = true;
+            // An Invite may have been sent (by this window or another client) that the supervise
+            // tick has not seen yet: ask the daemon, so a request never replaces an invited room.
+            if s.solo && s.implicit && matches!(s.room.phase(), "starting" | "up") && s.room.sync_promoted(&sock) {
+                forget_implicit(&mut s);
+            }
+            if s.solo && s.implicit && matches!(s.room.phase(), "starting" | "up") {
+                // The room running is the implicit one, which nobody asked for.
+                match &kind {
+                    // Hosting a room is what it already is: wait for that one.
+                    RoomKind::Found { .. } => start = false,
+                    // Joining or resuming replaces it, but only a target that can be joined is
+                    // allowed to cost it: a malformed token or an unknown room changes nothing.
+                    RoomKind::Join(_) | RoomKind::Resume(_) => {
+                        solo::check_target(&kind, &args)?;
+                        s.room.leave_and_stop(&sock);
+                        s.voice.stop_at(&sock);
+                        s.implicit = false;
+                        if let Some(d) = s.solo_dir.take() {
+                            d.remove();
+                        }
+                    }
+                }
+            } else if s.solo && s.implicit {
+                // The implicit room failed to start or has gone: whatever is asked replaces it.
+                if matches!(kind, RoomKind::Join(_) | RoomKind::Resume(_)) {
+                    solo::check_target(&kind, &args)?;
+                }
+                s.implicit = false;
+            }
+            if start {
+                s.refusal.clear();
+            }
+            if start {
+                s.room.start(kind, args, &sock)?;
+            }
         }
         let deadline = Instant::now() + Duration::from_secs(26);
         loop {
@@ -251,7 +333,9 @@ impl Control {
         let out = s.window.apply(Event::Close);
         sync_surface(&mut s);
         if out.rest.contains(&Effect::LeaveRoom) {
-            // A close with no tray: say so now, finish on our own thread.
+            // A close with no tray: say so now, finish on our own thread. The quit is decided
+            // here, under this lock: nothing may be founded between now and the worker's turn.
+            s.quit_wanted = true;
             let st = status_of(&s);
             println!("window closed with no tray; leaving the room and quitting");
             drop(s);
@@ -320,8 +404,13 @@ impl Control {
     /// Leave and quit on the session's own thread and answer at once: a front end that is about
     /// to exit (window closed, no tray) must not be what the shutdown waits on.
     pub fn leave_and_quit_later(&self) -> SessionStatus {
-        // The reply is built first: the worker holds the state lock for the whole leave.
-        let st = self.status();
+        // The reply is built first: the worker holds the state lock for the whole leave. The quit
+        // is decided in the same locked step, so no tick can start a room before the worker runs.
+        let st = {
+            let mut s = self.lock();
+            s.quit_wanted = true;
+            status_of(&s)
+        };
         println!("window or tray asked to leave and quit");
         let c = self.clone();
         match std::thread::Builder::new().name("leave-quit".into()).spawn(move || {
@@ -377,6 +466,7 @@ fn quit_locked(s: &mut State) {
     s.voice.stop_at(&sock);
     s.room.stop(&sock);
     s.quit = true;
+    s.quit_wanted = true;
 }
 
 fn status_of(s: &State) -> SessionStatus {
@@ -392,6 +482,9 @@ fn status_of(s: &State) -> SessionStatus {
         tray_live: s.window.life().tray,
         window: WindowStatus { quitting: s.quit, ..s.window.status() },
         version: prim_client::PACKAGE_VERSION.to_string(),
+        solo: s.implicit && matches!(s.room.phase(), "starting" | "up"),
+        solo_mode: s.solo,
+        refusal: s.refusal.clone(),
     }
 }
 
@@ -402,6 +495,7 @@ pub(crate) fn tick(s: &mut State) {
     }
     let sock = s.room_socket.clone();
     s.room.poll(&sock);
+    solo_tick(s);
     let room_up = s.room.phase() == "up";
     sync_surface(s);
     s.voice.poll(room_up, &sock);
@@ -484,7 +578,19 @@ pub fn run(opts: Options) -> Result<()> {
         // serving windows that come from elsewhere (`prim play`, run-client, pair, tests).
         window: Window::new(opts.client.clone(), opts.room_socket.clone(), opts.client.is_none()),
         quit: false,
+        quit_wanted: false,
+        solo_dir: None,
+        solo: opts.solo,
+        implicit: false,
+        refound: Refound::new(),
+        refusal: String::new(),
     }));
+    if opts.solo {
+        // The room is starting before anyone can ask whether there is one (the window is told
+        // "a room is up" while it starts, so it never shows a host/join screen).
+        let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
+        solo_tick(&mut s);
+    }
     let control = Control { state: state.clone() };
     println!("session {} on {}", std::process::id(), ctl_path.display());
     {
@@ -528,6 +634,11 @@ pub fn run(opts: Options) -> Result<()> {
     }
     tray::stop();
     let _ = prim_sys::ipc::unlink(&ctl_path);
+    // The solo room's daemon has been stopped by now; its state is not kept. Only the directory
+    // this run made is removed.
+    if let Some(d) = control.lock().solo_dir.take() {
+        d.remove();
+    }
     Ok(())
 }
 
@@ -620,5 +731,149 @@ fn handle(c: &Control, req: SessionRequest, peer: Option<u32>) -> Result<Session
         Quit => Ok(c.quit()),
         LeaveQuit => Ok(c.leave_and_quit_later()),
         QuitIfWindowless => Ok(c.quit_if_windowless()),
+    }
+}
+
+/// The room running stops being the disposable implicit one (it was invited from and is kept):
+/// the session behaves as on main for it, and the runtime directory it made is no longer used.
+fn forget_implicit(s: &mut State) {
+    s.implicit = false;
+    if let Some(d) = s.solo_dir.take() {
+        d.remove();
+    }
+}
+
+/// A solo session is never without a room: found the implicit one when there is none and none is
+/// starting. Every path that finds the session roomless (first start, Leave, Cancel, a failed or
+/// refused join, a daemon that died, a spawn error) comes through here and waits the same backoff.
+fn solo_tick(s: &mut State) {
+    if !s.solo || s.quit || s.quit_wanted {
+        return;
+    }
+    let now = Instant::now();
+    match s.room.phase() {
+        "starting" | "up" => {
+            // The daemon says the room was invited from: it is kept like any room from now on.
+            // Learnt from its status, not from who sent the Invite.
+            if s.implicit && s.room.promoted() {
+                forget_implicit(s);
+            }
+            // A join that its inviter refused: the supervisor returns to the implicit room itself,
+            // so it happens with the window hidden too. The window gets a moment to read why.
+            if s.room.kind_name() == "join" && !s.implicit {
+                if let Some(why) = s.room.refused() {
+                    if s.room.refused_for() >= Duration::from_millis(1500) {
+                        s.refusal = why;
+                        let sock = s.room_socket.clone();
+                        s.room.stop(&sock);
+                        s.voice.stop_at(&sock);
+                        return;
+                    }
+                }
+            }
+            s.refound.next_at = None;
+            if s.room.phase() == "up" {
+                let since = *s.refound.up_since.get_or_insert(now);
+                if now.duration_since(since) >= REFOUND_STABLE {
+                    s.refound.delay = REFOUND_BASE;
+                }
+            }
+            return;
+        }
+        _ => {}
+    }
+    s.implicit = false;
+    s.refound.up_since = None;
+    let at = *s.refound.next_at.get_or_insert(now + s.refound.delay);
+    if now < at {
+        return;
+    }
+    s.refound.next_at = None;
+    s.refound.grow();
+    let sock = s.room_socket.clone();
+    // The previous implicit room's directory is released before another is made.
+    if let Some(d) = s.solo_dir.take() {
+        d.remove();
+    }
+    let dir = match solo::create() {
+        Ok(d) => d,
+        Err(e) => {
+            // No private directory, no room: it is tried again after the backoff.
+            eprintln!("session: could not make a state directory for a solo room: {e}");
+            return;
+        }
+    };
+    let args = vec!["--closed".to_string(), format!("--state-dir={}", dir.path().display())];
+    match s.room.start(RoomKind::Found { name: String::new() }, args, &sock) {
+        Ok(()) => {
+            s.implicit = true;
+            s.solo_dir = Some(dir);
+        }
+        Err(e) => {
+            eprintln!("session: could not found a solo room: {e}");
+            dir.remove();
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    /// A solo session with nothing running and a founding that is due now: the state a supervise
+    /// tick finds between "a quit was decided" and "the worker performs it".
+    fn due_control() -> Control {
+        let sock = std::env::temp_dir().join(format!("prim-session-test-{}.sock", std::process::id()));
+        Control {
+            state: Arc::new(Mutex::new(State {
+                room_socket: sock.clone(),
+                room: Room::new(),
+                voice: Voice::new(false),
+                window: Window::new(None, sock, true),
+                quit: false,
+                quit_wanted: false,
+                solo_dir: None,
+                solo: true,
+                implicit: false,
+                refound: Refound::new(),
+                refusal: String::new(),
+            })),
+        }
+    }
+
+    /// A tick at this instant would found a room if it were allowed to. It is not, so nothing is
+    /// made: no daemon starts and no directory is created.
+    fn assert_no_refound(c: &Control) {
+        let mut s = c.lock();
+        s.refound.next_at = Some(Instant::now() - Duration::from_secs(1));
+        solo_tick(&mut s);
+        assert_eq!(s.room.phase(), "none", "a room was founded after the quit was requested");
+        assert!(s.solo_dir.is_none(), "a state directory was made after the quit was requested");
+    }
+
+    #[test]
+    fn a_tick_in_a_quit_that_has_been_decided_founds_nothing() {
+        let c = due_control();
+        c.lock().quit_wanted = true;
+        assert_no_refound(&c);
+    }
+
+    #[test]
+    fn leave_and_quit_decides_the_quit_before_its_worker_runs() {
+        let c = due_control();
+        // The call returns with the decision already made under the lock; the worker (which may
+        // not have run yet, or may hold the lock) is not what the decision waits on.
+        let _ = c.leave_and_quit_later();
+        assert!(c.lock().quit_wanted);
+        assert_no_refound(&c);
+    }
+
+    #[test]
+    fn a_close_with_no_tray_decides_the_quit_before_the_lock_is_dropped() {
+        std::env::set_var("PRIM_SESSION_HIDE_FROM_ANY", "1");
+        let c = due_control();
+        c.hide_window(None).unwrap();
+        assert!(c.lock().quit_wanted);
+        assert_no_refound(&c);
     }
 }
