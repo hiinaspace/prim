@@ -82,6 +82,9 @@ func _go() -> void:
 	_judge(tex)
 	var panel: Control = app.menu._pv
 	_check("the turntable panel is beside the menu window, inside the screen", panel != null and panel.visible and panel.position.x >= app.menu.voice_panel.position.x + app.menu.voice_panel.size.x and panel.position.x + panel.size.x <= float(shot_b.get_width()) + 1.0, {"panel": [panel.position.x, panel.size.x] if panel != null else []})
+	if OS.get_environment("AVATAR_SHOTS_MODE") == "preview": # the quit-hang loop's arm that previews and does not wear
+		_finish()
+		return
 	var old = app.local_body.body
 	extra["job_ms"] = picker.last_job_ms
 	extra["thread_model"] = ProjectSettings.get_setting("rendering/driver/threads/thread_model", "unset")
@@ -147,4 +150,6 @@ func _finish() -> void:
 	f.store_string(JSON.stringify({"checks": checks, "failures": fails, "fault": OS.get_environment("PRIM_FAULT"), "extra": extra}, "  "))
 	f.close()
 	print("avatar-shots: done, failures=%d" % fails)
+	if OS.get_environment("AVATAR_SHOTS_HOLD") == "1": # the quit-hang loop closes the window from outside and times the exit
+		return
 	get_tree().quit(1 if fails else 0)

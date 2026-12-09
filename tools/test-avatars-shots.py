@@ -30,6 +30,9 @@ ap.add_argument("--godot")
 ap.add_argument("--bundle", default=str(ROOT))
 ap.add_argument("--out", default=None)
 ap.add_argument("--mesa", default=os.environ.get("PRIM_MESA"))
+ap.add_argument("--loop", type=int, default=0, help="slow diagnostic mode: N start-then-quit runs, counting clients that do not exit (see below)")
+ap.add_argument("--arm", choices=["none", "preview", "wear"], default="none", help="with --loop: none = plain client, preview = the Avatars page open with a preview, wear = previewed and worn")
+ap.add_argument("--gdb", action="store_true", help="with --loop: run the client under gdb; a client still alive after the wait gets SIGINT and its backtraces go to gdb.log")
 a = ap.parse_args()
 BUNDLE = Path(a.bundle).resolve()
 OUT = fresh_out(a.out, "prim-avatars-shots-")  # fresh mkdtemp, or an empty directory of yours; this script never removes it
@@ -209,4 +212,90 @@ def main():
         cleanup(penv)
 
 
+def close_window():
+    """Close the client's window from outside, as a user would (the compositor sends the close request)."""
+    e = dict(os.environ, XDG_RUNTIME_DIR=str(RT / "run"))
+    socks = glob.glob(str(RT / "run/sway-ipc.*.sock"))
+    if socks:
+        e["SWAYSOCK"] = socks[0]
+    subprocess.run(["swaymsg", "kill"], env=e, capture_output=True, timeout=20, stdin=subprocess.DEVNULL, preexec_fn=die_with_parent)
+
+
+def loop_once(i):
+    """One start-then-quit run of the chosen arm. Returns ("ok", seconds to exit) or ("hung", wait) or ("fail", why)."""
+    global RT, OUT
+    RT = Path(tempfile.mkdtemp(prefix="avatshots-"))
+    procs.clear()
+    OUT = LOOP_OUT / f"{a.arm}-{i:02d}"
+    OUT.mkdir()
+    env = private_env()
+    penv = dict(env)
+    penv.update(PRIM_SOCKET=str(RT / "room.sock"), PRIM_BIN=str(prim), PRIM_NAME="avatshots")
+    try:
+        spawn("session", [prim, "session", "--socket", penv["PRIM_SOCKET"], "--no-voice"], penv)
+        for _ in range(100):
+            if (RT / "session.sock").exists():
+                break
+            time.sleep(0.1)
+        else:
+            return "fail", "no session daemon"
+        genv = dict(penv)
+        genv["WAYLAND_DISPLAY"] = display(env)
+        genv["PRIM_AVATAR"] = str(avatar_fixtures.make(BUNDLE, RT / "avatars"))
+        argv = [godot_bin(), "--display-driver", "wayland", "--audio-driver", "Dummy", "--path", BUNDLE / "client", "--xr-mode", "off",
+                "--max-fps", "30", "--resolution", "1280x720", "--", "--desktop", "--name", "avatshots", "--no-publish"]
+        if a.arm != "none":
+            argv += ["--avatar-test", "avatars", "--test-dir", OUT]
+            genv["AVATAR_SHOTS_HOLD"] = "1"
+            genv["AVATAR_SHOTS_MODE"] = "preview" if a.arm == "preview" else ""
+        if a.gdb:
+            argv = ["gdb", "-batch", "-ex", "set pagination off", "-ex", "set debuginfod enabled off", "-ex", "run", "-ex", "thread apply all bt 30", "-ex", "kill", "--args"] + argv
+        p = spawn("godot", argv, genv)
+        if a.arm == "none":
+            time.sleep(35 if a.gdb else 25)
+        else:
+            end = time.time() + 300
+            while time.time() < end and not (OUT / "avatars.report.json").exists() and p.poll() is None:
+                time.sleep(0.5)
+            if not (OUT / "avatars.report.json").exists():
+                return "fail", "no report"
+            time.sleep(2)
+        if p.poll() is not None:
+            return "fail", f"the client was gone before the window was closed (rc={p.returncode})"
+        close_window()
+        t0 = time.time()
+        try:
+            p.wait(QUIT_WAIT)
+            return "ok", time.time() - t0
+        except subprocess.TimeoutExpired:
+            note_threads(p.pid if not a.gdb else int(subprocess.run(["pgrep", "-P", str(p.pid)], capture_output=True, text=True).stdout.split()[0]))
+            if a.gdb:  # the inferior is stopped by SIGINT: gdb then prints every thread's backtrace and kills it
+                inf = subprocess.run(["pgrep", "-P", str(p.pid)], capture_output=True, text=True).stdout.split()
+                for pid in inf:
+                    os.kill(int(pid), signal.SIGINT)
+                try:
+                    p.wait(120)
+                except subprocess.TimeoutExpired:
+                    pass
+            return "hung", QUIT_WAIT
+    finally:
+        cleanup(penv)
+
+
+def loop():
+    res = []
+    for i in range(a.loop):
+        r = loop_once(i)
+        print(f"{a.arm} run {i:02d}: {r[0]} {r[1] if isinstance(r[1], str) else '%.1f s' % r[1]}", flush=True)
+        res.append(r)
+    hung = sum(1 for r in res if r[0] == "hung")
+    bad = sum(1 for r in res if r[0] == "fail")
+    print(f"ARM {a.arm}: {len(res)} runs, {hung} hung past {QUIT_WAIT} s, {bad} could not be judged; out={LOOP_OUT}")
+    return 1 if (hung or bad) else 0
+
+
+if a.loop:
+    LOOP_OUT = OUT
+    shutil.rmtree(RT, ignore_errors=True)
+    sys.exit(loop())
 sys.exit(main())
