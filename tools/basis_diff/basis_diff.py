@@ -27,6 +27,10 @@ CHILD = {
 }
 
 
+IDENT_BONES = ["Hips", "Spine", "Chest", "Neck", "Head", "LeftUpperArm", "LeftLowerArm", "LeftHand", "RightUpperArm", "RightLowerArm", "RightHand",
+               "LeftUpperLeg", "LeftLowerLeg", "LeftFoot", "RightUpperLeg", "RightFoot"]
+
+
 def sub(a, b):
     return [x - y for x, y in zip(a, b)]
 
@@ -149,6 +153,25 @@ def main():
             md.append(f"| {pp['name']} | {tdiff[0]:.0f} / {tdiff[1]:.0f} | {pe[0]:.0f} / {pe[1]:.0f} | {oe[0]:.0f} / {oe[1]:.0f} | {hd:.0f} |")
             sc["poses"].append({"name": pp["name"], "target_diff_mm": tdiff, "prim_hand_err_mm": pe, "other_hand_err_mm": oe, "bones": rows})
         sc["bones"] = worst
+        # identity check: the "identity" pose puts the devices where each model's own rest T-pose has its eye and hands,
+        # so a faithful harness reproduces that rest pose. The error here is the harness or solver's, not the input's.
+        ip, io = [x for x in ps["poses"] if x["name"] == "identity"], opos.get("identity")
+        if ip and io:
+            chk = {}
+            for n in IDENT_BONES:
+                if n in ip[0]["bones"] and n in ps["rest"] and n in io["bones"] and n in os_["rest"]:
+                    def rel(b, r, bone):  # offset of this bone from the head, in the posed and the rest skeleton
+                        return norm(sub(sub(b[bone]["p"], b["Head"]["p"]), sub(r[bone]["p"], r["Head"]["p"]))) * 1000
+                    chk[n] = {"prim_mm": norm(sub(ip[0]["bones"][n]["p"], ps["rest"][n]["p"])) * 1000,
+                              "other_mm": norm(sub(io["bones"][n]["p"], os_["rest"][n]["p"])) * 1000,
+                              "prim_headrel_mm": rel(ip[0]["bones"], ps["rest"], n), "other_headrel_mm": rel(io["bones"], os_["rest"], n)}
+            sc["identity_check"] = chk
+            md.append("\nIdentity check (each side's solved pose vs its own rest pose, mm):\n")
+            md.append("Absolute, then relative to the head (a body may legitimately sit shifted under the eyes):\n")
+            md.append("| bone | Prim | " + a.other_name + " | Prim head-rel | " + a.other_name + " head-rel |")
+            md.append("|---|---|---|---|---|")
+            for n, v in chk.items():
+                md.append(f"| {n} | {v['prim_mm']:.0f} | {v['other_mm']:.0f} | {v['prim_headrel_mm']:.0f} | {v['other_headrel_mm']:.0f} |")
         order = sorted(worst.items(), key=lambda kv: -kv[1]["pos_mm"])
         md.append(f"\nWorst bones by position (top {a.top}); worst over this user's poses:\n")
         md.append("| bone | pos mm | head-relative mm | direction deg | rotation-from-rest deg | worst pose |")

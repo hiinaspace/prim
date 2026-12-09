@@ -124,11 +124,15 @@ func _run() -> void:
 			return
 		var sc := {"user": user["name"], "poses": []}
 		var first := true
+		var first_head_p: Array = []
+		var first_head_q: Array = []
 		for p in input["poses"]:
 			if p["user"] != user["name"]:
 				continue
 			var head := _tf(p["head_p"], p["head_q"])
 			if first:
+				first_head_p = p["head_p"]
+				first_head_q = p["head_q"]
 				cam.global_transform = head
 			lb.script_override = {"head": head, "left": _tf(p["left_p"], p["left_q"]), "right": _tf(p["right_p"], p["right_q"]),
 				"flags": flags_all, "curls": PackedFloat32Array([0, 0, 0, 0, 0, 0, 0, 0, 0, 0])}
@@ -145,6 +149,24 @@ func _run() -> void:
 			var ht: Transform3D = body.head_target.global_transform
 			sc["poses"].append({"name": p["name"], "targets": {"head": _v(ht.origin), "left_hand": _v(tl.origin), "right_hand": _v(tr.origin),
 				"left_hand_rot": _q(tl), "right_hand_rot": _q(tr)}, "bones": _bones()})
+		# identity pose: devices placed exactly where this model's own rest T-pose puts its eye and hands, so a faithful
+		# solve reproduces the rest pose (the harness check; its error is the solver's, not the input's)
+		var rest: Dictionary = sc["rest"]
+		var head_id := _tf(first_head_p, first_head_q)
+		var grips := []
+		for side in [["LeftHand", true, 1.0], ["RightHand", false, -1.0]]:
+			var rt := _tf(rest[side[0]]["p"], rest[side[0]]["q"])
+			var perm := Basis(Vector3.BACK * side[2], Vector3.DOWN, Vector3.RIGHT * side[2])
+			var gb := rt.basis * perm.inverse()
+			grips.append(Transform3D(gb, rt.origin - gb.y * 0.06))
+		lb.script_override = {"head": head_id, "left": grips[0], "right": grips[1], "flags": flags_all,
+			"curls": PackedFloat32Array([0, 0, 0, 0, 0, 0, 0, 0, 0, 0])}
+		cam.global_transform = head_id
+		await _frames(90)
+		var itl: Transform3D = body.hand_targets[0].global_transform
+		var itr: Transform3D = body.hand_targets[1].global_transform
+		sc["poses"].append({"name": "identity", "targets": {"head": _v(body.head_target.global_transform.origin), "left_hand": _v(itl.origin), "right_hand": _v(itr.origin),
+			"left_hand_rot": _q(itl), "right_hand_rot": _q(itr)}, "bones": _bones()})
 		result["scenarios"].append(sc)
 	result["avatar"] = "sample" if not LocalAvatar.choice()["ok"] else "local"
 	var f := FileAccess.open(args["out"], FileAccess.WRITE)
