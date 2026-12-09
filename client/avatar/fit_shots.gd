@@ -207,6 +207,15 @@ func _go() -> void:
 	await _frames(40)
 	await _shot("a2_fit_page_all_on_grip")
 	report["page_grip"] = app.fit.report()
+	# the offset controls with something set: roll and a nudge on the left hand, then the page as it shows them
+	app.fit.set_edit_side("left")
+	app.fit.set_roll(20.0)
+	app.fit.set_nudge("along", 1.5)
+	await _frames(30)
+	await _shot("a3_fit_page_offsets_set")
+	report["page_offsets"] = app.fit.info()
+	app.fit.reset_offsets()
+	await _frames(10)
 	app.menu.set_open(false)
 	await _frames(30)
 	# What the player sees looking at it: their own camera (same layers), tipped down 18 degrees so the whole 2 m quad is on screen.
