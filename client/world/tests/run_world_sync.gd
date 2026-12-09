@@ -256,7 +256,6 @@ func _sync_gate() -> void:
 	var bus_solo := Bus.new()
 	var ms := member(bus_solo, "mm95", inr)
 	ms[0].seed_choice = func(): return "x"
-	await frames()
 	ms[0].set_status(status("mm95", false, false))
 	ms[1].snapshot()
 	await frames()
