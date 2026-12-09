@@ -42,6 +42,7 @@ pub fn test_hook(name: &str) -> Option<std::ffi::OsString> {
 mod daemon;
 mod lifecycle;
 mod procs;
+mod solo;
 pub mod tray;
 mod voice;
 mod window;
@@ -83,10 +84,40 @@ pub(crate) struct State {
     pub voice: Voice,
     pub window: Window,
     pub quit: bool,
-    /// See [`Options::solo`].
+    /// See [`Options::solo`]: the session keeps you in a room. A property of the SESSION.
     pub solo: bool,
-    /// Since when a solo session has had no room and none starting (it founds one after a moment).
-    pub solo_idle: Option<Instant>,
+    /// The room running now is the implicit one this session founded for you (closed until the
+    /// first invite). A property of the CURRENT ROOM: false once you are in any other room, and
+    /// false while there is none.
+    pub implicit: bool,
+    /// When the implicit room is next founded, and how long to wait after the next attempt.
+    pub refound: Refound,
+    /// Why the last room joined from the implicit room was refused (kept so a window that was
+    /// hidden at the time can still say so); cleared when another room starts.
+    pub refusal: String,
+}
+
+/// The one backoff every refound path goes through (spawn error, occupied socket, a daemon that
+/// dies at once, a refused join): 0.4 s, doubling to 5 s; back to 0.4 s after a room has been up
+/// 10 s. The very first founding has no wait.
+pub(crate) struct Refound {
+    delay: Duration,
+    next_at: Option<Instant>,
+    up_since: Option<Instant>,
+}
+
+const REFOUND_BASE: Duration = Duration::from_millis(400);
+const REFOUND_CAP: Duration = Duration::from_secs(5);
+const REFOUND_STABLE: Duration = Duration::from_secs(10);
+
+impl Refound {
+    pub(crate) fn new() -> Refound {
+        Refound { delay: Duration::ZERO, next_at: None, up_since: None }
+    }
+    /// The next wait after an attempt.
+    fn grow(&mut self) {
+        self.delay = if self.delay.is_zero() { REFOUND_BASE } else { (self.delay * 2).min(REFOUND_CAP) };
+    }
 }
 
 /// The handle the control socket, the tray and tests share.
@@ -111,17 +142,29 @@ impl Control {
             let mut s = self.lock();
             let sock = s.room_socket.clone();
             let mut start = true;
-            if s.solo && s.room.phase() != "none" {
-                match kind {
-                    // Hosting a room is what a solo session already is: wait for that one.
-                    RoomKind::Found { .. } if s.room.phase() != "failed" => start = false,
-                    // Joining (or resuming) leaves the room you are in, solo or not; if the new
-                    // room does not come up, the session founds a solo room again (see `tick`).
-                    _ => {
+            if s.solo && s.implicit && matches!(s.room.phase(), "starting" | "up") {
+                // The room running is the implicit one, which nobody asked for.
+                match &kind {
+                    // Hosting a room is what it already is: wait for that one.
+                    RoomKind::Found { .. } => start = false,
+                    // Joining or resuming replaces it, but only a target that can be joined is
+                    // allowed to cost it: a malformed token or an unknown room changes nothing.
+                    RoomKind::Join(_) | RoomKind::Resume(_) => {
+                        solo::check_target(&kind)?;
                         s.room.leave_and_stop(&sock);
                         s.voice.stop_at(&sock);
+                        s.implicit = false;
                     }
                 }
+            } else if s.solo && s.implicit {
+                // The implicit room failed to start or has gone: whatever is asked replaces it.
+                if matches!(kind, RoomKind::Join(_) | RoomKind::Resume(_)) {
+                    solo::check_target(&kind)?;
+                }
+                s.implicit = false;
+            }
+            if start {
+                s.refusal.clear();
             }
             if start {
                 s.room.start(kind, args, &sock)?;
@@ -415,7 +458,9 @@ fn status_of(s: &State) -> SessionStatus {
         tray_live: s.window.life().tray,
         window: WindowStatus { quitting: s.quit, ..s.window.status() },
         version: prim_client::PACKAGE_VERSION.to_string(),
-        solo: s.solo,
+        solo: s.implicit && matches!(s.room.phase(), "starting" | "up"),
+        solo_mode: s.solo,
+        refusal: s.refusal.clone(),
     }
 }
 
@@ -510,9 +555,13 @@ pub fn run(opts: Options) -> Result<()> {
         window: Window::new(opts.client.clone(), opts.room_socket.clone(), opts.client.is_none()),
         quit: false,
         solo: opts.solo,
-        solo_idle: None,
+        implicit: false,
+        refound: Refound::new(),
+        refusal: String::new(),
     }));
     if opts.solo {
+        // Directories a crashed session left (only ever those of positively dead sessions).
+        solo::clean_dead();
         // The room is starting before anyone can ask whether there is one (the window is told
         // "a room is up" while it starts, so it never shows a host/join screen).
         let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
@@ -563,7 +612,7 @@ pub fn run(opts: Options) -> Result<()> {
     let _ = prim_sys::ipc::unlink(&ctl_path);
     if opts.solo {
         // The solo room's daemon has been stopped by now; its state is not kept.
-        let _ = std::fs::remove_dir_all(solo_state_dir());
+        let _ = std::fs::remove_dir_all(solo::state_dir());
     }
     Ok(())
 }
@@ -660,54 +709,54 @@ fn handle(c: &Control, req: SessionRequest, peer: Option<u32>) -> Result<Session
     }
 }
 
-/// How long a solo session has no room before it founds one again. Long enough for a caller that
-/// stops one room and starts another (Leave then Join) to get there first.
-const SOLO_REFOUND_AFTER: Duration = Duration::from_millis(400);
-
-const SOLO_RETRY_AFTER: Duration = Duration::from_secs(5);
-
-/// A solo session is never without a room: found one when there is none and none is starting.
+/// A solo session is never without a room: found the implicit one when there is none and none is
+/// starting. Every path that finds the session roomless (first start, Leave, Cancel, a failed or
+/// refused join, a daemon that died, a spawn error) comes through here and waits the same backoff.
 fn solo_tick(s: &mut State) {
     if !s.solo || s.quit {
         return;
     }
-    if !matches!(s.room.phase(), "none" | "failed") {
-        s.solo_idle = None;
-        return;
-    }
-    let broken = s.room.phase() == "failed" && s.room.kind_name() == "found";
-    let since = *s.solo_idle.get_or_insert_with(Instant::now);
-    // The first room is founded at once. A solo room that itself fails to start is retried only
-    // every few seconds (the program may be missing: no spinning).
-    let wait = if broken { SOLO_RETRY_AFTER } else { SOLO_REFOUND_AFTER };
-    if since.elapsed() < wait && s.room.ever_started() {
-        return;
-    }
-    s.solo_idle = None;
-    let sock = s.room_socket.clone();
-    let dir = solo_state_dir();
-    let _ = std::fs::remove_dir_all(&dir);
-    clean_dead_solo_dirs();
-    let args = vec!["--closed".to_string(), format!("--state-dir={}", dir.display())];
-    if let Err(e) = s.room.start(RoomKind::Found { name: String::new() }, args, &sock) {
-        eprintln!("session: could not found a solo room: {e}");
-    }
-}
-
-/// Where this session's solo room keeps its state: a fresh directory per session, removed when the
-/// room is replaced, so launches do not pile up rooms on disk.
-fn solo_state_dir() -> PathBuf {
-    prim_sys::paths::state_home().join("prim").join("solo").join(std::process::id().to_string())
-}
-
-/// Solo directories of sessions that are gone (a crash or kill left them).
-fn clean_dead_solo_dirs() {
-    let root = prim_sys::paths::state_home().join("prim").join("solo");
-    let Ok(rd) = std::fs::read_dir(&root) else { return };
-    for e in rd.flatten() {
-        let alive = e.file_name().to_str().and_then(|n| n.parse::<u32>().ok()).is_some_and(|p| prim_sys::proc::start_token(p).is_some());
-        if !alive {
-            let _ = std::fs::remove_dir_all(e.path());
+    let now = Instant::now();
+    match s.room.phase() {
+        "starting" | "up" => {
+            // A join that its inviter refused: the supervisor returns to the implicit room itself,
+            // so it happens with the window hidden too. The window gets a moment to read why.
+            if s.room.kind_name() == "join" && !s.implicit {
+                if let Some(why) = s.room.refused() {
+                    if s.room.refused_for() >= Duration::from_millis(1500) {
+                        s.refusal = why;
+                        let sock = s.room_socket.clone();
+                        s.room.stop(&sock);
+                        s.voice.stop_at(&sock);
+                        return;
+                    }
+                }
+            }
+            s.refound.next_at = None;
+            if s.room.phase() == "up" {
+                let since = *s.refound.up_since.get_or_insert(now);
+                if now.duration_since(since) >= REFOUND_STABLE {
+                    s.refound.delay = REFOUND_BASE;
+                }
+            }
+            return;
         }
+        _ => {}
+    }
+    s.implicit = false;
+    s.refound.up_since = None;
+    let at = *s.refound.next_at.get_or_insert(now + s.refound.delay);
+    if now < at {
+        return;
+    }
+    s.refound.next_at = None;
+    s.refound.grow();
+    let sock = s.room_socket.clone();
+    let dir = solo::state_dir();
+    let _ = std::fs::remove_dir_all(&dir); // our own, left by the room before this one
+    let args = vec!["--closed".to_string(), format!("--state-dir={}", dir.display())];
+    match s.room.start(RoomKind::Found { name: String::new() }, args, &sock) {
+        Ok(()) => s.implicit = true,
+        Err(e) => eprintln!("session: could not found a solo room: {e}"),
     }
 }

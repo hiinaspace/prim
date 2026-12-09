@@ -38,13 +38,22 @@ def main() -> int:
     (tmp / "xdg").mkdir()
     (tmp / "run").mkdir()
     sock = tmp / "run/room.sock"
-    env = dict(os.environ) | {
-        "PRIM_BIN": str(prim),
-        "PRIM_SESSION_DAEMON_ARGS": "--relay=none",
+    # Nothing of the real desktop: a scratch HOME and XDG tree, a scratch runtime dir, and none of the
+    # session bus, sound server or audio-config variables (the client runs with the Dummy audio driver).
+    for d in ("home", "config", "cache", "data", "state"):
+        (tmp / d).mkdir()
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("DBUS_", "PULSE_", "PIPEWIRE_", "ALSA_", "XDG_"))}
+    env |= {
+        "HOME": str(tmp / "home"),
+        "XDG_CONFIG_HOME": str(tmp / "config"),
+        "XDG_CACHE_HOME": str(tmp / "cache"),
+        "XDG_DATA_HOME": str(tmp / "data"),
         "XDG_STATE_HOME": str(tmp / "state"),
         "XDG_RUNTIME_DIR": str(tmp / "xdg"),
+        "PRIM_BIN": str(prim),
+        "PRIM_SESSION_DAEMON_ARGS": "--relay=none",
     }
-    env.pop("DBUS_SESSION_BUS_ADDRESS", None)
+    (tmp / "xdg").chmod(0o700)
     session = subprocess.Popen([str(prim), "session", "--no-voice", "--solo", f"--socket={sock}"], env=env,
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, preexec_fn=die_with_parent)
     out = tmp / "report.json"
@@ -53,7 +62,7 @@ def main() -> int:
             if (tmp / "run/session.sock").exists():
                 break
             time.sleep(0.1)
-        cmd = [a.godot, "--headless", "--xr-mode", "off", "--path", "client", "--", "--desktop", "--socket", str(sock),
+        cmd = [a.godot, "--headless", "--audio-driver", "Dummy", "--xr-mode", "off", "--path", "client", "--", "--desktop", "--socket", str(sock),
                "--solo-test", str(out)]
         if a.media:
             cmd += ["--solo-media", a.media]

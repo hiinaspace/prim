@@ -484,7 +484,8 @@ fn a_row_is_about_basis_sized_at_a_76_percent_panel() {
 #[test]
 fn alone_in_a_room_the_page_offers_invite_and_join_not_leave() {
     // The room you start in has nobody else: there is nothing to leave, but another room to join.
-    let r = in_room(1);
+    let mut r = in_room(1);
+    r.room.implicit = true;
     let t = tree(&r, &at_tab(Tab::Room, 0));
     assert!(t.find("room.invite").is_some_and(|n| n.label == "Invite people"));
     assert!(t.find("room.join").is_some() && t.find("room.token").is_some() && t.find("room.paste").is_some());
@@ -495,6 +496,19 @@ fn alone_in_a_room_the_page_offers_invite_and_join_not_leave() {
     let (_, out) = update(ui, &r, Event::Activate { id: "room.join".into() });
     assert_eq!(out, vec![Intent::RoomJoin { token: "prim1abc".into(), name: "Ana".into() }]);
     // With company the page offers Leave instead.
-    let t = tree(&in_room(2), &at_tab(Tab::Room, 0));
+    let mut two = in_room(2);
+    two.room.implicit = true;
+    let t = tree(&two, &at_tab(Tab::Room, 0));
     assert!(t.find("room.leave").is_some() && t.find("room.join").is_none());
+}
+
+#[test]
+fn an_ordinary_room_of_one_keeps_leave_and_offers_no_join() {
+    // A room you made or joined, with nobody else in it yet: Leave as ever, and no Join (the
+    // daemon would refuse it, there is a room already).
+    let r = in_room(1);
+    assert!(!r.room.implicit);
+    let t = tree(&r, &at_tab(Tab::Room, 0));
+    assert!(t.find("room.leave").is_some() && t.find("room.join").is_none() && t.find("room.token").is_none());
+    assert!(t.find("room.invite").is_some());
 }

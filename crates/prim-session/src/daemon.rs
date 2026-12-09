@@ -3,6 +3,8 @@
 //! dies with it; the session never takes over, or stops, a daemon it did not start.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use prim_sys::proc::Child;
 use std::time::{Duration, Instant};
 
@@ -29,7 +31,9 @@ enum Phase {
 }
 
 pub struct Room {
-    started_any: bool,
+    /// Set by the watcher of a join (see `watch_refusal`) when the inviter refused us, with why.
+    refused: Arc<Mutex<Option<(String, Instant)>>>,
+    watch_stop: Option<Arc<AtomicBool>>,
     phase: Phase,
     kind: &'static str,
     child: Option<Child>,
@@ -43,7 +47,8 @@ pub fn alive(sock: &Path) -> bool {
 impl Room {
     pub fn new() -> Room {
         Room {
-            started_any: false,
+            refused: Arc::new(Mutex::new(None)),
+            watch_stop: None,
             phase: Phase::None,
             kind: "",
             child: None,
@@ -69,12 +74,22 @@ impl Room {
     pub fn pid(&self) -> Option<u32> {
         self.child.as_ref().map(|c| c.id())
     }
-    /// True once this session has started a room daemon (whatever became of it).
-    pub fn ever_started(&self) -> bool {
-        self.started_any
-    }
     pub fn kind_name(&self) -> &'static str {
         self.kind
+    }
+    /// Why the inviter refused the join this room is making, once it has said so.
+    pub fn refused(&self) -> Option<String> {
+        self.refused.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|r| r.0.clone())
+    }
+    /// How long ago it said so.
+    pub fn refused_for(&self) -> Duration {
+        self.refused.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(Duration::ZERO, |r| r.1.elapsed())
+    }
+    fn stop_watch(&mut self) {
+        if let Some(f) = self.watch_stop.take() {
+            f.store(true, Ordering::SeqCst);
+        }
+        *self.refused.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     pub fn start(&mut self, kind: RoomKind, extra: Vec<String>, sock: &Path) -> Result<(), String> {
@@ -118,8 +133,13 @@ impl Room {
             }
         }
         let child = procs::spawn_tied(&args, "room.log").map_err(|e| format!("spawn prim room: {e}"))?;
+        self.stop_watch();
+        if self.kind == "join" {
+            let stop = Arc::new(AtomicBool::new(false));
+            self.watch_stop = Some(stop.clone());
+            watch_refusal(sock.to_path_buf(), child.id(), stop, self.refused.clone());
+        }
         self.child = Some(child);
-        self.started_any = true;
         self.phase = Phase::Starting;
         self.started = Instant::now();
         Ok(())
@@ -130,6 +150,9 @@ impl Room {
         if let Some(c) = &mut self.child {
             if let Ok(Some(st)) = c.try_wait() {
                 self.child = None;
+                if let Some(f) = self.watch_stop.take() {
+                    f.store(true, Ordering::SeqCst);
+                }
                 self.phase = if matches!(self.phase, Phase::Starting) {
                     Phase::Failed(format!("prim room exited ({st}): {}", procs::last_log_line("room.log")))
                 } else {
@@ -149,6 +172,7 @@ impl Room {
     }
 
     pub fn abort(&mut self) {
+        self.stop_watch();
         if let Some(mut c) = self.child.take() {
             procs::terminate(c.id() as i32);
             std::thread::spawn(move || {
@@ -162,6 +186,7 @@ impl Room {
     /// to go. Falls back to a terminate on the child. Does nothing to a daemon that is not
     /// ours.
     pub fn stop(&mut self, sock: &Path) {
+        self.stop_watch();
         let Some(mut c) = self.child.take() else {
             self.phase = Phase::None;
             return;
@@ -212,6 +237,42 @@ impl Room {
         }
         self.stop(sock);
     }
+}
+
+/// While a join is pending, ask the daemon we started for its status until it says the inviter
+/// refused (or the join went through, or the daemon is gone), so the supervisor can return to the
+/// implicit room without any window. The daemon reports the refusal in its status; this is the
+/// same read the window makes.
+fn watch_refusal(sock: std::path::PathBuf, pid: u32, stop: Arc<AtomicBool>, out: Arc<Mutex<Option<(String, Instant)>>>) {
+    let _ = std::thread::Builder::new().name("join-watch".into()).spawn(move || {
+        let pause = || std::thread::sleep(Duration::from_millis(300));
+        while !stop.load(Ordering::SeqCst) {
+            pause();
+            if !alive(&sock) {
+                continue;
+            }
+            let c = Client::start(LocalTransport::new(&sock).expecting(pid));
+            let until = Instant::now() + Duration::from_secs(1);
+            while !c.is_connected() && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            while c.is_connected() && !stop.load(Ordering::SeqCst) {
+                if let Ok(ReplyJson::Status { status }) = c.call(|req| Request::Status { req }, Duration::from_secs(2)) {
+                    if let Some(st) = prim_client::wire::StatusJson::from_value(&status) {
+                        if st.join == "refused" {
+                            let why = st.join_refused.unwrap_or_else(|| "refused".into());
+                            *out.lock().unwrap_or_else(|e| e.into_inner()) = Some((why, Instant::now()));
+                            return;
+                        }
+                        if st.room.is_some() && st.join != "pending" {
+                            return; // in: nothing left to watch
+                        }
+                    }
+                }
+                pause();
+            }
+        }
+    });
 }
 
 #[cfg(test)]

@@ -105,10 +105,30 @@ fn qkey(k: &Key) -> Result<EndpointId, TransportError> {
     EndpointId::from_bytes(&k.0).map_err(|e| TransportError(format!("bad key: {e}")))
 }
 
-async fn bind_endpoint(secret: &[u8; 32], cfg: &IrohConfig, closed: bool) -> Result<Endpoint, TransportError> {
+/// A bound endpoint, and whether it can be reached from outside as configured: true when there is
+/// no relay to wait for (relay `Disabled`: peers dial direct addresses), or when the home relay
+/// answered within `online_timeout`.
+struct Bound {
+    endpoint: Endpoint,
+    online: bool,
+}
+
+async fn bind_endpoint(secret: &[u8; 32], cfg: &IrohConfig, closed: bool) -> Result<Bound, TransportError> {
     let mut b = if closed {
-        // Loopback only, no relay, no address lookup: nothing leaves this machine.
-        Endpoint::builder(presets::Minimal).relay_mode(RelayMode::Disabled)
+        // Nothing leaves this machine. Each default that could talk to the network, stated:
+        //  - preset `Minimal`: no n0 DNS address lookup, no relay map, and no mDNS (mDNS is an address
+        //    lookup service, and none is added);
+        //  - `RelayMode::Disabled`: no relay connection, and with an empty relay map iroh's net-report
+        //    sends no QAD or HTTPS probes (the two probe kinds are also turned off below);
+        //  - the UPnP / PCP / NAT-PMP portmapper is on by default in iroh and is told the socket's
+        //    port at startup, which probes the gateway: disabled explicitly;
+        //  - IP transports are replaced by one IPv4 loopback socket (below), so nothing listens
+        //    on a routable address.
+        Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Disabled)
+            .portmapper_config(iroh::endpoint::PortmapperConfig::Disabled)
+            .net_report_config(iroh::endpoint::NetReportConfig::minimal())
+            .clear_address_lookup()
     } else {
         match &cfg.relay {
             RelaySetting::N0 => Endpoint::builder(presets::N0),
@@ -148,10 +168,12 @@ async fn bind_endpoint(secret: &[u8; 32], cfg: &IrohConfig, closed: bool) -> Res
         .bind()
         .await
         .map_err(|e| TransportError(format!("bind: {e}")))?;
-    if !closed && cfg.relay != RelaySetting::Disabled {
-        let _ = tokio::time::timeout(cfg.online_timeout, endpoint.online()).await;
-    }
-    Ok(endpoint)
+    let online = if closed || cfg.relay == RelaySetting::Disabled {
+        true
+    } else {
+        tokio::time::timeout(cfg.online_timeout, endpoint.online()).await.is_ok()
+    };
+    Ok(Bound { endpoint, online })
 }
 
 fn spawn_accept(endpoint: Endpoint, tx: mpsc::Sender<IrohConn>, cfg: IrohConfig) -> JoinHandle<()> {
@@ -184,7 +206,7 @@ impl IrohTransport {
     }
 
     async fn bind_as(secret: [u8; 32], cfg: IrohConfig, closed: bool) -> Result<Self, TransportError> {
-        let endpoint = bind_endpoint(&secret, &cfg, closed).await?;
+        let endpoint = bind_endpoint(&secret, &cfg, closed).await?.endpoint;
         let key = Key(*endpoint.id().as_bytes());
         let (tx, rx) = mpsc::channel(16);
         let task = spawn_accept(endpoint.clone(), tx.clone(), cfg.clone());
@@ -209,42 +231,38 @@ impl IrohTransport {
     }
 
     /// Replace a closed endpoint with the configured one (same member key). Does nothing when
-    /// already reachable. Only meant for a transport with no connections yet (a room of one):
-    /// the old endpoint is closed, and a failure to bind the new one leaves a closed endpoint.
+    /// already reachable. Only meant for a transport with no connections yet (a room of one).
+    ///
+    /// The new endpoint is bound and (with a relay configured) waited for BEFORE the closed one is
+    /// touched, so a failure leaves the closed endpoint running and returns an error: a relay that
+    /// does not answer within `online_timeout` is an error, because an invite token carries relay
+    /// hints and no addresses, so without a home relay nobody could use it. With the relay
+    /// `Disabled` (peers dial direct addresses) there is nothing to wait for.
     pub async fn make_reachable(&self) -> Result<(), TransportError> {
         let _g = self.shared.switch.lock().await;
         let sh = &self.shared;
-        if sh.reachable.load(Ordering::SeqCst) {
-            return Ok(());
-        }
+        // Shut down (or shutting down) is checked first: a reachable flag left over from before
+        // must not report success on a transport that is gone.
         let Some(tx) = sh.accept_tx.lock().unwrap().clone() else {
             return Err(TransportError("the transport is shut down".into()));
         };
+        if sh.reachable.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        let new = bind_endpoint(&sh.secret, &sh.cfg, false).await?;
+        if !new.online {
+            new.endpoint.close().await;
+            return Err(TransportError("the relay did not answer; the room stays closed".into()));
+        }
         let old = sh.endpoint.lock().unwrap().clone();
         if let Some(t) = sh.accept_task.lock().unwrap().take() {
             t.abort();
         }
-        // Close first: a configured `bind` address may be the one the old endpoint would not hold,
-        // and a room of one has no connection to lose.
+        *sh.accept_task.lock().unwrap() = Some(spawn_accept(new.endpoint.clone(), tx, sh.cfg.clone()));
+        *sh.endpoint.lock().unwrap() = new.endpoint;
+        sh.reachable.store(true, Ordering::SeqCst);
         old.close().await;
-        let (endpoint, ok) = match bind_endpoint(&sh.secret, &sh.cfg, false).await {
-            Ok(e) => (e, true),
-            Err(e) => {
-                tracing::warn!("making the room reachable failed: {e}");
-                match bind_endpoint(&sh.secret, &sh.cfg, true).await {
-                    Ok(c) => (c, false),
-                    Err(e2) => return Err(e2),
-                }
-            }
-        };
-        *sh.accept_task.lock().unwrap() = Some(spawn_accept(endpoint.clone(), tx, sh.cfg.clone()));
-        *sh.endpoint.lock().unwrap() = endpoint;
-        if ok {
-            sh.reachable.store(true, Ordering::SeqCst);
-            Ok(())
-        } else {
-            Err(TransportError("could not open the room to the network".into()))
-        }
+        Ok(())
     }
 
     fn endpoint_now(&self) -> Endpoint {
@@ -313,6 +331,7 @@ impl Transport for IrohTransport {
         }
         // Dropping our sender ends `accept` once the queue is drained.
         self.shared.accept_tx.lock().unwrap().take();
+        self.shared.reachable.store(false, Ordering::SeqCst);
         let ep = self.endpoint_now();
         ep.close().await;
     }

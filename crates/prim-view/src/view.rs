@@ -383,8 +383,8 @@ fn room_rows(r: &Reports, ui: &UiState, page: usize) -> Vec<Node> {
             let mut copy = button("room.copy", "Copy");
             disable(&mut copy, room.invite.is_empty().then(|| "Make an invite first.".to_string()));
             rows.push(row(3, vec![(field("room.invitetext", "one-time invite appears here", room.invite.clone(), false), 5), (copy, 2)]));
-            if room.members.len() <= 1 {
-                // Alone (the room you start in): nothing to leave, but another room to join. Joining
+            if room.implicit && room.members.len() <= 1 {
+                // Alone in the implicit room (the one you start in): nothing to leave, but another room to join. Joining
                 // leaves this one; if it does not work out you are back in a room of your own.
                 let token = typed(ui, "room.token", "");
                 let mut join = button("room.join", "Join a room");

@@ -138,6 +138,9 @@ pub struct RoomInfo {
     pub phase: String,
     /// Pending, and the request is a join (not a host).
     pub joining: bool,
+    /// This is the implicit room of one a `--solo` session founded (not one you made or joined):
+    /// there is nothing to leave, and another room can be joined from it.
+    pub implicit: bool,
     /// "open", "closed", ... as the room reports.
     pub lifecycle: String,
     pub attached: bool,

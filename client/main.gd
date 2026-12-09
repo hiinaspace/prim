@@ -204,7 +204,7 @@ func _ready() -> void:
 		mt.name = "MenuTest"
 		add_child(mt)
 		mt.run(self, str(args["menu-test"]), args.has("menu-host"))
-	if args.has("solo-test"):
+	if args.has("solo-test") and preload("res://avatar/test_hook.gd").native_debug():
 		var st = preload("res://net/solo_test.gd").new()
 		st.name = "SoloTest"
 		add_child(st)

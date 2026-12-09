@@ -93,6 +93,11 @@ impl Drop for Solo {
 impl Solo {
     /// A `--solo` session whose room daemon gets `daemon_args` (the test's network is loopback).
     fn start(dir: tempfile::TempDir, daemon_args: &str) -> Solo {
+        Self::start_with(dir, daemon_args, &[], Stdio::null())
+    }
+
+    /// As `start`, with extra environment and a place for the session's stderr.
+    fn start_with(dir: tempfile::TempDir, daemon_args: &str, env: &[(&str, &str)], stderr: Stdio) -> Solo {
         let sock = dir.path().join("run/room.sock");
         std::fs::create_dir_all(sock.parent().unwrap()).unwrap();
         std::fs::create_dir_all(dir.path().join("xdg")).unwrap();
@@ -104,9 +109,10 @@ impl Solo {
             .env("XDG_STATE_HOME", dir.path().join("state"))
             .env("XDG_RUNTIME_DIR", dir.path().join("xdg"))
             .env_remove("DBUS_SESSION_BUS_ADDRESS")
+            .envs(env.iter().copied())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stderr(stderr);
         die_with_parent(&mut cmd);
         let session = cmd.spawn().unwrap();
         let s = Solo { dir, sock, session };
@@ -311,16 +317,118 @@ fn leaving_returns_to_a_new_solo_room() {
     assert_ne!(new, old);
 }
 
-/// A join that fails (the token is no invite) ends in a working solo room, not in none.
+/// A join whose token is no invite is refused before anything is given up: you stay in the very
+/// room you were in (same member, same daemon), and are told why.
 #[test]
-fn a_failed_join_returns_to_a_solo_room() {
+fn a_malformed_invite_costs_nothing() {
     let s = Solo::start(tmp(), "--relay=none");
-    s.wait_room();
+    let pid = s.wait_room();
     let old = s.me();
     let r = s.client().call(&SessionRequest::Join { token: "prim1notaninvite".into(), args: vec![] });
     assert!(r.is_err(), "a join with a bad token claimed success");
-    s.wait_new_room(&old);
-    wait_for(10, "one online member", || (s.members_online() == 1).then_some(()));
+    let r = s.client().call(&SessionRequest::Resume { room: "ffffffffffffffffffffffffffffffff".into(), args: vec![] });
+    assert!(r.is_err(), "resuming a room that is not saved claimed success");
+    let st = s.status();
+    assert_eq!((st.room.as_str(), st.kind.as_str(), st.room_pid, st.solo), ("up", "found", Some(pid), true), "{st:?}");
+    assert_eq!(s.me(), old, "the room was replaced by a malformed invite");
+}
+
+/// Joining a room (a pending join counts) makes the room you are in an ordinary one: the session
+/// is still solo (it will put you back in a room of your own) but `solo` is the CURRENT room's
+/// property and is false. A second Join, a Resume or a Create does not touch it: no implicit leave.
+#[test]
+fn in_a_real_room_nothing_is_replaced_by_a_later_request() {
+    let dir = tmp();
+    let (token, _founder) = one_shot_invite(&dir);
+    let s = Solo::start(dir, "--relay=none");
+    s.wait_room();
+    let st = s.client().call(&SessionRequest::Join { token, args: vec![] }).unwrap();
+    assert_eq!(st.kind, "join");
+    assert!(!st.solo && st.solo_mode, "{st:?}");
+    let pid = st.room_pid;
+    for req in [
+        SessionRequest::Join { token: "prim1notaninvite".into(), args: vec![] },
+        SessionRequest::Resume { room: "ffffffffffffffffffffffffffffffff".into(), args: vec![] },
+        SessionRequest::Create { name: "x".into(), args: vec![] },
+    ] {
+        assert!(s.client().call(&req).is_err(), "{req:?} was taken in a real room");
+        let st = s.status();
+        assert_eq!((st.kind.as_str(), st.room_pid, st.solo), ("join", pid, false), "{req:?} disturbed the room: {st:?}");
+    }
+}
+
+/// A founder with `--bind` whose one invite is returned, with the founder alive. The token is
+/// valid until it is used.
+fn one_shot_invite(dir: &tempfile::TempDir) -> (String, Reaped) {
+    let fdir = dir.path().join("founder");
+    std::fs::create_dir_all(&fdir).unwrap();
+    let fsock = fdir.join("room.sock");
+    let mut f = Command::new(PRIM);
+    f.args(["room", "found", "--relay=none", "--bind=127.0.0.1:0"])
+        .arg(format!("--socket={}", fsock.display()))
+        .arg(format!("--state-dir={}", fdir.join("state").display()))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    die_with_parent(&mut f);
+    let founder = Reaped(f.spawn().unwrap());
+    wait_for(20, "the founder answers", || fsock.exists().then_some(()));
+    let token = wait_for(20, "an invite", || {
+        let o = Command::new(PRIM).arg("ctl").arg(format!("--socket={}", fsock.display())).arg("invite").output().ok()?;
+        o.status.success().then(|| String::from_utf8_lossy(&o.stdout).trim().to_string())
+    });
+    (token, founder)
+}
+
+/// The inviter refuses the join (the invite is used up). With NO window attached (as when it is
+/// hidden to the tray) the session itself puts you back in a room of your own, and records why.
+#[test]
+fn a_refused_join_returns_to_a_solo_room_with_no_window() {
+    let dir = tmp();
+    let (token, founder) = one_shot_invite(&dir);
+    let fsock = dir.path().join("founder/room.sock");
+    // Use the invite up with a plain joiner.
+    let jdir = dir.path().join("joiner");
+    std::fs::create_dir_all(&jdir).unwrap();
+    let key = String::from_utf8_lossy(&Command::new(PRIM).arg("ctl").arg(format!("--socket={}", fsock.display())).arg("status").output().unwrap().stdout)
+        .lines()
+        .find_map(|l| l.strip_prefix("me ").map(|k| k.trim().to_string()))
+        .unwrap();
+    let port = wait_for(10, "the founder's port", || {
+        let pid = founder.0.id();
+        inet_sockets(pid).iter().find(|k| k.proto == "udp").map(|k| k.local.1)
+    });
+    let mut j = Command::new(PRIM);
+    j.args(["room", "join", &token, "--relay=none", "--bind=127.0.0.1:0"])
+        .arg(format!("--peer-addr={key}=127.0.0.1:{port}"))
+        .arg(format!("--socket={}", jdir.join("room.sock").display()))
+        .arg(format!("--state-dir={}", jdir.join("state").display()))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    die_with_parent(&mut j);
+    let _joiner = Reaped(j.spawn().unwrap());
+    wait_for(40, "the first joiner is in", || {
+        let o = Command::new(PRIM).arg("ctl").arg(format!("--socket={}", fsock.display())).arg("status").output().ok()?;
+        (String::from_utf8_lossy(&o.stdout).lines().filter(|l| l.starts_with("member ") && l.contains("online=true")).count() >= 2).then_some(())
+    });
+
+    let s = Solo::start(dir, "--relay=none");
+    s.wait_room();
+    let old = s.me();
+    let peer = format!("--peer-addr={key}=127.0.0.1:{port}");
+    s.client().call(&SessionRequest::Join { token, args: vec![peer] }).unwrap();
+    // Nobody looks at the window: the session decides.
+    let new = wait_for(40, "back in a room of one", || {
+        let st = s.client().status().ok()?;
+        if !(st.room == "up" && st.kind == "found" && st.solo) {
+            return None;
+        }
+        let me = s.me();
+        (!me.is_empty() && me != old).then_some(me)
+    });
+    assert_ne!(new, old);
+    assert!(!s.status().refusal.is_empty(), "the session did not record why the join was refused");
 }
 
 /// A join that is waiting on a room nobody answers for is cancelled: the solo room comes back.
@@ -355,6 +463,22 @@ fn cancelling_a_join_returns_to_a_solo_room() {
     assert_eq!(st.kind, "join");
     s.client().call(&SessionRequest::Cancel).unwrap();
     s.wait_new_room(&old);
+}
+
+/// Whatever stops the implicit room from being founded (here the program that runs it is missing),
+/// the session retries on one backoff (0.4 s doubling to 5 s), not on every supervision tick.
+#[test]
+fn founding_that_keeps_failing_backs_off() {
+    let dir = tmp();
+    let log = dir.path().join("session.err");
+    let err = std::fs::File::create(&log).unwrap();
+    let missing = dir.path().join("no-such-prim");
+    let s = Solo::start_with(dir, "--relay=none", &[("PRIM_BIN", missing.to_str().unwrap())], Stdio::from(err));
+    std::thread::sleep(Duration::from_secs(7));
+    let n = std::fs::read_to_string(&log).unwrap().matches("could not found a solo room").count();
+    drop(s);
+    // 7 s: attempts at 0, 0.4, 1.2, 2.8, 6.0 s. Every 250 ms tick would be about 28.
+    assert!((3..=7).contains(&n), "{n} founding attempts in 7 s");
 }
 
 /// Each launch gets a fresh room, and launches do not pile rooms up on disk.
@@ -433,14 +557,15 @@ fn a_video_loaded_alone_plays_with_no_host_or_join_step() {
     let s = Solo::start(tmp(), "--relay=none");
     s.wait_room();
     let media = s.dir.path().join("t.mp4");
-    let st = Command::new("ffmpeg")
-        .args(["-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=160x120:rate=25"])
+    let mut ff = Command::new("ffmpeg");
+    ff.args(["-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=160x120:rate=25"])
         .args(["-f", "lavfi", "-i", "sine=frequency=440", "-t", "30"])
         .args(["-c:v", "libx264", "-preset", "ultrafast", "-g", "25", "-pix_fmt", "yuv420p", "-c:a", "aac"])
         .arg(&media)
-        .status()
-        .unwrap();
-    assert!(st.success());
+        .stdin(Stdio::null());
+    die_with_parent(&mut ff); // it dies with the test, even when the test is killed
+    let mut ff = Reaped(ff.spawn().unwrap());
+    assert!(ff.0.wait().unwrap().success());
     let ipc_path = s.dir.path().join("mpv.sock");
     let mut w = Command::new(PRIM);
     w.arg("watch")
