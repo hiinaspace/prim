@@ -1,0 +1,5 @@
+#!/bin/sh
+# One command: the desktop tray rig, in the flake's dev shell. Extra arguments go to tools/test-desktop-tray.py.
+# Heavy: on a build host run it through `local-job --cpus 4 -- tools/desktop-rig/run`; never on the agents' host.
+here=$(cd "$(dirname "$0")" && pwd)
+exec nix develop "$here" -c python3 "$here/../test-desktop-tray.py" "$@"

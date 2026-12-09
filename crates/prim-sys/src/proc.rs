@@ -51,6 +51,10 @@ pub enum Io {
     File(File),
     /// A pipe whose read end is returned in [`Child::stdout`]. Stdout only.
     Pipe,
+    /// A pipe the child reads as its stdin; the write end is returned in [`Child::stdin`]. Stdin
+    /// only. Where a platform cannot do it (Windows) the child's stdin is null: the reader sees
+    /// end of file.
+    PipeIn,
 }
 
 /// A child to start with [`spawn_tied`]. Not a `Command`: on Windows the process is made by
@@ -262,6 +266,8 @@ mod imp {
         inner: std::process::Child,
         /// The read end of the child's stdout when it was started with [`Io::Pipe`].
         pub stdout: Option<File>,
+        /// The write end of the child's stdin when it was started with [`Io::PipeIn`].
+        pub stdin: Option<File>,
     }
 
     impl Child {
@@ -284,7 +290,7 @@ mod imp {
             Io::Null => Stdio::null(),
             Io::Inherit => Stdio::inherit(),
             Io::File(f) => Stdio::from(f),
-            Io::Pipe => Stdio::piped(),
+            Io::Pipe | Io::PipeIn => Stdio::piped(),
         }
     }
 
@@ -298,6 +304,7 @@ mod imp {
             c.current_dir(d);
         }
         let want_pipe = matches!(s.stdout, Io::Pipe);
+        let want_stdin = matches!(s.stdin, Io::PipeIn);
         c.stdin(stdio(s.stdin)).stdout(stdio(s.stdout)).stderr(stdio(s.stderr));
         if s.new_session {
             detach(&mut c);
@@ -329,7 +336,8 @@ mod imp {
         #[cfg(test)]
         super::test_abort_after_create(inner.id());
         let stdout = if want_pipe { inner.stdout.take().map(|o| File::from(OwnedFd::from(o))) } else { None };
-        Ok(Child { inner, stdout })
+        let stdin = if want_stdin { inner.stdin.take().map(|o| File::from(OwnedFd::from(o))) } else { None };
+        Ok(Child { inner, stdout, stdin })
     }
 
     /// `(state, start time)` from `/proc`: the start time tells a reused pid from the original.
@@ -658,6 +666,7 @@ mod imp {
                 }
             }
             Io::File(f) => dup_inheritable(f.as_raw_handle() as HANDLE),
+            Io::PipeIn => null(nul_h),
             Io::Pipe => {
                 let (mut r, mut w): (HANDLE, HANDLE) = (std::ptr::null_mut(), std::ptr::null_mut());
                 let sa = inheritable_sa();
@@ -680,6 +689,8 @@ mod imp {
         pid: u32,
         /// The read end of the child's stdout when it was started with [`Io::Pipe`].
         pub stdout: Option<File>,
+        /// Always `None` here: [`Io::PipeIn`] is a null stdin on this platform.
+        pub stdin: Option<File>,
     }
 
     impl Child {
@@ -834,7 +845,7 @@ mod imp {
         drop(Owned(pi.hThread));
         #[cfg(test)]
         super::test_abort_after_create(pi.dwProcessId);
-        Ok(Child { process: Owned(pi.hProcess), pid: pi.dwProcessId, stdout: read_end })
+        Ok(Child { process: Owned(pi.hProcess), pid: pi.dwProcessId, stdout: read_end, stdin: None })
     }
 
     // ---- die_with --------------------------------------------------------------------------

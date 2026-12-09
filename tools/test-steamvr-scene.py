@@ -5,6 +5,7 @@ Start native SteamVR first, wear/move the headset, and pass --allow-scene-takeov
 This is a Linux diagnostic, not the Windows friends qualification.
 """
 import argparse
+import os as _os; _os.environ.setdefault("PRIM_DEV_ENSURE_SESSION", "1")  # dev harness: the engine may start the session it attaches to
 import json
 import os
 from pathlib import Path

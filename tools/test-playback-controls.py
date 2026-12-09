@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Generated stereo/subtitle fixtures; isolated output sink and preferences."""
 import os
+import os as _os; _os.environ.setdefault("PRIM_DEV_ENSURE_SESSION", "1")  # dev harness: the engine may start the session it attaches to
 from pathlib import Path
 import subprocess
 

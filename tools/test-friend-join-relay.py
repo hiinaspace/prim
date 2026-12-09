@@ -8,6 +8,7 @@ path to the host is the public relay over TCP 443. Needs nix-shell, iptables and
 This simulates "different networks" on one LAN machine; it is not two real networks.
 """
 import json, os, shutil, subprocess
+import os as _os; _os.environ.setdefault("PRIM_DEV_ENSURE_SESSION", "1")  # dev harness: the engine may start the session it attaches to
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]

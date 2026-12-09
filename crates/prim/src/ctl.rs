@@ -27,7 +27,7 @@ prim ctl [--socket PATH] [--expect-pid PID] <subcommand>
   listen CHANNEL [--count N] [--timeout SECS]      register the channel, print messages
   chat send TEXT...                    post a line to the room chat (channel 100; see docs/room/WINDOW.md)
   shutdown                             stop the room daemon (saves state; same as the supervisor's quit)
-  session [status|ensure|create [NAME]|join TOKEN|resume ROOM|leave|cancel|voice on|off|mic on|off|deafen on|off|quit]
+  session [status|ensure|create [NAME]|join TOKEN|resume ROOM|leave|cancel|voice on|off|mic on|off|deafen on|off|show|hide|quit]
                                        (create/join/resume: other --flags go to `prim room`, e.g. --relay=none)
                                        the session supervisor (`prim session`); the Godot menu's actions
   chat tail [--count N] [--timeout SECS]  print chat lines as they arrive (nothing from before you started)
@@ -1113,6 +1113,8 @@ fn session(socket: &std::path::Path, args: &Args, expect_pid: Option<u32>) -> Re
         Some("voice") => R::Voice { on: onoff(2)? },
         Some("mic") => R::SetMic { on: onoff(2)? },
         Some("deafen") => R::SetDeafen { on: onoff(2)? },
+        Some("show") => R::ShowWindow { launch: None },
+        Some("hide") => R::HideWindow,
         Some("quit") => R::Quit,
         Some(other) => bail!("session: unknown action {other:?}"),
     };

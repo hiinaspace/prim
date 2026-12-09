@@ -71,7 +71,7 @@ Linux desktop automation in `.local/menu-live/`:
   pause/seek bypass without clock lock, return to VOD, malformed live metadata,
   and host clock continuity while an asynchronous restore seek is pending.
 - Two real Prim processes: local-only host and guest isolation and return to
-  the current room clock; temporary test-pattern RTMP publish through chirashi
+  the current room clock; temporary test-pattern RTMP publish through the home server
   and RTSP/TCP receive, live reconnect, and return to synchronized finite media.
 - Three real Prim processes: Movie-tab share prompt, participant providers,
   late join, embedded subtitles, replacements/competing offers and departure.

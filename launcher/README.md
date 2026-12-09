@@ -57,7 +57,7 @@ Substitute the actual private feed prefix and notes file:
 python3 tools/pack-launcher.py \
   --platform linux --version 0.3.1 \
   --game-dir dist/feedback-4/prim-linux \
-  --feed-url https://file.hiina.space/PRIVATE-PREFIX/prim \
+  --feed-url https://example.com/PRIVATE-PREFIX/prim \
   --key .local/release-keys/prim-release.pem \
   --notes path/to/release-notes.md --output .local/launcher-production --fhs
 ```

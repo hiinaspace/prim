@@ -406,7 +406,7 @@ fn encoder_loop(sh: &Shared) {
             enc,
             gate,
             &tmp[..n],
-            sh.ctl.mic_live.load(Ordering::SeqCst),
+            sh.ctl.mic_gate(),
             // A loopback test keeps the gate shut whatever `mic_live` says: it never talks to the room.
             sh.loopback.blocks_send(),
             fade,

@@ -205,7 +205,7 @@ class GlibcCheck(unittest.TestCase):
 
 class SessionRuntime(unittest.TestCase):
     """A shell that inherited XR_RUNTIME_JSON from before a runtime switch must not send the client
-    to the old runtime (sayu, 2026-12-07: Monado named, WiVRn running, the client quit at once)."""
+    to the old runtime (GPU desktop, 2026-12-07: Monado named, WiVRn running, the client quit at once)."""
 
     def setUp(self):
         self.pt = load()

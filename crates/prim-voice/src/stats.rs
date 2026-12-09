@@ -135,7 +135,7 @@ pub fn snapshot(sh: &Shared) -> Value {
             "mic_live": sh.ctl.mic_live.load(Ordering::SeqCst),
             "muted": !sh.ctl.mic_live.load(Ordering::SeqCst),
             "deaf": sh.ctl.deaf.load(Ordering::SeqCst),
-            "tray_live": sh.ctl.tray_live.load(Ordering::SeqCst),
+            "tray_live": sh.ctl.tray_fresh(),
             "tracking_held": sh.ctl.tracking_held.load(Ordering::SeqCst),
             "link_up": sh.link.is_up(),
             "version": sh.ctl.version.load(Ordering::SeqCst),
