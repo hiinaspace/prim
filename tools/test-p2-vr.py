@@ -19,6 +19,7 @@ GPU gates (GPU desktop): flock /tmp/prim-gpu.lock, Xid baseline before/during/af
 aborts, exit 3), >= 8 GiB VRAM free, no client on the real Monado socket.
 """
 import argparse, fcntl, importlib.util, json, os, shutil, signal, subprocess, sys, time
+import os as _os; _os.environ.setdefault("PRIM_DEV_ENSURE_SESSION", "1")  # dev harness: the engine may start the session it attaches to
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]

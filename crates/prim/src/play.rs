@@ -28,11 +28,20 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, Context, Result};
 
 const HELP: &str = "\
-prim play [--xr] [--profile NAME] [--headless] [-- client args]
+prim play [--xr] [--profile NAME] [--wait] [--headless] [-- client args]
 
-Starts the room client (desktop by default) and, through it, the session. Closing the last
-window of a profile leaves the room and stops the session and your voice; a second window of the
-same profile (another `prim play`) keeps it running until it too is closed.
+Starts Prim: the session (the app's root; it owns the tray icon) and, through it, the room
+window (desktop by default). Run again, it shows the window (or brings it to the front). Where a
+tray is present, closing the window hides it and voice and cowatch audio keep playing; the tray
+menu has Show and Quit, and Quit ends every Prim process. With no tray, closing the window
+leaves the room and quits.
+
+`--headless`, or client arguments after `--`, run the engine as this command's own child
+instead (for checks): then closing the last window of a profile leaves the room and stops the
+session and your voice, and a second window of the same profile keeps it running until it too
+closes. `--own-window` does the same for a graphical run.
+
+  --wait          stay until the session ends
 
   --xr            start in VR instead of on the desktop
   --profile NAME  a separate person on this machine: its own identity, rooms, sockets and
@@ -48,7 +57,7 @@ pub fn run(args: Vec<String>) -> Result<ExitCode> {
         Some(i) => (args[..i].to_vec(), args[i + 1..].to_vec()),
         None => (args, Vec::new()),
     };
-    let (mut xr, mut headless, mut no_update) = (false, false, false);
+    let (mut xr, mut headless, mut no_update, mut own_window, mut wait) = (false, false, false, false, false);
     let (mut profile, mut engine_override): (Option<String>, Option<PathBuf>) = (None, None);
     let mut it = ours.into_iter();
     while let Some(a) = it.next() {
@@ -60,6 +69,8 @@ pub fn run(args: Vec<String>) -> Result<ExitCode> {
             "--xr" => xr = true,
             "--headless" => headless = true,
             "--no-update" => no_update = true,
+            "--own-window" => own_window = true,
+            "--wait" => wait = true,
             "--profile" => profile = Some(it.next().context("--profile needs a name")?),
             "--engine" => engine_override = Some(it.next().context("--engine needs a path")?.into()),
             s if s.starts_with("--profile=") => profile = Some(s["--profile=".len()..].to_string()),
@@ -130,6 +141,27 @@ pub fn run(args: Vec<String>) -> Result<ExitCode> {
     // The wrapper, not the client's close handler, decides when the session ends: a window that
     // closes while another window still uses the session must not take it down.
     let keep = std::env::var("PRIM_CLOSE_KEEPS_SESSION").is_ok_and(|v| v == "1") || rest.iter().any(|a| a == "--keep-session");
+    // Through the session (the default for a graphical run): the session starts the engine and
+    // keeps it as its child; this command only asks and exits.
+    if !headless && !own_window && rest.is_empty() {
+        let launch = prim_client::session::ClientLaunch {
+            exe: engine.clone(),
+            args: cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect(),
+            cwd: Some(root.clone()),
+        };
+        // The session inherits this process's environment and passes it to the engine.
+        for (k, v) in cmd.get_envs() {
+            match v {
+                Some(v) => std::env::set_var(k, v),
+                None => std::env::remove_var(k),
+            }
+        }
+        crate::open::open_window(&sock, Some(launch))?;
+        if wait {
+            crate::open::wait_for_end(&sock);
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
     cmd.env("PRIM_CLOSE_KEEPS_SESSION", "1");
     // SAFETY: prctl and nothing else between fork and exec; the engine dies if we are killed.
     unsafe {
