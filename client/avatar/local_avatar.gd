@@ -107,6 +107,21 @@ static func load_options(c: Dictionary) -> Dictionary:
 	return {"skip_rotate": c["sidecar"] != "", "sidecar": c["sidecar"]}
 
 
+## "N texture(s) were skipped (k reason, ...)" for a model whose sidecar named textures that could not be used; ""
+## when none. Reasons are fixed phrases: no file names.
+static func skipped_notice(model: Node) -> String:
+	var info: Dictionary = model.get_meta("prim_materials", {}) if model != null else {}
+	var rep: Dictionary = info.get("report", {})
+	var n := int(rep.get("skipped_textures", 0))
+	if n == 0:
+		return ""
+	var parts := PackedStringArray()
+	var by: Dictionary = rep.get("skipped_by_reason", {})
+	for k in by:
+		parts.append("%d %s" % [by[k], k])
+	return "%d texture(s) named by your avatar's sidecar were skipped (%s); those parts use plain colours." % [n, ", ".join(parts)]
+
+
 ## A Body wearing the chosen avatar (when `chosen`), or Alicia: the chosen one failing to load falls back to
 ## Alicia with `notice` set. Returns null only if Alicia fails too.
 static func body_for(local: bool, height: float, chosen: bool) -> Node3D:
@@ -114,6 +129,9 @@ static func body_for(local: bool, height: float, chosen: bool) -> Node3D:
 	var c := choice()
 	if chosen and c["ok"]:
 		if b.setup(local, height, c["path"], load_options(c)):
+			notice = skipped_notice(b.model)
+			if notice != "":
+				print("avatar: " + notice)
 			return b
 		notice = "Could not wear your avatar: %s. Showing the sample avatar." % Loader.last_error
 		push_warning("avatar: " + notice)

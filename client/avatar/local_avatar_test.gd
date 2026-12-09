@@ -62,6 +62,32 @@ func _mat(key: String, tex_file: String) -> Dictionary:
 		"textures": {"_MainTex": {"scale": [1, 1], "offset": [0, 0], "texture": {"file": tex_file}}}}
 
 
+func _tga(w: int, h: int) -> PackedByteArray:
+	var b := PackedByteArray([0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, w, 0, h, 0, 32, 8])
+	for i in w * h:
+		b.append_array(PackedByteArray([200, 120, 40, 255]))
+	return b
+
+
+func _bmp(w: int, h: int) -> PackedByteArray:
+	var row := (w * 3 + 3) / 4 * 4
+	var b := PackedByteArray()
+	b.resize(54 + row * h)
+	b[0] = 0x42
+	b[1] = 0x4D
+	b.encode_u32(2, b.size())
+	b.encode_u32(10, 54)
+	b.encode_u32(14, 40)
+	b.encode_u32(18, w)
+	b.encode_u32(22, h)
+	b.encode_u16(26, 1)
+	b.encode_u16(28, 24)
+	b.encode_u32(34, row * h)
+	for i in row * h:
+		b[54 + i] = 100
+	return b
+
+
 func _png(w: int, h: int) -> PackedByteArray:
 	var img := Image.create(w, h, false, Image.FORMAT_RGBA8)
 	return img.save_png_to_buffer()
@@ -193,6 +219,20 @@ func _run() -> void:
 	DirAccess.make_dir_recursive_absolute(td.path_join("tex"))
 	_write(td.path_join("tex/ok.png"), _png(4, 4))
 	_write(dir.path_join("outside.png"), _png(4, 4))
+	# one fixture per accepted format (header bounded, then decoded), and the same format with a header claiming 60000 px
+	var tiny := Image.create(4, 4, false, Image.FORMAT_RGBA8)
+	tiny.fill(Color(0.2, 0.5, 0.8, 1.0))
+	var fx := {
+		"png": _png(4, 4),
+		"jpg": tiny.save_jpg_to_buffer(),
+		"webp-lossy": tiny.save_webp_to_buffer(true, 0.8),
+		"webp-lossless": tiny.save_webp_to_buffer(false),
+		"tga": _tga(2, 2),
+		"bmp": _bmp(2, 2),
+		"dds": tiny.save_dds_to_buffer(),
+	}
+	for f in fx:
+		_write(td.path_join("tex/fx-%s.%s" % [f, str(f).get_slice("-", 0)]), fx[f])
 	var big_dims := _png(4, 4)
 	for k in 4:
 		big_dims[16 + k] = [0, 0, 0xEA, 0x60][k]
@@ -207,6 +247,24 @@ func _run() -> void:
 		linked = true
 	var sm := SidecarMaterials.new({"materials": []}, td)
 	_check("a texture inside the folder loads", sm._load_tex("tex/ok.png") != null)
+	for f in fx:
+		var ext := str(f).get_slice("-", 0)
+		_check("format %s: header bounded and decoded" % f, sm._load_tex("tex/fx-%s.%s" % [f, ext]) != null, {"info": Guard.image_info(fx[f], ext)})
+	for f in ["tga", "bmp", "dds"]:
+		var bigb: PackedByteArray = fx[f].duplicate()
+		var off: int = {"tga": 12, "bmp": 18, "dds": 16}[f]
+		bigb[off] = 0x60
+		bigb[off + 1] = 0xEA # 60000, little endian, 16 bits (the high bytes are already 0)
+		bigb[off + 2] = 0
+		bigb[off + 3] = 0
+		if f == "tga":
+			bigb[off + 2] = 2
+			bigb[off + 3] = 0
+		_write(td.path_join("tex/big-%s.%s" % [f, f]), bigb)
+		_check("format %s: a header claiming 60000 px is refused before decoding" % f, sm._load_tex("tex/big-%s.%s" % [f, f]) == null)
+	_write(td.path_join("tex/x.exr"), PackedByteArray([0x76, 0x2f, 0x31, 0x01, 2, 0, 0, 0]))
+	_write(td.path_join("tex/x.svg"), "<svg xmlns='http://www.w3.org/2000/svg' width='999999' height='999999'/>".to_utf8_buffer())
+	_check("EXR and SVG (headers not cheaply bounded) are skipped, counted by reason", sm._load_tex("tex/x.exr") == null and sm._load_tex("tex/x.svg") == null and int(sm.report["skipped_by_reason"].get("format not supported", 0)) == 2, sm.report["skipped_by_reason"])
 	_check("'..' out of the folder is refused", sm._load_tex("../outside.png") == null)
 	_check("'tex/../../outside.png' is refused", sm._load_tex("tex/../../outside.png") == null)
 	_check("an absolute path is refused", sm._load_tex(dir.path_join("outside.png")) == null)
@@ -232,6 +290,20 @@ func _run() -> void:
 	_write(dh.path_join("prim.json"), _sidecar([_mat("Body", "../outside2.png")]))
 	r = _wear(dh)
 	_check("a sidecar naming a texture outside the folder still loads the avatar", r["body"] and r["resolved_ok"], r)
+
+	# the owner-visible notice counts skipped textures by reason and names none
+	var dn := _folder("skip-notice")
+	_sample_in(dn)
+	_write(dn.path_join("x.exr"), PackedByteArray([1, 2, 3]))
+	_write(dn.path_join("prim.json"), _sidecar([_mat("SecretMatKey", "x.exr"), _mat("Other", "../outside2.png")]))
+	var sn := SidecarMaterials.new(JSON.parse_string(FileAccess.get_file_as_string(dn.path_join("prim.json"))), dn)
+	sn._load_tex("x.exr")
+	sn._load_tex("../outside2.png")
+	var fake := Node3D.new()
+	fake.set_meta("prim_materials", {"report": sn.report})
+	var note := LocalAvatar.skipped_notice(fake)
+	_check("skipped-texture notice: counts by reason, no names", note.contains("2 texture") and note.contains("format not supported") and note.contains("outside the avatar folder") and not note.contains("x.exr") and not note.contains("SecretMatKey"), {"note": note})
+	fake.free()
 
 	# ---- what peers receive: rig-independent (two rigs of different rest height)
 	var a := Body.new()

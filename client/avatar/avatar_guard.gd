@@ -63,27 +63,81 @@ static func file_problem(path: String, size_cap: int) -> String:
 	return ""
 
 
-## Image width and height from the file's own header, without decoding it: PNG and JPEG only. (0, 0) when unknown.
-static func image_dims(bytes: PackedByteArray) -> Vector2i:
-	if bytes.size() >= 24 and bytes[0] == 0x89 and bytes[1] == 0x50 and bytes[2] == 0x4E and bytes[3] == 0x47:
-		return Vector2i(_be32(bytes, 16), _be32(bytes, 20))
-	if bytes.size() >= 4 and bytes[0] == 0xFF and bytes[1] == 0xD8:
-		var i := 2
-		while i + 9 < bytes.size():
-			if bytes[i] != 0xFF:
-				return Vector2i.ZERO
-			var m := bytes[i + 1]
-			if m == 0xFF:
-				i += 1
-				continue
-			if m == 0xD8 or m == 0x01 or (m >= 0xD0 and m <= 0xD7):
-				i += 2
-				continue
-			var seg := (bytes[i + 2] << 8) | bytes[i + 3]
-			if (m >= 0xC0 and m <= 0xCF) and m != 0xC4 and m != 0xC8 and m != 0xCC:
-				return Vector2i((bytes[i + 7] << 8) | bytes[i + 8], (bytes[i + 5] << 8) | bytes[i + 6])
-			i += 2 + seg
+## Format and size of an image from its own header, without decoding it: {"fmt", "w", "h"}, or {} when the format is
+## not one whose header can be bounded cheaply (EXR, HDR, SVG and anything unknown). `ext` is the file extension, used
+## only for TGA, which has no magic number. The formats are the ones Image.load_from_file takes, less those.
+static func image_info(bytes: PackedByteArray, ext: String) -> Dictionary:
+	var n := bytes.size()
+	if n >= 24 and bytes[0] == 0x89 and bytes[1] == 0x50 and bytes[2] == 0x4E and bytes[3] == 0x47:
+		return {"fmt": "png", "w": _be32(bytes, 16), "h": _be32(bytes, 20)}
+	if n >= 4 and bytes[0] == 0xFF and bytes[1] == 0xD8:
+		var d := _jpeg_dims(bytes)
+		return {"fmt": "jpg", "w": d.x, "h": d.y} if d.x > 0 else {}
+	if n >= 30 and bytes.slice(0, 4).get_string_from_ascii() == "RIFF" and bytes.slice(8, 12).get_string_from_ascii() == "WEBP":
+		var tag := bytes.slice(12, 16).get_string_from_ascii()
+		if tag == "VP8X":
+			return {"fmt": "webp", "w": 1 + (bytes[24] | (bytes[25] << 8) | (bytes[26] << 16)), "h": 1 + (bytes[27] | (bytes[28] << 8) | (bytes[29] << 16))}
+		if tag == "VP8L" and bytes[20] == 0x2F:
+			var bits := bytes[21] | (bytes[22] << 8) | (bytes[23] << 16) | (bytes[24] << 24)
+			return {"fmt": "webp", "w": 1 + (bits & 0x3FFF), "h": 1 + ((bits >> 14) & 0x3FFF)}
+		if tag == "VP8 " and bytes[23] == 0x9D and bytes[24] == 0x01 and bytes[25] == 0x2A:
+			return {"fmt": "webp", "w": (bytes[26] | (bytes[27] << 8)) & 0x3FFF, "h": (bytes[28] | (bytes[29] << 8)) & 0x3FFF}
+		return {}
+	if n >= 26 and bytes[0] == 0x42 and bytes[1] == 0x4D:
+		var dib := _le32(bytes, 14)
+		if dib == 12:
+			return {"fmt": "bmp", "w": bytes[18] | (bytes[19] << 8), "h": bytes[20] | (bytes[21] << 8)}
+		if dib >= 40:
+			var w := _le32(bytes, 18)
+			var h := _le32(bytes, 22)
+			if w >= 0x80000000:
+				w = 0x100000000 - w
+			if h >= 0x80000000:
+				h = 0x100000000 - h # a negative height means top-down
+			return {"fmt": "bmp", "w": w, "h": h}
+		return {}
+	if n >= 128 and bytes.slice(0, 4).get_string_from_ascii() == "DDS ":
+		return {"fmt": "dds", "w": _le32(bytes, 16), "h": _le32(bytes, 12)}
+	if ext == "tga" and n >= 18 and bytes[2] in [1, 2, 3, 9, 10, 11] and bytes[16] in [8, 15, 16, 24, 32]:
+		return {"fmt": "tga", "w": bytes[12] | (bytes[13] << 8), "h": bytes[14] | (bytes[15] << 8)}
+	return {}
+
+
+static func _jpeg_dims(bytes: PackedByteArray) -> Vector2i:
+	var i := 2
+	while i + 9 < bytes.size():
+		if bytes[i] != 0xFF:
+			return Vector2i.ZERO
+		var m := bytes[i + 1]
+		if m == 0xFF:
+			i += 1
+			continue
+		if m == 0xD8 or m == 0x01 or (m >= 0xD0 and m <= 0xD7):
+			i += 2
+			continue
+		var seg := (bytes[i + 2] << 8) | bytes[i + 3]
+		if (m >= 0xC0 and m <= 0xCF) and m != 0xC4 and m != 0xC8 and m != 0xCC:
+			return Vector2i((bytes[i + 7] << 8) | bytes[i + 8], (bytes[i + 5] << 8) | bytes[i + 6])
+		i += 2 + seg
 	return Vector2i.ZERO
+
+
+## Decode `bytes` of a format image_info named; null on failure.
+static func decode(bytes: PackedByteArray, fmt: String) -> Image:
+	var img := Image.new()
+	var err := ERR_FILE_UNRECOGNIZED
+	match fmt:
+		"png": err = img.load_png_from_buffer(bytes)
+		"jpg": err = img.load_jpg_from_buffer(bytes)
+		"webp": err = img.load_webp_from_buffer(bytes)
+		"tga": err = img.load_tga_from_buffer(bytes)
+		"bmp": err = img.load_bmp_from_buffer(bytes)
+		"dds": err = img.load_dds_from_buffer(bytes)
+	return img if err == OK else null
+
+
+static func _le32(b: PackedByteArray, o: int) -> int:
+	return b[o] | (b[o + 1] << 8) | (b[o + 2] << 16) | (b[o + 3] << 24)
 
 
 static func _be32(b: PackedByteArray, o: int) -> int:

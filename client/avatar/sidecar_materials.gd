@@ -13,7 +13,7 @@ var sidecar: Dictionary
 var raw_dir: String
 var tex_cache: Dictionary = {}
 var report: Dictionary = {"matched": [], "unmatched_vrm_materials": [], "unused_sidecar_materials": [],
-	"unsupported_flags": {}, "cull": {}, "unknown_shader_names": [], "missing_texture_files": [], "skipped_textures": 0}
+	"unsupported_flags": {}, "cull": {}, "unknown_shader_names": [], "missing_texture_files": [], "skipped_textures": 0, "skipped_by_reason": {}}
 var decoded_total := 0 # bytes of textures decoded so far (see Guard.MAX_DECODED_TOTAL)
 
 func _init(p_sidecar: Dictionary, p_raw_dir: String) -> void:
@@ -53,6 +53,7 @@ func _find_sidecar_mat(vrm_name: String) -> Variant:
 func _skip_tex(rel: String, why: String) -> Texture2D:
 	# Only a count and a fixed reason are logged: the file name comes from the owner's files.
 	report["skipped_textures"] += 1
+	report["skipped_by_reason"][why] = int(report["skipped_by_reason"].get(why, 0)) + 1
 	report["missing_texture_files"].append(rel)
 	tex_cache[rel] = null
 	push_warning("avatar: a texture named by the sidecar was skipped (%s)" % why)
@@ -70,22 +71,23 @@ func _load_tex(rel: String) -> Texture2D:
 	var why := Guard.file_problem(p, Guard.MAX_TEXTURE_FILE_BYTES)
 	if why != "":
 		return _skip_tex(rel, why)
-	var ext := p.get_extension().to_lower()
-	if ext not in ["png", "jpg", "jpeg"]:
-		return _skip_tex(rel, "unsupported format")
 	var bytes := FileAccess.get_file_as_bytes(p)
-	var dims := Guard.image_dims(bytes)
-	if dims.x <= 0 or dims.y <= 0 or dims.x > Guard.MAX_TEXTURE_SIDE or dims.y > Guard.MAX_TEXTURE_SIDE or dims.x * dims.y > Guard.MAX_TEXTURE_PIXELS:
-		return _skip_tex(rel, "unknown or too large dimensions")
-	var cost := dims.x * dims.y * 4 * 4 / 3
+	var info := Guard.image_info(bytes, p.get_extension().to_lower())
+	if info.is_empty():
+		return _skip_tex(rel, "format not supported")
+	var w: int = info["w"]
+	var h: int = info["h"]
+	if w <= 0 or h <= 0 or w > Guard.MAX_TEXTURE_SIDE or h > Guard.MAX_TEXTURE_SIDE or w * h > Guard.MAX_TEXTURE_PIXELS:
+		return _skip_tex(rel, "too large")
+	var cost := w * h * 4 * 4 / 3
 	if decoded_total + cost > Guard.MAX_DECODED_TOTAL:
-		return _skip_tex(rel, "textures use too much memory together")
-	var img := Image.new()
-	var err := img.load_png_from_buffer(bytes) if ext == "png" else img.load_jpg_from_buffer(bytes)
-	if err != OK or img.get_width() != dims.x or img.get_height() != dims.y:
+		return _skip_tex(rel, "too much memory together")
+	var img := Guard.decode(bytes, info["fmt"])
+	if img == null or img.get_width() != w or img.get_height() != h:
 		return _skip_tex(rel, "cannot decode")
 	decoded_total += cost
-	img.generate_mipmaps()
+	if not img.is_compressed() and not img.has_mipmaps():
+		img.generate_mipmaps()
 	var t := ImageTexture.create_from_image(img)
 	tex_cache[rel] = t
 	return t
