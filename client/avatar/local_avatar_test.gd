@@ -369,6 +369,7 @@ func _run() -> void:
 		# a crouch to 80% of the sender's own standing hip height
 		var hi := bd.skeleton.find_bone("Hips")
 		bd.skeleton.set_bone_pose_position(hi, bd.hips_rest * Vector3(1, 0.8, 1))
+		bd._cache_poses() # the local body reads the poses the modifiers left; refresh them by hand here
 		var cr := bd.read_snapshot(2)
 		_check("rig '%s': a 20%% crouch shows as a 20%% crouch" % rn, absf(cr["hips_pos"].y / a_hips.y - 0.8) < 1e-3, {"ratio": cr["hips_pos"].y / a_hips.y})
 		rv.apply_snapshot(cr)
