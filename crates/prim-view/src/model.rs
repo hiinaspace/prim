@@ -194,7 +194,26 @@ pub struct FitInfo {
     pub eye_avatar_m: Option<f64>,
     /// A line for the notice slot (what the triads mean; why a switch did not take).
     pub status: String,
+    /// Wrist offsets (round 2). The hand being edited ("left" or "right"), and whether the two hands are linked
+    /// (one edit sets both, mirrored).
+    pub edit_side: String,
+    pub link: bool,
+    /// The controller profile in words ("Valve Index controller"), for the hand being edited.
+    pub profile: String,
+    /// The edited hand's controller is bound to a known interaction profile, so its offsets can be saved. False until the
+    /// controller is picked up: the offset controls are then off ("Pick up the controller to adjust").
+    pub bound: bool,
+    /// The edited hand's offsets: roll about the forearm in degrees (positive turns the palm up), and the position
+    /// nudge in centimetres along the fingers, toward the thumb, out of the palm.
+    pub roll_deg: f64,
+    pub along_cm: f64,
+    pub across_cm: f64,
+    pub out_cm: f64,
 }
+
+/// The range the Fit page's offset controls offer.
+pub const FIT_ROLL_MAX: f64 = 45.0;
+pub const FIT_NUDGE_MAX: f64 = 5.0;
 
 /// One world the client can show (local to this client).
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
@@ -457,6 +476,16 @@ pub enum Intent {
     FitSource { source: String },
     /// The hand-data probe at the next start, on or off.
     FitProbe { on: bool },
+    /// Which hand the offset controls edit.
+    FitEditSide { side: String },
+    /// Edit both hands at once (mirrored), or each on its own.
+    FitLink { on: bool },
+    /// Wrist roll about the forearm, degrees (the edited hand; both when linked).
+    FitRoll { deg: f64 },
+    /// Position nudge along "along" (fingers), "across" (toward the thumb) or "out" (out of the palm), centimetres.
+    FitNudge { axis: String, cm: f64 },
+    /// Back to the profile's default offsets (the edited hand; both when linked).
+    FitReset,
     /// Show this world (local to this client).
     WorldChoose { id: String },
 }

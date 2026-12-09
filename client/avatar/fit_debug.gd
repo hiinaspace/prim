@@ -1,8 +1,7 @@
 extends Node
 ## Avatar fit tools (the menu's Fit page): a personal mirror, debug triads, the wrist-pose switch and the
-## hand-data probe. Everything here is local to this client: nothing is sent to peers and nothing is saved
-## (round 2 does offsets and persistence), except the probe's start-up flag, which has to be read before
-## OpenXR starts.
+## hand-data probe. Everything here is local to this client, and what peers see is the solved body (the wire is unchanged); the wrist offsets are saved (avatar/wrist_fit.gd);
+## the probe's start-up flag is the other saved thing, and has to be read before OpenXR starts.
 ##
 ##   mirror     a mono SubViewport camera behind a quad `MIRROR_DIST` ahead of where the player stood when it
 ##              was switched on. The camera sees the whole local body (LOCAL_THIRD, with the head the first-
@@ -13,9 +12,11 @@ extends Node
 ##   overlay    axis triads (X red, Y green, Z blue) at each controller's grip, aim and palm pose (long, medium,
 ##              short) and at the avatar's Head and Hand bones (thick). Drawn without depth test on both local
 ##              layers, so the player and the mirror see them (the head triad only in the mirror: it sits at the eye).
-##   source     which OpenXR pose drives each wrist target: "default" (the hand nodes' own pose, as before),
-##              "grip", "aim" or "palm". Applied by setting `pose` on the hand nodes main.gd made, so
-##              LocalBody.sample() and the body are untouched. The action map's default pose is bound to aim.
+##   offsets    the per-controller wrist offsets (roll, nudge) are WristFit's (avatar/wrist_fit.gd); this node only holds the
+##              page's controls for them and saves through it. What peers see is the solved body, so they follow.
+##   source     which OpenXR pose drives each wrist target: "default" (the hand nodes' own pose, as before; WristFit.DEFAULT_SOURCE is the one constant that picks the shipped one),
+##              "grip", "aim" or "palm". Applied by giving LocalBody the source's own pose node to build the wrists from; the hand nodes main.gd made stay on aim, so the pointer never moves with the source.
+##              The wrist reads it in LocalBody.drive's caller; sample() and the body are untouched. The action map's default pose is bound to aim.
 ##   probe      the controller-inferred hand-data source: needs `xr/openxr/extensions/hand_tracking` and
 ##              `..._controller_data_source` before OpenXR starts, so the toggle writes (or removes) an
 ##              `override.cfg` beside the project for the next start. While the extension is on, once a second
@@ -25,6 +26,7 @@ extends Node
 
 const Body := preload("res://avatar/body.gd")
 const TestHook := preload("res://avatar/test_hook.gd")
+const WristFit := preload("res://avatar/wrist_fit.gd")
 
 const FIT_MIRROR := 1 << 16 # the mirror quad: drawn by the main camera, not by the mirror's own
 const OVERLAY_LAYERS := Body.LOCAL_FIRST | Body.LOCAL_THIRD
@@ -50,10 +52,12 @@ const PROBE_LOG_MAX := 20
 var debug_gate: bool = TestHook.native_debug()
 var rig # main.gd: camera, xr_active, hand_nodes
 var local_body # local_body.gd: body
-var source := "default"
+var source := WristFit.DEFAULT_SOURCE
+var wrist # wrist_fit.gd: the source's frame and the offsets; LocalBody reads it
 var mirror_on := false
 var overlay_on := false
 var status := ""
+var wrist_path := "" # where the wrist offsets are saved ("" = beside prim-menu.json); tests point it elsewhere, before setup
 var override_path := "" # where the probe flag is written ("" = beside the project); tests point it elsewhere
 var probe_forced := false # test hook: poll the hand trackers although the extension is not on
 var mirror_root: Node3D # null until the mirror is first switched on
@@ -64,6 +68,7 @@ var overlay_root: Node3D
 var _pose_nodes := {} # side -> pose -> XRController3D
 var _triads := {} # key -> Node3D
 var _axis_mats: Array[StandardMaterial3D] = []
+var _applied_hands := 0
 var _next_cache := false
 var _probe_acc := 0.0
 var _probe_text := {"left": "", "right": ""}
@@ -86,30 +91,44 @@ func setup(r, lb) -> void:
 	process_priority = 1100 # after LocalBody (1000): this frame's solved bones
 	_next_cache = _read_next()
 	_fit_marked = _next_cache # the marker as this process started (the keys are read at start)
+	wrist = WristFit.new()
+	if wrist_path == "":
+		wrist_path = TestHook.get_hook("PRIM_FIT_WRIST_PATH", debug_gate) # debug builds only: a test's scratch file
+	if wrist_path != "":
+		wrist.path = wrist_path
+	wrist.fault = TestHook.get_hook("PRIM_FAULT", debug_gate)
+	wrist.load_saved() # the saved source and offsets (a user who never touched anything has WristFit.DEFAULT_SOURCE and none)
+	wrist.source_changed.connect(_on_wrist_source)
+	wrist.watch() # profiles bound later, controllers coming and going
+	local_body.wrist_fit = wrist
+	_on_wrist_source()
 	_wake()
 
 
 # ---- the pose nodes: only while something needs them ------------------------------------------
 
-## The grip/aim/palm nodes (two hands, three poses, each subscribed to its pose) exist only while the triads are on or a wrist
-## source other than Today's is chosen; with every control off nothing of Fit is attached to the rig.
+## The pose nodes (a hand's grip, aim or palm pose, each an XRController3D subscribed to its pose): only the one the wrist
+## source reads (two nodes at the shipped Grip default, none for the old mapping), and all three per hand while the triads
+## are on. The others are made when a switch needs them and freed when nothing does.
 func _sync_pose_nodes() -> void:
-	var want := overlay_on or source != "default"
-	if want and _pose_nodes.is_empty():
-		for side in rig.hand_nodes:
-			var hand: XRController3D = rig.hand_nodes[side]
+	var want: Array = POSES if overlay_on else ([source] if source != "default" else [])
+	for side in rig.hand_nodes:
+		var hand: XRController3D = rig.hand_nodes[side]
+		if not _pose_nodes.has(side):
 			_pose_nodes[side] = {}
-			for p in POSES:
+		for p in POSES:
+			var have: bool = _pose_nodes[side].has(p)
+			if want.has(p) and not have:
 				var c := XRController3D.new()
 				c.name = "Fit_%s_%s" % [side, p]
 				c.tracker = hand.tracker
 				c.pose = StringName(p)
 				hand.get_parent().add_child(c)
 				_pose_nodes[side][p] = c
-	elif not want and not _pose_nodes.is_empty():
-		for side in _pose_nodes:
-			for p in _pose_nodes[side]:
+			elif have and not want.has(p):
 				(_pose_nodes[side][p] as Node).queue_free()
+				_pose_nodes[side].erase(p)
+	if want.is_empty():
 		_pose_nodes.clear()
 
 
@@ -118,13 +137,77 @@ func _sync_pose_nodes() -> void:
 func set_source(s: String) -> bool:
 	if not SOURCES.has(s):
 		return false
-	source = s
-	_sync_pose_nodes()
 	if _fault("fit-source-noop"):
+		source = s
+		_sync_pose_nodes()
 		return true
-	for side in rig.hand_nodes:
-		(rig.hand_nodes[side] as XRController3D).pose = StringName(s)
+	if not wrist.set_source(s): # refused while the edited hand's controller is unbound; else saved per profile
+		return false
+	source = wrist.source
+	_sync_pose_nodes()
+	_apply_source()
 	return true
+
+
+## The wrist source changed under us (a saved one loaded, a controller profile bound, Reset): follow it.
+func _on_wrist_source() -> void:
+	if _fault("fit-source-noop"):
+		return
+	source = wrist.source
+	_sync_pose_nodes()
+	_apply_source()
+
+
+## Put the source on the hand nodes main.gd made (they exist only in VR, and later than setup: see _process).
+func _apply_source() -> void:
+	_applied_hands = rig.hand_nodes.size()
+	if _fault("fit-source-noop"):
+		return # the fault: the switch changes nothing on the hands
+	# The hand nodes main.gd made (the pointer, grab and menu ray hang off them) are never touched: they stay on the aim pose
+	# whatever the source. The source's own node (made by _sync_pose_nodes) is what LocalBody reads for the wrists.
+	var nodes := {}
+	if wrist.source != "default":
+		for side in _pose_nodes:
+			nodes[side] = _pose_nodes[side][wrist.source]
+	if _fault("fit-source-on-hands"): # the fault: the old way, the source rewrites the hand nodes' pose (and with it the pointer)
+		for side in rig.hand_nodes:
+			(rig.hand_nodes[side] as XRController3D).pose = StringName(wrist.source)
+		nodes = {}
+	local_body.wrist_nodes = nodes
+
+
+## ---- wrist offsets (the page's controls; saved when they settle) ----
+
+func set_edit_side(side: String) -> void:
+	if side == "left" or side == "right":
+		wrist.edit_side = side
+
+
+func set_link(on: bool) -> void:
+	wrist.set_link(on, wrist.edit_side)
+
+
+func set_roll(deg: float) -> void:
+	wrist.set_field(wrist.edit_side, "roll", deg)
+
+
+func set_nudge(axis: String, cm: float) -> void:
+	wrist.set_field(wrist.edit_side, axis, cm)
+
+
+## An edit is complete (slider released, step pressed): write it.
+func flush() -> void:
+	if wrist != null:
+		wrist.flush()
+
+
+func reset_offsets() -> void:
+	wrist.reset(wrist.edit_side)
+
+
+func _exit_tree() -> void:
+	if wrist != null:
+		wrist.flush()
 
 
 func set_overlay(on: bool) -> void:
@@ -232,7 +315,7 @@ func report() -> Dictionary:
 		var h := {"tracked": false, "pos_cm": 0.0, "rot_deg": 0.0, "probe": _probe_text.get(side, "")}
 		var node: XRController3D = rig.hand_nodes.get(side)
 		if node != null and node.get_has_tracking_data() and body != null and body.skeleton != null and body.ready_pose:
-			var target := Body.wrist_of(node.global_transform, side == "left")
+			var target: Transform3D = wrist.wrist_for(side, local_body.wrist_pose(side, node.global_transform))
 			var bone: Transform3D = body.bone_global(("Left" if side == "left" else "Right") + "Hand")
 			var d := bone.origin - target.origin
 			h["tracked"] = true
@@ -244,6 +327,9 @@ func report() -> Dictionary:
 		for p in _pose_nodes.get(side, {}):
 			present[p] = (_pose_nodes[side][p] as XRController3D).get_has_tracking_data()
 		h["poses_present"] = present
+		h["profile"] = wrist.profile_of(side)
+		h["offset_user"] = wrist.user_of(side)
+		h["offset_base"] = wrist.base_of(side)
 		out["hands"][side] = h
 	var eye := {"tracked_m": null, "avatar_m": null, "error_cm": null}
 	if body != null and body.skeleton != null and body.ready_pose and rig.camera != null:
@@ -271,6 +357,7 @@ func info() -> Dictionary:
 		var h: Dictionary = r["hands"][side]
 		hands[side] = {"side": side, "tracked": h["tracked"], "pos_cm": h["pos_cm"], "rot_deg": h["rot_deg"], "probe": h["probe"]}
 	var eye: Dictionary = r["eye"]
+	var u: Dictionary = wrist.user_of(wrist.edit_side)
 	var st := status
 	if st == "" and source != "default":
 		for side in ["left", "right"]:
@@ -278,12 +365,17 @@ func info() -> Dictionary:
 			if not h["tracked"] and (h["poses_present"] as Dictionary).values().has(true):
 				st = "No %s pose from the %s controller here (another pose arrives). Pick another source." % [source, side]
 	return {"mirror": mirror_on, "overlay": overlay_on, "source": source, "probe_next": r["probe_next"], "probe_now": r["probe_now"],
-		"left": hands["left"], "right": hands["right"], "eye_tracked_m": eye["tracked_m"], "eye_avatar_m": eye["avatar_m"], "status": st}
+		"left": hands["left"], "right": hands["right"], "eye_tracked_m": eye["tracked_m"], "eye_avatar_m": eye["avatar_m"], "status": st,
+		"edit_side": wrist.edit_side, "link": wrist.link, "profile": wrist.profile_name(wrist.edit_side), "bound": wrist.is_bound(wrist.edit_side),
+		"roll_deg": u["roll"], "along_cm": u["along"], "across_cm": u["across"], "out_cm": u["out"]}
 
 
 # ---- frame loop: triads and the probe ------------------------------------------------------
 
 func _process(dt: float) -> void:
+	if rig.hand_nodes.size() != _applied_hands:
+		_sync_pose_nodes()
+		_apply_source() # the hand nodes appeared (VR starts after setup): give them the source
 	if overlay_on and overlay_root != null:
 		_update_overlay()
 	if probe_active():

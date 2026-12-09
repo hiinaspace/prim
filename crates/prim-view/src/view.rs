@@ -162,6 +162,16 @@ fn slider(id: &str, label: &str, v: f64, max: f64, notches: Vec<f64>) -> Node {
     n
 }
 
+/// A slider with its own range, step and unit (the Fit page's offsets); 0 is marked.
+fn range_slider(id: &str, label: &str, v: f64, min: f64, max: f64, step: f64, unit: &str, decimals: usize) -> Node {
+    let mut n = Node::new(id, Role::Slider, label);
+    n.actions = vec![Action::SetValue];
+    n.value = Value::Number(v);
+    n.range = Some(Range { min, max, step, unit: unit.into(), notches: vec![0.0] });
+    n.text = format!("{:+.*} {}", decimals, v, unit);
+    n
+}
+
 /// The devices the panel offers: voice's own list when it has published one, else what the host
 /// found.
 pub fn devices_of(r: &Reports) -> Devices {
@@ -303,7 +313,7 @@ pub fn pages_of(tab: Tab, r: &Reports) -> usize {
         Tab::Own => 1,
         Tab::Volumes => volume_pages(r.people.len()),
         Tab::Theater => 1,
-        Tab::Fit => 1,
+        Tab::Fit => 2, // page 1: the tools and readouts; page 2: the wrist offsets
         Tab::Worlds => r.worlds.as_ref().map_or(1, |w| w.entries.len().div_ceil(ROWS).max(1)),
         Tab::Room => {
             if r.room.phase == "in_room" && !r.room.members.is_empty() && rule!(room_pages) {
@@ -440,7 +450,7 @@ fn theater_rows(r: &Reports, ui: &UiState) -> Vec<Node> {
 }
 
 /// The wrist-source choices, in the order they are offered: id suffix and label.
-pub const FIT_SOURCES: [(&str, &str); 4] = [("default", "Today's"), ("grip", "Grip"), ("aim", "Aim"), ("palm", "Palm")];
+pub const FIT_SOURCES: [(&str, &str); 4] = [("default", "Old (aim)"), ("grip", "Grip"), ("aim", "Aim"), ("palm", "Palm")];
 
 fn on_off(id: &str, label: &str, on: bool, tone_on: Tone) -> Node {
     let mut n = Node::new(id, Role::Toggle, label);
@@ -464,39 +474,72 @@ fn hand_line(h: &FitHand, name: &str) -> (String, Tone) {
 
 /// The Fit page: the mirror and the triads, which pose drives the wrists, how far each avatar hand
 /// is from it, the eye height, and the hand-data probe.
-fn fit_rows(r: &Reports) -> Vec<Node> {
+fn fit_rows(r: &Reports, page: usize) -> Vec<Node> {
     let f = r.fit.clone().unwrap_or_default();
     let mut rows = vec![];
-    rows.push(row(0, vec![(on_off("fit.mirror", "Mirror", f.mirror, Tone::Live), 1), (on_off("fit.overlay", "Pose triads", f.overlay, Tone::Live), 1)]));
-    let mut srcs = vec![];
-    for (id, label) in FIT_SOURCES {
-        let mut b = button(&format!("fit.source.{id}"), label);
-        b.role = Role::Tab; // a pressed-looking button: the source in use
-        let cur = f.source == id || (f.source.is_empty() && id == "default");
-        b.value = Value::Bool(cur);
-        if cur {
-            b.tone = Tone::Live;
+    if page == 0 {
+        rows.push(row(0, vec![(on_off("fit.mirror", "Mirror", f.mirror, Tone::Live), 1), (on_off("fit.overlay", "Pose triads", f.overlay, Tone::Live), 1)]));
+        let mut srcs = vec![];
+        // A source is saved under the selected hand's controller profile: with no controller bound there is nothing to save it under.
+        let src_why = (!f.bound).then(|| "Pick up the controller to adjust.".to_string());
+        for (id, label) in FIT_SOURCES {
+            let mut b = button(&format!("fit.source.{id}"), label);
+            disable(&mut b, src_why.clone());
+            b.role = Role::Tab; // a pressed-looking button: the source in use
+            let cur = f.source == id || (f.source.is_empty() && id == "default");
+            b.value = Value::Bool(cur);
+            if cur {
+                b.tone = Tone::Live;
+            }
+            srcs.push((b, 1));
         }
-        srcs.push((b, 1));
+        rows.push(row(1, srcs));
+        let (l, lt) = hand_line(&f.left, "Left hand");
+        let (rt_text, rt) = hand_line(&f.right, "Right hand");
+        rows.push(row(2, vec![(label_node("fit.left", &l, lt), 1), (label_node("fit.right", &rt_text, rt), 1)]));
+        let eye = match (f.eye_tracked_m, f.eye_avatar_m) {
+            (Some(t), Some(a)) => (format!("Eye height: you {:.2} m, avatar {:.2} m ({:+.1} cm)", t, a, (a - t) * 100.0), if (a - t).abs() > 0.05 { Tone::Warn } else { Tone::Normal }),
+            _ => ("Eye height: no head yet".to_string(), Tone::Normal),
+        };
+        rows.push(row(3, vec![(label_node("fit.eye", &eye.0, eye.1), 1)]));
+        let probe_text = if f.probe_now {
+            format!("Probe L: {}   R: {}", if f.left.probe.is_empty() { "-" } else { &f.left.probe }, if f.right.probe.is_empty() { "-" } else { &f.right.probe })
+        } else if f.probe_next {
+            "Hand-data probe starts at the next launch".to_string()
+        } else {
+            "Hand-data probe off".to_string()
+        };
+        rows.push(row(4, vec![(on_off("fit.probe", "Hand probe (next start)", f.probe_next, Tone::Info), 1), (label_node("fit.probe.state", &probe_text, if f.probe_now { Tone::Info } else { Tone::Normal }), 1)]));
+        return rows;
     }
-    rows.push(row(1, srcs));
-    let (l, lt) = hand_line(&f.left, "Left hand");
-    let (rt_text, rt) = hand_line(&f.right, "Right hand");
-    rows.push(row(2, vec![(label_node("fit.left", &l, lt), 1), (label_node("fit.right", &rt_text, rt), 1)]));
-    let eye = match (f.eye_tracked_m, f.eye_avatar_m) {
-        (Some(t), Some(a)) => (format!("Eye height: you {:.2} m, avatar {:.2} m ({:+.1} cm)", t, a, (a - t) * 100.0), if (a - t).abs() > 0.05 { Tone::Warn } else { Tone::Normal }),
-        _ => ("Eye height: no head yet".to_string(), Tone::Normal),
-    };
-    rows.push(row(3, vec![(label_node("fit.eye", &eye.0, eye.1), 1)]));
-    let probe_text = if f.probe_now {
-        format!("Probe L: {}   R: {}", if f.left.probe.is_empty() { "-" } else { &f.left.probe }, if f.right.probe.is_empty() { "-" } else { &f.right.probe })
-    } else if f.probe_next {
-        "Hand-data probe starts at the next launch".to_string()
-    } else {
-        "Hand-data probe off".to_string()
-    };
-    rows.push(row(4, vec![(on_off("fit.probe", "Hand probe (next start)", f.probe_next, Tone::Info), 1)]));
-    rows.push(row(5, vec![(label_node("fit.probe.state", &probe_text, if f.probe_now { Tone::Info } else { Tone::Normal }), 1)]));
+    // Page 2, wrist offsets: which hand, linked or not, the roll and the three nudges (one full-width row each, so no
+    // control touches another), and back to the defaults. Off until the hand's controller is bound: an edit has no
+    // profile to be saved under before that.
+    let left = f.edit_side != "right";
+    let mut hl = button("fit.edit.left", "Left hand");
+    hl.role = Role::Tab;
+    hl.value = Value::Bool(left);
+    let mut hr = button("fit.edit.right", "Right hand");
+    hr.role = Role::Tab;
+    hr.value = Value::Bool(!left);
+    if left { hl.tone = Tone::Live } else { hr.tone = Tone::Live }
+    let why = (!f.bound).then(|| "Pick up the controller to adjust.".to_string());
+    let mut link = on_off("fit.link", "Mirror to other hand", f.link, Tone::Live);
+    disable(&mut link, why.clone());
+    rows.push(row(0, vec![(hl, 1), (hr, 1), (link, 2)]));
+    let mut roll = range_slider("fit.roll", "Wrist roll", f.roll_deg, -FIT_ROLL_MAX, FIT_ROLL_MAX, 1.0, "deg", 0);
+    disable(&mut roll, why.clone());
+    rows.push(row(1, vec![(roll, 1)]));
+    for (i, (axis, label, v)) in [("along", "Forward", f.along_cm), ("across", "Thumb side", f.across_cm), ("out", "Palm side", f.out_cm)].into_iter().enumerate() {
+        let mut n = range_slider(&format!("fit.nudge.{axis}"), label, v, -FIT_NUDGE_MAX, FIT_NUDGE_MAX, 0.5, "cm", 1);
+        disable(&mut n, why.clone());
+        rows.push(row(2 + i, vec![(n, 1)]));
+    }
+    let mut reset = button("fit.reset", "Reset to default");
+    disable(&mut reset, why.clone());
+    rows.push(row(5, vec![(reset, 1)]));
+    let prof = if !f.bound { "Pick up the controller to adjust".to_string() } else if f.profile.is_empty() { "Controller: unknown".to_string() } else { format!("Controller: {}", f.profile) };
+    rows.push(row(6, vec![(label_node("fit.profile", &prof, if f.bound { Tone::Normal } else { Tone::Warn }), 1)]));
     rows
 }
 
@@ -630,7 +673,7 @@ pub fn view(r: &Reports, ui: &UiState) -> UiTree {
     match tab {
         Tab::Room => rows = room_rows(r, ui, page),
         Tab::Theater => rows = theater_rows(r, ui),
-        Tab::Fit => rows = fit_rows(r),
+        Tab::Fit => rows = fit_rows(r, page),
         Tab::Worlds => rows = worlds_rows(r, page),
         Tab::Own => {
             // mic
