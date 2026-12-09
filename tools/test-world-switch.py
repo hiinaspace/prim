@@ -12,6 +12,9 @@
 Run it from a tree that has target/debug/prim and client/bin/linux/libprim_native.so (a checkout built with cargo, or an
 unpacked prim-try bundle). The worlds are three copies of client/world/tests/fixture.gltf written under the output dir.
 
+Debug builds only: the sessions carry PRIM_SESSION_TEST_DIE_WITH=<runner pid>:<start token>, so they end with the runner even
+when it is SIGKILLed (the binary must be a debug-assertions build: target/debug/prim).
+
 Teardown: every process the run starts, and every daemon a `prim session` starts, carries PRIM_HARNESS_TOKEN and is stopped
 on exit, failure and SIGINT/SIGTERM (tools/harness_teardown.py). The Godot clients also get a parent-death signal, with a
 re-check of the parent after the prctl, so a harness killed with SIGKILL leaves no client behind; the daemons it cannot
@@ -37,6 +40,12 @@ if a.out:
     OUT.mkdir(parents=True, exist_ok=True)
 else:
     OUT = Path(tempfile.mkdtemp(prefix="prim-world-switch-"))  # 0700, ours
+
+
+def start_token(pid):
+    """The process's start time (field 22 of /proc/<pid>/stat): prim_sys::proc::start_token, so a reused pid is told apart."""
+    stat = Path(f"/proc/{pid}/stat").read_text()
+    return stat.rsplit(")", 1)[1].split()[19]
 
 
 def die_with_parent():
@@ -100,12 +109,15 @@ try:
             PRIM_BIN=str(prim), PRIM_WORLDS_DIR=str(worlds), PRIM_AUDIO_SETTINGS=str(rd / "audio.json"),
             PRIM_DAEMON_ARGS="--relay none --bind " + (f"127.0.0.1:{port}" if role == "a" else "127.0.0.1:0"),
             ROOM_TEST_PORT=str(port),
+            # The `prim session` a client starts detaches from it. In a debug build it ends when this runner does, however the
+            # runner ends (SIGKILL included), and takes its room daemon and voice with it. A release build ignores the hook.
+            PRIM_SESSION_TEST_DIE_WITH=f"{_TEST_PID}:{start_token(_TEST_PID)}",
         )
         for k in ("PRIM_SOCKET", "PRIM_EVENT_LOG", "PRIM_WORLD", "PULSE_SERVER", "PIPEWIRE_REMOTE", "PIPEWIRE_RUNTIME_DIR",
                   "PULSE_RUNTIME_PATH", "ALSA_CONFIG_PATH", "ALSA_PLUGIN_DIR"):
             env.pop(k, None)
         rig.sessions.append((rd / "room.sock", env))
-        cmd = [godot, "--headless", "--path", str(ROOT / "client"), "--xr-mode", "off", "--", "--desktop",
+        cmd = [godot, "--headless", "--path", str(ROOT / "client"), "--xr-mode", "off", "--", "--desktop", "--ensure-session",
                "--world-test", role, "--test-dir", str(OUT), "--socket", str(rd / "room.sock")]
         log = open(OUT / f"{role}.log", "w")
         procs[role] = subprocess.Popen(cmd, env=rig.env(env), stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
