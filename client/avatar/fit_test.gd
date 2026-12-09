@@ -723,15 +723,15 @@ func _persistence_checks() -> void:
 	_check("settings: an edit on the page is in the file the next start reads", live.user_of("right")["across"] == 1.0 and live.user_of("left")["across"] == 1.0 and live.link, {})
 	# the commit that matters in a real session: overlay and probe off (nothing runs per frame), a slider dragged, then released
 	fit.set_overlay(false)
-	DirAccess.remove_absolute(fit.wrist_path)
 	fit.set_edit_side("left")
-	fit.set_link(false)
+	fit.set_link(false) # a discrete button: it commits at once
+	DirAccess.remove_absolute(fit.wrist_path)
 	for v in [2.0, 4.0, 6.0, 8.0]:
 		fit.set_roll(v)
 	var during := FileAccess.file_exists(fit.wrist_path)
 	fit.flush() # what the panel calls when the slider is released
-	var released = _mkw(fit.wrist_path, {"left": PROFILES["index"], "right": PROFILES["touch"]})
-	_check("settings: with the overlay and probe off (no per-frame process) a slider drag writes nothing and its release writes the file", not fit.is_processing() and not during and FileAccess.file_exists(fit.wrist_path) and released.user_of("left")["roll"] == 8.0, {"processing": fit.is_processing(), "during": during})
+	var released_a = _mkw(fit.wrist_path, {"left": PROFILES["index"], "right": PROFILES["touch"]})
+	_check("settings: with the overlay and probe off (no per-frame process) a slider drag writes nothing and its release writes the file", not fit.is_processing() and not during and FileAccess.file_exists(fit.wrist_path) and released_a.user_of("left")["roll"] == 8.0, {"processing": fit.is_processing(), "during": during})
 	fit.set_link(true)
 	fit.reset_offsets()
 	for n in ["p.json", "p.json.tmp", "d.json", "l.json", "target.json", "u.json", "s.json"]:
