@@ -15,7 +15,13 @@ extends RefCounted
 ##    keeps colliders as data on the secondary node, not as scene nodes, so there is nothing to
 ##    reparent here; this note is where AV2 should look if it moves to SpringBoneSimulator3D.
 
-const MAX_BYTES := 32 * 1024 * 1024
+const MAX_BYTES := 512 * 1024 * 1024 # sanity limit on the .vrm of the owner's own avatar (see docs/LOCAL_AVATAR.md)
+const MAX_JSON_CHUNK := 16 * 1024 * 1024
+const MAX_NODES := 16384
+const MAX_IMAGES := 256
+const MAX_VRM_MATERIALS := 512
+const Guard := preload("res://avatar/avatar_guard.gd")
+const TestHook := preload("res://avatar/test_hook.gd")
 const ALICIA := "res://avatar/models/alicia.vrm"
 const REQUIRED := ["Hips", "Spine", "Head", "LeftUpperArm", "LeftLowerArm", "LeftHand", "RightUpperArm",
 	"RightLowerArm", "RightHand", "LeftUpperLeg", "LeftLowerLeg", "LeftFoot", "RightUpperLeg", "RightLowerLeg", "RightFoot"]
@@ -38,32 +44,52 @@ static func find_skeleton(node: Node) -> Skeleton3D:
 static var last_error := ""
 
 
-static func instantiate(path: String = ALICIA) -> Node3D:
-	var key := "%s|%s" % [path, skip_rotate]
+## `opts` (AV2, see local_avatar.gd): skip_rotate (bool), sidecar (path of the lilToon sidecar, "" for none).
+static func _key(path: String, opts: Dictionary) -> String:
+	return "%s|%s|%s" % [path, opts.get("skip_rotate", skip_rotate), opts.get("sidecar", "")]
+
+
+## Drops the cached template for this avatar (a rejected avatar is fully released).
+static func forget(path: String, opts: Dictionary = {}) -> void:
+	var key := _key(path, opts)
+	if _cache.has(key):
+		var t: Variant = _cache[key]
+		_cache.erase(key)
+		if t is Node and is_instance_valid(t):
+			(t as Node).free()
+
+
+static func cache_size() -> int:
+	return _cache.size()
+
+
+static func instantiate(path: String = ALICIA, opts: Dictionary = {}) -> Node3D:
+	var key := _key(path, opts)
 	if not _cache.has(key):
-		var t := _load(path)
+		var t := _load(path, opts)
 		if t == null:
 			return null
 		_cache[key] = t
 	return (_cache[key] as Node3D).duplicate(Node.DUPLICATE_SCRIPTS) as Node3D
 
 
-static func _load(path: String) -> Node3D:
+static func _load(path: String, opts: Dictionary = {}) -> Node3D:
 	last_error = ""
+	var rotate_off: bool = opts.get("skip_rotate", skip_rotate)
 	var file := FileAccess.open(path, FileAccess.READ)
 	if file == null:
-		last_error = "cannot open %s" % path
+		last_error = "the avatar file cannot be opened"
 		return null
 	var size := file.get_length()
 	if size < 28 or size > MAX_BYTES:
-		last_error = "avatar file size %d outside 28..%d" % [size, MAX_BYTES]
+		last_error = "the avatar file size is outside the allowed range (28 bytes to %d MiB)" % (MAX_BYTES >> 20)
 		return null
 	var bytes := file.get_buffer(size)
 	if bytes.size() != size or bytes.decode_u32(0) != 0x46546c67 or bytes.decode_u32(4) != 2 or bytes.decode_u32(8) != size:
 		last_error = "not a binary glTF"
 		return null
 	var json_size := bytes.decode_u32(12)
-	if bytes.decode_u32(16) != 0x4e4f534a or json_size > 4 * 1024 * 1024 or json_size + 28 > size:
+	if bytes.decode_u32(16) != 0x4e4f534a or json_size > MAX_JSON_CHUNK or json_size + 28 > size:
 		last_error = "bad JSON chunk"
 		return null
 	var document: Variant = JSON.parse_string(bytes.slice(20, 20 + json_size).get_string_from_utf8())
@@ -74,10 +100,10 @@ static func _load(path: String) -> Node3D:
 	if not ext.has("VRM") and not ext.has("VRMC_vrm"):
 		last_error = "not a VRM"
 		return null
-	if document.get("nodes", []).size() > 4096 or document.get("images", []).size() > 64 or document.get("materials", []).size() > 128:
+	if document.get("nodes", []).size() > MAX_NODES or document.get("images", []).size() > MAX_IMAGES or document.get("materials", []).size() > MAX_VRM_MATERIALS:
 		last_error = "avatar exceeds the local complexity limits"
 		return null
-	preload("res://addons/vrm/vrm_utils.gd").skip_rotate = skip_rotate
+	preload("res://addons/vrm/vrm_utils.gd").skip_rotate = rotate_off
 	var gltf := GLTFDocument.new()
 	var plugins: Array[GLTFDocumentExtension] = [
 		preload("res://addons/vrm/vrm_extension.gd").new(),
@@ -99,16 +125,63 @@ static func _load(path: String) -> Node3D:
 	for plugin in plugins:
 		GLTFDocument.unregister_gltf_document_extension(plugin)
 	if model == null:
-		last_error = "the VRM importer could not load %s" % path
+		last_error = "the VRM importer could not load the avatar"
 		return null
 	var sk := find_skeleton(model)
 	if sk == null:
 		model.free()
-		last_error = "no humanoid skeleton"
+		last_error = "the avatar has no humanoid skeleton (it needs the VRM humanoid bones)"
 		return null
 	for bone in REQUIRED:
 		if sk.find_bone(bone) < 0:
 			model.free()
-			last_error = "missing humanoid bone " + bone
+			last_error = "the avatar is missing the humanoid bone %s" % bone
 			return null
+	var rest_why := Guard.rest_problem(sk) # nothing may write a pose from a broken rest
+	if rest_why != "":
+		model.free()
+		last_error = rest_why
+		return null
+	if opts.has("scramble"): # test only: give the humanoid bones foreign orientations (rig_normalize.scramble)
+		preload("res://avatar/rig_normalize.gd").scramble(model, sk, int(opts["scramble"]), 60.0)
+	if (rotate_off or opts.get("normalize", false)) and TestHook.get_hook("PRIM_FAULT") != "no-normalize":
+		# An exporter-made rig keeps its own bone orientations; bring the humanoid ones to what the IK expects.
+		var rep: Dictionary = preload("res://avatar/rig_normalize.gd").normalize(model, sk)
+		model.set_meta("prim_normalize", rep)
+	var sidecar_path: String = opts.get("sidecar", "")
+	if sidecar_path != "":
+		var why := Guard.file_problem(sidecar_path, Guard.MAX_SIDECAR_BYTES)
+		var j: Variant = null
+		if why == "":
+			var sf := FileAccess.open(sidecar_path, FileAccess.READ)
+			var sbytes := sf.get_buffer(Guard.MAX_SIDECAR_BYTES + 1) if sf != null else PackedByteArray()
+			if sbytes.size() <= Guard.MAX_SIDECAR_BYTES:
+				j = JSON.parse_string(sbytes.get_string_from_utf8())
+		var bad := Guard.sidecar_problem(j)
+		if why != "" or bad != "":
+			model.free()
+			last_error = "the avatar's material sidecar is unusable (%s)" % (("it is " + why) if why != "" else bad)
+			return null
+		var cleaned := Guard.clean_sidecar(j)
+		j = cleaned["sidecar"]
+		var sm = preload("res://avatar/sidecar_materials.gd").new(j, sidecar_path.get_base_dir())
+		sm.report["skipped_materials"] = cleaned["skipped"]
+		var n: int = sm.apply(model)
+		model.set_meta("prim_materials", {"replaced": n, "report": sm.report})
+		var av: Variant = (j as Dictionary).get("avatar")
+		if av is Dictionary and (av as Dictionary).has("view_position_root_local") and (av as Dictionary).has("head_bone_world"):
+			var v: Array = av["view_position_root_local"]
+			var h: Array = av["head_bone_world"]
+			model.set_meta("prim_view_offset", Vector3(v[0] - h[0], v[1] - h[1], v[2] - h[2]))
+			model.set_meta("prim_view_source", "sidecar")
+	if TestHook.get_hook("PRIM_FAULT") == "bad-eye": # oracle fault: the eye point is 12 cm off
+		model.set_meta("prim_view_offset", (model.get_meta("prim_view_offset", Vector3(0, 0.023, -0.015)) as Vector3) + Vector3(0, 0.12, 0))
+	# Validate once, before any IK runs. Eye offset: the sidecar's, the fault's, or (no sidecar, VRM's own eye bones) 0 here;
+	# Body.setup checks the eye-bone case again once it has computed it.
+	var vo: Variant = model.get_meta("prim_view_offset", Guard.eye_mid_offset(sk) if path != ALICIA else null)
+	var rig_why := Guard.rig_problem(sk, REQUIRED, vo if vo != null else Vector3.ZERO)
+	if rig_why != "":
+		model.free()
+		last_error = rig_why
+		return null
 	return model

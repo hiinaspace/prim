@@ -36,3 +36,8 @@ gitlinks, `build-support/` manifests and launcher package lockfiles. Packaging
 collects notices and source references; maintainers must match corresponding
 source, modifications and build recipes to the binaries actually distributed.
 See [licensing decisions and distribution follow-up](docs/LICENSING_PLAN.md).
+
+## liltoon-godot shaders (client/addons/liltoon_godot)
+
+MIT, copyright 2026 Hiina (the project's own; a port of the lilToon shader family, itself MIT). Only the shaders and the
+shader-variant classifier are vendored; no avatar data. Licence text beside it.
