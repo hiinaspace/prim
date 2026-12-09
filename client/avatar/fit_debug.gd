@@ -4,12 +4,12 @@ extends Node
 ## (round 2 does offsets and persistence), except the probe's start-up flag, which has to be read before
 ## OpenXR starts.
 ##
-##   mirror     a mono SubViewport camera behind a quad `MIRROR_DIST` ahead of where the player stood when it
-##              was switched on. The camera sees the whole local body (LOCAL_THIRD, with the head the first-
-##              person camera hides) and the room, never the first-person variant or the quad itself. The quad
-##              is on FIT_MIRROR, which the main camera draws and the mirror camera does not; its shader flips
-##              U, because a mirror shows your right hand on the right of the picture. The viewport is a fixed
-##              size and renders only while the mirror is on.
+##   mirror     a real planar mirror (avatar/mirror_planar.gd): the scene reflected about a glass `MIRROR_DIST` ahead of
+##              where the player stood when it was switched on, drawn per eye at the headset's own resolution (one view
+##              on the desktop) and sampled so each mirror pixel is the display pixel it came from. It shows the whole
+##              local body (LOCAL_THIRD, with the head the first-person camera hides) and the room, never the first-
+##              person variant or the glass itself. The glass is on FIT_MIRROR, which the main camera draws and the
+##              mirror's cameras do not. Nothing exists while it is off.
 ##   overlay    axis triads (X red, Y green, Z blue) at each controller's grip, aim and palm pose (long, medium,
 ##              short) and at the avatar's Head and Hand bones (thick). Drawn without depth test on both local
 ##              layers, so the player and the mirror see them (the head triad only in the mirror: it sits at the eye).
@@ -30,21 +30,19 @@ const FIT_MIRROR := 1 << 16 # the mirror quad: drawn by the main camera, not by 
 const OVERLAY_LAYERS := Body.LOCAL_FIRST | Body.LOCAL_THIRD
 const SOURCES := ["default", "grip", "aim", "palm"]
 const POSES := ["grip", "aim", "palm"]
-const MIRROR_SIZE := Vector2(1.5, 2.0) # metres, the quad
-const MIRROR_RES := Vector2i(576, 768) # pixels, fixed
+const MirrorPlanar := preload("res://avatar/mirror_planar.gd")
+const MIRROR_SIZE := Vector2(1.2, 2.0) # metres, the glass: stands on the floor
 const MIRROR_DIST := 1.5 # from where the player stood, along the way they faced
-const MIRROR_CAM_BEHIND := 1.1 # the camera is this far behind the glass, looking back at the body
 const MIRROR_CENTER_Y := 1.0
-const MIRROR_FOV := 48.0
 const TRIAD_LEN := {"grip": 0.04, "aim": 0.06, "palm": 0.025, "bone": 0.025, "head": 0.04}
 const TRIAD_THICK := {"grip": 0.0025, "aim": 0.0025, "palm": 0.002, "bone": 0.003, "head": 0.003}
-const FLIP_SHADER := "shader_type spatial;\nrender_mode unshaded, cull_back;\nuniform sampler2D mirror_tex : source_color, filter_linear;\nvoid fragment() {\n\tALBEDO = texture(mirror_tex, vec2(1.0 - UV.x, UV.y)).rgb;\n}\n"
 const LEGEND := "Triads: long = aim, medium = grip, short = palm, thick = avatar bone. X red, Y green, Z blue."
 const PROBE_KEYS := ["openxr/extensions/hand_tracking", "openxr/extensions/hand_tracking_controller_data_source"]
 const PROBE_MARK := "prim_fit/hand_probe" # (section/key) Fit's own key: the probe runs only where Fit asked for it, never because hand tracking was already on
 const PROBE_LOG_MAX := 20
 
-## Oracle faults (PRIM_FAULT=fit-source-noop: the wrist source switch does nothing; fit-no-flip: the mirror is not flipped)
+## Oracle faults (PRIM_FAULT=fit-source-noop: the wrist source switch does nothing; fit-no-flip: the mirror is not flipped;
+## mirror-msaa-off, mirror-no-oblique, mirror-srgb-twice: see mirror_planar.gd)
 ## and every other test entry are read only when the native library says it is a debug build (avatar/test_hook.gd): never in a
 ## shipped package. `debug_gate` is what the tests inject to show the gate holds.
 var debug_gate: bool = TestHook.native_debug()
@@ -56,10 +54,8 @@ var overlay_on := false
 var status := ""
 var override_path := "" # where the probe flag is written ("" = beside the project); tests point it elsewhere
 var probe_forced := false # test hook: poll the hand trackers although the extension is not on
-var mirror_root: Node3D # null until the mirror is first switched on
-var mirror_viewport: SubViewport
-var mirror_camera: Camera3D
-var mirror_quad: MeshInstance3D
+var mirror_root: Node3D # the MirrorPlanar node; null until the mirror is first switched on
+var mirror_scale := 1.0 # the mirror's resolution scale, 0.5 to 1.0
 var overlay_root: Node3D
 var _pose_nodes := {} # side -> pose -> XRController3D
 var _triads := {} # key -> Node3D
@@ -148,7 +144,13 @@ func set_mirror(on: bool) -> void:
 		_place_mirror()
 	if mirror_root != null:
 		mirror_root.visible = on
-		mirror_viewport.render_target_update_mode = SubViewport.UPDATE_ALWAYS if on else SubViewport.UPDATE_DISABLED
+		mirror_root.set_active(on) # off frees the viewports and cameras; nothing renders
+
+
+func set_mirror_scale(s: float) -> void:
+	mirror_scale = clampf(s, 0.5, 1.0)
+	if mirror_root != null:
+		mirror_root.resolution_scale = mirror_scale
 
 
 func probe_active() -> bool:
@@ -393,49 +395,24 @@ func _update_overlay() -> void:
 # ---- mirror --------------------------------------------------------------------------------
 
 func _build_mirror() -> void:
-	mirror_root = Node3D.new()
+	mirror_root = MirrorPlanar.new()
 	mirror_root.name = "FitMirror"
+	mirror_root.size = MIRROR_SIZE
+	mirror_root.glass_layer = FIT_MIRROR
+	mirror_root.cull_mask = 0xFFFFF & ~(Body.LOCAL_FIRST | FIT_MIRROR)
+	mirror_root.source_camera = rig.camera
+	mirror_root.use_xr = func(): return rig.xr_active
+	var f := TestHook.get_hook("PRIM_FAULT", debug_gate)
+	mirror_root.fault = "mirror-no-flip" if f == "fit-no-flip" else (f if f.begins_with("mirror-") else "")
+	mirror_root.resolution_scale = mirror_scale
 	add_child(mirror_root)
-	mirror_viewport = SubViewport.new()
-	mirror_viewport.name = "MirrorViewport"
-	mirror_viewport.size = MIRROR_RES
-	mirror_viewport.msaa_3d = Viewport.MSAA_DISABLED
-	mirror_viewport.gui_disable_input = true
-	mirror_viewport.audio_listener_enable_3d = false
-	mirror_viewport.render_target_update_mode = SubViewport.UPDATE_DISABLED
-	mirror_root.add_child(mirror_viewport)
-	mirror_camera = Camera3D.new()
-	mirror_camera.name = "MirrorCamera"
-	mirror_camera.fov = MIRROR_FOV
-	mirror_camera.keep_aspect = Camera3D.KEEP_HEIGHT
-	mirror_camera.cull_mask = 0xFFFFF & ~(Body.LOCAL_FIRST | FIT_MIRROR)
-	mirror_viewport.add_child(mirror_camera)
-	mirror_quad = MeshInstance3D.new()
-	mirror_quad.name = "MirrorQuad"
-	var q := QuadMesh.new()
-	q.size = MIRROR_SIZE
-	mirror_quad.mesh = q
-	var sh := Shader.new()
-	sh.code = FLIP_SHADER.replace("1.0 - UV.x", "UV.x") if _fault("fit-no-flip") else FLIP_SHADER
-	var mat := ShaderMaterial.new()
-	mat.shader = sh
-	mat.set_shader_parameter("mirror_tex", mirror_viewport.get_texture())
-	mirror_quad.material_override = mat
-	mirror_quad.layers = FIT_MIRROR
-	mirror_quad.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-	mirror_root.add_child(mirror_quad)
 
 
-## Put the mirror where the player stands now: the quad MIRROR_DIST ahead, upright, facing them; the camera
-## behind it looking back at where they stand.
+## Put the mirror where the player stands now: the glass MIRROR_DIST ahead, upright, facing them.
 func _place_mirror() -> void:
 	var head: Transform3D = rig.camera.global_transform
 	var fwd := -head.basis.z
 	fwd.y = 0.0
 	fwd = fwd.normalized() if fwd.length_squared() > 0.01 else Vector3.FORWARD
 	var stand := Vector3(head.origin.x, 0.0, head.origin.z)
-	var glass := stand + fwd * MIRROR_DIST + Vector3(0, MIRROR_CENTER_Y, 0)
-	mirror_quad.global_transform = Transform3D(Basis.looking_at(fwd, Vector3.UP), glass) # its +Z faces the player
-	var cam_pos := glass + fwd * MIRROR_CAM_BEHIND
-	mirror_camera.global_transform = Transform3D(Basis.looking_at(-fwd, Vector3.UP), cam_pos)
-	mirror_camera.current = true
+	mirror_root.place(stand + fwd * MIRROR_DIST + Vector3(0, MIRROR_CENTER_Y, 0), -fwd)

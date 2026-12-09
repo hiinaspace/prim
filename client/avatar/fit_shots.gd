@@ -230,7 +230,7 @@ func _go() -> void:
 	app.fit.set_overlay(true)
 	look.queue_free()
 	app.camera.current = true
-	var tex: Image = app.fit.mirror_viewport.get_texture().get_image()
+	var tex: Image = app.fit.mirror_root.views[0]["vp"].get_texture().get_image()
 	tex.save_png(dir.path_join("b_mirror_texture_raw.png"))
 	_judge_texture(tex, report)
 
@@ -255,11 +255,11 @@ func _go() -> void:
 ## The picture the player sees: the balls (third-person layer only) are in the quad's picture, the right hand's on the
 ## right of the quad's centre, the head's above the foot's.
 func _judge_mirror(img: Image, cam: Camera3D, report: Dictionary) -> void:
-	var quad: MeshInstance3D = app.fit.mirror_quad
+	var quad: MeshInstance3D = app.fit.mirror_root.quad
 	var c: Vector2 = cam.unproject_position(quad.global_position)
 	# the quad's rectangle on screen, from its corners
-	var tl: Vector2 = cam.unproject_position(quad.global_transform * Vector3(-0.75, 1.0, 0.0))
-	var br: Vector2 = cam.unproject_position(quad.global_transform * Vector3(0.75, -1.0, 0.0))
+	var tl: Vector2 = cam.unproject_position(quad.global_transform * Vector3(-0.6, 1.0, 0.0))
+	var br: Vector2 = cam.unproject_position(quad.global_transform * Vector3(0.6, -1.0, 0.0))
 	var rect := Rect2i(Vector2i(mini(int(tl.x), int(br.x)), mini(int(tl.y), int(br.y))), Vector2i(absi(int(br.x - tl.x)), absi(int(br.y - tl.y))))
 	var hand := _blob(img, MAGENTA, rect)
 	var foot := _blob(img, YELLOW, rect)
