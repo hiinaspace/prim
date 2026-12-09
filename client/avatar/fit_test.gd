@@ -238,14 +238,15 @@ func _run() -> void:
 func _drawn_hand(side: String) -> Dictionary:
 	# The drawn hand from bone positions only: finger direction wrist -> middle knuckle, palm normal from the knuckle line, signed by the rest pose (palms down).
 	var b = lb.body
-	var w: Vector3 = b.bone_global(side + "Hand").origin
-	var mid: Vector3 = b.bone_global(side + "MiddleProximal").origin
-	var idx: Vector3 = b.bone_global(side + "IndexProximal").origin
-	var lit: Vector3 = b.bone_global(side + "LittleProximal").origin
+	var S: String = side.capitalize()
+	var w: Vector3 = b.bone_global(S + "Hand").origin
+	var mid: Vector3 = b.bone_global(S + "MiddleProximal").origin
+	var idx: Vector3 = b.bone_global(S + "IndexProximal").origin
+	var lit: Vector3 = b.bone_global(S + "LittleProximal").origin
 	var f := (mid - w).normalized()
 	var n := f.cross(idx - lit).normalized()
 	var sk: Skeleton3D = b.skeleton
-	var r := func(n_: String) -> Vector3: return sk.get_bone_global_rest(sk.find_bone(side + n_)).origin
+	var r := func(n_: String) -> Vector3: return sk.get_bone_global_rest(sk.find_bone(S + n_)).origin
 	var rf: Vector3 = ((r.call("MiddleProximal") as Vector3) - (r.call("Hand") as Vector3)).normalized()
 	var rn := rf.cross((r.call("IndexProximal") as Vector3) - (r.call("LittleProximal") as Vector3)).normalized()
 	if rn.y > 0.0:
@@ -371,14 +372,15 @@ func _offset_checks(report: Dictionary) -> void:
 	var roll_detail := {}
 	for side in ["left", "right"]:
 		var tf := _target(side)
-		var ang := rad_to_deg((base_tf[side].basis.orthonormalized().inverse() * tf.basis.orthonormalized()).get_rotation_quaternion().get_angle())
+		var b0: Transform3D = base_tf[side]
+		var q: Quaternion = (b0.basis.orthonormalized().inverse() * tf.basis.orthonormalized()).get_rotation_quaternion()
+		var ang := rad_to_deg(q.get_angle())
 		var axis_world: Vector3 = _grip_world(side).basis.y
-		var q := (base_tf[side].basis.orthonormalized().inverse() * tf.basis.orthonormalized()).get_rotation_quaternion()
-		var ax: Vector3 = (base_tf[side].basis * q.get_axis()).normalized()
+		var ax: Vector3 = (b0.basis * q.get_axis()).normalized()
 		var n1: Vector3 = _drawn_hand(side)["n"]
-		roll_detail[side] = {"deg": ang, "axis_dot": ax.dot(axis_world), "wrist_moved_mm": tf.origin.distance_to(base_tf[side].origin) * 1000.0, "n_dy": n1.y - n0[side].y}
-		roll_ok = roll_ok and absf(ang - 30.0) < 0.5 and absf(ax.dot(axis_world)) > 0.999 and tf.origin.distance_to(base_tf[side].origin) < 0.001 and n1.y - n0[side].y > 0.1
-	_check("roll +30: both wrists turn 30 degrees about the forearm axis without moving, and both palms turn up", roll_ok, roll_detail)
+		roll_detail[side] = {"deg": ang, "axis_dot": ax.dot(axis_world), "wrist_moved_mm": tf.origin.distance_to(b0.origin) * 1000.0, "n_dy": n1.y - n0[side].y, "toward_thumb": (n1 - n0[side]).dot(_anatomy(side)["thumb"])}
+		roll_ok = roll_ok and absf(ang - 30.0) < 0.5 and absf(ax.dot(axis_world)) > 0.999 and tf.origin.distance_to(b0.origin) < 0.001 and (n1 - n0[side]).dot(_anatomy(side)["thumb"]) > 0.2
+	_check("roll +30: both wrists turn 30 degrees about the forearm axis without moving, and both palms turn toward the thumb (supination)", roll_ok, roll_detail)
 	var peers_roll: PackedByteArray = Wire.encode(lb.body.read_snapshot(1))
 	fit.reset_offsets()
 	await _frames(5)

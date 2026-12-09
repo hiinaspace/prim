@@ -5,7 +5,7 @@
 # ///
 """Fit tools oracle (the menu's Fit page): no headset, no window, no daemon, no audio, no session bus.
 
-  tools/test-fit.py [--fault ik-off|fit-source-noop|fit-no-flip|fit-roll-snap|fit-offset-noop|fit-no-mirror|fit-no-table|wire-changed|gate-off-faults|gate-off-entry] [--godot BIN] [--bundle DIR] [--out DIR]
+  tools/test-fit.py [--fault control|ik-off|fit-source-noop|fit-no-flip|fit-roll-snap|fit-offset-noop|fit-no-mirror|fit-no-table|wire-changed|gate-off-faults|gate-off-entry] [--godot BIN] [--bundle DIR] [--out DIR]
 
 Runs client/avatar/fit_test.gd under `godot --headless` with `--fit-report FILE`: scripted controller poses
 (XRControllerTrackers in the XRServer, no XR runtime), the real LocalBody on the bundled avatar, FitDebug on top.
@@ -31,7 +31,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 ap = argparse.ArgumentParser()
-ap.add_argument("--fault", choices=["ik-off", "fit-source-noop", "fit-no-flip", "fit-roll-snap", "fit-offset-noop", "fit-no-mirror", "fit-no-table", "wire-changed", "gate-off-faults", "gate-off-entry"])
+ap.add_argument("--fault", choices=["control", "ik-off", "fit-source-noop", "fit-no-flip", "fit-roll-snap", "fit-offset-noop", "fit-no-mirror", "fit-no-table", "wire-changed", "gate-off-faults", "gate-off-entry"])
 ap.add_argument("--godot")
 ap.add_argument("--bundle", default=str(ROOT))
 ap.add_argument("--out", default=None)
@@ -196,7 +196,7 @@ def run(fault):
 
 rc = 0
 if a.fault:
-    r, bad = run(a.fault)
+    r, bad = run("" if a.fault == "control" else a.fault)
     sys.exit(2 if r is None else (1 if bad else 0))
 for label, want_pass in (("", True), ("ik-off", False), ("fit-source-noop", False), ("fit-no-flip", False), ("fit-roll-snap", False), ("fit-offset-noop", False), ("fit-no-mirror", False), ("fit-no-table", False), ("wire-changed", False), ("gate-off-faults", True), ("gate-off-entry", True)):
     r, bad = run(label)
