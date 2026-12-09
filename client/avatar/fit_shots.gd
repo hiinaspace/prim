@@ -76,7 +76,7 @@ func _process(_dt: float) -> void:
 	if b != null and b.skeleton != null and b.ready_pose:
 		(markers["hand"] as Node3D).global_position = b.bone_global("RightHand").origin
 		(markers["foot"] as Node3D).global_position = b.bone_global("LeftFoot").origin
-		(markers["head"] as Node3D).global_position = b.bone_global("Head").origin + Vector3(0, 0.3, 0)
+		(markers["head"] as Node3D).global_position = b.bone_global("Head").origin + Vector3(0, 0.3 * (app.fit.mirror_scale() if app.fit != null else 1.0), 0) # above the head, in the mirror quad (which follows the avatar's size)
 
 
 func _script_hand(side: String, grip: Transform3D) -> void:
@@ -311,7 +311,7 @@ func _size_shot(eye: float, n: String, report: Dictionary) -> void:
 	var nb := Body.new()
 	var m := Loader.instantiate()
 	var sk := Loader.find_skeleton(m)
-	var f: float = eye / lb.avatar_eye_height()
+	var f: float = eye / Body.alicia_ref() # relative to the bundled avatar, whatever is worn now
 	for bi in sk.get_bone_count():
 		var rest := sk.get_bone_rest(bi)
 		sk.set_bone_rest(bi, Transform3D(rest.basis, rest.origin * f))
@@ -329,7 +329,8 @@ func _size_shot(eye: float, n: String, report: Dictionary) -> void:
 	await _frames(60)
 	for m2 in markers.values():
 		m2.visible = false
-	var pos: Vector3 = nb.global_position
+	var hips: Vector3 = nb.bone_global("Hips").origin
+	var pos := Vector3(hips.x, 0.0, hips.z) # the avatar's spot on the floor
 	var yaw := _yaw_basis()
 	var pole := MeshInstance3D.new()
 	var box := BoxMesh.new()

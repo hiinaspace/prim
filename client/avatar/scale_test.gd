@@ -271,8 +271,7 @@ func _sizes(report: Dictionary) -> void:
 		_check("%.1f m avatar: the eyes are at the person's eyes (camera at the avatar's eye height, drawn eye within 5 cm)" % target, absf(rig.camera.global_position.y - ae) < 0.01 and eye["error_cm"] <= 5.0, {"cam_y": rig.camera.global_position.y, "eye": eye})
 		_check("%.1f m avatar: the feet are on the floor when standing (ankles within 4 cm of where they rest)" % target, absf(foot_l - rest_f) < 0.04 and absf(foot_r - rest_f) < 0.04, {"l": foot_l, "r": foot_r, "rest": rest_f})
 		var tgt: Transform3D = lb.body.hand_targets[0].global_transform
-		var want_hand: Vector3 = (origin_tf * (scripted["left"]["grip"] as Transform3D)).origin
-		want_hand = origin_tf.origin + origin_tf.basis * (((scripted["left"]["grip"] as Transform3D).origin) * want)
+		var want_hand: Vector3 = origin_tf.origin + origin_tf.basis * (((scripted["left"]["default"] as Transform3D).origin) * want) # the hand node follows the aim pose
 		_check("%.1f m avatar: the hand node sits at the real hand position x k, so the hands reach where the hands are" % target, (rig.hand_nodes["left"] as Node3D).global_position.distance_to(want_hand) < 0.003, {"got": (rig.hand_nodes["left"] as Node3D).global_position, "want": want_hand})
 		_check("%.1f m avatar: the solved hand is within 6 cm of its target" % target, lb.body.bone_global("LeftHand").origin.distance_to(tgt.origin) < 0.06, {"cm": lb.body.bone_global("LeftHand").origin.distance_to(tgt.origin) * 100.0})
 		report["sizes"][str(target)] = {"k": origin.world_scale, "avatar_eye": ae, "eye": eye}
@@ -293,7 +292,7 @@ func _hands_and_near(report: Dictionary) -> void:
 	var okh := true
 	var det := {}
 	for side in ["left", "right"]:
-		var real: Vector3 = (scripted[side]["grip"] as Transform3D).origin
+		var real: Vector3 = (scripted[side]["default"] as Transform3D).origin # the hand node's pose is the aim pose
 		var want: Vector3 = origin_tf.origin + origin_tf.basis * (real * origin.world_scale)
 		var got: Vector3 = (rig.hand_nodes[side] as Node3D).global_position
 		det[side] = got.distance_to(want)
@@ -468,7 +467,8 @@ func _t_gap() -> Dictionary:
 
 func _t_pose(user_eye: float) -> void:
 	# both hands out to the sides at shoulder height, as far as this person's arm goes: half the span, 0.45 x their height, from their middle
-	var half := FitScale.ARM_HALF_SPAN_PER_EYE * user_eye
+	# the wrist (the target) sits about 8 cm out along the hand from the grip point, so the grip is that much short of the span
+	var half := FitScale.ARM_HALF_SPAN_PER_EYE * user_eye - 0.08
 	for side in ["left", "right"]:
 		var sgn := -1.0 if side == "left" else 1.0
 		var grip := Transform3D(Basis(Vector3.FORWARD, deg_to_rad(sgn * 90.0)), Vector3(sgn * half, user_eye * 0.82, 0.0))
@@ -477,7 +477,7 @@ func _t_pose(user_eye: float) -> void:
 
 func _arms(report: Dictionary) -> void:
 	report["arms"] = {}
-	for entry in [["short arms (40% short)", 0.6, 1.1], ["a little short (4%)", 0.96, 1.04], ["matching", 1.0, 1.0], ["long arms (20% long)", 1.2, 0.9]]:
+	for entry in [["arms 0.6x Alicia's", 0.6, 1.1, 1.1], ["Alicia's own arms", 1.0, 1.1, 1.1], ["arms 1.28x (what the estimate asks for)", 1.28, 0.97, 1.03], ["arms 1.7x (longer than the estimate)", 1.7, 0.9, 0.9]]:
 		var label: String = entry[0]
 		_wear(1.0, 1.0, entry[1])
 		var ae: float = lb.avatar_eye_height()
@@ -495,11 +495,14 @@ func _arms(report: Dictionary) -> void:
 		var arm_len: float = lb.body.arm_len_ref
 		var s: float = on["scale"]
 		_check("arms (%s): the arm scale stays within 1 +- 10%% (got %.3f)" % [label, s], s >= 0.9 - 0.0005 and s <= 1.1 + 0.0005, on)
+		_check("arms (%s): the arm scale is the estimate clamped (%.3f to %.3f)" % [label, entry[2], entry[3]], s >= entry[2] - 0.0006 and s <= entry[3] + 0.0006, {"scale": s})
 		_check("arms (%s): off means 1.0 and the stock reach" % label, absf(off["scale"] - 1.0) < 0.0005, off)
 		_check("arms (%s): the arm is never more than 10%% longer or shorter than the avatar's own" % label, on["arm"] <= arm_len * 1.1 + 0.01 and on["arm"] >= arm_len * 0.9 - 0.01, {"arm": on["arm"], "ref": arm_len})
-		if entry[2] > 1.0: # an avatar whose arms are short for its person: the gap closes by the clamp and never past it
-			_check("arms (%s): the hand gap shrinks with the arm fit on (%.1f -> %.1f cm)" % [label, off["gap"] * 100.0, on["gap"] * 100.0], on["gap"] < off["gap"] - 0.01, {"on": on, "off": off})
-			_check("arms (%s): the gap closed is at most the 10%% clamp (%.1f cm)" % [label, arm_len * 0.1 * 100.0], off["gap"] - on["gap"] <= arm_len * 0.1 + 0.01, {"on": on, "off": off})
+		if off["gap"] > 0.03 and s > 1.0: # the stock arm falls short of the T-pose hand: the fit closes the gap by what it lengthens the arm, and never by more than the clamp
+			var closed: float = off["gap"] - on["gap"]
+			_check("arms (%s): the hand gap closes by the arm's lengthening (%.1f -> %.1f cm, %.1f cm of 10%% of %.1f)" % [label, off["gap"] * 100.0, on["gap"] * 100.0, (s - 1.0) * arm_len * 100.0, arm_len * 100.0], absf(closed - (s - 1.0) * arm_len) < 0.015 and closed <= arm_len * 0.1 + 0.01 and on["gap"] < off["gap"] - 0.005, {"on": on, "off": off})
+		if label.begins_with("arms 1.28x"):
+			_check("arms (%s): the estimate is inside the clamp here, so the arm scale is neither 0.9 nor 1.1 and the gap is closed (%.1f cm)" % [label, on["gap"] * 100.0], s > 0.92 and s < 1.08 and absf(on["gap"]) < 0.02, {"on": on, "off": off})
 		report["arms"][label] = {"on": on, "off": off}
 	# restore the relaxed hands
 	_hands_for(1.7)

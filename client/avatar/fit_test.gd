@@ -663,24 +663,24 @@ func _persistence_checks() -> void:
 	bound_pair.set_field("left", "roll", 9.0)
 	_check("unbound: with both hands bound the mirror is accepted and copies", bound_pair.set_link(true, "left") and bound_pair.link and bound_pair.user_of("right")["roll"] == 9.0, {})
 	# is_bound guard (round 3): with the hands linked, an edit, a reset or a mirror from the UNBOUND hand must not touch the bound hand's calibration
-	var g = _mkw(dir.path_join("g.json"), {"left": PROFILES["index"], "right": ""})
-	g.link = false
-	g.set_field("left", "roll", 9.0)
-	g.set_field("left", "along", 3.0)
-	g.link = true
-	g.set_field("right", "roll", 25.0)
-	var a1: bool = g.user_of("left")["roll"] == 9.0 and g.user_of("left")["along"] == 3.0
-	g.set_field("right", "out", -4.0)
-	var a2: bool = g.user_of("left")["out"] == 0.0
-	g.reset("right")
-	var a3: bool = g.user_of("left")["roll"] == 9.0 and g.user_of("left")["along"] == 3.0
-	var a4: bool = not g.set_link(true, "right") and g.user_of("left")["roll"] == 9.0
-	g.flush()
-	var a5: bool = _mkw(dir.path_join("g.json"), {"left": PROFILES["index"], "right": ""}).user_of("left")["roll"] == 9.0
-	_check("is_bound guard: with the hands linked, set_field from the unbound hand does not change the bound one", a1 and a2, {"roll": g.user_of("left")["roll"], "out": g.user_of("left")["out"]})
-	_check("is_bound guard: reset and set_link from the unbound hand leave the bound hand's saved calibration alone, in memory and on disk", a3 and a4 and a5, {"a3": a3, "a4": a4, "a5": a5})
-	g.reset("left")
-	_check("is_bound guard: the bound hand can still reset itself", g.is_default("left"), {})
+	var ug = _mkw(dir.path_join("ug.json"), {"left": PROFILES["index"], "right": ""})
+	ug.link = false
+	ug.set_field("left", "roll", 9.0)
+	ug.set_field("left", "along", 3.0)
+	ug.link = true
+	ug.set_field("right", "roll", 25.0)
+	var ug1: bool = ug.user_of("left")["roll"] == 9.0 and ug.user_of("left")["along"] == 3.0
+	ug.set_field("right", "out", -4.0)
+	var ug2: bool = ug.user_of("left")["out"] == 0.0
+	ug.reset("right")
+	var ug3: bool = ug.user_of("left")["roll"] == 9.0 and ug.user_of("left")["along"] == 3.0
+	var ug4: bool = not ug.set_link(true, "right") and ug.user_of("left")["roll"] == 9.0
+	ug.flush()
+	var ug5: bool = _mkw(dir.path_join("ug.json"), {"left": PROFILES["index"], "right": ""}).user_of("left")["roll"] == 9.0
+	_check("is_bound guard: with the hands linked, set_field from the unbound hand does not change the bound one", ug1 and ug2, {"roll": ug.user_of("left")["roll"], "out": ug.user_of("left")["out"]})
+	_check("is_bound guard: reset and set_link from the unbound hand leave the bound hand's saved calibration alone, in memory and on disk", ug3 and ug4 and ug5, {"ug3": ug3, "ug4": ug4, "ug5": ug5})
+	ug.reset("left")
+	_check("is_bound guard: the bound hand can still reset itself", ug.is_default("left"), {})
 	DirAccess.remove_absolute(dir.path_join("g.json"))
 	DirAccess.remove_absolute(dir.path_join("h.json"))
 	u.profile_override = P
@@ -794,10 +794,12 @@ func _mirror_checks() -> void:
 		(FitDebug.FIT_MIRROR & (Body.LOCAL_FIRST | Body.LOCAL_THIRD | Body.REMOTE | 1)) == 0, {})
 	_check("mirror: the camera draws the whole third-person body and the room, not the first-person variant",
 		(c.cull_mask & Body.LOCAL_THIRD) != 0 and (c.cull_mask & Body.LOCAL_FIRST) == 0 and (c.cull_mask & 1) != 0, {"mask": c.cull_mask})
-	var want_pos := stand + fwd * FitDebug.MIRROR_DIST + Vector3(0, FitDebug.MIRROR_CENTER_Y, 0)
-	_check("mirror: the quad is 1.5 m ahead of where the player stood, at a sensible height", q.global_position.distance_to(want_pos) < 0.001, {"pos": q.global_position, "want": want_pos})
+	var ms: float = fit.mirror_scale() # the mirror follows the avatar's size (round 3): the same picture for a short avatar as for a tall one
+	_check("mirror: it is the avatar's eye height over 1.6 m big (%.3f)" % (lb.avatar_eye_height() / 1.6), absf(ms - clampf(lb.avatar_eye_height() / 1.6, 0.25, 4.0)) < 0.001, {"ms": ms})
+	var want_pos := stand + fwd * FitDebug.MIRROR_DIST * ms + Vector3(0, FitDebug.MIRROR_CENTER_Y * ms, 0)
+	_check("mirror: the quad is 1.5 m (x its scale) ahead of where the player stood, at a sensible height", q.global_position.distance_to(want_pos) < 0.001, {"pos": q.global_position, "want": want_pos})
 	_check("mirror: the quad is upright and faces the player", q.global_transform.basis.z.dot(-fwd) > 0.999 and q.global_transform.basis.y.dot(Vector3.UP) > 0.999, {})
-	_check("mirror: the camera is behind the glass looking back at the player", (-c.global_transform.basis.z).dot(-fwd) > 0.999 and (c.global_position - want_pos).dot(fwd) > 1.0, {})
+	_check("mirror: the camera is behind the glass looking back at the player", (-c.global_transform.basis.z).dot(-fwd) > 0.999 and (c.global_position - want_pos).dot(fwd) > 1.0 * ms, {})
 	_check("mirror: a fixed, modest viewport that renders while on", vp.size == FitDebug.MIRROR_RES and vp.render_target_update_mode == SubViewport.UPDATE_ALWAYS and vp.size.x * vp.size.y <= 600 * 800, {"size": vp.size})
 	var sh: String = (q.material_override as ShaderMaterial).shader.code
 	_check("mirror: the picture is flipped left to right", sh.contains("1.0 - UV.x"), {})
@@ -824,7 +826,7 @@ func _mirror_checks() -> void:
 	fwd = fwd.normalized()
 	fit.set_mirror(true)
 	await _frames(2)
-	_check("mirror: on again, it is placed in front of the player where they now stand", q.global_position.distance_to(Vector3(head.origin.x, 0, head.origin.z) + fwd * 1.5 + Vector3(0, 1.0, 0)) < 0.001, {})
+	_check("mirror: on again, it is placed in front of the player where they now stand", q.global_position.distance_to(Vector3(head.origin.x, 0, head.origin.z) + fwd * 1.5 * ms + Vector3(0, 1.0 * ms, 0)) < 0.001, {})
 	fit.set_mirror(false)
 	origin.transform = origin_tf
 	await _frames(5)

@@ -533,18 +533,18 @@ fn the_fit_offset_controls_show_the_edited_hand_and_ask_for_each_change() {
 fn the_fit_offset_controls_are_off_until_the_controller_is_bound() {
     let mut r = in_room(1);
     r.fit = Some(fit_info()); // bound: false
-    let t = tree(&r, &at_tab(Tab::Fit, 1));
+    let t = tree(&r, &at_tab(Tab::Fit, 2));
     for id in ["fit.roll", "fit.nudge.along", "fit.nudge.across", "fit.nudge.out", "fit.reset"] {
         let n = t.find(id).unwrap();
         assert!(!n.enabled, "{id} is off");
         assert_eq!(n.disabled_reason.as_deref(), Some("Pick up the controller to adjust."));
     }
     assert_eq!(t.find("fit.profile").unwrap().text, "Pick up the controller to adjust");
-    // the source buttons (page 1) and the mirror switch are off too: a choice made now would have no controller to be saved under
+    // the source buttons (page 2) and the mirror switch are off too: a choice made now would have no controller to be saved under
     let link = t.find("fit.link").unwrap();
     assert!(!link.enabled, "mirror is off");
     assert_eq!(link.disabled_reason.as_deref(), Some("Pick up the controller to adjust."));
-    let t0 = tree(&r, &at_tab(Tab::Fit, 0));
+    let t0 = tree(&r, &at_tab(Tab::Fit, 1));
     for id in ["fit.source.default", "fit.source.grip", "fit.source.aim", "fit.source.palm"] {
         let n = t0.find(id).unwrap();
         assert!(!n.enabled, "{id} is off");
@@ -553,34 +553,34 @@ fn the_fit_offset_controls_are_off_until_the_controller_is_bound() {
     // the tools that need no controller stay on
     assert!(t0.find("fit.mirror").unwrap().enabled && t0.find("fit.overlay").unwrap().enabled);
     // and a value sent anyway (a stale caller) emits no intent
-    let (_, out) = update(at_tab(Tab::Fit, 1), &r, Event::SetValue { id: "fit.roll".into(), value: 10.0 });
+    let (_, out) = update(at_tab(Tab::Fit, 2), &r, Event::SetValue { id: "fit.roll".into(), value: 10.0 });
     assert_eq!(out, vec![]);
     let mut f = fit_info();
     f.bound = true;
     r.fit = Some(f);
-    let t1 = tree(&r, &at_tab(Tab::Fit, 1));
+    let t1 = tree(&r, &at_tab(Tab::Fit, 2));
     assert!(t1.find("fit.roll").unwrap().enabled && t1.find("fit.link").unwrap().enabled);
-    assert!(tree(&r, &at_tab(Tab::Fit, 0)).find("fit.source.grip").unwrap().enabled);
+    assert!(tree(&r, &at_tab(Tab::Fit, 1)).find("fit.source.grip").unwrap().enabled);
 }
 
 #[test]
 fn the_fit_page_has_two_pages_in_fixed_slots_and_reads_the_probe() {
     let mut r = in_room(1);
     r.fit = Some(fit_info());
-    let a = tree(&r, &at_tab(Tab::Fit, 0));
-    assert_eq!(a.pages, 2);
+    let a = tree(&r, &at_tab(Tab::Fit, 1));
+    assert_eq!(a.pages, 3);
     assert_eq!(node(&a, "voice.page").children.len(), ROWS);
     assert_eq!(a.find("fit.probe.state").unwrap().text, "Hand-data probe off");
     let mut f = fit_info();
     f.probe_next = true;
     r.fit = Some(f.clone());
-    assert_eq!(tree(&r, &at_tab(Tab::Fit, 0)).find("fit.probe.state").unwrap().text, "Hand-data probe starts at the next launch");
+    assert_eq!(tree(&r, &at_tab(Tab::Fit, 1)).find("fit.probe.state").unwrap().text, "Hand-data probe starts at the next launch");
     f.probe_now = true;
     f.left.probe = "controller, 26 joints".into();
     f.right.probe = "no tracker".into();
     f.status = "Triads: long aim, medium grip, short palm, thick avatar bone.".into();
     r.fit = Some(f);
-    let b = tree(&r, &at_tab(Tab::Fit, 0));
+    let b = tree(&r, &at_tab(Tab::Fit, 1));
     assert_eq!(b.find("fit.probe.state").unwrap().text, "Probe L: controller, 26 joints   R: no tracker");
     assert!(b.find("notice.action").unwrap().text.starts_with("Triads:"));
     // nothing moved between the two states
@@ -715,9 +715,9 @@ fn the_fit_height_page_sets_the_height_measures_and_toggles_the_arm_fit() {
     for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
         assert_eq!(set(bad), vec![], "{bad}");
     }
-    let ask = |id: &str| update(p1(), &r, Event::Activate { id: id.into() }).1;
-    assert_eq!(ask("fit.measure"), vec![Intent::FitMeasure]);
-    assert_eq!(ask("fit.armfit"), vec![Intent::FitArmFit { on: false }]);
+    let ask = |id: &str, r: &Reports| update(p1(), r, Event::Activate { id: id.into() }).1;
+    assert_eq!(ask("fit.measure", &r), vec![Intent::FitMeasure]);
+    assert_eq!(ask("fit.armfit", &r), vec![Intent::FitArmFit { on: false }]);
     // an install that never set a height says so, and offers the default
     let mut u = fit_info();
     u.height_cm = 160.0;
@@ -725,7 +725,7 @@ fn the_fit_height_page_sets_the_height_measures_and_toggles_the_arm_fit() {
     r.fit = Some(u);
     let t = tree(&r, &p1());
     assert!(t.find("fit.scale").unwrap().text.starts_with("Height not set: using 160 cm"));
-    assert_eq!(ask("fit.armfit"), vec![Intent::FitArmFit { on: true }]);
+    assert_eq!(ask("fit.armfit", &r), vec![Intent::FitArmFit { on: true }]);
     // while it measures the button says so and refuses a second press
     let mut m = fit_info();
     m.height_cm = 160.0;

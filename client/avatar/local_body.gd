@@ -45,6 +45,7 @@ var fault_swap_hands := OS.get_environment("PRIM_FAULT") == "swap-hands"
 var _acc := 0.0
 var scale_k := 1.0 # the world scale now applied to the tracked space (fit_scale.gd); 1 on the desktop
 var measure := FitScale.Measure.new() # the Fit page's "Measure now"
+var _sim_sized: Node3D = null # the body already sized to a stand-in person
 var _fitted := false # the avatar is posed and scaled (tests wait for it)
 var _fault := "" # PRIM_FAULT, only where the native library says debug (avatar/test_hook.gd)
 var debug_gate: bool = TestHook.native_debug()
@@ -107,10 +108,19 @@ func _show_notice(text: String) -> void:
 	get_tree().create_timer(14.0).timeout.connect(l.queue_free)
 
 
+## A scripted or driven person (tests, PRIM_AVATAR_DEMO, the drive key) is a stand-in of a fixed size: the avatar is sized to their head
+## height, as it was before the device scaling. A real desktop or headset user never is: they wear the avatar's own size.
+func _size_to_sim(head_y: float, again := false) -> void:
+	if body != null and (again or body != _sim_sized) and not bool(rig.get("xr_active")):
+		_sim_sized = body
+		body.refit(head_y)
+
+
 func start_drive(motion: String) -> void:
 	drive_name = motion
 	drive_t0 = Time.get_ticks_usec() / 1e6
 	drive_base = rig.camera.global_position
+	_size_to_sim(drive_base.y, true) # each drive is a stand-in standing where it starts
 	drive_yaw = rig.camera.global_transform.basis.get_euler().y
 
 
@@ -145,6 +155,8 @@ func _unhandled_key_input(ev: InputEvent) -> void:
 ## What the tracking layer reports now (also read by the head-and-hands publisher).
 func sample() -> Dictionary:
 	if not script_override.is_empty():
+		if script_override.has("head"):
+			_size_to_sim((script_override["head"] as Transform3D).origin.y)
 		return script_override
 	var cam: Camera3D = rig.camera
 	if drive_name != "":

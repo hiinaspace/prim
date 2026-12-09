@@ -156,6 +156,8 @@ func _ready() -> void:
 	local_body = preload("res://avatar/local_body.gd").new()
 	add_child(local_body)
 	local_body.setup(self, client, avatars, func(): return session.lifecycle == "open" and session.me != "")
+	if not args.has("drive"): # a driven stand-in keeps the spawn it was sized at (local_body.start_drive)
+		_place_at_spawn() # again: the desktop camera goes to the avatar's eye height, which is known only now
 	fit = preload("res://avatar/fit_debug.gd").new()
 	add_child(fit)
 	fit.setup(self, local_body)

@@ -109,7 +109,7 @@ class Measure extends RefCounted:
 		var mean_cm: float = sum / _ys.size() * 100.0
 		if (mean_cm < MIN_EYE_CM or mean_cm > MAX_EYE_CM) and fault != "measure-norange":
 			return _finish("range", mean_cm)
-		return _finish("ok", clamp_cm(mean_cm))
+		return _finish("ok", clampf(snappedf(mean_cm, STEP_CM), MIN_EYE_CM, MAX_EYE_CM))
 
 	func _finish(r: String, v: float) -> bool:
 		running = false
