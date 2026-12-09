@@ -100,7 +100,7 @@
       # library path, so the shell provides them. /run/opengl-driver/lib is the
       # host GPU driver.
       LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath (with pkgs; [ stdenv.cc.cc.lib opus
-        wayland libxkbcommon libGL xorg.libX11 xorg.libXcursor xorg.libXi xorg.libXrandr xorg.libxcb ])
+        wayland libxkbcommon libGL fontconfig vulkan-loader alsa-lib udev xorg.libX11 xorg.libXcursor xorg.libXi xorg.libXrandr xorg.libxcb ])
         + ":/run/opengl-driver/lib";
     };
   };

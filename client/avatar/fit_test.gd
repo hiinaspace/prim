@@ -785,7 +785,7 @@ func _mirror_checks() -> void:
 	var sh: String = (q.material_override as ShaderMaterial).shader.code
 	_check("mirror: the glass samples the eye's own pixel by SCREEN_UV, per eye by VIEW_INDEX, flipped back in x",
 		sh.contains("1.0 - SCREEN_UV.x") and sh.contains("VIEW_INDEX") and sh.contains("tex_left") and sh.contains("tex_right") and not sh.contains("source_color"), {})
-	_check("mirror: Camera3D.override_projection exists (engine patch 0008) and is set", "override_projection" in c and not (c.get("override_projection") as Projection).is_same(Projection()), {})
+	_check("mirror: Camera3D.override_projection exists (engine patch 0008) and is set", "override_projection" in c and not _proj_same(c.get("override_projection") as Projection, Projection(Vector4(), Vector4(), Vector4(), Vector4())), {})
 	_mirror_math(m)
 	# the player looks away: the glass is behind them, nothing renders
 	var away := Transform3D(Basis(Vector3.UP, PI) * head.basis, head.origin)
@@ -798,7 +798,7 @@ func _mirror_checks() -> void:
 	var pr := Projection.create_frustum(-0.052, 0.041, -0.047, 0.058, 0.05, 200.0)
 	m.apply_eyes([{"transform": e0, "projection": pr, "size": Vector2i(640, 720)}, {"transform": e1, "projection": pr, "size": Vector2i(640, 720)}])
 	_check("mirror: two eyes make two views at the eye's size, each with its own override projection",
-		m.views.size() == 2 and (m.views[1]["vp"] as SubViewport).size == Vector2i(640, 720) and m.last.size() == 2 and not (m.last[0]["override"] as Projection).is_same(m.last[1]["override"]), {"views": m.views.size()})
+		m.views.size() == 2 and (m.views[1]["vp"] as SubViewport).size == Vector2i(640, 720) and m.last.size() == 2 and not _proj_same(m.last[0]["override"] as Projection, m.last[1]["override"] as Projection), {"views": m.views.size()})
 	fit.set_mirror_scale(0.3)
 	var lo: float = (m.views[0]["vp"] as SubViewport).scaling_3d_scale
 	fit.set_mirror_scale(0.75)
@@ -828,6 +828,10 @@ func _mirror_checks() -> void:
 ## The reflection maths, with no renderer: for an eye (asymmetric frustum, off-axis) and a tilted glass, the override
 ## projection through the reflected camera lands every point where the eye's own projection of the reflected point
 ## lands, flipped in x; the near plane is the glass.
+func _proj_same(a: Projection, b: Projection) -> bool:
+	return a.x.is_equal_approx(b.x) and a.y.is_equal_approx(b.y) and a.z.is_equal_approx(b.z) and a.w.is_equal_approx(b.w)
+
+
 func _mirror_math(m) -> void:
 	var MP := preload("res://avatar/mirror_planar.gd")
 	var oblique: bool = m.fault != "mirror-no-oblique"
