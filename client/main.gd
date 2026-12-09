@@ -143,6 +143,13 @@ func _ready() -> void:
 	world_sync = preload("res://world/world_sync.gd").new()
 	add_child(world_sync)
 	world_sync.setup(client, func(): return session.phase == "in_room" and session.lifecycle == "open" and session.me != "")
+	world_sync.seed_choice = func() -> String:
+		if not session.solo or session.members.size() > 1 or view == null:
+			return ""
+		var Cat = preload("res://world/world_catalog.gd")
+		var want: String = Cat.load_choice()
+		var e: Dictionary = Cat.find(view.catalog, want)
+		return "" if e.is_empty() or bool(e.get("local", false)) else want
 	world_sync.room_world_changed.connect(_on_room_world)
 	world_sync.write_failed.connect(func(m): if view != null: view.world_write_failed(m))
 	world_sync.room_left.connect(func(): if view != null: view.leave_room())
@@ -207,6 +214,11 @@ func _ready() -> void:
 		mt.name = "MenuTest"
 		add_child(mt)
 		mt.run(self, str(args["menu-test"]), args.has("menu-host"))
+	if args.has("solo-test") and preload("res://avatar/test_hook.gd").native_debug():
+		var st = preload("res://net/solo_test.gd").new()
+		st.name = "SoloTest"
+		add_child(st)
+		st.run(self, str(args["solo-test"]), str(args.get("solo-media", "")))
 	if args.has("world-test"):
 		# The role scripts drop invite tokens into --test-dir: it must be a directory the harness made, never the current one.
 		var wdir := str(args.get("test-dir", ""))
@@ -271,7 +283,7 @@ func _parse_args() -> void:
 	var i := 0
 	while i < a.size():
 		var k: String = a[i]
-		if k in ["--socket", "--hold", "--report", "--screenshot", "--name", "--walk", "--role", "--test-dir", "--pose-test", "--rt-socket", "--voice-test", "--drive", "--sent-log", "--body-log", "--avatar-test", "--video-test", "--menu-test", "--world-test"]:
+		if k in ["--socket", "--hold", "--report", "--screenshot", "--name", "--walk", "--role", "--test-dir", "--pose-test", "--rt-socket", "--voice-test", "--drive", "--sent-log", "--body-log", "--avatar-test", "--video-test", "--menu-test", "--world-test", "--solo-test", "--solo-media"]:
 			args[k.substr(2)] = a[i + 1]
 			i += 2
 		else:

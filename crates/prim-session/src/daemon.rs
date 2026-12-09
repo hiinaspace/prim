@@ -3,6 +3,8 @@
 //! dies with it; the session never takes over, or stops, a daemon it did not start.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use prim_sys::proc::Child;
 use std::time::{Duration, Instant};
 
@@ -29,6 +31,12 @@ enum Phase {
 }
 
 pub struct Room {
+    /// Set by the watcher of a join (see `watch_refusal`) when the inviter refused us, with why.
+    refused: Arc<Mutex<Option<(String, Instant)>>>,
+    watch_stop: Option<Arc<AtomicBool>>,
+    /// Set from the daemon's own status (`promoted`): the room it runs has been invited from and
+    /// is kept like any room. Whoever sent the Invite, this is where the session learns of it.
+    promoted: Arc<AtomicBool>,
     phase: Phase,
     kind: &'static str,
     child: Option<Child>,
@@ -42,6 +50,9 @@ pub fn alive(sock: &Path) -> bool {
 impl Room {
     pub fn new() -> Room {
         Room {
+            refused: Arc::new(Mutex::new(None)),
+            watch_stop: None,
+            promoted: Arc::new(AtomicBool::new(false)),
             phase: Phase::None,
             kind: "",
             child: None,
@@ -70,6 +81,43 @@ impl Room {
     pub fn kind_name(&self) -> &'static str {
         self.kind
     }
+    /// Why the inviter refused the join this room is making, once it has said so.
+    pub fn refused(&self) -> Option<String> {
+        self.refused.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|r| r.0.clone())
+    }
+    /// How long ago it said so.
+    pub fn refused_for(&self) -> Duration {
+        self.refused.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(Duration::ZERO, |r| r.1.elapsed())
+    }
+    fn stop_watch(&mut self) {
+        if let Some(f) = self.watch_stop.take() {
+            f.store(true, Ordering::SeqCst);
+        }
+        *self.refused.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.promoted.store(false, Ordering::SeqCst);
+    }
+
+    /// The daemon has said (in its status) that its room was invited from and is persisted.
+    pub fn promoted(&self) -> bool {
+        self.promoted.load(Ordering::SeqCst)
+    }
+
+    /// Ask the daemon now, not at the watcher's next poll: a request that is about to replace the
+    /// implicit room must not race a promotion the watcher has not seen yet.
+    pub fn sync_promoted(&self, sock: &Path) -> bool {
+        if self.promoted() {
+            return true;
+        }
+        let Some(pid) = self.pid() else { return false };
+        if !alive(sock) {
+            return false;
+        }
+        if ask_promoted(sock, pid) == Some(true) {
+            self.promoted.store(true, Ordering::SeqCst);
+            return true;
+        }
+        false
+    }
 
     pub fn start(&mut self, kind: RoomKind, extra: Vec<String>, sock: &Path) -> Result<(), String> {
         if self.child.is_some() || matches!(self.phase, Phase::Starting) {
@@ -80,38 +128,28 @@ impl Room {
             // died without it. The session never adopts or stops one.
             return Err("a room daemon this session did not start is answering on the room socket; stop it first".into());
         }
+        let (kind_name, head) = mode_args(&kind);
+        self.kind = kind_name;
         let mut args: Vec<String> = vec!["room".into()];
-        self.kind = match &kind {
-            RoomKind::Found { name } => {
-                args.push("found".into());
-                let n = clip(name.trim(), 64);
-                if !n.is_empty() {
-                    args.push(format!("--meta={n}"));
-                }
-                "found"
-            }
-            RoomKind::Join(t) => {
-                args.extend(["join".into(), t.clone()]);
-                "join"
-            }
-            RoomKind::Resume(h) => {
-                args.extend(["resume".into(), h.clone()]);
-                "resume"
-            }
-        };
+        args.extend(head);
         args.push(format!("--socket={}", sock.display()));
         // The realtime voice lane exists on Linux only so far (W2 brings it to Windows).
         if cfg!(unix) {
             args.push(format!("--rt-socket={}", paths::rt_socket(sock).display()));
         }
-        args.extend(extra);
-        for var in ["PRIM_SESSION_DAEMON_ARGS", "PRIM_UI_DAEMON_ARGS"] {
-            if let Ok(extra) = std::env::var(var) {
-                args.extend(extra.split_whitespace().map(str::to_string));
-                break;
-            }
-        }
+        args.extend(tail_args(extra));
         let child = procs::spawn_tied(&args, "room.log").map_err(|e| format!("spawn prim room: {e}"))?;
+        self.stop_watch();
+        if self.kind == "join" {
+            let stop = Arc::new(AtomicBool::new(false));
+            self.watch_stop = Some(stop.clone());
+            watch_refusal(sock.to_path_buf(), child.id(), stop, self.refused.clone());
+        }
+        if self.kind == "found" {
+            let stop = Arc::new(AtomicBool::new(false));
+            self.watch_stop = Some(stop.clone());
+            watch_promotion(sock.to_path_buf(), child.id(), stop, self.promoted.clone());
+        }
         self.child = Some(child);
         self.phase = Phase::Starting;
         self.started = Instant::now();
@@ -123,6 +161,9 @@ impl Room {
         if let Some(c) = &mut self.child {
             if let Ok(Some(st)) = c.try_wait() {
                 self.child = None;
+                if let Some(f) = self.watch_stop.take() {
+                    f.store(true, Ordering::SeqCst);
+                }
                 self.phase = if matches!(self.phase, Phase::Starting) {
                     Phase::Failed(format!("prim room exited ({st}): {}", procs::last_log_line("room.log")))
                 } else {
@@ -142,6 +183,7 @@ impl Room {
     }
 
     pub fn abort(&mut self) {
+        self.stop_watch();
         if let Some(mut c) = self.child.take() {
             procs::terminate(c.id() as i32);
             std::thread::spawn(move || {
@@ -155,6 +197,7 @@ impl Room {
     /// to go. Falls back to a terminate on the child. Does nothing to a daemon that is not
     /// ours.
     pub fn stop(&mut self, sock: &Path) {
+        self.stop_watch();
         let Some(mut c) = self.child.take() else {
             self.phase = Phase::None;
             return;
@@ -205,6 +248,123 @@ impl Room {
         }
         self.stop(sock);
     }
+}
+
+/// The mode and target part of the room daemon's command line (after `prim room`).
+fn mode_args(kind: &RoomKind) -> (&'static str, Vec<String>) {
+    match kind {
+        RoomKind::Found { name } => {
+            let mut a = vec!["found".to_string()];
+            let n = clip(name.trim(), 64);
+            if !n.is_empty() {
+                a.push(format!("--meta={n}"));
+            }
+            ("found", a)
+        }
+        RoomKind::Join(t) => ("join", vec!["join".into(), t.clone()]),
+        RoomKind::Resume(h) => ("resume", vec!["resume".into(), h.clone()]),
+    }
+}
+
+/// The caller's extra arguments, then the ones the environment appends.
+fn tail_args(extra: Vec<String>) -> Vec<String> {
+    tail_args_from(extra, |v| std::env::var(v).ok())
+}
+
+fn tail_args_from(extra: Vec<String>, env: impl Fn(&str) -> Option<String>) -> Vec<String> {
+    let mut a = extra;
+    for var in ["PRIM_SESSION_DAEMON_ARGS", "PRIM_UI_DAEMON_ARGS"] {
+        if let Some(extra) = env(var) {
+            a.extend(extra.split_whitespace().map(str::to_string));
+            break;
+        }
+    }
+    a
+}
+
+/// What the room daemon would say about this start before it creates anything, asked of the
+/// daemon's own parser and preflight on the same argument list it will be given (the caller's
+/// extras and the environment's included).
+pub(crate) fn preflight(kind: &RoomKind, extra: &[String]) -> Result<(), String> {
+    preflight_with(kind, extra, |v| std::env::var(v).ok())
+}
+
+pub(crate) fn preflight_with(kind: &RoomKind, extra: &[String], env: impl Fn(&str) -> Option<String>) -> Result<(), String> {
+    let mut a = mode_args(kind).1;
+    a.extend(tail_args_from(extra.to_vec(), env));
+    prim_room::daemon::preflight_args(a).map_err(|e| e.to_string())
+}
+
+/// One read of the daemon's status: has its room been promoted (invited from, persisted)? `None`
+/// when it cannot be asked.
+fn ask_promoted(sock: &Path, pid: u32) -> Option<bool> {
+    let c = Client::start(LocalTransport::new(sock).expecting(pid));
+    let until = Instant::now() + Duration::from_secs(1);
+    while !c.is_connected() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    if !c.is_connected() {
+        return None;
+    }
+    match c.call(|req| Request::Status { req }, Duration::from_secs(2)) {
+        Ok(ReplyJson::Status { status }) => prim_client::wire::StatusJson::from_value(&status).map(|st| st.promoted),
+        _ => None,
+    }
+}
+
+/// While the room is one this session founded, read the daemon's status until it says the room
+/// was promoted, so the session stops treating it as disposable.
+fn watch_promotion(sock: std::path::PathBuf, pid: u32, stop: Arc<AtomicBool>, out: Arc<AtomicBool>) {
+    let _ = std::thread::Builder::new().name("promote-watch".into()).spawn(move || {
+        while !stop.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(500));
+            if !alive(&sock) {
+                continue;
+            }
+            if ask_promoted(&sock, pid) == Some(true) {
+                if !stop.load(Ordering::SeqCst) {
+                    out.store(true, Ordering::SeqCst);
+                }
+                return;
+            }
+        }
+    });
+}
+
+/// While a join is pending, ask the daemon we started for its status until it says the inviter
+/// refused (or the join went through, or the daemon is gone), so the supervisor can return to the
+/// implicit room without any window. The daemon reports the refusal in its status; this is the
+/// same read the window makes.
+fn watch_refusal(sock: std::path::PathBuf, pid: u32, stop: Arc<AtomicBool>, out: Arc<Mutex<Option<(String, Instant)>>>) {
+    let _ = std::thread::Builder::new().name("join-watch".into()).spawn(move || {
+        let pause = || std::thread::sleep(Duration::from_millis(300));
+        while !stop.load(Ordering::SeqCst) {
+            pause();
+            if !alive(&sock) {
+                continue;
+            }
+            let c = Client::start(LocalTransport::new(&sock).expecting(pid));
+            let until = Instant::now() + Duration::from_secs(1);
+            while !c.is_connected() && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            while c.is_connected() && !stop.load(Ordering::SeqCst) {
+                if let Ok(ReplyJson::Status { status }) = c.call(|req| Request::Status { req }, Duration::from_secs(2)) {
+                    if let Some(st) = prim_client::wire::StatusJson::from_value(&status) {
+                        if st.join == "refused" {
+                            let why = st.join_refused.unwrap_or_else(|| "refused".into());
+                            *out.lock().unwrap_or_else(|e| e.into_inner()) = Some((why, Instant::now()));
+                            return;
+                        }
+                        if st.room.is_some() && st.join != "pending" {
+                            return; // in: nothing left to watch
+                        }
+                    }
+                }
+                pause();
+            }
+        }
+    });
 }
 
 #[cfg(test)]

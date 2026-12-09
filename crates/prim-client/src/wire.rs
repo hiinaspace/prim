@@ -382,4 +382,7 @@ pub struct StatusJson {
     pub routes: Vec<RouteJson>,
     #[serde(default)]
     pub rt: Option<RtJson>,
+    /// The room was invited from and is kept on disk like any room (see prim-room `promoted`).
+    #[serde(default)]
+    pub promoted: bool,
 }

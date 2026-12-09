@@ -389,13 +389,22 @@ fn room_rows(r: &Reports, ui: &UiState, page: usize) -> Vec<Node> {
             let you = if room.name.is_empty() { "unnamed".to_string() } else { room.name.clone() };
             rows.push(row(0, vec![(label_node("room.you", &format!("You are {you}  (id {})", room.my_id), Tone::Normal), 1)]));
             rows.push(row(1, name_row(true)));
-            let mut inv = button("room.invite", "Invite a friend");
+            let mut inv = button("room.invite", "Invite people");
             disable(&mut inv, (room.lifecycle != "open").then(|| "The room is not open for invites right now.".to_string()));
             rows.push(row(2, vec![(inv, 1)]));
             let mut copy = button("room.copy", "Copy");
             disable(&mut copy, room.invite.is_empty().then(|| "Make an invite first.".to_string()));
             rows.push(row(3, vec![(field("room.invitetext", "one-time invite appears here", room.invite.clone(), false), 5), (copy, 2)]));
-            rows.push(row(4, vec![(button("room.leave", "Leave room"), 1)]));
+            if room.implicit && room.members.len() <= 1 {
+                // Alone in the implicit room (the one you start in): nothing to leave, but another room to join. Joining
+                // leaves this one; if it does not work out you are back in a room of your own.
+                let token = typed(ui, "room.token", "");
+                let mut join = button("room.join", "Join a room");
+                disable(&mut join, token.trim().is_empty().then(|| "Paste an invite first.".to_string()));
+                rows.push(row(4, vec![(field("room.token", "or paste an invite to join a room: prim1...", token, true), 5), (button("room.paste", "Paste"), 2), (join, 3)]));
+            } else {
+                rows.push(row(4, vec![(button("room.leave", "Leave room"), 1)]));
+            }
             rows.push(row(5, vec![(quit, 1)]));
         }
         "in_room" => {
