@@ -230,13 +230,18 @@ static func reflected_view(eye: Transform3D, proj: Projection, p: Vector3, n: Ve
 static func glass_visible(eye: Transform3D, proj: Projection, corners: Array, p: Vector3, n: Vector3) -> bool:
 	if (eye.origin - p).dot(n) <= 0.0:
 		return false
-	for pl in proj.get_projection_planes(eye):
-		var all_out := true
-		for c in corners:
-			if (pl as Plane).distance_to(c) <= 0.0:
-				all_out = false
-				break
-		if all_out:
+	var inv := eye.affine_inverse()
+	var clips := []
+	for c in corners:
+		var v: Vector3 = inv * c
+		clips.append(proj * Vector4(v.x, v.y, v.z, 1.0))
+	# the glass is out of sight if all four corners are outside the same clip plane (left, right, bottom, top, behind)
+	var tests := [
+		func(k: Vector4): return k.x < -k.w, func(k: Vector4): return k.x > k.w,
+		func(k: Vector4): return k.y < -k.w, func(k: Vector4): return k.y > k.w,
+		func(k: Vector4): return k.w <= 0.0]
+	for t in tests:
+		if clips.all(t):
 			return false
 	return true
 
