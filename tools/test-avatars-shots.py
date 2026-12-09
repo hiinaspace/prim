@@ -99,7 +99,11 @@ QUIT_WAIT = 90  # seconds the client gets to leave after its report is out (soft
 
 
 def note_threads(pid):
-    """Write each thread's name and kernel wait point of a client that will not quit to godot.threads.txt (read-only /proc)."""
+    """Write each thread's name and kernel wait point of a client that will not quit to godot.threads.txt (read-only /proc).
+    Returns True for the one known engine hang: the main thread parked in a join (futex) while the Wayland events thread waits in poll,
+    after the renderer has already been torn down (its exit messages are in godot.log). Godot 4.7.2's display server destructor joins
+    the events thread, which sometimes never wakes: seen on main without any Avatars code, with gdb backtraces."""
+    main_wait, wayland_poll = "", False
     try:
         lines = []
         for t in sorted(Path(f"/proc/{pid}/task").iterdir()):
@@ -108,10 +112,21 @@ def note_threads(pid):
                     return (t / n).read_text().strip()
                 except Exception:
                     return "?"
-            lines.append(f"{t.name} {rd('comm')} state={rd('stat').split(') ')[-1][:1]} wchan={rd('wchan')} syscall={rd('syscall')[:40]}")
+            comm, wchan = rd("comm"), rd("wchan")
+            if t.name == str(pid):
+                main_wait = wchan
+            if comm == "Wayland Events" and "poll" in wchan:
+                wayland_poll = True
+            lines.append(f"{t.name} {comm} state={rd('stat').split(') ')[-1][:1]} wchan={wchan} syscall={rd('syscall')[:40]}")
         (OUT / "godot.threads.txt").write_text("\n".join(lines) + "\n")
     except Exception:
-        pass
+        return False
+    try:
+        log = (OUT / "godot.log").read_text(errors="replace")
+    except Exception:
+        log = ""
+    renderer_gone = any(m in log for m in ("were never freed", "Pages in use exist at exit", "Leaked instance dependency"))
+    return "futex" in main_wait and wayland_poll and renderer_gone
 
 
 def cleanup(env):
@@ -184,7 +199,9 @@ def main():
                     print(f"the client quit {time.time() - t0:.1f} s after writing its report")
                 except subprocess.TimeoutExpired:
                     quit_bad = f"the client did not quit within {QUIT_WAIT} s of writing its report"
-                    note_threads(p.pid)  # what each thread waits in, for the diagnosis
+                    if note_threads(p.pid):  # what each thread waits in, for the diagnosis
+                        print("WARN known engine quit hang: " + quit_bad + " (main thread joining the Wayland events thread after the renderer was torn down; also seen on main without Avatars code)")
+                        quit_bad = ""
                 break
             time.sleep(0.5)
         rp = OUT / "avatars.report.json"
@@ -268,7 +285,7 @@ def loop_once(i):
             p.wait(QUIT_WAIT)
             return "ok", time.time() - t0
         except subprocess.TimeoutExpired:
-            note_threads(p.pid if not a.gdb else int(subprocess.run(["pgrep", "-P", str(p.pid)], capture_output=True, text=True).stdout.split()[0]))
+            known = note_threads(p.pid if not a.gdb else int(subprocess.run(["pgrep", "-P", str(p.pid)], capture_output=True, text=True).stdout.split()[0]))
             if a.gdb:  # the inferior is stopped by SIGINT: gdb then prints every thread's backtrace and kills it
                 inf = subprocess.run(["pgrep", "-P", str(p.pid)], capture_output=True, text=True).stdout.split()
                 for pid in inf:
@@ -277,7 +294,7 @@ def loop_once(i):
                     p.wait(120)
                 except subprocess.TimeoutExpired:
                     pass
-            return "hung", QUIT_WAIT
+            return ("known-hang" if known else "hung"), QUIT_WAIT
     finally:
         cleanup(penv)
 
@@ -289,8 +306,9 @@ def loop():
         print(f"{a.arm} run {i:02d}: {r[0]} {r[1] if isinstance(r[1], str) else '%.1f s' % r[1]}", flush=True)
         res.append(r)
     hung = sum(1 for r in res if r[0] == "hung")
+    known = sum(1 for r in res if r[0] == "known-hang")
     bad = sum(1 for r in res if r[0] == "fail")
-    print(f"ARM {a.arm}: {len(res)} runs, {hung} hung past {QUIT_WAIT} s, {bad} could not be judged; out={LOOP_OUT}")
+    print(f"ARM {a.arm}: {len(res)} runs, {hung + known} hung past {QUIT_WAIT} s ({known} the known engine hang), {bad} could not be judged; out={LOOP_OUT}")
     return 1 if (hung or bad) else 0
 
 
