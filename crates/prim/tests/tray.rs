@@ -1029,3 +1029,33 @@ fn plain_open_leaves_the_session_up_and_a_second_open_raises_the_same_window() {
     assert!(again.window.raise_seq > first.window.raise_seq, "the window was not asked to come forward");
     assert_eq!(lock_holders(dir.path()), holders, "something new started");
 }
+
+/// A `--solo` session has its room before anyone asks for one. The room belongs to the session, not
+/// to the window: closing the window to the tray keeps it (same daemon), and the tray's Show starts
+/// a new window into the same room, told that a room is up so it never shows a host/join screen.
+#[test]
+fn solo_room_at_start_survives_close_to_tray_and_show_starts_a_window_into_it() {
+    let dir = tmp();
+    let bus = Bus::start(dir.path());
+    let _desk = Desktop::start(&bus);
+    // The rig's own "Create" finds the room already there and waits for it (it does not found a second).
+    let rig = Rig::start_with(dir, Some(&bus), &["--client=sleep", "--client-arg=600", "--solo"]);
+    rig.wait_tray(true);
+    let st = rig.status();
+    assert!(st.solo && st.room == "up" && st.kind == "found", "no solo room at start: {st:?}");
+    assert!(!rig.dir.path().join("room-state").exists(), "a second room was founded by the Create");
+    let room_pid = st.room_pid.expect("the solo room's daemon");
+    rig.show();
+    let client = rig.wait_client();
+    rig.call(SessionRequest::WindowReport { visible: true });
+    let st = rig.call(SessionRequest::HideWindow);
+    assert!(st.tray_live && !st.window.want_visible, "the hide is not in effect: {st:?}");
+    wait_for(20, "the window process is ended", || pid_dead(client).then_some(()));
+    let st = rig.status();
+    assert_eq!((st.room.as_str(), st.room_pid), ("up", Some(room_pid)), "closing the window disturbed the solo room");
+    rig.show();
+    let again = rig.wait_client();
+    assert_ne!(again, client);
+    let st = rig.status();
+    assert_eq!((st.room.as_str(), st.room_pid), ("up", Some(room_pid)), "Show replaced the solo room");
+}

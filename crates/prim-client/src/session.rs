@@ -241,6 +241,11 @@ pub struct SessionStatus {
     /// The package version of the binary running this supervisor ("" from one that predates it).
     #[serde(default)]
     pub version: String,
+    /// The session keeps you in a private room of your own whenever you are in no other (it
+    /// founds one at start and again after you leave or a join fails). False from a session
+    /// started without `--solo`, and from one that predates it.
+    #[serde(default)]
+    pub solo: bool,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]

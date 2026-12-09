@@ -40,6 +40,9 @@ pub struct DaemonOpts {
     pub rt_socket: Option<PathBuf>,
     /// Fault hook: added to every `received_at_mono_us` the lane hands out.
     pub rt_clock_offset_us: i64,
+    /// Called before an invite is minted, to open a room that listens on loopback only to the
+    /// network. `None`: the transport is reachable from the start.
+    pub net: Option<local::NetSwitch>,
 }
 
 impl Default for DaemonOpts {
@@ -52,6 +55,7 @@ impl Default for DaemonOpts {
             persist_debounce: Duration::from_millis(500),
             rt_socket: None,
             rt_clock_offset_us: 0,
+            net: None,
         }
     }
 }
@@ -198,7 +202,7 @@ impl Daemon {
                 let listener = local::bind(path)
                     .await
                     .with_context(|| path.display().to_string())?;
-                Some(tokio::spawn(local::serve(listener, handle.clone(), rt_shared.clone(), quit.clone())))
+                Some(tokio::spawn(local::serve(listener, handle.clone(), rt_shared.clone(), quit.clone(), opts.net.clone())))
             }
             None => None,
         };

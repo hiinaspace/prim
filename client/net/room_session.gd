@@ -44,6 +44,7 @@ var daemon_pid := -1 # always -1: Godot does not own the daemon (kept for older 
 var max_members_seen := 0
 var removed_members: Array = [] # keys the daemon told us were removed
 var starting_kind := ""
+var solo := false # the session keeps me in a room of my own whenever I am in no other (prim session --solo)
 var voice := {} # last session voice state: running, wanted, mic, deaf, state, detail, pid, starts, audio_open, audio_error
 var session_ready := false
 var tray_live := false # the session has a tray icon (round T1); false until then
@@ -399,6 +400,7 @@ func _apply_session(d: Dictionary) -> void:
 	voice = d.get("voice", {})
 	_voice_at = Time.get_ticks_msec()
 	tray_live = d.get("tray_live", false)
+	solo = bool(d.get("solo", false))
 	_follow_window(d.get("window", {}))
 	_session_room = d.get("room", "none")
 	attached = false
@@ -489,7 +491,8 @@ func _refresh() -> void:
 	elif _s(v, "join", "none") == "refused":
 		if error == "":
 			error = _refusal_text(str(_s(v, "join_refused")))
-		phase = "choose"
+		# A solo session puts me back in a room of my own: never the host/join screen.
+		phase = "pending" if solo else "choose"
 		if not _cancelling:
 			_cancelling = true
 			cancel_start() # stop the daemon so the person can try another invite
@@ -499,6 +502,8 @@ func _refresh() -> void:
 		phase = "pending"
 	elif not session_ready and _t < CONNECT_WAIT_S and phase == "connecting":
 		pass
+	elif solo and session_ready:
+		phase = "pending" # the session is founding my room (never the host/join screen)
 	else:
 		phase = "choose"
 		if _session_error != "" and error == "":

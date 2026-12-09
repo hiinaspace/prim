@@ -1,0 +1,94 @@
+#!/usr/bin/env python3
+"""A client in a session started with `--solo`: the room of one, with no host or join step.
+
+Starts `prim session --solo` in a private state directory (loopback only; `--relay=none`, so no
+network at all), attaches a headless Godot client to it (client/net/solo_test.gd) and judges its report:
+in a room of one without anyone pressing Host, the menu not forced open, the Room page offers Invite
+and Join and no Host button, Load on the Theater page either plays (with a rendering device and
+--media) or says why it did nothing (headless), and Invite produces an invite.
+
+    tools/test-solo-room.py --root BUILD --godot GODOT [--media FILE]
+
+BUILD is a tree with target/debug/prim and the staged native library (a tried bundle).
+"""
+import argparse
+import ctypes
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+
+def die_with_parent():
+    ctypes.CDLL("libc.so.6").prctl(1, 9)  # PR_SET_PDEATHSIG, SIGKILL
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--root", required=True)
+    ap.add_argument("--godot", required=True)
+    ap.add_argument("--media", default="")
+    a = ap.parse_args()
+    root = Path(a.root)
+    prim = root / "target/debug/prim"
+    tmp = Path(tempfile.mkdtemp(prefix="prim-solo-"))
+    (tmp / "xdg").mkdir()
+    (tmp / "run").mkdir()
+    sock = tmp / "run/room.sock"
+    env = dict(os.environ) | {
+        "PRIM_BIN": str(prim),
+        "PRIM_SESSION_DAEMON_ARGS": "--relay=none",
+        "XDG_STATE_HOME": str(tmp / "state"),
+        "XDG_RUNTIME_DIR": str(tmp / "xdg"),
+    }
+    env.pop("DBUS_SESSION_BUS_ADDRESS", None)
+    session = subprocess.Popen([str(prim), "session", "--no-voice", "--solo", f"--socket={sock}"], env=env,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, preexec_fn=die_with_parent)
+    out = tmp / "report.json"
+    try:
+        for _ in range(100):
+            if (tmp / "run/session.sock").exists():
+                break
+            time.sleep(0.1)
+        cmd = [a.godot, "--headless", "--xr-mode", "off", "--path", "client", "--", "--desktop", "--socket", str(sock),
+               "--solo-test", str(out)]
+        if a.media:
+            cmd += ["--solo-media", a.media]
+        log = open(tmp / "client.log", "w")
+        try:
+            subprocess.run(cmd, cwd=root, env=env, stdout=log, stderr=subprocess.STDOUT, timeout=180, preexec_fn=die_with_parent)
+        except subprocess.TimeoutExpired:
+            print("FAIL the client did not finish in 180 s")
+        try:
+            r = json.loads(out.read_text())
+        except (OSError, ValueError):
+            print(f"FAIL no report (client log {tmp / 'client.log'})")
+            return 1
+    finally:
+        subprocess.run([str(prim), "ctl", f"--socket={sock}", "session", "quit"], env=env, capture_output=True, timeout=30)
+        try:
+            session.wait(timeout=20)
+        except subprocess.TimeoutExpired:
+            session.kill()
+    checks = [
+        ("in a room of one with no host or join step", r.get("in_room_unprompted") and r.get("members") == 1 and r.get("solo")),
+        ("never showed the host/join screen, menu not forced open", not r.get("saw_choose_screen") and not r.get("menu_open_by_itself")),
+        ("the Room page offers Invite and Join, no Host", r["room_page"]["invite"] and r["room_page"]["join"] and not r["room_page"]["host"]),
+        ("Load played, alone" if r.get("video_available") and a.media else "Load said why it did nothing",
+         (r.get("playing") and r.get("members_while_playing") == 1) if r.get("video_available") and a.media else r.get("says_why")),
+        ("Invite people produced an invite", r.get("invite_shown")),
+    ]
+    bad = 0
+    for name, ok in checks:
+        print(("PASS " if ok else "FAIL ") + name)
+        bad += 0 if ok else 1
+    if bad:
+        print(json.dumps(r, indent=1))
+    return 1 if bad else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

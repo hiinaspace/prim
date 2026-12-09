@@ -29,6 +29,7 @@ enum Phase {
 }
 
 pub struct Room {
+    started_any: bool,
     phase: Phase,
     kind: &'static str,
     child: Option<Child>,
@@ -42,6 +43,7 @@ pub fn alive(sock: &Path) -> bool {
 impl Room {
     pub fn new() -> Room {
         Room {
+            started_any: false,
             phase: Phase::None,
             kind: "",
             child: None,
@@ -66,6 +68,10 @@ impl Room {
     /// The daemon process this session started, while it runs.
     pub fn pid(&self) -> Option<u32> {
         self.child.as_ref().map(|c| c.id())
+    }
+    /// True once this session has started a room daemon (whatever became of it).
+    pub fn ever_started(&self) -> bool {
+        self.started_any
     }
     pub fn kind_name(&self) -> &'static str {
         self.kind
@@ -113,6 +119,7 @@ impl Room {
         }
         let child = procs::spawn_tied(&args, "room.log").map_err(|e| format!("spawn prim room: {e}"))?;
         self.child = Some(child);
+        self.started_any = true;
         self.phase = Phase::Starting;
         self.started = Instant::now();
         Ok(())

@@ -79,22 +79,38 @@ impl Default for IrohConfig {
     }
 }
 
+/// A handle on one QUIC endpoint that can be swapped once: a transport that starts `closed`
+/// listens on loopback only and talks to nobody (no relay, no address lookup, so nothing is
+/// published or fetched); [`IrohTransport::make_reachable`] replaces that endpoint, same member
+/// key, with the configured one. Clones share the same endpoint.
+#[derive(Clone)]
 pub struct IrohTransport {
-    endpoint: Endpoint,
+    shared: Arc<Shared>,
+}
+
+struct Shared {
+    endpoint: Mutex<Endpoint>,
     key: Key,
+    secret: [u8; 32],
     cfg: IrohConfig,
+    reachable: AtomicBool,
+    /// Serialises `make_reachable` and `shutdown`.
+    switch: tokio::sync::Mutex<()>,
+    accept_tx: Mutex<Option<mpsc::Sender<IrohConn>>>,
     accept_rx: tokio::sync::Mutex<mpsc::Receiver<IrohConn>>,
-    accept_task: JoinHandle<()>,
+    accept_task: Mutex<Option<JoinHandle<()>>>,
 }
 
 fn qkey(k: &Key) -> Result<EndpointId, TransportError> {
     EndpointId::from_bytes(&k.0).map_err(|e| TransportError(format!("bad key: {e}")))
 }
 
-impl IrohTransport {
-    /// Bind an endpoint whose secret key is `secret` (so its id is the member key).
-    pub async fn bind(secret: [u8; 32], cfg: IrohConfig) -> Result<Self, TransportError> {
-        let mut b = match &cfg.relay {
+async fn bind_endpoint(secret: &[u8; 32], cfg: &IrohConfig, closed: bool) -> Result<Endpoint, TransportError> {
+    let mut b = if closed {
+        // Loopback only, no relay, no address lookup: nothing leaves this machine.
+        Endpoint::builder(presets::Minimal).relay_mode(RelayMode::Disabled)
+    } else {
+        match &cfg.relay {
             RelaySetting::N0 => Endpoint::builder(presets::N0),
             RelaySetting::Disabled => {
                 Endpoint::builder(presets::Minimal).relay_mode(RelayMode::Disabled)
@@ -109,67 +125,144 @@ impl IrohTransport {
                 }
                 Endpoint::builder(presets::Minimal).relay_mode(RelayMode::custom(parsed))
             }
-        };
+        }
+    };
+    b = b
+        .secret_key(SecretKey::from_bytes(secret))
+        .alpns(vec![ALPN.to_vec()]);
+    if let Some(ns) = cfg.dns_server {
+        b = b.dns_resolver(iroh::dns::DnsResolver::with_nameserver(ns));
+    }
+    let bind = if closed {
+        Some(SocketAddr::from(([127, 0, 0, 1], 0)))
+    } else {
+        cfg.bind
+    };
+    if let Some(addr) = bind {
         b = b
-            .secret_key(SecretKey::from_bytes(&secret))
-            .alpns(vec![ALPN.to_vec()]);
-        if let Some(ns) = cfg.dns_server {
-            b = b.dns_resolver(iroh::dns::DnsResolver::with_nameserver(ns));
-        }
-        if let Some(addr) = cfg.bind {
-            b = b
-                .clear_ip_transports()
-                .bind_addr(addr)
-                .map_err(|e| TransportError(format!("bind address: {e}")))?;
-        }
-        let endpoint = b
-            .bind()
-            .await
-            .map_err(|e| TransportError(format!("bind: {e}")))?;
-        if cfg.relay != RelaySetting::Disabled {
-            let _ = tokio::time::timeout(cfg.online_timeout, endpoint.online()).await;
-        }
-        let key = Key(*endpoint.id().as_bytes());
-        let (tx, rx) = mpsc::channel(16);
-        let accept_task = {
-            let endpoint = endpoint.clone();
+            .clear_ip_transports()
+            .bind_addr(addr)
+            .map_err(|e| TransportError(format!("bind address: {e}")))?;
+    }
+    let endpoint = b
+        .bind()
+        .await
+        .map_err(|e| TransportError(format!("bind: {e}")))?;
+    if !closed && cfg.relay != RelaySetting::Disabled {
+        let _ = tokio::time::timeout(cfg.online_timeout, endpoint.online()).await;
+    }
+    Ok(endpoint)
+}
+
+fn spawn_accept(endpoint: Endpoint, tx: mpsc::Sender<IrohConn>, cfg: IrohConfig) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        while let Some(incoming) = endpoint.accept().await {
+            let tx = tx.clone();
             let cfg = cfg.clone();
             tokio::spawn(async move {
-                while let Some(incoming) = endpoint.accept().await {
-                    let tx = tx.clone();
-                    let cfg = cfg.clone();
-                    tokio::spawn(async move {
-                        match incoming.await {
-                            Ok(conn) => {
-                                let _ = tx.send(IrohConn::new(conn, false, &cfg)).await;
-                            }
-                            Err(e) => tracing::debug!("inbound handshake failed: {e}"),
-                        }
-                    });
+                match incoming.await {
+                    Ok(conn) => {
+                        let _ = tx.send(IrohConn::new(conn, false, &cfg)).await;
+                    }
+                    Err(e) => tracing::debug!("inbound handshake failed: {e}"),
                 }
-            })
-        };
+            });
+        }
+    })
+}
+
+impl IrohTransport {
+    /// Bind an endpoint whose secret key is `secret` (so its id is the member key).
+    pub async fn bind(secret: [u8; 32], cfg: IrohConfig) -> Result<Self, TransportError> {
+        Self::bind_as(secret, cfg, false).await
+    }
+
+    /// Bind a closed endpoint (loopback only, nothing published, nothing dialled out); call
+    /// [`make_reachable`](Self::make_reachable) to become the endpoint `cfg` describes.
+    pub async fn bind_closed(secret: [u8; 32], cfg: IrohConfig) -> Result<Self, TransportError> {
+        Self::bind_as(secret, cfg, true).await
+    }
+
+    async fn bind_as(secret: [u8; 32], cfg: IrohConfig, closed: bool) -> Result<Self, TransportError> {
+        let endpoint = bind_endpoint(&secret, &cfg, closed).await?;
+        let key = Key(*endpoint.id().as_bytes());
+        let (tx, rx) = mpsc::channel(16);
+        let task = spawn_accept(endpoint.clone(), tx.clone(), cfg.clone());
         Ok(Self {
-            endpoint,
-            key,
-            cfg,
-            accept_rx: tokio::sync::Mutex::new(rx),
-            accept_task,
+            shared: Arc::new(Shared {
+                endpoint: Mutex::new(endpoint),
+                key,
+                secret,
+                cfg,
+                reachable: AtomicBool::new(!closed),
+                switch: tokio::sync::Mutex::new(()),
+                accept_tx: Mutex::new(Some(tx)),
+                accept_rx: tokio::sync::Mutex::new(rx),
+                accept_task: Mutex::new(Some(task)),
+            }),
         })
     }
 
-    pub fn endpoint(&self) -> &Endpoint {
-        &self.endpoint
+    /// True unless this transport was bound closed and has not been made reachable.
+    pub fn is_reachable(&self) -> bool {
+        self.shared.reachable.load(Ordering::SeqCst)
+    }
+
+    /// Replace a closed endpoint with the configured one (same member key). Does nothing when
+    /// already reachable. Only meant for a transport with no connections yet (a room of one):
+    /// the old endpoint is closed, and a failure to bind the new one leaves a closed endpoint.
+    pub async fn make_reachable(&self) -> Result<(), TransportError> {
+        let _g = self.shared.switch.lock().await;
+        let sh = &self.shared;
+        if sh.reachable.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        let Some(tx) = sh.accept_tx.lock().unwrap().clone() else {
+            return Err(TransportError("the transport is shut down".into()));
+        };
+        let old = sh.endpoint.lock().unwrap().clone();
+        if let Some(t) = sh.accept_task.lock().unwrap().take() {
+            t.abort();
+        }
+        // Close first: a configured `bind` address may be the one the old endpoint would not hold,
+        // and a room of one has no connection to lose.
+        old.close().await;
+        let (endpoint, ok) = match bind_endpoint(&sh.secret, &sh.cfg, false).await {
+            Ok(e) => (e, true),
+            Err(e) => {
+                tracing::warn!("making the room reachable failed: {e}");
+                match bind_endpoint(&sh.secret, &sh.cfg, true).await {
+                    Ok(c) => (c, false),
+                    Err(e2) => return Err(e2),
+                }
+            }
+        };
+        *sh.accept_task.lock().unwrap() = Some(spawn_accept(endpoint.clone(), tx, sh.cfg.clone()));
+        *sh.endpoint.lock().unwrap() = endpoint;
+        if ok {
+            sh.reachable.store(true, Ordering::SeqCst);
+            Ok(())
+        } else {
+            Err(TransportError("could not open the room to the network".into()))
+        }
+    }
+
+    fn endpoint_now(&self) -> Endpoint {
+        self.shared.endpoint.lock().unwrap().clone()
+    }
+
+    pub fn endpoint(&self) -> Endpoint {
+        self.endpoint_now()
     }
 
     /// Sockets the endpoint is bound to (for building direct-address hints in tests).
     pub fn bound_sockets(&self) -> Vec<SocketAddr> {
-        self.endpoint.bound_sockets()
+        self.endpoint_now().bound_sockets()
     }
 
     fn addr_for(&self, peer: &Key, hints: &[String]) -> Result<EndpointAddr, TransportError> {
         let mut addr = EndpointAddr::new(qkey(peer)?);
-        if let Some(list) = self.cfg.peer_addrs.lock().unwrap().get(peer) {
+        if let Some(list) = self.shared.cfg.peer_addrs.lock().unwrap().get(peer) {
             for a in list {
                 addr = addr.with_ip_addr(*a);
             }
@@ -185,9 +278,11 @@ impl IrohTransport {
     }
 }
 
-impl Drop for IrohTransport {
+impl Drop for Shared {
     fn drop(&mut self) {
-        self.accept_task.abort();
+        if let Some(t) = self.accept_task.get_mut().unwrap().take() {
+            t.abort();
+        }
     }
 }
 
@@ -195,25 +290,31 @@ impl Transport for IrohTransport {
     type Conn = IrohConn;
 
     fn local_key(&self) -> Key {
-        self.key
+        self.shared.key
     }
 
     async fn dial(&self, peer: Key, hints: Vec<String>) -> Result<IrohConn, TransportError> {
         let addr = self.addr_for(&peer, &hints)?;
-        let conn = tokio::time::timeout(self.cfg.dial_timeout, self.endpoint.connect(addr, ALPN))
+        let conn = tokio::time::timeout(self.shared.cfg.dial_timeout, self.endpoint_now().connect(addr, ALPN))
             .await
             .map_err(|_| TransportError("dial timed out".into()))?
             .map_err(|e| TransportError(format!("dial: {e}")))?;
-        Ok(IrohConn::new(conn, true, &self.cfg))
+        Ok(IrohConn::new(conn, true, &self.shared.cfg))
     }
 
     async fn accept(&self) -> Option<IrohConn> {
-        self.accept_rx.lock().await.recv().await
+        self.shared.accept_rx.lock().await.recv().await
     }
 
     async fn shutdown(&self) {
-        self.accept_task.abort();
-        self.endpoint.close().await;
+        let _g = self.shared.switch.lock().await;
+        if let Some(t) = self.shared.accept_task.lock().unwrap().take() {
+            t.abort();
+        }
+        // Dropping our sender ends `accept` once the queue is drained.
+        self.shared.accept_tx.lock().unwrap().take();
+        let ep = self.endpoint_now();
+        ep.close().await;
     }
 }
 

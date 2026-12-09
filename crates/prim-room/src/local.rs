@@ -758,11 +758,17 @@ pub async fn bind(path: &Path) -> std::io::Result<Listener> {
 }
 
 /// Accept clients until the task is aborted.
+/// Opens a closed room to the network (idempotent). Called before an invite is minted.
+pub type NetSwitch = std::sync::Arc<
+    dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send>> + Send + Sync,
+>;
+
 pub async fn serve(
     listener: Listener,
     handle: DriverHandle,
     rt: Option<RtShared>,
     quit: std::sync::Arc<tokio::sync::Notify>,
+    net: Option<NetSwitch>,
 ) {
     loop {
         match listener.accept().await {
@@ -770,8 +776,9 @@ pub async fn serve(
                 let handle = handle.clone();
                 let rt = rt.clone();
                 let quit = quit.clone();
+                let net = net.clone();
                 tokio::spawn(async move {
-                    if let Err(e) = client_task(stream, handle, rt, quit).await {
+                    if let Err(e) = client_task(stream, handle, rt, quit, net).await {
                         tracing::debug!("local client ended: {e}");
                     }
                 });
@@ -789,6 +796,7 @@ async fn client_task(
     handle: DriverHandle,
     rt: Option<RtShared>,
     quit: std::sync::Arc<tokio::sync::Notify>,
+    net: Option<NetSwitch>,
 ) -> std::io::Result<()> {
     let (mut rd, mut wr) = stream.into_split();
     let (client, mut events) = handle.attach();
@@ -803,7 +811,7 @@ async fn client_task(
             }
         }
     });
-    let result = client_loop(&mut wr, &handle, &rt, client, &mut events, &mut req_rx, &quit).await;
+    let result = client_loop(&mut wr, &handle, &rt, client, &mut events, &mut req_rx, &quit, &net).await;
     reader.abort();
     handle.detach(client);
     result
@@ -822,6 +830,7 @@ async fn client_loop(
     events: &mut tokio::sync::mpsc::Receiver<ClientMsg>,
     reqs: &mut tokio::sync::mpsc::Receiver<std::io::Result<Option<Vec<u8>>>>,
     quit: &std::sync::Arc<tokio::sync::Notify>,
+    net: &Option<NetSwitch>,
 ) -> std::io::Result<()> {
     use tokio::sync::mpsc::error::TryRecvError;
     // Subscriptions the core said are ready and that we haven't drained yet.
@@ -871,7 +880,7 @@ async fn client_loop(
             Input::Request(None) | Input::Request(Some(Ok(None))) => return Ok(()),
             Input::Request(Some(Err(e))) => return Err(e),
             Input::Request(Some(Ok(Some(body)))) => {
-                handle_request(&body, handle, rt, client, wr, quit).await?
+                handle_request(&body, handle, rt, client, wr, quit, net).await?
             }
         }
     }
@@ -891,6 +900,7 @@ async fn handle_request(
     client: u64,
     wr: &mut OwnedWriteHalf,
     quit: &std::sync::Arc<tokio::sync::Notify>,
+    net: &Option<NetSwitch>,
 ) -> std::io::Result<()> {
     let req: Request = match serde_json::from_slice(body) {
         Ok(r) => r,
@@ -911,6 +921,15 @@ async fn handle_request(
     {
         let reply = voice_reply(&req, rt).await;
         return write_msg(wr, &Event::Reply { req: *id, reply }).await;
+    }
+    // Minting an invite is the moment a closed room (one that listens on loopback only, see
+    // `prim room found --closed`) opens to the network: the invite is useless without it.
+    if let (Request::CreateInvite { req: id, .. }, Some(sw)) = (&req, net) {
+        if let Err(e) = sw().await {
+            tracing::warn!("could not open the room to the network: {e}");
+            let reply = ReplyJson::Error { code: "network".into() };
+            return write_msg(wr, &Event::Reply { req: *id, reply }).await;
+        }
     }
     match req.to_command(unix_ms()) {
         Ok(Some(cmd)) => handle.local(client, cmd),

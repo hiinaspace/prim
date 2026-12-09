@@ -71,6 +71,10 @@ pub struct Options {
     /// client is this session's child; without it a window is only ever one that started
     /// itself and reports in.
     pub client: Option<ClientLaunch>,
+    /// Keep you in a room of your own: found a private one at start, and found it again whenever
+    /// you are in none (after Leave, Cancel, or a join that failed). The solo room listens on
+    /// loopback only and is opened to the network by the first invite (`prim room found --closed`).
+    pub solo: bool,
 }
 
 pub(crate) struct State {
@@ -79,6 +83,10 @@ pub(crate) struct State {
     pub voice: Voice,
     pub window: Window,
     pub quit: bool,
+    /// See [`Options::solo`].
+    pub solo: bool,
+    /// Since when a solo session has had no room and none starting (it founds one after a moment).
+    pub solo_idle: Option<Instant>,
 }
 
 /// The handle the control socket, the tray and tests share.
@@ -102,7 +110,22 @@ impl Control {
         {
             let mut s = self.lock();
             let sock = s.room_socket.clone();
-            s.room.start(kind, args, &sock)?;
+            let mut start = true;
+            if s.solo && s.room.phase() != "none" {
+                match kind {
+                    // Hosting a room is what a solo session already is: wait for that one.
+                    RoomKind::Found { .. } if s.room.phase() != "failed" => start = false,
+                    // Joining (or resuming) leaves the room you are in, solo or not; if the new
+                    // room does not come up, the session founds a solo room again (see `tick`).
+                    _ => {
+                        s.room.leave_and_stop(&sock);
+                        s.voice.stop_at(&sock);
+                    }
+                }
+            }
+            if start {
+                s.room.start(kind, args, &sock)?;
+            }
         }
         let deadline = Instant::now() + Duration::from_secs(26);
         loop {
@@ -392,6 +415,7 @@ fn status_of(s: &State) -> SessionStatus {
         tray_live: s.window.life().tray,
         window: WindowStatus { quitting: s.quit, ..s.window.status() },
         version: prim_client::PACKAGE_VERSION.to_string(),
+        solo: s.solo,
     }
 }
 
@@ -402,6 +426,7 @@ pub(crate) fn tick(s: &mut State) {
     }
     let sock = s.room_socket.clone();
     s.room.poll(&sock);
+    solo_tick(s);
     let room_up = s.room.phase() == "up";
     sync_surface(s);
     s.voice.poll(room_up, &sock);
@@ -484,7 +509,15 @@ pub fn run(opts: Options) -> Result<()> {
         // serving windows that come from elsewhere (`prim play`, run-client, pair, tests).
         window: Window::new(opts.client.clone(), opts.room_socket.clone(), opts.client.is_none()),
         quit: false,
+        solo: opts.solo,
+        solo_idle: None,
     }));
+    if opts.solo {
+        // The room is starting before anyone can ask whether there is one (the window is told
+        // "a room is up" while it starts, so it never shows a host/join screen).
+        let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
+        solo_tick(&mut s);
+    }
     let control = Control { state: state.clone() };
     println!("session {} on {}", std::process::id(), ctl_path.display());
     {
@@ -528,6 +561,10 @@ pub fn run(opts: Options) -> Result<()> {
     }
     tray::stop();
     let _ = prim_sys::ipc::unlink(&ctl_path);
+    if opts.solo {
+        // The solo room's daemon has been stopped by now; its state is not kept.
+        let _ = std::fs::remove_dir_all(solo_state_dir());
+    }
     Ok(())
 }
 
@@ -620,5 +657,57 @@ fn handle(c: &Control, req: SessionRequest, peer: Option<u32>) -> Result<Session
         Quit => Ok(c.quit()),
         LeaveQuit => Ok(c.leave_and_quit_later()),
         QuitIfWindowless => Ok(c.quit_if_windowless()),
+    }
+}
+
+/// How long a solo session has no room before it founds one again. Long enough for a caller that
+/// stops one room and starts another (Leave then Join) to get there first.
+const SOLO_REFOUND_AFTER: Duration = Duration::from_millis(400);
+
+const SOLO_RETRY_AFTER: Duration = Duration::from_secs(5);
+
+/// A solo session is never without a room: found one when there is none and none is starting.
+fn solo_tick(s: &mut State) {
+    if !s.solo || s.quit {
+        return;
+    }
+    if !matches!(s.room.phase(), "none" | "failed") {
+        s.solo_idle = None;
+        return;
+    }
+    let broken = s.room.phase() == "failed" && s.room.kind_name() == "found";
+    let since = *s.solo_idle.get_or_insert_with(Instant::now);
+    // The first room is founded at once. A solo room that itself fails to start is retried only
+    // every few seconds (the program may be missing: no spinning).
+    let wait = if broken { SOLO_RETRY_AFTER } else { SOLO_REFOUND_AFTER };
+    if since.elapsed() < wait && s.room.ever_started() {
+        return;
+    }
+    s.solo_idle = None;
+    let sock = s.room_socket.clone();
+    let dir = solo_state_dir();
+    let _ = std::fs::remove_dir_all(&dir);
+    clean_dead_solo_dirs();
+    let args = vec!["--closed".to_string(), format!("--state-dir={}", dir.display())];
+    if let Err(e) = s.room.start(RoomKind::Found { name: String::new() }, args, &sock) {
+        eprintln!("session: could not found a solo room: {e}");
+    }
+}
+
+/// Where this session's solo room keeps its state: a fresh directory per session, removed when the
+/// room is replaced, so launches do not pile up rooms on disk.
+fn solo_state_dir() -> PathBuf {
+    prim_sys::paths::state_home().join("prim").join("solo").join(std::process::id().to_string())
+}
+
+/// Solo directories of sessions that are gone (a crash or kill left them).
+fn clean_dead_solo_dirs() {
+    let root = prim_sys::paths::state_home().join("prim").join("solo");
+    let Ok(rd) = std::fs::read_dir(&root) else { return };
+    for e in rd.flatten() {
+        let alive = e.file_name().to_str().and_then(|n| n.parse::<u32>().ok()).is_some_and(|p| prim_sys::proc::start_token(p).is_some());
+        if !alive {
+            let _ = std::fs::remove_dir_all(e.path());
+        }
     }
 }

@@ -189,6 +189,11 @@ func _ready() -> void:
 		mt.name = "MenuTest"
 		add_child(mt)
 		mt.run(self, str(args["menu-test"]), args.has("menu-host"))
+	if args.has("solo-test"):
+		var st = preload("res://net/solo_test.gd").new()
+		st.name = "SoloTest"
+		add_child(st)
+		st.run(self, str(args["solo-test"]), str(args.get("solo-media", "")))
 	if args.has("role"):
 		var t = preload("res://net/room_test.gd").new()
 		t.name = "RoomTest"
@@ -242,7 +247,7 @@ func _parse_args() -> void:
 	var i := 0
 	while i < a.size():
 		var k: String = a[i]
-		if k in ["--socket", "--hold", "--report", "--screenshot", "--name", "--walk", "--role", "--test-dir", "--pose-test", "--rt-socket", "--voice-test", "--drive", "--sent-log", "--body-log", "--avatar-test", "--video-test", "--menu-test"]:
+		if k in ["--socket", "--hold", "--report", "--screenshot", "--name", "--walk", "--role", "--test-dir", "--pose-test", "--rt-socket", "--voice-test", "--drive", "--sent-log", "--body-log", "--avatar-test", "--video-test", "--menu-test", "--solo-test", "--solo-media"]:
 			args[k.substr(2)] = a[i + 1]
 			i += 2
 		else:
