@@ -92,6 +92,8 @@ func setup(r, lb) -> void:
 	_next_cache = _read_next()
 	_fit_marked = _next_cache # the marker as this process started (the keys are read at start)
 	wrist = WristFit.new()
+	if wrist_path == "":
+		wrist_path = TestHook.get_hook("PRIM_FIT_WRIST_PATH", debug_gate) # debug builds only: a test's scratch file
 	if wrist_path != "":
 		wrist.path = wrist_path
 	wrist.fault = TestHook.get_hook("PRIM_FAULT", debug_gate)
@@ -105,25 +107,28 @@ func setup(r, lb) -> void:
 
 # ---- the pose nodes: only while something needs them ------------------------------------------
 
-## The grip/aim/palm nodes (two hands, three poses, each subscribed to its pose) exist only while the triads are on or a wrist
-## source other than Today's is chosen; with every control off nothing of Fit is attached to the rig.
+## The pose nodes (a hand's grip, aim or palm pose, each an XRController3D subscribed to its pose): only the one the wrist
+## source reads (two nodes at the shipped Grip default, none for the old mapping), and all three per hand while the triads
+## are on. The others are made when a switch needs them and freed when nothing does.
 func _sync_pose_nodes() -> void:
-	var want := overlay_on or source != "default"
-	if want and _pose_nodes.is_empty():
-		for side in rig.hand_nodes:
-			var hand: XRController3D = rig.hand_nodes[side]
+	var want: Array = POSES if overlay_on else ([source] if source != "default" else [])
+	for side in rig.hand_nodes:
+		var hand: XRController3D = rig.hand_nodes[side]
+		if not _pose_nodes.has(side):
 			_pose_nodes[side] = {}
-			for p in POSES:
+		for p in POSES:
+			var have: bool = _pose_nodes[side].has(p)
+			if want.has(p) and not have:
 				var c := XRController3D.new()
 				c.name = "Fit_%s_%s" % [side, p]
 				c.tracker = hand.tracker
 				c.pose = StringName(p)
 				hand.get_parent().add_child(c)
 				_pose_nodes[side][p] = c
-	elif not want and not _pose_nodes.is_empty():
-		for side in _pose_nodes:
-			for p in _pose_nodes[side]:
+			elif have and not want.has(p):
 				(_pose_nodes[side][p] as Node).queue_free()
+				_pose_nodes[side].erase(p)
+	if want.is_empty():
 		_pose_nodes.clear()
 
 
@@ -132,11 +137,14 @@ func _sync_pose_nodes() -> void:
 func set_source(s: String) -> bool:
 	if not SOURCES.has(s):
 		return false
-	source = s
-	_sync_pose_nodes()
 	if _fault("fit-source-noop"):
+		source = s
+		_sync_pose_nodes()
 		return true
-	wrist.set_source(s) # saved per controller profile; comes back through _on_wrist_source to the hand nodes
+	if not wrist.set_source(s): # refused while the edited hand's controller is unbound; else saved per profile
+		return false
+	source = wrist.source
+	_sync_pose_nodes()
 	_apply_source()
 	return true
 
@@ -185,6 +193,12 @@ func set_roll(deg: float) -> void:
 
 func set_nudge(axis: String, cm: float) -> void:
 	wrist.set_field(wrist.edit_side, axis, cm)
+
+
+## An edit is complete (slider released, step pressed): write it.
+func flush() -> void:
+	if wrist != null:
+		wrist.flush()
 
 
 func reset_offsets() -> void:
@@ -359,7 +373,6 @@ func info() -> Dictionary:
 # ---- frame loop: triads and the probe ------------------------------------------------------
 
 func _process(dt: float) -> void:
-	wrist.tick() # a changed setting is written when it has settled
 	if rig.hand_nodes.size() != _applied_hands:
 		_sync_pose_nodes()
 		_apply_source() # the hand nodes appeared (VR starts after setup): give them the source

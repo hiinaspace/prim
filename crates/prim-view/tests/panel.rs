@@ -407,7 +407,9 @@ fn the_fit_page_shows_the_tools_and_each_control_asks_for_its_change() {
     // no fit tools on this client: no tab, and a stale "fit" tab falls back to the room page
     assert!(tree(&r, &UiState::default()).find("tab.fit").is_none());
     assert_eq!(tree(&r, &at_tab(Tab::Fit, 0)).tab, "room");
-    r.fit = Some(fit_info());
+    let mut bound = fit_info();
+    bound.bound = true;
+    r.fit = Some(bound);
     let t = tree(&r, &at_tab(Tab::Fit, 0));
     assert_eq!(t.tab, "fit");
     assert!(t.find("tab.fit").is_some());
@@ -438,6 +440,7 @@ fn the_fit_page_shows_the_tools_and_each_control_asks_for_its_change() {
     on.overlay = true;
     on.probe_next = true;
     on.source = "palm".into();
+    on.bound = true;
     r.fit = Some(on);
     assert_eq!(ask("fit.mirror", &r), vec![Intent::FitMirror { on: false }]);
     assert_eq!(ask("fit.overlay", &r), vec![Intent::FitOverlay { on: false }]);
@@ -537,13 +540,27 @@ fn the_fit_offset_controls_are_off_until_the_controller_is_bound() {
         assert_eq!(n.disabled_reason.as_deref(), Some("Pick up the controller to adjust."));
     }
     assert_eq!(t.find("fit.profile").unwrap().text, "Pick up the controller to adjust");
+    // the source buttons (page 1) and the mirror switch are off too: a choice made now would have no controller to be saved under
+    let link = t.find("fit.link").unwrap();
+    assert!(!link.enabled, "mirror is off");
+    assert_eq!(link.disabled_reason.as_deref(), Some("Pick up the controller to adjust."));
+    let t0 = tree(&r, &at_tab(Tab::Fit, 0));
+    for id in ["fit.source.default", "fit.source.grip", "fit.source.aim", "fit.source.palm"] {
+        let n = t0.find(id).unwrap();
+        assert!(!n.enabled, "{id} is off");
+        assert_eq!(n.disabled_reason.as_deref(), Some("Pick up the controller to adjust."));
+    }
+    // the tools that need no controller stay on
+    assert!(t0.find("fit.mirror").unwrap().enabled && t0.find("fit.overlay").unwrap().enabled);
     // and a value sent anyway (a stale caller) emits no intent
     let (_, out) = update(at_tab(Tab::Fit, 1), &r, Event::SetValue { id: "fit.roll".into(), value: 10.0 });
     assert_eq!(out, vec![]);
     let mut f = fit_info();
     f.bound = true;
     r.fit = Some(f);
-    assert!(tree(&r, &at_tab(Tab::Fit, 1)).find("fit.roll").unwrap().enabled);
+    let t1 = tree(&r, &at_tab(Tab::Fit, 1));
+    assert!(t1.find("fit.roll").unwrap().enabled && t1.find("fit.link").unwrap().enabled);
+    assert!(tree(&r, &at_tab(Tab::Fit, 0)).find("fit.source.grip").unwrap().enabled);
 }
 
 #[test]

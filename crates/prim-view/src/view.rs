@@ -471,8 +471,11 @@ fn fit_rows(r: &Reports, page: usize) -> Vec<Node> {
     if page == 0 {
         rows.push(row(0, vec![(on_off("fit.mirror", "Mirror", f.mirror, Tone::Live), 1), (on_off("fit.overlay", "Pose triads", f.overlay, Tone::Live), 1)]));
         let mut srcs = vec![];
+        // A source is saved under the selected hand's controller profile: with no controller bound there is nothing to save it under.
+        let src_why = (!f.bound).then(|| "Pick up the controller to adjust.".to_string());
         for (id, label) in FIT_SOURCES {
             let mut b = button(&format!("fit.source.{id}"), label);
+            disable(&mut b, src_why.clone());
             b.role = Role::Tab; // a pressed-looking button: the source in use
             let cur = f.source == id || (f.source.is_empty() && id == "default");
             b.value = Value::Bool(cur);
@@ -511,8 +514,10 @@ fn fit_rows(r: &Reports, page: usize) -> Vec<Node> {
     hr.role = Role::Tab;
     hr.value = Value::Bool(!left);
     if left { hl.tone = Tone::Live } else { hr.tone = Tone::Live }
-    rows.push(row(0, vec![(hl, 1), (hr, 1), (on_off("fit.link", "Mirror to other hand", f.link, Tone::Live), 2)]));
     let why = (!f.bound).then(|| "Pick up the controller to adjust.".to_string());
+    let mut link = on_off("fit.link", "Mirror to other hand", f.link, Tone::Live);
+    disable(&mut link, why.clone());
+    rows.push(row(0, vec![(hl, 1), (hr, 1), (link, 2)]));
     let mut roll = range_slider("fit.roll", "Wrist roll", f.roll_deg, -FIT_ROLL_MAX, FIT_ROLL_MAX, 1.0, "deg", 0);
     disable(&mut roll, why.clone());
     rows.push(row(1, vec![(roll, 1)]));

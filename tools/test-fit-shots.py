@@ -5,13 +5,13 @@
 # ///
 """Fit tools, in pixels: the real desktop client in a private headless sway with software rendering, no room.
 
-  tools/test-fit-shots.py [--fault fit-no-flip] [--godot BIN] [--bundle DIR] [--out DIR] [--mesa STORE_PATH]
+  tools/test-fit-shots.py [--fault fit-no-flip|no-wrist-path] [--godot BIN] [--bundle DIR] [--out DIR] [--mesa STORE_PATH]
 
 One windowed Godot client inside a private headless sway (pixman compositor, lavapipe Vulkan: no GPU is used), with one
 `prim session` (our own child) so the client has its daemon. `--avatar-test fit` (client/avatar/fit_shots.gd) scripts two controllers, opens
 the Fit page, switches the tools on and writes PNGs and DIR/fit.report.json. The one pixel check: a magenta ball on the
 avatar's right hand must show on the right of the mirror quad's centre in what the player sees. A faulted run
-(--fault fit-no-flip) must exit non-zero. Everything is private to the run: its own runtime dir, HOME, XDG dirs, no
+(--fault fit-no-flip) must exit non-zero; so must --fault no-wrist-path, which leaves the scratch wrist-settings path out: the scenario refuses to run without it. Everything is private to the run: its own runtime dir, HOME, XDG dirs, no
 session bus, no sound server, no XR runtime; the children die with this script (PDEATHSIG) and are stopped by their
 process group at the end. Heavy: run it through `local-job --cpus 4 -- tools/test-fit-shots.py`.
 """
@@ -23,7 +23,7 @@ from fit_runner import fresh_out, die_with  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 ap = argparse.ArgumentParser()
-ap.add_argument("--fault", choices=["fit-no-flip"])
+ap.add_argument("--fault", choices=["fit-no-flip", "no-wrist-path"])
 ap.add_argument("--godot")
 ap.add_argument("--bundle", default=str(ROOT))
 ap.add_argument("--out", default=None)
@@ -144,7 +144,9 @@ def main():
         wl = display(env)
         genv = dict(penv)
         genv["WAYLAND_DISPLAY"] = wl
-        genv["PRIM_FAULT"] = a.fault or ""
+        genv["PRIM_FAULT"] = a.fault if a.fault == "fit-no-flip" else ""
+        if a.fault != "no-wrist-path":
+            genv["PRIM_FIT_WRIST_PATH"] = str(RT / "fit-wrist.json")  # the scenario edits and resets offsets: only ever a scratch file
         p = spawn("godot", [godot_bin(), "--display-driver", "wayland", "--audio-driver", "Dummy", "--path", BUNDLE / "client", "--xr-mode", "off",
                             "--max-fps", "30", "--resolution", "1280x720", "--", "--desktop", "--name", "fitshots", "--no-publish", "--avatar-test", "fit",
                             "--test-dir", OUT], genv)

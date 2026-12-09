@@ -878,6 +878,7 @@ func _nudge(id: String, dir: int) -> void:
 	var bar: ProgressBar = _controls[id].get_node("Bar")
 	var step := float(bar.get_meta("step", 5.0))
 	set_slider(id, clampf(bar.value + dir * step, bar.min_value, bar.max_value))
+	_fit_commit(id) # a step button is one whole edit
 
 
 var _dragging := "" # the slider whose bar the left button is held on
@@ -885,6 +886,8 @@ var _dragging := "" # the slider whose bar the left button is held on
 func _bar_input(e: InputEvent, id: String) -> void:
 	if e is InputEventMouseButton and e.button_index == MOUSE_BUTTON_LEFT:
 		if not e.pressed:
+			if _dragging == id:
+				_fit_commit(id) # the slider was let go: the one write of this drag
 			_dragging = ""
 			return
 		if _controls[id].get_meta("enabled", true) == false:
@@ -897,7 +900,14 @@ func _bar_input(e: InputEvent, id: String) -> void:
 		# motion while the button is held, even past its ends)
 		_set_from_bar(id, e.position.x)
 	elif e is InputEventMouseMotion and _dragging == id:
+		_fit_commit(id)
 		_dragging = ""
+
+
+## Fit offsets are saved when an edit is complete (a release, a step), never while a drag moves.
+func _fit_commit(id: String) -> void:
+	if fit != null and id.begins_with("fit."):
+		fit.flush()
 
 
 func _set_from_bar(id: String, x: float) -> void:

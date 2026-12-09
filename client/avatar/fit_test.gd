@@ -173,7 +173,7 @@ func _run() -> void:
 	if args.has("gate-off-faults"):
 		fit.debug_gate = false # as a shipped build: PRIM_FAULT must be ignored by Fit
 	fit.setup(rig, lb)
-	_check("lazy: with every control off, only the shipped source's pose nodes hang on the rig (the six, none of the overlay or mirror)", fit._pose_nodes.size() == 2 and fit.overlay_root == null and fit.mirror_viewport == null and origin.get_child_count() == 1 + 2 + 6, {"n": origin.get_child_count()})
+	_check("lazy: an untouched session has exactly two extra tracking nodes (the shipped source's, one per hand) and none of the overlay or mirror", fit._pose_nodes.size() == 2 and fit._pose_nodes["left"].size() == 1 and fit._pose_nodes["left"].has("grip") and fit.overlay_root == null and fit.mirror_viewport == null and origin.get_child_count() == 1 + 2 + 2, {"n": origin.get_child_count()})
 	await _frames(60)
 	_check("the local body is wearing the avatar and posed", lb.body != null and lb.body.ready_pose, {})
 	if lb.body == null:
@@ -478,8 +478,9 @@ func _axes_checks(report: Dictionary) -> void:
 			var ax: Vector3 = (b0.basis * q.get_axis()).normalized()
 			var arm: Vector3 = _grip_world(side).basis.y
 			var deg := rad_to_deg(q.get_angle())
-			out[src][side + ".roll"] = {"deg": deg, "axis_dot": ax.dot(arm)}
-			if absf(deg - 30.0) > 0.5 or absf(ax.dot(arm)) < 0.999:
+			var moved_mm := tf.origin.distance_to(b0.origin) * 1000.0
+			out[src][side + ".roll"] = {"deg": deg, "axis_dot": ax.dot(arm), "wrist_moved_mm": moved_mm}
+			if absf(deg - 30.0) > 0.5 or absf(ax.dot(arm)) < 0.999 or moved_mm > 0.5:
 				ok = false
 				bad.append("%s/%s/roll" % [src, side])
 		_clear_offsets()
@@ -487,7 +488,7 @@ func _axes_checks(report: Dictionary) -> void:
 	fit.reset_offsets()
 	await _frames(5)
 	report["axes"] = out
-	_check("axes: for every source (Today's too) and both hands, +Forward moves the wrist along the fingers, +Thumb side toward the thumb, +Palm side out of the palm (3 cm, 2 mm), and a roll turns about the forearm axis", ok, {"bad": bad})
+	_check("axes: for every source (Today's too) and both hands, +Forward moves the wrist along the fingers, +Thumb side toward the thumb, +Palm side out of the palm (3 cm, 2 mm), and a roll turns about the forearm axis without moving the wrist (0.5 mm)", ok, {"bad": bad})
 
 
 ## A hand's drawn orientation turned from one pose to the next must change by about the step, never jump.
@@ -556,6 +557,15 @@ func _mkw(file: String, profiles: Dictionary):
 	return w
 
 
+## How many temp files of the writer are beside `fname` in `dir` (name starts with fname + "." and ends in ".tmp").
+func _tmp_files(dir: String, fname: String) -> int:
+	var n := 0
+	for f in DirAccess.get_files_at(dir):
+		if f.begins_with(fname + ".") and f.ends_with(".tmp"):
+			n += 1
+	return n
+
+
 func _put_file(file: String, text: String) -> void:
 	var f := FileAccess.open(file, FileAccess.WRITE)
 	f.store_string(text)
@@ -579,7 +589,7 @@ func _persistence_checks() -> void:
 	a.set_field("right", "roll", 99.0) # clamps
 	_check("settings: a set value is clamped to the range and snapped to its step", a.user_of("right")["roll"] == 45.0 and a.user_of("left")["roll"] == 12.0 and W.clamp_field("along", 1.26) == 1.5 and W.clamp_field("out", 9.0) == 5.0, {})
 	a.flush()
-	_check("settings: written when settled, atomically (the file is there, no temp file is left beside it)", FileAccess.file_exists(tmp) and not FileAccess.file_exists(tmp + ".tmp") and a.writes == 1, {"writes": a.writes})
+	_check("settings: written on a commit, atomically (the file is there, no temp file is left beside it)", FileAccess.file_exists(tmp) and _tmp_files(dir, "p.json") == 0 and a.writes == 1, {"writes": a.writes, "tmp": _tmp_files(dir, "p.json")})
 	var b = _mkw(tmp, P)
 	var same := true
 	for side in ["left", "right"]:
@@ -593,19 +603,20 @@ func _persistence_checks() -> void:
 	a.set_field("left", "roll", 12.0)
 	a.flush()
 	_check("settings: setting the value that is already there writes nothing", a.writes == w0, {"writes": a.writes - w0})
-	a.clock = 100000
-	a._last_write = 100000
-	for i in 60: # a slider dragged for 1.2 s, a new value every 20 ms
-		a.clock += 20
+	for i in 60: # a slider dragged, a new value every 20 ms: nothing is written while it moves
 		a.set_field("left", "roll", float(i % 40 - 20))
-		a.tick()
 	var drag_writes: int = a.writes - w0
-	a.clock += 500
-	a.tick() # the slider has been still: the last value is written
-	var settled: int = a.writes - w0
+	var on_disk_during: float = _mkw(tmp, P).user_of("left")["roll"]
+	a.flush() # the release
+	var released: int = a.writes - w0
 	var last: float = _mkw(tmp, P).user_of("left")["roll"]
-	_check("settings: dragging a slider for 1.2 s writes at most about once a second, and the settled value is the one saved", drag_writes <= 2 and settled <= 3 and last == a.user_of("left")["roll"], {"during": drag_writes, "settled": settled, "saved": last})
-	a.clock = -1
+	_check("settings: dragging a slider writes nothing while it moves; the release writes once and the file holds the last value", drag_writes == 0 and on_disk_during == 12.0 and released == 1 and last == a.user_of("left")["roll"], {"during": drag_writes, "on_disk_during": on_disk_during, "released": released, "saved": last})
+	# the temp file has a name of its own: one that is already there (another writer's, an old run's) is neither clobbered nor reused
+	_put_file(dir.path_join("p.json.tmp"), "keep")
+	a.set_field("left", "roll", 3.0)
+	a.flush()
+	_check("settings: an existing p.json.tmp is not touched by a save, and no temp file of ours is left", FileAccess.get_file_as_string(dir.path_join("p.json.tmp")) == "keep" and _tmp_files(dir, "p.json") == 1 and _mkw(tmp, P).user_of("left")["roll"] == 3.0, {"tmp": _tmp_files(dir, "p.json")})
+	DirAccess.remove_absolute(dir.path_join("p.json.tmp"))
 	# a destination that is a directory or a symlink is refused, with one warning, and nothing is overwritten
 	DirAccess.make_dir_absolute(dir.path_join("d.json"))
 	var dd = _mkw(dir.path_join("d.json"), P)
@@ -614,28 +625,46 @@ func _persistence_checks() -> void:
 	dd.set_field("left", "roll", 6.0)
 	dd.flush()
 	_check("settings: a directory at the destination is refused (no write, one warning, still a directory)", dd.writes == 0 and dd._warned and DirAccess.dir_exists_absolute(dir.path_join("d.json")), {"writes": dd.writes})
+	_check("settings: a failed write keeps the change pending", dd._dirty, {})
+	DirAccess.remove_absolute(dir.path_join("d.json")) # whatever was in the way is gone
+	dd.flush() # the next commit retries
+	_check("settings: the next commit retries the failed write and it lands", dd.writes == 1 and not dd._dirty and _mkw(dir.path_join("d.json"), P).user_of("left")["roll"] == 6.0, {"writes": dd.writes})
 	_put_file(dir.path_join("target.json"), "keep")
 	var ln_rc := OS.execute("ln", ["-s", "target.json", dir.path_join("l.json")])
 	var sl = _mkw(dir.path_join("l.json"), P)
 	sl.set_field("left", "roll", 5.0)
 	sl.flush()
 	_check("settings: a symlink at the destination is refused (the file it points to is untouched)", ln_rc == 0 and sl.writes == 0 and FileAccess.get_file_as_string(dir.path_join("target.json")) == "keep", {"ln": ln_rc, "writes": sl.writes})
-	# no edit is saved while a hand's profile is unbound; a source chosen then is saved under the real key once one binds
+	# no edit, source or mirror is accepted while a hand's profile is unbound, and nothing is saved
 	var up := dir.path_join("u.json")
 	DirAccess.remove_absolute(up)
 	var u = _mkw(up, {"left": "", "right": W.UNBOUND})
+	u.link = false
 	u.set_field("left", "roll", 10.0)
 	u.set_field("right", "along", 2.0)
-	u.set_source("grip")
+	var src_ok: bool = u.set_source("grip")
 	u.flush()
 	_check("unbound: an edit on a hand with no bound profile changes nothing and saves nothing (not even under a generic key)", u.is_default("left") and u.is_default("right") and not FileAccess.file_exists(up), {})
+	_check("unbound: a source cannot be chosen (it would attach to whichever controller binds first)", not src_ok and u.source == W.DEFAULT_SOURCE and not FileAccess.file_exists(up), {"source": u.source})
+	var m_ok: bool = u.set_link(true, "left")
+	_check("unbound: mirroring from an unbound hand is refused in WristFit itself", not m_ok and not u.link, {})
+	var half = _mkw(dir.path_join("h.json"), {"left": PROFILES["index"], "right": ""})
+	half.link = false
+	half.set_field("left", "roll", 9.0)
+	var m_to: bool = half.set_link(true, "left")
+	var m_from: bool = half.set_link(true, "right")
+	_check("unbound: mirroring to an unbound hand, or from it onto a bound one, is refused and copies nothing", not m_to and not m_from and not half.link and half.user_of("left")["roll"] == 9.0, {})
+	var bound_pair = _mkw(dir.path_join("h.json"), P)
+	bound_pair.link = false
+	bound_pair.set_field("left", "roll", 9.0)
+	_check("unbound: with both hands bound the mirror is accepted and copies", bound_pair.set_link(true, "left") and bound_pair.link and bound_pair.user_of("right")["roll"] == 9.0, {})
+	DirAccess.remove_absolute(dir.path_join("h.json"))
 	u.profile_override = P
 	u.flush()
-	var saved_u = JSON.parse_string(FileAccess.get_file_as_string(up)) if FileAccess.file_exists(up) else {}
-	_check("unbound: a source chosen before binding is saved under the real profile once it binds", u.source == "grip" and saved_u is Dictionary and saved_u.get("sources", {}).get(IX, "") == "grip", {"saved": saved_u})
+	_check("unbound: once bound a source can be chosen and is saved under the real profile", u.set_source("grip") and u.source == "grip" and (JSON.parse_string(FileAccess.get_file_as_string(up)) as Dictionary).get("sources", {}).get(IX, "") == "grip", {})
 	u.set_field("left", "roll", 10.0)
 	u.flush()
-	_check("unbound: once bound the same edit takes and is saved under that profile (mirrored to the bound partner)", u.user_of("left")["roll"] == 10.0 and u.user_of("right")["roll"] == 10.0 and _mkw(up, P).user_of("left")["roll"] == 10.0, {})
+	_check("unbound: once bound the same edit takes and is saved under that profile", u.user_of("left")["roll"] == 10.0 and _mkw(up, P).user_of("left")["roll"] == 10.0, {})
 	DirAccess.remove_absolute(up)
 	# the wrist source is saved per profile with the offsets
 	var sp := dir.path_join("s.json")
@@ -689,11 +718,22 @@ func _persistence_checks() -> void:
 	fit.set_link(true)
 	fit.set_edit_side("right")
 	fit.set_nudge("across", 1.0)
-	fit.wrist.flush()
+	fit.flush()
 	var live = _mkw(fit.wrist_path, {"left": PROFILES["index"], "right": PROFILES["touch"]})
 	_check("settings: an edit on the page is in the file the next start reads", live.user_of("right")["across"] == 1.0 and live.user_of("left")["across"] == 1.0 and live.link, {})
+	# the commit that matters in a real session: overlay and probe off (nothing runs per frame), a slider dragged, then released
+	fit.set_overlay(false)
+	DirAccess.remove_absolute(fit.wrist_path)
+	fit.set_edit_side("left")
+	fit.set_link(false)
+	for v in [2.0, 4.0, 6.0, 8.0]:
+		fit.set_roll(v)
+	var during := FileAccess.file_exists(fit.wrist_path)
+	fit.flush() # what the panel calls when the slider is released
+	var released = _mkw(fit.wrist_path, {"left": PROFILES["index"], "right": PROFILES["touch"]})
+	_check("settings: with the overlay and probe off (no per-frame process) a slider drag writes nothing and its release writes the file", not fit.is_processing() and not during and FileAccess.file_exists(fit.wrist_path) and released.user_of("left")["roll"] == 8.0, {"processing": fit.is_processing(), "during": during})
+	fit.set_link(true)
 	fit.reset_offsets()
-	fit.wrist.flush()
 	for n in ["p.json", "p.json.tmp", "d.json", "l.json", "target.json", "u.json", "s.json"]:
 		DirAccess.remove_absolute(dir.path_join(n))
 	DirAccess.remove_absolute(dir)
@@ -807,16 +847,27 @@ func _lazy_checks() -> void:
 	fit.set_source("default")
 	await _frames(3)
 	var n0 := origin.get_child_count()
+	_check("lazy: the old mapping needs no pose node at all", fit._pose_nodes.is_empty(), {})
 	fit.set_source("grip")
-	_check("lazy: choosing a source builds the six pose nodes", fit._pose_nodes.size() == 2 and origin.get_child_count() == n0 + 6, {"n": origin.get_child_count() - n0})
+	_check("lazy: choosing Grip builds its two nodes (one per hand), nothing else", fit._pose_nodes.size() == 2 and origin.get_child_count() == n0 + 2, {"n": origin.get_child_count() - n0})
+	fit.set_source("aim")
+	await _frames(3)
+	_check("lazy: switching to Aim builds Aim's two and frees Grip's, so still two", fit._pose_nodes["left"].size() == 1 and fit._pose_nodes["left"].has("aim") and origin.get_child_count() == n0 + 2, {"n": origin.get_child_count() - n0})
+	fit.set_overlay(true)
+	await _frames(3)
+	_check("lazy: the triads need all three poses per hand: six nodes", fit._pose_nodes["left"].size() == 3 and origin.get_child_count() == n0 + 6, {"n": origin.get_child_count() - n0})
+	fit.set_overlay(false)
+	await _frames(3)
+	_check("lazy: the triads off frees the other two again", fit._pose_nodes["left"].size() == 1 and fit._pose_nodes["left"].has("aim") and origin.get_child_count() == n0 + 2, {"n": origin.get_child_count() - n0})
 	fit.set_source("default")
 	await _frames(3)
-	_check("lazy: back on the old mapping with the triads off, they are freed again", fit._pose_nodes.is_empty() and origin.get_child_count() == n0, {"n": origin.get_child_count() - n0})
+	_check("lazy: back on the old mapping with the triads off, none are left", fit._pose_nodes.is_empty() and origin.get_child_count() == n0, {"n": origin.get_child_count() - n0})
 	fit.set_overlay(true)
-	_check("lazy: the triads alone build them", fit._pose_nodes.size() == 2, {})
+	_check("lazy: the triads alone build them", fit._pose_nodes.size() == 2 and fit._pose_nodes["left"].size() == 3, {})
 	fit.set_overlay(false)
 	await _frames(3)
 	_check("lazy: and off frees them", fit._pose_nodes.is_empty() and origin.get_child_count() == n0, {})
+	fit.set_source(WristFit.DEFAULT_SOURCE)
 
 
 func _probe_checks() -> void:

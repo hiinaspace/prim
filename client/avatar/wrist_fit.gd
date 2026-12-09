@@ -32,7 +32,8 @@ extends RefCounted
 ## profile (so offsets tuned on Grip are not applied to Today's after a restart). Nothing is saved, and the offsets
 ## cannot be edited, while a hand's profile is unbound ("" or /interaction_profiles/none): the Fit page asks the person
 ## to pick the controller up. Writes are atomic (a temp file in the same directory, then a rename), skipped when
-## nothing changed, and debounced while a slider is dragged (see tick and flush). A file that does not parse gives the
+## nothing changed, and made only on commit events (a slider released, a button, the client exiting: see flush), never
+## while a slider is dragged and never on a timer. A file that does not parse gives the
 ## defaults; within a readable file a bad field is clamped (out of range) or dropped (not a number), never the whole hand.
 ##
 ## Per frame: LocalBody reads `active` (one cached boolean) and goes on with main's code when it is false (the source is
@@ -55,8 +56,6 @@ const NUDGE_STEP := 0.5
 const FIELDS := ["roll", "along", "across", "out"]
 const FILE_VERSION := 2
 const UNBOUND := "/interaction_profiles/none" # what a runtime reports for a hand with no controller bound
-const DEBOUNCE_IDLE_MSEC := 400 # a changed setting is written once the slider has been still this long...
-const DEBOUNCE_MAX_MSEC := 1000 # ...or at least this often while it keeps moving
 
 ## Interaction profile families by their exact paths. Anything else that is bound is "generic".
 const FAMILIES := {
@@ -85,7 +84,7 @@ var edit_side := "left"
 var path := "" # where it is saved ("" = beside prim-menu.json); tests point it elsewhere
 var last_error := "" # why the last load fell back (for tests and the log)
 var fault := "" # PRIM_FAULT as FitDebug read it (debug builds only): fit-roll-snap, fit-offset-noop, fit-no-mirror, fit-no-table, fit-default-axes,
-# fit-idle-recompute, fit-unbound-save, fit-save-always, fit-save-follow, fit-load-whole, fit-source-unsaved
+# fit-idle-recompute, fit-unbound-save, fit-save-always, fit-save-follow, fit-load-whole, fit-source-unsaved, fit-no-commit-save, fit-fixed-tmp, fit-roll-moves-wrist, fit-unbound-mirror
 var profile_override := {}: # test hook: side -> profile path, instead of asking the XRServer
 	set(v):
 		profile_override = v
@@ -95,14 +94,10 @@ var active := false # false: the source is Today's and neither hand has an offse
 var writes := 0 # how many times the file was written (tests)
 var computed := 0 # how many times grip_for did real work (tests: zero while idle)
 var refreshes := 0 # how many times the cache was recomputed (tests)
-var clock := -1 # test hook: a fixed time in msec instead of the engine's
 var _user := {} # profile -> side -> {roll, along, across, out}: what the person set
 var _src := {} # profile -> the wrist source chosen for it
-var _choice := "" # a source chosen while no hand had a bound profile: stored under the real key once one binds
 var _profiles := {"left": "", "right": ""}
 var _dirty := false
-var _dirty_at := 0
-var _last_write := 0
 var _last_json := ""
 var _warned := false
 var _watching := {}
@@ -184,7 +179,6 @@ func refresh() -> void:
 	refreshes += 1
 	for side in ["left", "right"]:
 		_profiles[side] = _lookup(side)
-	_commit_choice()
 	var want := _derive_source()
 	if want != source:
 		source = want
@@ -198,21 +192,7 @@ func _derive_source() -> String:
 			var s: String = _src.get(_profiles[side], "")
 			if s != "":
 				return s
-	return _choice if _choice != "" else DEFAULT_SOURCE
-
-
-## A source chosen before any profile was bound is stored under the real key once there is one.
-func _commit_choice() -> void:
-	if _choice == "":
-		return
-	var done := false
-	for side in ["left", "right"]:
-		if is_bound(side):
-			_src[_profiles[side]] = _choice
-			done = true
-	if done:
-		_choice = ""
-		_mark_dirty()
+	return DEFAULT_SOURCE
 
 
 func _recompute() -> void:
@@ -233,14 +213,18 @@ func _recompute() -> void:
 func set_source(s: String) -> bool:
 	if not SOURCES.has(s):
 		return false
-	_choice = s
-	_commit_choice()
+	if not is_bound(edit_side): # nothing to save it under: the choice would later attach to whichever controller binds first
+		return false
+	for side in ["left", "right"]:
+		if is_bound(side):
+			_src[_profiles[side]] = s
 	var changed := source != s
 	source = s
 	_recompute()
 	if changed:
 		source_changed.emit()
 	_mark_dirty()
+	flush() # a button: saved now
 	return true
 
 
@@ -324,17 +308,21 @@ func reset(side: String) -> void:
 	for s in ["left", "right"]: # the source is one choice for both hands: it goes whichever hand was reset
 		if is_bound(s):
 			_src.erase(_profiles[s])
-	_choice = ""
 	var changed := source != DEFAULT_SOURCE
 	source = DEFAULT_SOURCE
 	_recompute()
 	if changed:
 		source_changed.emit()
 	_mark_dirty()
+	flush()
 
 
 ## Link on: the other hand takes this hand's numbers now (one edit sets both from here on).
-func set_link(on: bool, side: String) -> void:
+## Refused (and nothing copied) when either hand has no bound controller: copying from an unbound hand would overwrite the
+## other hand's calibration with zeros.
+func set_link(on: bool, side: String) -> bool:
+	if on and not (is_bound(side) and is_bound(_other(side))) and fault != "fit-unbound-mirror":
+		return false
 	link = on
 	if on:
 		var u := user_of(side)
@@ -342,6 +330,8 @@ func set_link(on: bool, side: String) -> void:
 			_put(_other(side), k, u[k])
 	_recompute()
 	_mark_dirty()
+	flush() # a button: saved now
+	return true
 
 
 func _other(side: String) -> String:
@@ -394,7 +384,16 @@ func grip_for(side: String, pose: Transform3D) -> Transform3D:
 	if source == "default" and fault == "fit-default-axes":
 		return pose * offset # the old behaviour: Today's offsets in the aim pose's own axes
 	if source == "default":
-		return pose * g * offset * g.affine_inverse() # the offset in the aim frame's anatomical axes, handed back as the grip Today's reads
+		# The offset in the aim frame's anatomical axes, handed back as the grip Today's reads. The roll turns the hand about the
+		# forearm axis through the wrist the nudges put it at, so the grip frame's origin is set from that wrist (Body.wrist_of
+		# adds its offset along the turned frame's Y, which would otherwise swing the wrist about the aim origin).
+		var rolled := pose * g * offset * g.affine_inverse()
+		if fault == "fit-roll-moves-wrist":
+			return rolled
+		var left := side == "left"
+		var untwisted := pose * g * Transform3D(Basis.IDENTITY, offset.origin) * g.affine_inverse()
+		rolled.origin += Body.wrist_of(untwisted, left).origin - Body.wrist_of(rolled, left).origin
+		return rolled
 	return pose * g * offset
 
 
@@ -409,35 +408,29 @@ func _serialize() -> String:
 	return JSON.stringify({"v": FILE_VERSION, "link": link, "offsets": _user, "sources": {} if fault == "fit-source-unsaved" else _src})
 
 
-func _now() -> int:
-	return clock if clock >= 0 else Time.get_ticks_msec()
-
-
 func _mark_dirty() -> void:
 	_dirty = true
-	_dirty_at = _now()
 
 
-## Called every frame by FitDebug: one boolean while nothing changed. Writes once a slider has been still for a moment,
-## or about once a second while it keeps moving.
-func tick() -> void:
-	if not _dirty:
-		return
-	var now := _now()
-	if now - _dirty_at >= DEBOUNCE_IDLE_MSEC or now - _last_write >= DEBOUNCE_MAX_MSEC:
-		flush()
-
-
-## Write now if anything changed since the last write (a slider released, the page closed, the client exiting).
+## Write now if anything changed since the last successful write. Called on commit events only: a slider released, every
+## discrete button (the source, a step, mirror, reset) and the client exiting. Dirty stays set until the rename has
+## succeeded, so a failed write is tried again at the next commit. There is no timer: nothing here runs per frame.
 func flush() -> bool:
 	if not _dirty:
 		return true
-	_dirty = false
-	_last_write = _now()
-	return _write()
+	if _fault_no_commit():
+		return true # the fault: a commit does not write
+	if _write():
+		_dirty = false
+		return true
+	return false
 
 
-## Save now whatever changed (kept for callers that want an unconditional write; it still skips an identical file).
+func _fault_no_commit() -> bool:
+	return fault == "fit-no-commit-save"
+
+
+## Save now whatever changed (it still skips an identical file).
 func save() -> bool:
 	_dirty = true
 	return flush()
@@ -471,18 +464,22 @@ func _write() -> bool:
 		return ff != null
 	if d.dir_exists(fname) or d.is_link(fname):
 		return _warn("%s is a directory or a link" % p)
-	var tmp := fname + ".tmp"
-	if d.dir_exists(tmp) or d.is_link(tmp):
-		return _warn("%s.tmp is in the way" % p)
+	# A temp name no other writer or earlier run shares (process id and random bytes), never one that already exists, and
+	# removed again on any failure: an interrupted or concurrent write can neither clobber nor leave a shared file behind.
+	var tmp := "%s.%d.%s.tmp" % [fname, OS.get_process_id(), Crypto.new().generate_random_bytes(8).hex_encode()]
+	if fault == "fit-fixed-tmp":
+		tmp = fname + ".tmp" # the fault: the fixed name
+	if d.file_exists(tmp) or d.dir_exists(tmp) or d.is_link(tmp):
+		return _warn("a temp file is in the way beside " + p)
 	var f := FileAccess.open(base.path_join(tmp), FileAccess.WRITE)
 	if f == null:
 		return _warn(p)
-	f.store_string(json)
+	var ok := f.store_string(json)
 	f.flush()
 	f.close()
-	if d.rename(tmp, fname) != OK:
+	if not ok or d.rename(tmp, fname) != OK:
 		d.remove(tmp)
-		return _warn("rename failed for " + p)
+		return _warn("could not write " + p)
 	_last_json = json
 	writes += 1
 	return true
@@ -492,7 +489,6 @@ func _write() -> bool:
 func load_saved() -> void:
 	_user = {}
 	_src = {}
-	_choice = ""
 	last_error = ""
 	var p := file_path()
 	if FileAccess.file_exists(p):
