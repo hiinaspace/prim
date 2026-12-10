@@ -20,6 +20,10 @@ uniform sampler2D tex_normal : hint_normal, filter_linear_mipmap_anisotropic, re
 uniform sampler2D tex_orm : hint_default_white, filter_linear_mipmap_anisotropic, repeat_enable;
 uniform sampler2D tex_emissive : source_color, hint_default_black, filter_linear_mipmap_anisotropic, repeat_enable;
 
+uniform sampler2D tex_micro : hint_normal, filter_linear_mipmap_anisotropic, repeat_enable;
+uniform bool use_micro_tex = false;
+uniform float micro_tile : hint_range(0.1, 4.0) = 0.5; // metres covered by one repeat of tex_micro
+uniform float micro_tile_strength : hint_range(0.0, 2.0) = 0.55;
 uniform vec4 albedo_tint : source_color = vec4(1.0, 1.0, 1.0, 1.0);
 uniform bool use_object_space_normal = false;
 uniform float macro_normal_scale : hint_range(0.0, 2.5) = 1.0;
@@ -120,6 +124,17 @@ void eval_micro_fracture(vec3 wp, vec3 wn, float curv, out vec3 delta_n_w, out f
 	rough_mod = (0.5 - n2.x) * 0.08 * f2 + (0.5 - n3.x) * 0.06 * f3;
 }
 
+// Triplanar tiling micro normal (a sub-centimetre relief, about 0.5 mm per texel at the default tile): the perturbation, in world space, to add to a world normal.
+vec3 micro_tex_perturb(vec3 wp, vec3 n) {
+	vec3 w = pow(abs(n), vec3(4.0));
+	w /= (w.x + w.y + w.z);
+	float s = 1.0 / micro_tile;
+	vec2 tx = texture(tex_micro, wp.zy * s).xy * 2.0 - 1.0;
+	vec2 ty = texture(tex_micro, wp.xz * s + 0.37).xy * 2.0 - 1.0;
+	vec2 tz = texture(tex_micro, wp.xy * s + 0.71).xy * 2.0 - 1.0;
+	return w.x * vec3(0.0, tx.y, tx.x) + w.y * vec3(ty.x, 0.0, ty.y) + w.z * vec3(tz.x, tz.y, 0.0);
+}
+
 void vertex() {
 	v_world_pos = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
 	v_world_nrm = normalize(MODEL_NORMAL_MATRIX * NORMAL);
@@ -155,6 +170,9 @@ void fragment() {
 		if (debug_view == 0 && micro_normal_strength > 0.001) {
 			eval_micro_fracture(v_world_pos, n_w, curv, delta_n_w, grain_tint, rough_mod);
 			n_w = normalize(n_w - delta_n_w * micro_normal_strength);
+		}
+		if (debug_view == 0 && use_micro_tex) {
+			n_w = normalize(n_w + micro_tex_perturb(v_world_pos, n_w) * micro_tile_strength);
 		}
 		if (debug_view == 4) {
 			ALBEDO = n_w * 0.5 + 0.5;
@@ -262,7 +280,7 @@ static func get_filigree_shader() -> Shader:
 	return _cached_filigree_shader
 
 
-static func from_standard_material(std: BaseMaterial3D, cfg: Dictionary, mipped_cb: Callable) -> ShaderMaterial:
+static func from_standard_material(std: BaseMaterial3D, cfg: Dictionary, mipped_cb: Callable, textures: Array = []) -> ShaderMaterial:
 	var kind := str(cfg.get("shader", "rock_fracture"))
 	if kind == "filigree_sdf":
 		var fm := ShaderMaterial.new()
@@ -298,6 +316,15 @@ static func from_standard_material(std: BaseMaterial3D, cfg: Dictionary, mipped_
 	if t_emis != null:
 		sm.set_shader_parameter("tex_emissive", t_emis)
 
+	# `micro_normal`: index of a glTF texture holding a tiling tangent-space normal, blended in triplanar (`micro_tile` metres per repeat)
+	var mi := int(cfg.get("micro_normal", -1))
+	if mi >= 0 and mi < textures.size():
+		var t_micro := mipped_cb.call(textures[mi], true) as Texture2D
+		if t_micro != null:
+			sm.set_shader_parameter("tex_micro", t_micro)
+			sm.set_shader_parameter("use_micro_tex", true)
+			sm.set_shader_parameter("micro_tile", float(cfg.get("micro_tile", 0.5)))
+			sm.set_shader_parameter("micro_tile_strength", float(cfg.get("micro_tile_strength", 0.55)))
 	sm.set_shader_parameter("albedo_tint", std.albedo_color)
 	sm.set_shader_parameter("use_object_space_normal", is_obj_space)
 	sm.set_shader_parameter("macro_normal_scale", float(cfg.get("macro_normal_scale", std.normal_scale if std.normal_enabled else 1.0)))

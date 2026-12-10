@@ -53,7 +53,7 @@ func run(main, m: String, d: String) -> void:
 		var avs = preload("res://avatar/avatar_shots.gd").new() # the Avatars page's pictures (tools/test-avatars-shots.py)
 		add_child(avs)
 		avs.run(app, d)
-	elif mode in ["worldstills", "worldstills3", "worldstills4"]: # grown-theater stills harnesses (worlds/grown-theater)
+	elif mode in ["worldstills", "worldstills3", "worldstills4", "worldstills5"]: # grown-theater stills harnesses (worlds/grown-theater)
 		var ws = load("res://world/tests/%s.gd" % mode.replace("worldstills", "world_stills")).new()
 		add_child(ws)
 		ws.run(main, d)
