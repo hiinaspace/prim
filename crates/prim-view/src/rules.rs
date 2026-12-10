@@ -50,6 +50,7 @@ macro_rules! rule {
     (hud_fade) => { !cfg!(feature = "mutant-hud-fade") };
     (adopt_hold) => { !cfg!(feature = "mutant-adopt-hold") };
     (clip) => { !cfg!(feature = "mutant-clip") };
+    (fit_height_waits) => { !cfg!(feature = "mutant-fit-height-live") };
     (finite) => { !cfg!(feature = "mutant-finite") };
     (phase_field) => { !cfg!(feature = "mutant-phase-field") };
 }

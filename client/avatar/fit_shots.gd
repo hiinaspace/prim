@@ -220,6 +220,24 @@ func _go() -> void:
 	await _frames(20)
 	_check("a typed height lands on the Fit page and in the settings", app.fit.info()["height_cm"] == 172.0 and app.fit.info()["height_set"], app.fit.info())
 	await _shot("a1_fit_page_height_172")
+	# the owner's property: dragging the height slider never moves the world or the menu; one press of Apply rescales once
+	await _shot("r3e_fit_page_height")
+	var vp_h = app.menu.voice_panel
+	var rc0: int = app.local_body.scale_recalcs
+	var h0: float = app.fit.info()["height_cm"]
+	var apply_off: bool = not vp_h.menu.activate("fit.apply").contains("fit_height") # nothing pending: a press asks for nothing
+	for v in [175.0, 181.0, 190.0, 185.0]:
+		vp_h.set_slider("fit.height", v)
+		await _frames(3)
+	var held: bool = app.fit.info()["height_cm"] == h0 and app.local_body.scale_recalcs == rc0
+	_check("dragging the eye height slider changes nothing in the world (height %.0f cm kept, no rescale)" % h0, held and apply_off, {"h": app.fit.info()["height_cm"], "recalcs": app.local_body.scale_recalcs, "was": rc0})
+	await _shot("r3e_fit_page_pending")
+	await _click("fit.apply")
+	await _frames(20)
+	_check("one press of Apply sets the height once (185 cm) and the world is rescaled once", app.fit.info()["height_cm"] == 185.0 and app.local_body.scale_recalcs == rc0 + 1, {"h": app.fit.info()["height_cm"], "recalcs": app.local_body.scale_recalcs, "was": rc0})
+	await _shot("r3e_fit_page_applied")
+	app.fit.set_height_cm(172.0)
+	await _frames(20)
 	await _click("pager.next") # the tools are on the page's second page
 	await _frames(20)
 	await _shot("a_fit_page_tools")

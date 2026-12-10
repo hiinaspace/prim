@@ -826,13 +826,16 @@ fn the_fit_height_page_sets_the_height_measures_and_toggles_the_arm_fit() {
     assert_eq!(t.find("fit.scale").unwrap().text, "World scale 0.80: a shorter avatar than you, so the room looks bigger.");
     assert_eq!(t.find("fit.arms").unwrap().text, "Arms x1.07 (0.90 to 1.10): the hands reach the controllers.");
     assert_eq!(prim_view::dump::text_of(t.find("fit.armfit").unwrap()), "Arm fit: on");
-    // each control asks for its change; the height is snapped to whole centimetres and clamped to the range
-    let set = |v: f64| update(p1(), &r, Event::SetValue { id: "fit.height".into(), value: v }).1;
-    assert_eq!(set(171.4), vec![Intent::FitHeight { cm: 171.0 }]);
-    assert_eq!(set(300.0), vec![Intent::FitHeight { cm: 220.0 }]);
-    assert_eq!(set(3.0), vec![Intent::FitHeight { cm: 100.0 }]);
+    // the slider only proposes a height (snapped to whole centimetres, clamped): nothing is sent until Apply
+    let set = |ui: UiState, v: f64| update(ui, &r, Event::SetValue { id: "fit.height".into(), value: v });
+    let (ui1, out) = set(p1(), 171.4);
+    assert_eq!(out, vec![], "a drag changes nothing in the world");
+    assert_eq!(ui1.fit_pending.map(|p| p.cm), Some(171.0));
+    assert_eq!(set(p1(), 300.0).0.fit_pending.map(|p| p.cm), Some(220.0));
+    assert_eq!(set(p1(), 3.0).0.fit_pending.map(|p| p.cm), Some(100.0));
     for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-        assert_eq!(set(bad), vec![], "{bad}");
+        let (u, out) = set(p1(), bad);
+        assert_eq!((out, u.fit_pending), (vec![], None), "{bad}");
     }
     let ask = |id: &str, r: &Reports| update(p1(), r, Event::Activate { id: id.into() }).1;
     assert_eq!(ask("fit.measure", &r), vec![Intent::FitMeasure]);
@@ -859,7 +862,7 @@ fn the_fit_height_page_sets_the_height_measures_and_toggles_the_arm_fit() {
     let t = tree(&r, &p1());
     assert!(!t.find("fit.measure").unwrap().enabled);
     // every control keeps a rectangle of its own
-    let ids = ["fit.height", "fit.measure", "fit.armfit", "fit.scale", "fit.measure.note", "fit.arms"];
+    let ids = ["fit.height", "fit.apply", "fit.revert", "fit.measure", "fit.armfit", "fit.scale", "fit.measure.note", "fit.arms"];
     for (i, x) in ids.iter().enumerate() {
         for y in &ids[i + 1..] {
             let (p, q) = (t.find(x).unwrap().rect, t.find(y).unwrap().rect);
@@ -899,4 +902,71 @@ fn an_ordinary_room_of_one_keeps_leave_and_offers_no_join() {
     let t = tree(&r, &at_tab(Tab::Room, 0));
     assert!(t.find("room.leave").is_some() && t.find("room.join").is_none() && t.find("room.token").is_none());
     assert!(t.find("room.invite").is_some());
+}
+
+/// The owner's property: dragging the eye height slider never moves the world or the menu; one press of Apply rescales once.
+#[test]
+fn rule_fit_height_waits_for_apply() {
+    let mut r = in_room(1);
+    let mut f = fit_info();
+    f.height_cm = 172.0;
+    f.height_set = true;
+    f.world_scale = 0.8; // avatar 1.376 m eye height over 1.72 m
+    f.eye_avatar_m = Some(1.376);
+    f.can_measure = true;
+    r.fit = Some(f.clone());
+    let p0 = || at_tab(Tab::Fit, 0);
+    let drag = |r: &Reports, ui: UiState, v: f64| {
+        let (u, out) = update(ui, r, Event::SetValue { id: "fit.height".into(), value: v });
+        assert!(out.iter().all(|i| !matches!(i, Intent::FitHeight { .. })), "a drag to {v} must not ask for a new height: {out:?}");
+        u
+    };
+    // nothing pending: Apply and Revert are off, with a reason, and a press asks for nothing
+    let t = tree(&r, &p0());
+    for id in ["fit.apply", "fit.revert"] {
+        let n = t.find(id).unwrap();
+        assert!(!n.enabled && n.disabled_reason.is_some(), "{id} is off with nothing pending");
+    }
+    assert_eq!(update(p0(), &r, Event::Activate { id: "fit.apply".into() }).1, vec![]);
+    // a drag through many values: no height intent at any step, the row follows the finger, the world scale shown is the pending one
+    let mut ui = p0();
+    for v in [173.0, 176.0, 181.0, 190.0, 186.0] {
+        ui = drag(&r, ui, v);
+    }
+    let t = tree(&r, &ui);
+    assert_eq!(t.find("fit.height").unwrap().text, "186 cm, not applied");
+    assert!(t.find("fit.scale").unwrap().text.starts_with("186 cm would give world scale 0.74 (now 0.80)"), "{}", t.find("fit.scale").unwrap().text);
+    assert!(t.find("fit.apply").unwrap().enabled && t.find("fit.revert").unwrap().enabled);
+    // the layout does not move while it is pending (the menu stays under the laser)
+    let before = tree(&r, &p0());
+    for id in ["fit.height", "fit.apply", "fit.revert", "fit.measure", "fit.armfit", "fit.scale", "fit.measure.note", "fit.arms"] {
+        assert_eq!(before.find(id).unwrap().rect, t.find(id).unwrap().rect, "{id} moved");
+    }
+    // one press of Apply: exactly one height intent, with the pending value
+    let (ui2, out) = update(ui.clone(), &r, Event::Activate { id: "fit.apply".into() });
+    assert_eq!(out, vec![Intent::FitHeight { cm: 186.0 }]);
+    // until the report shows the new height the row keeps showing it (no jump back), and once it does, nothing is pending
+    assert_eq!(tree(&r, &ui2).find("fit.height").unwrap().text, "186 cm, not applied");
+    let mut done = f.clone();
+    done.height_cm = 186.0;
+    done.world_scale = 0.74;
+    r.fit = Some(done);
+    let t = tree(&r, &ui2);
+    assert_eq!(t.find("fit.height").unwrap().text, "186 cm");
+    assert!(!t.find("fit.apply").unwrap().enabled, "nothing left to apply");
+    assert_eq!(update(ui2, &r, Event::Activate { id: "fit.apply".into() }).1, vec![], "a second press asks for nothing");
+    // Revert drops it without a word to the world
+    r.fit = Some(f.clone());
+    let (ui3, out) = update(drag(&r, p0(), 150.0), &r, Event::Activate { id: "fit.revert".into() });
+    assert_eq!((out, tree(&r, &ui3).find("fit.height").unwrap().text.clone()), (vec![], "172 cm".to_string()));
+    // a measurement that lands while a value is pending wins: the stale pending value is not shown
+    let ui4 = drag(&r, p0(), 150.0);
+    let mut measured = f.clone();
+    measured.height_cm = 168.0;
+    r.fit = Some(measured);
+    assert_eq!(tree(&r, &ui4).find("fit.height").unwrap().text, "168 cm");
+    // Measure now stays a direct, single action (and drops what was pending)
+    let (ui5, out) = update(drag(&r, p0(), 150.0), &r, Event::Activate { id: "fit.measure".into() });
+    assert_eq!(out, vec![Intent::FitMeasure]);
+    assert!(ui5.fit_pending.is_none());
 }

@@ -43,6 +43,7 @@ static func default_settings_path() -> String:
 
 var settings_path := default_settings_path()  # (tests point it elsewhere)
 const LEASE_S := 1.0
+const TestHook := preload("res://avatar/test_hook.gd")
 
 ## A text field was pressed in the headset: its node id, its name (placeholder) and its text.
 signal field_edit_requested(id: String, label: String, text: String)
@@ -993,6 +994,8 @@ func toggle_mic() -> void:
 
 func set_slider(id: String, value: float) -> void:
 	_do(menu.set_value(id, value))
+	if id == "fit.height" and fit != null and TestHook.get_hook("PRIM_FAULT") == "fit-height-live": # test-only fault (debug builds): the slider applies as it moves
+		fit.set_height_cm(value)
 
 
 func choose(id: String, option: String) -> void:
