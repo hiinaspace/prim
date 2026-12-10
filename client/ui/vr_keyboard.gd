@@ -35,6 +35,7 @@ extends Node3D
 signal committed(field_id: String, text: String)
 signal cancelled(field_id: String)
 
+const Body := preload("res://avatar/body.gd")
 const LOGICAL := Vector2(830, 364) # the panel in layout units (the menu's own width)
 const WIDTH_M := 0.75
 const PX_PER_UNIT := 2.0
@@ -112,6 +113,7 @@ func setup() -> void:
 	m.render_priority = 10
 	quad.material_override = m
 	quad.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	quad.layers = Body.NO_MIRROR # not in a mirror
 	quad.visible = false
 	add_child(quad)
 

@@ -5,7 +5,7 @@
 # ///
 """Fit tools oracle (the menu's Fit page): no headset, no window, no daemon, no audio, no session bus.
 
-  tools/test-fit.py [--fault control|ik-off|fit-source-noop|fit-source-on-hands|fit-no-flip|fit-roll-snap|fit-offset-noop|fit-no-mirror|fit-no-table|fit-default-axes|fit-idle-recompute|fit-unbound-save|fit-save-always|fit-save-follow|fit-load-whole|fit-source-unsaved|fit-no-commit-save|fit-fixed-tmp|fit-roll-moves-wrist|fit-unbound-mirror|wire-changed|gate-off-faults|gate-off-entry] [--godot BIN] [--bundle DIR] [--out DIR]
+  tools/test-fit.py [--fault control|ik-off|fit-source-noop|fit-source-on-hands|fit-no-flip|fit-roll-snap|fit-offset-noop|fit-no-mirror|fit-no-table|fit-default-axes|fit-idle-recompute|fit-unbound-save|fit-save-always|fit-save-follow|fit-load-whole|fit-source-unsaved|fit-no-commit-save|fit-fixed-tmp|fit-roll-moves-wrist|fit-unbound-mirror|wire-changed|gate-off-faults|gate-off-entry|mirror-no-offset|mirror-no-eye-gating|mirror-ignore-visibility|mirror-scale-3d|mirror-ui-visible|mirror-swap-eyes|mirror-stale-eye|mirror-thread-signal] [--godot BIN] [--bundle DIR] [--out DIR]
 
 Runs client/avatar/fit_test.gd under `godot --headless` with `--fit-report FILE`: scripted controller poses
 (XRControllerTrackers in the XRServer, no XR runtime), the real LocalBody on the bundled avatar, FitDebug on top.
@@ -31,7 +31,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 ap = argparse.ArgumentParser()
-ap.add_argument("--fault", choices=["control", "ik-off", "fit-source-noop", "fit-source-on-hands", "fit-no-flip", "fit-roll-snap", "fit-offset-noop", "fit-no-mirror", "fit-no-table", "fit-default-axes", "fit-idle-recompute", "fit-unbound-save", "fit-save-always", "fit-save-follow", "fit-load-whole", "fit-source-unsaved", "fit-no-commit-save", "fit-fixed-tmp", "fit-roll-moves-wrist", "fit-unbound-mirror", "wire-changed", "gate-off-faults", "gate-off-entry"])
+ap.add_argument("--fault", choices=["control", "ik-off", "fit-source-noop", "fit-source-on-hands", "fit-no-flip", "fit-roll-snap", "fit-offset-noop", "fit-no-mirror", "fit-no-table", "fit-default-axes", "fit-idle-recompute", "fit-unbound-save", "fit-save-always", "fit-save-follow", "fit-load-whole", "fit-source-unsaved", "fit-no-commit-save", "fit-fixed-tmp", "fit-roll-moves-wrist", "fit-unbound-mirror", "wire-changed", "gate-off-faults", "gate-off-entry"] + ["mirror-no-offset", "mirror-no-eye-gating", "mirror-ignore-visibility", "mirror-scale-3d", "mirror-ui-visible", "mirror-swap-eyes", "mirror-stale-eye", "mirror-thread-signal"])
 ap.add_argument("--godot")
 ap.add_argument("--bundle", default=str(ROOT))
 ap.add_argument("--out", default=None)
@@ -214,7 +214,7 @@ rc = 0
 if a.fault:
     r, bad = run("" if a.fault == "control" else a.fault)
     sys.exit(2 if r is None else (1 if bad else 0))
-for label, want_pass in (("", True), ("ik-off", False), ("fit-source-noop", False), ("fit-source-on-hands", False), ("fit-no-flip", False), ("fit-roll-snap", False), ("fit-offset-noop", False), ("fit-no-mirror", False), ("fit-no-table", False), ("fit-default-axes", False), ("fit-idle-recompute", False), ("fit-unbound-save", False), ("fit-save-always", False), ("fit-save-follow", False), ("fit-load-whole", False), ("fit-source-unsaved", False), ("fit-no-commit-save", False), ("fit-fixed-tmp", False), ("fit-roll-moves-wrist", False), ("fit-unbound-mirror", False), ("wire-changed", False), ("gate-off-faults", True), ("gate-off-entry", True)):
+for label, want_pass in (("", True), ("ik-off", False), ("fit-source-noop", False), ("fit-source-on-hands", False), ("fit-no-flip", False), ("fit-roll-snap", False), ("fit-offset-noop", False), ("fit-no-mirror", False), ("fit-no-table", False), ("fit-default-axes", False), ("fit-idle-recompute", False), ("fit-unbound-save", False), ("fit-save-always", False), ("fit-save-follow", False), ("fit-load-whole", False), ("fit-source-unsaved", False), ("fit-no-commit-save", False), ("fit-fixed-tmp", False), ("fit-roll-moves-wrist", False), ("fit-unbound-mirror", False), ("wire-changed", False), ("gate-off-faults", True), ("gate-off-entry", True), ("mirror-no-offset", False), ("mirror-no-eye-gating", False), ("mirror-ignore-visibility", False), ("mirror-scale-3d", False), ("mirror-ui-visible", False), ("mirror-swap-eyes", False), ("mirror-stale-eye", False), ("mirror-thread-signal", False)):
     r, bad = run(label)
     ok = r is not None and ((not bad) == want_pass)
     print(("OK   " if ok else "WRONG ") + f"{label or 'control'}: expected {'pass' if want_pass else 'fail'}")

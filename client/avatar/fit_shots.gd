@@ -212,8 +212,20 @@ func _go() -> void:
 	await _shot("a_fit_page")
 	report["page_default"] = app.fit.report()
 
+	# (a2) an ordinary mono camera with no override: the same picture on a stock engine and on the patched one
+	report["off_identity"] = await _off_identity()
+
 	# (b) the mirror, switched on from the page; then the page closed so the picture is the mirror's
 	await _click("fit.mirror")
+	if not ClassDB.class_has_method(&"Camera3D", &"set_override_projection"):
+		# A stock engine (no patch 0008): the mirror hides itself and nothing crashes.
+		await _frames(30)
+		var shown: bool = app.fit.mirror_root != null and app.fit.mirror_root.quad != null and app.fit.mirror_root.quad.visible
+		_check("stock engine: the mirror knows it cannot draw and hides its glass", app.fit.mirror_root != null and not app.fit.mirror_root.override_supported and not shown, {"supported": app.fit.mirror_root.override_supported if app.fit.mirror_root != null else null})
+		_check("stock engine: no mirror viewport renders", app.fit.mirror_root.views.all(func(v): return v["vp"].render_target_update_mode == SubViewport.UPDATE_DISABLED), {})
+		await _shot("b_stock_engine")
+		_finish()
+		return
 	await _click("fit.overlay")
 	await _click("fit.source.grip")
 	await _frames(40)
@@ -252,6 +264,7 @@ func _go() -> void:
 	app.add_child(look)
 	look.global_transform = Transform3D(app.camera.global_transform.basis * Basis(Vector3.RIGHT, deg_to_rad(-18.0)), app.camera.global_transform.origin)
 	look.current = true
+	app.fit.mirror_root.source_camera = look # the mirror draws for the camera that looks at it
 	await _frames(30)
 	var img: Image = await _shot("b_mirror")
 	var where := {}
@@ -266,9 +279,15 @@ func _go() -> void:
 	app.fit.set_overlay(true)
 	look.queue_free()
 	app.camera.current = true
-	var tex: Image = app.fit.mirror_viewport.get_texture().get_image()
+	app.fit.mirror_root.source_camera = app.camera
+	var tex: Image = app.fit.mirror_root.views[0]["vp"].get_texture().get_image()
 	tex.save_png(dir.path_join("b_mirror_texture_raw.png"))
 	_judge_texture(tex, report)
+	# the mirror's own oracles (mirror_shots.gd): geometry, stereo, sky, brightness, edges, leak, off, override
+	var ms = load("res://avatar/mirror_shots.gd").new()
+	add_child(ms)
+	report["mirror_oracles"] = await ms.run(self, OS.get_environment("PRIM_FAULT"))
+	app.fit.set_mirror(false)
 
 	# (c) and (d) the pose triads at the right wrist, under each wrist source, without the mirror in the way
 	app.fit.set_mirror(false)
@@ -290,12 +309,80 @@ func _go() -> void:
 
 ## The picture the player sees: the balls (third-person layer only) are in the quad's picture, the right hand's on the
 ## right of the quad's centre, the head's above the foot's.
+## A fixed scene in its own viewport: a sky, an omni light, a shadowed directional light, volumetric fog and a few
+## shapes, one ordinary mono camera whose override_projection is left alone (or set to the zero matrix, where the
+## engine has the property). tools/test-fit-shots.py --compare-off checks the picture against the same run on an
+## engine without patch 0008: it must be the same pixels.
+func _off_identity() -> Dictionary:
+	var vp := SubViewport.new()
+	vp.size = Vector2i(320, 240)
+	vp.msaa_3d = Viewport.MSAA_DISABLED
+	vp.own_world_3d = true
+	vp.render_target_update_mode = SubViewport.UPDATE_ALWAYS
+	add_child(vp)
+	var cam := Camera3D.new()
+	cam.fov = 70.0
+	vp.add_child(cam)
+	cam.current = true
+	cam.transform = Transform3D(Basis.looking_at(Vector3(0.2, -0.25, -1.0).normalized(), Vector3.UP), Vector3(0, 1.5, 3.0))
+	var env := Environment.new()
+	env.background_mode = Environment.BG_SKY
+	var sm := ProceduralSkyMaterial.new()
+	var sky := Sky.new()
+	sky.sky_material = sm
+	env.sky = sky
+	env.ambient_light_source = Environment.AMBIENT_SOURCE_SKY
+	env.volumetric_fog_enabled = true
+	env.volumetric_fog_density = 0.04
+	cam.environment = env
+	var mat := StandardMaterial3D.new()
+	mat.albedo_color = Color(0.7, 0.55, 0.4)
+	var floor_m := MeshInstance3D.new()
+	var pl := PlaneMesh.new()
+	pl.size = Vector2(12, 12)
+	floor_m.mesh = pl
+	floor_m.material_override = mat
+	vp.add_child(floor_m)
+	for k in 3:
+		var b := MeshInstance3D.new()
+		b.mesh = SphereMesh.new() if k != 1 else BoxMesh.new()
+		b.material_override = mat
+		b.position = Vector3(-1.2 + k * 1.2, 0.5, -0.5 - k * 0.7)
+		vp.add_child(b)
+	var sun := DirectionalLight3D.new()
+	sun.shadow_enabled = true
+	sun.rotation_degrees = Vector3(-50, 30, 0)
+	vp.add_child(sun)
+	var om := OmniLight3D.new()
+	om.light_color = Color(1.0, 0.6, 0.3)
+	om.omni_range = 4.0
+	om.position = Vector3(0.4, 1.2, 0.2)
+	vp.add_child(om)
+	var has_prop := ClassDB.class_has_method(&"Camera3D", &"set_override_projection")
+	if has_prop:
+		cam.set("override_projection", Projection(Vector4(), Vector4(), Vector4(), Vector4())) # zero: off
+	await _frames(12)
+	await RenderingServer.frame_post_draw
+	var img: Image = vp.get_texture().get_image()
+	img.save_png(dir.path_join("m_off_mono.png"))
+	var ctx := HashingContext.new()
+	ctx.start(HashingContext.HASH_SHA256)
+	ctx.update(img.get_data())
+	var out := {"has_override_property": has_prop, "sha256": ctx.finish().hex_encode(), "size": [img.get_width(), img.get_height()]}
+	var jf := FileAccess.open(dir.path_join("off_identity.json"), FileAccess.WRITE)
+	jf.store_string(JSON.stringify(out))
+	jf.close()
+	vp.queue_free()
+	await _frames(2)
+	return out
+
+
 func _judge_mirror(img: Image, cam: Camera3D, report: Dictionary) -> void:
-	var quad: MeshInstance3D = app.fit.mirror_quad
+	var quad: MeshInstance3D = app.fit.mirror_root.quad
 	var c: Vector2 = cam.unproject_position(quad.global_position)
 	# the quad's rectangle on screen, from its corners
-	var tl: Vector2 = cam.unproject_position(quad.global_transform * Vector3(-0.75, 1.0, 0.0))
-	var br: Vector2 = cam.unproject_position(quad.global_transform * Vector3(0.75, -1.0, 0.0))
+	var tl: Vector2 = cam.unproject_position(quad.global_transform * Vector3(-0.6, 1.0, 0.0))
+	var br: Vector2 = cam.unproject_position(quad.global_transform * Vector3(0.6, -1.0, 0.0))
 	var rect := Rect2i(Vector2i(mini(int(tl.x), int(br.x)), mini(int(tl.y), int(br.y))), Vector2i(absi(int(br.x - tl.x)), absi(int(br.y - tl.y))))
 	var hand := _blob(img, MAGENTA, rect)
 	var foot := _blob(img, YELLOW, rect)

@@ -83,14 +83,24 @@
         # Test runner for CI: one process per test, binaries in parallel (.config/nextest.toml).
         cargo-nextest
         # The tray tests (crates/prim/tests/tray.rs) run a private D-Bus session bus of their own.
-        dbus.out nss_wrapper ];
+        dbus.out nss_wrapper
+        # The picture runs (tools/test-fit-shots.py, a windowed client in a private headless sway with
+        # lavapipe, no GPU) and the libraries a portable engine dlopens; also in the cc-job pod image.
+        sway mesa fontconfig dejavu_fonts vulkan-loader wayland libxkbcommon alsa-lib udev ];
       buildInputs = with pkgs; [ opus openssl alsa-lib ];
+      # Read by `cc-job run --flake` (the pod image carries no shellHook or env of the shell).
+      passthru.ccJobEnv = {
+        PRIM_MESA = "${pkgs.mesa}";
+        FONTCONFIG_FILE = "${pkgs.makeFontsConf { fontDirectories = [ pkgs.dejavu_fonts ]; }}";
+        LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath (with pkgs; [ stdenv.cc.cc.lib opus alsa-lib udev vulkan-loader
+          wayland libxkbcommon fontconfig libGL ]);
+      };
       LIBCLANG_PATH = "${pkgs.libclang.lib}/lib";
       # winit and glow dlopen these at run time (`prim ui`); NixOS has no global
       # library path, so the shell provides them. /run/opengl-driver/lib is the
       # host GPU driver.
       LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath (with pkgs; [ stdenv.cc.cc.lib opus
-        wayland libxkbcommon libGL xorg.libX11 xorg.libXcursor xorg.libXi xorg.libXrandr xorg.libxcb ])
+        wayland libxkbcommon libGL fontconfig vulkan-loader alsa-lib udev xorg.libX11 xorg.libXcursor xorg.libXi xorg.libXrandr xorg.libxcb ])
         + ":/run/opengl-driver/lib";
     };
   };

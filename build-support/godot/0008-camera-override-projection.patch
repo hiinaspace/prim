@@ -1,0 +1,364 @@
+Camera3D.override_projection: draw with a projection that culling does not see
+
+Adds `Camera3D.override_projection` (and `RenderingServer.camera_set_override_projection`). When the
+camera draws a single view (not a two-view XR camera) and the matrix is not the zero matrix, the renderer
+draws with that matrix while culling keeps using the camera's own frustum. The zero matrix (the default) is
+the one way to switch the override off. It is what a planar mirror needs: an oblique near plane at the glass
+(so nothing behind the mirror shows in the reflection) and a projection that lines the mirror texture up with
+the viewer's own pixels (sampled by SCREEN_UV), without the culling frustum being wrong for it.
+
+What it changes:
+ - Camera3D / RenderingServer / RendererSceneCull: the property and the server call, stored per camera.
+   Off is exactly the zero matrix (not the identity).
+ - RendererSceneRender::CameraData::set_override_projection: replaces view_projection[0] and sets
+   `has_override_projection` (mono views only; main_projection, used for culling, is left alone). The
+   flag is false for every other camera, so every substitution below is a no-op unless it is set.
+ - RenderSceneDataRD (current and previous frame UBO) and the GLES3 render data use view_projection[0]
+   instead of the culling projection only while `use_override_projection` is set.
+ - Clustered lights (Forward+): the cluster grid is built from the override's x and y rows (lights are
+   binned by screen position) with the culling projection's z row (depth slicing and near/far stay
+   the same as in the shader).
+ - Sky (RD): when a mono camera draws with an override, the sky is unprojected through the x and y rows
+   of the override (the only rows the single-view sky shader reads, so an oblique near plane in the z row
+   cannot send rays the wrong way); the camera basis is multiplied in as in any mono view. No shader change.
+
+Provenance: a derivative of upstream godotengine/godot PR #85529 (lyuma, "Permit overriding the
+projection matrix passed to shaders without affecting culling logic", open, not merged), carried by
+V-Sekai as `vsk-override-projection`, and of a three-commit port to 4.6.1 (branch
+`mirror-override-projection`) with the GLES3 shadow and sky follow-ups. This file is that port
+hand-fitted to 4.7.2-stable and extended (flag-gated substitutions, cluster grid, sky basis). Applies on
+top of 0001-0007.
+
+Known limits: directional shadow cascades, volumetric fog, subsurface scattering and the screen-space
+effects that read the culling projection (cam_projection) still use it, not the override; keep the
+culling frustum close to what is drawn. Prim's worlds use none of volumetric fog or SSS in the mirror path.
+Forward Mobile bins lights per object, so it needs no change.
+
+Drop this patch when Prim moves to Godot 4.8: RenderingServer.camera_set_xr_projections
+(upstream PR #116424) takes per-view projections and replaces it. The client's mirror then changes its
+one call site (client/avatar/mirror_planar.gd), not the engine.
+
+diff --git a/drivers/gles3/rasterizer_scene_gles3.cpp b/drivers/gles3/rasterizer_scene_gles3.cpp
+index bf41012..46e997c 100644
+--- a/drivers/gles3/rasterizer_scene_gles3.cpp
++++ b/drivers/gles3/rasterizer_scene_gles3.cpp
+@@ -2436,7 +2436,7 @@ void RasterizerSceneGLES3::render_scene(const Ref<RenderSceneBuffers> &p_render_
+ 		// Our first camera is used by default
+ 		render_data.cam_transform = p_camera_data->main_transform;
+ 		render_data.inv_cam_transform = render_data.cam_transform.affine_inverse();
+-		render_data.cam_projection = p_camera_data->main_projection;
++		render_data.cam_projection = p_camera_data->has_override_projection ? p_camera_data->view_projection[0] : p_camera_data->main_projection;
+ 		render_data.cam_orthogonal = p_camera_data->is_orthogonal;
+ 		render_data.camera_visible_layers = p_camera_data->visible_layers;
+ 		render_data.main_cam_transform = p_camera_data->main_transform;
+diff --git a/scene/3d/camera_3d.cpp b/scene/3d/camera_3d.cpp
+index fa7cf3b..89eb9ed 100644
+--- a/scene/3d/camera_3d.cpp
++++ b/scene/3d/camera_3d.cpp
+@@ -607,6 +607,15 @@ Camera3D::KeepAspect Camera3D::get_keep_aspect_mode() const {
+ 	return keep_aspect;
+ }
+ 
++void Camera3D::set_override_projection(const Projection &p_matrix) {
++	override_projection = p_matrix;
++	RenderingServer::get_singleton()->camera_set_override_projection(camera, override_projection);
++}
++
++Projection Camera3D::get_override_projection() const {
++	return override_projection;
++}
++
+ void Camera3D::set_doppler_tracking(DopplerTracking p_tracking) {
+ 	if (doppler_tracking == p_tracking) {
+ 		return;
+@@ -668,6 +677,8 @@ void Camera3D::_bind_methods() {
+ 	ClassDB::bind_method(D_METHOD("get_compositor"), &Camera3D::get_compositor);
+ 	ClassDB::bind_method(D_METHOD("set_keep_aspect_mode", "mode"), &Camera3D::set_keep_aspect_mode);
+ 	ClassDB::bind_method(D_METHOD("get_keep_aspect_mode"), &Camera3D::get_keep_aspect_mode);
++	ClassDB::bind_method(D_METHOD("set_override_projection", "matrix"), &Camera3D::set_override_projection);
++	ClassDB::bind_method(D_METHOD("get_override_projection"), &Camera3D::get_override_projection);
+ 	ClassDB::bind_method(D_METHOD("set_doppler_tracking", "mode"), &Camera3D::set_doppler_tracking);
+ 	ClassDB::bind_method(D_METHOD("get_doppler_tracking"), &Camera3D::get_doppler_tracking);
+ 	ClassDB::bind_method(D_METHOD("get_frustum"), &Camera3D::_get_frustum);
+@@ -690,6 +701,7 @@ void Camera3D::_bind_methods() {
+ 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "h_offset", PROPERTY_HINT_NONE, "suffix:m"), "set_h_offset", "get_h_offset");
+ 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "v_offset", PROPERTY_HINT_NONE, "suffix:m"), "set_v_offset", "get_v_offset");
+ 	ADD_PROPERTY(PropertyInfo(Variant::INT, "doppler_tracking", PROPERTY_HINT_ENUM, "Disabled,Idle,Physics"), "set_doppler_tracking", "get_doppler_tracking");
++	ADD_PROPERTY(PropertyInfo(Variant::PROJECTION, "override_projection"), "set_override_projection", "get_override_projection");
+ 	ADD_PROPERTY(PropertyInfo(Variant::INT, "projection", PROPERTY_HINT_ENUM, "Perspective,Orthogonal,Frustum"), "set_projection", "get_projection");
+ 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "current"), "set_current", "is_current");
+ 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "fov", PROPERTY_HINT_RANGE, "1,179,0.1,degrees"), "set_fov", "get_fov");
+@@ -869,6 +881,7 @@ RID Camera3D::get_pyramid_shape_rid() {
+ #endif // PHYSICS_3D_DISABLED
+ 
+ Camera3D::Camera3D() {
++	override_projection.set_zero();
+ 	camera = RenderingServer::get_singleton()->camera_create();
+ 	set_perspective(75.0, 0.05, 4000.0);
+ 	RenderingServer::get_singleton()->camera_set_cull_mask(camera, layers);
+diff --git a/scene/3d/camera_3d.h b/scene/3d/camera_3d.h
+index 7fd88f4..f12c59f 100644
+--- a/scene/3d/camera_3d.h
++++ b/scene/3d/camera_3d.h
+@@ -82,6 +82,8 @@ private:
+ 
+ 	uint32_t layers = 0xfffff;
+ 
++	Projection override_projection;
++
+ 	Ref<Environment> environment;
+ 	Ref<CameraAttributes> attributes;
+ 	Ref<Compositor> compositor;
+@@ -201,6 +203,9 @@ public:
+ 	void set_h_offset(real_t p_offset);
+ 	real_t get_h_offset() const;
+ 
++	void set_override_projection(const Projection &p_matrix);
++	Projection get_override_projection() const;
++
+ 	void set_doppler_tracking(DopplerTracking p_tracking);
+ 	DopplerTracking get_doppler_tracking() const;
+ 
+diff --git a/servers/rendering/renderer_rd/environment/sky.cpp b/servers/rendering/renderer_rd/environment/sky.cpp
+index a3c14c2..59fc570 100644
+--- a/servers/rendering/renderer_rd/environment/sky.cpp
++++ b/servers/rendering/renderer_rd/environment/sky.cpp
+@@ -1192,6 +1192,12 @@ void SkyRD::setup_sky(const RenderDataRD *p_render_data, const Size2i p_screen_s
+ 	}
+ 
+ 	sky_scene_state.cam_projection = correction * projection;
++	if (p_render_data->scene_data->view_count == 1 && p_render_data->scene_data->use_override_projection) {
++		// Camera3D.override_projection: unproject the sky through the x and y rows of the projection the picture is drawn
++		// with. The single-view sky shader reads only those rows, so an oblique near plane in the z row (a planar mirror)
++		// cannot send rays that miss that plane the wrong way. The camera basis is multiplied in as in any other view.
++		sky_scene_state.cam_projection = correction * p_render_data->scene_data->view_projection[0];
++	}
+ 
+ 	// Our info in our UBO is only used if we're rendering stereo.
+ 	for (uint32_t i = 0; i < p_render_data->scene_data->view_count; i++) {
+diff --git a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
+index 370d3b6..8d16d9e 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
++++ b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
+@@ -1649,7 +1649,17 @@ void RenderForwardClustered::_pre_opaque_render(RenderDataRD *p_render_data, boo
+ 		// This only works as we don't filter our cluster by depth buffer.
+ 		// If we ever make this optimization we should make it optional and only use it in mono.
+ 		// What we win by filtering out a few lights, we loose by having to do the work double for stereo.
+-		current_cluster_builder->begin(p_render_data->scene_data->cam_transform, p_render_data->scene_data->cam_projection, !p_render_data->reflection_probe.is_valid());
++		Projection cluster_projection = p_render_data->scene_data->cam_projection;
++		if (p_render_data->scene_data->use_override_projection) {
++			// Camera3D.override_projection: lights are binned by screen position, so use the x and y rows of the projection
++			// the picture is drawn with, and the z row of the culling projection (the override may carry an oblique near plane,
++			// which would change the depth slicing and the near/far the shader uses).
++			cluster_projection = p_render_data->scene_data->view_projection[0];
++			for (int i = 0; i < 4; i++) {
++				cluster_projection.columns[i][2] = p_render_data->scene_data->cam_projection.columns[i][2];
++			}
++		}
++		current_cluster_builder->begin(p_render_data->scene_data->cam_transform, cluster_projection, !p_render_data->reflection_probe.is_valid());
+ 	}
+ 
+ 	bool using_shadows = true;
+diff --git a/servers/rendering/renderer_rd/renderer_scene_render_rd.cpp b/servers/rendering/renderer_rd/renderer_scene_render_rd.cpp
+index fb4d422..23de397 100644
+--- a/servers/rendering/renderer_rd/renderer_scene_render_rd.cpp
++++ b/servers/rendering/renderer_rd/renderer_scene_render_rd.cpp
+@@ -1379,6 +1379,8 @@ void RendererSceneRenderRD::render_scene(const Ref<RenderSceneBuffers> &p_render
+ 		scene_data.flip_y = !p_reflection_probe.is_valid();
+ 
+ 		scene_data.view_count = p_camera_data->view_count;
++		scene_data.use_override_projection = p_camera_data->has_override_projection;
++		scene_data.prev_use_override_projection = p_prev_camera_data->has_override_projection;
+ 		for (uint32_t v = 0; v < p_camera_data->view_count; v++) {
+ 			scene_data.view_eye_offset[v] = p_camera_data->view_offset[v].origin;
+ 			scene_data.view_projection[v] = p_camera_data->view_projection[v];
+diff --git a/servers/rendering/renderer_rd/storage_rd/render_scene_data_rd.cpp b/servers/rendering/renderer_rd/storage_rd/render_scene_data_rd.cpp
+index 7120d53..df1bbbd 100644
+--- a/servers/rendering/renderer_rd/storage_rd/render_scene_data_rd.cpp
++++ b/servers/rendering/renderer_rd/storage_rd/render_scene_data_rd.cpp
+@@ -84,7 +84,7 @@ void RenderSceneDataRD::update_ubo(RID p_uniform_buffer, RSE::ViewportDebugDraw
+ 	Projection correction;
+ 	correction.set_depth_correction(flip_y);
+ 	correction.add_jitter_offset(taa_jitter);
+-	Projection projection = correction * cam_projection;
++	Projection projection = correction * (use_override_projection ? view_projection[0] : cam_projection);
+ 
+ 	//store camera into ubo
+ 	RendererRD::MaterialStorage::store_camera(projection, ubo.projection_matrix);
+@@ -269,7 +269,7 @@ void RenderSceneDataRD::update_ubo(RID p_uniform_buffer, RSE::ViewportDebugDraw
+ 		Projection prev_correction;
+ 		prev_correction.set_depth_correction(true);
+ 		prev_correction.add_jitter_offset(prev_taa_jitter);
+-		Projection prev_projection = prev_correction * prev_cam_projection;
++		Projection prev_projection = prev_correction * (prev_use_override_projection ? prev_view_projection[0] : prev_cam_projection);
+ 
+ 		//store camera into ubo
+ 		RendererRD::MaterialStorage::store_camera(prev_projection, prev_ubo.projection_matrix);
+diff --git a/servers/rendering/renderer_rd/storage_rd/render_scene_data_rd.h b/servers/rendering/renderer_rd/storage_rd/render_scene_data_rd.h
+index 85a9a1e..06f626f 100644
+--- a/servers/rendering/renderer_rd/storage_rd/render_scene_data_rd.h
++++ b/servers/rendering/renderer_rd/storage_rd/render_scene_data_rd.h
+@@ -57,6 +57,9 @@ public:
+ 	uint32_t view_count = 1;
+ 	Vector3 view_eye_offset[RendererSceneRender::MAX_RENDER_VIEWS];
+ 	Projection view_projection[RendererSceneRender::MAX_RENDER_VIEWS];
++	// Camera3D.override_projection: the single view is drawn with view_projection[0] (cam_projection stays the culling projection).
++	bool use_override_projection = false;
++	bool prev_use_override_projection = false;
+ 
+ 	Transform3D prev_cam_transform;
+ 	Projection prev_cam_projection;
+diff --git a/servers/rendering/renderer_scene_cull.cpp b/servers/rendering/renderer_scene_cull.cpp
+index 26a7879..8dce7e3 100644
+--- a/servers/rendering/renderer_scene_cull.cpp
++++ b/servers/rendering/renderer_scene_cull.cpp
+@@ -115,6 +115,17 @@ void RendererSceneCull::camera_set_frustum(RID p_camera, float p_size, Vector2 p
+ 	camera->zfar = p_z_far;
+ }
+ 
++void RendererSceneCull::camera_set_override_projection(RID p_camera, const Projection &p_matrix) {
++	Camera *camera = camera_owner.get_or_null(p_camera);
++	ERR_FAIL_NULL(camera);
++	if (p_matrix == Projection(Vector4(), Vector4(), Vector4(), Vector4())) { // the zero matrix is the one way to switch the override off
++		camera->has_override_projection = false;
++	} else {
++		camera->has_override_projection = true;
++		camera->override_projection = p_matrix;
++	}
++}
++
+ void RendererSceneCull::camera_set_transform(RID p_camera, const Transform3D &p_transform) {
+ 	Camera *camera = camera_owner.get_or_null(p_camera);
+ 	ERR_FAIL_NULL(camera);
+@@ -2773,6 +2784,10 @@ void RendererSceneCull::render_camera(const Ref<RenderSceneBuffers> &p_render_bu
+ #endif // XR_DISABLED
+ 	}
+ 
++	if (camera->has_override_projection) {
++		camera_data.set_override_projection(camera->override_projection);
++	}
++
+ 	RID environment = _render_get_environment(p_camera, p_scenario);
+ 	RID compositor = _render_get_compositor(p_camera, p_scenario);
+ 
+diff --git a/servers/rendering/renderer_scene_cull.h b/servers/rendering/renderer_scene_cull.h
+index 6d92798..30b0bc9 100644
+--- a/servers/rendering/renderer_scene_cull.h
++++ b/servers/rendering/renderer_scene_cull.h
+@@ -90,6 +90,9 @@ public:
+ 
+ 		Transform3D transform;
+ 
++		bool has_override_projection = false;
++		Projection override_projection;
++
+ 		Camera() {
+ 			visible_layers = 0xFFFFFFFF;
+ 			fov = 75;
+@@ -110,6 +113,7 @@ public:
+ 	virtual void camera_set_perspective(RID p_camera, float p_fovy_degrees, float p_z_near, float p_z_far);
+ 	virtual void camera_set_orthogonal(RID p_camera, float p_size, float p_z_near, float p_z_far);
+ 	virtual void camera_set_frustum(RID p_camera, float p_size, Vector2 p_offset, float p_z_near, float p_z_far);
++	virtual void camera_set_override_projection(RID p_camera, const Projection &p_matrix);
+ 	virtual void camera_set_transform(RID p_camera, const Transform3D &p_transform);
+ 	virtual void camera_set_cull_mask(RID p_camera, uint32_t p_layers);
+ 	virtual void camera_set_environment(RID p_camera, RID p_env);
+diff --git a/servers/rendering/renderer_scene_render.cpp b/servers/rendering/renderer_scene_render.cpp
+index 6223cba..2e52710 100644
+--- a/servers/rendering/renderer_scene_render.cpp
++++ b/servers/rendering/renderer_scene_render.cpp
+@@ -37,6 +37,7 @@
+ 
+ void RendererSceneRender::CameraData::set_camera(const Transform3D p_transform, const Projection p_projection, bool p_is_orthogonal, bool p_vaspect, const Vector2 &p_taa_jitter, float p_taa_frame_count, uint32_t p_visible_layers) {
+ 	view_count = 1;
++	has_override_projection = false;
+ 	is_orthogonal = p_is_orthogonal;
+ 	vaspect = p_vaspect;
+ 
+@@ -55,6 +56,7 @@ void RendererSceneRender::CameraData::set_multiview_camera(uint32_t p_view_count
+ 
+ 	visible_layers = p_visible_layers;
+ 	view_count = p_view_count;
++	has_override_projection = false;
+ 	is_orthogonal = p_is_orthogonal;
+ 	vaspect = p_vaspect;
+ 	Vector<Plane> planes[2];
+@@ -189,6 +191,13 @@ void RendererSceneRender::CameraData::set_multiview_camera(uint32_t p_view_count
+ 	}
+ }
+ 
++void RendererSceneRender::CameraData::set_override_projection(const Projection &p_projection) {
++	if (view_count == 1) {
++		view_projection[0] = p_projection;
++		has_override_projection = true;
++	}
++}
++
+ /* Compositor effect API */
+ 
+ RID RendererSceneRender::compositor_effect_allocate() {
+diff --git a/servers/rendering/renderer_scene_render.h b/servers/rendering/renderer_scene_render.h
+index 4270249..f4f7836 100644
+--- a/servers/rendering/renderer_scene_render.h
++++ b/servers/rendering/renderer_scene_render.h
+@@ -318,8 +318,12 @@ public:
+ 		Vector2 taa_jitter;
+ 		float taa_frame_count = 0.0f;
+ 
++		// Camera3D.override_projection: a single view drawn with view_projection[0] set from it (culling still uses main_projection).
++		bool has_override_projection = false;
++
+ 		void set_camera(const Transform3D p_transform, const Projection p_projection, bool p_is_orthogonal, bool p_vaspect, const Vector2 &p_taa_jitter = Vector2(), float p_taa_frame_count = 0.0f, uint32_t p_visible_layers = 0xFFFFFFFF);
+ 		void set_multiview_camera(uint32_t p_view_count, const Transform3D *p_transforms, const Projection *p_projections, bool p_is_orthogonal, bool p_vaspect, uint32_t p_visible_layers = 0xFFFFFFFF);
++		void set_override_projection(const Projection &p_projection);
+ 	};
+ 
+ 	virtual void render_scene(const Ref<RenderSceneBuffers> &p_render_buffers, const CameraData *p_camera_data, const CameraData *p_prev_camera_data, const PagedArray<RenderGeometryInstance *> &p_instances, const PagedArray<RID> &p_lights, const PagedArray<RID> &p_reflection_probes, const PagedArray<RID> &p_voxel_gi_instances, const PagedArray<RID> &p_decals, const PagedArray<RID> &p_lightmaps, const PagedArray<RID> &p_fog_volumes, RID p_environment, RID p_camera_attributes, RID p_compositor, RID p_shadow_atlas, RID p_occluder_debug_tex, RID p_reflection_atlas, RID p_reflection_probe, int p_reflection_probe_pass, float p_screen_mesh_lod_threshold, const RenderShadowData *p_render_shadows, int p_render_shadow_count, const RenderSDFGIData *p_render_sdfgi_regions, int p_render_sdfgi_region_count, float p_window_output_max_value, const RenderSDFGIUpdateData *p_sdfgi_update_data = nullptr, RenderingServerTypes::RenderInfo *r_render_info = nullptr) = 0;
+diff --git a/servers/rendering/rendering_method.h b/servers/rendering/rendering_method.h
+index c06adc8..34c57df 100644
+--- a/servers/rendering/rendering_method.h
++++ b/servers/rendering/rendering_method.h
+@@ -53,6 +53,7 @@ public:
+ 	virtual void camera_set_perspective(RID p_camera, float p_fovy_degrees, float p_z_near, float p_z_far) = 0;
+ 	virtual void camera_set_orthogonal(RID p_camera, float p_size, float p_z_near, float p_z_far) = 0;
+ 	virtual void camera_set_frustum(RID p_camera, float p_size, Vector2 p_offset, float p_z_near, float p_z_far) = 0;
++	virtual void camera_set_override_projection(RID p_camera, const Projection &p_matrix) = 0;
+ 	virtual void camera_set_transform(RID p_camera, const Transform3D &p_transform) = 0;
+ 	virtual void camera_set_cull_mask(RID p_camera, uint32_t p_layers) = 0;
+ 	virtual void camera_set_environment(RID p_camera, RID p_env) = 0;
+diff --git a/servers/rendering/rendering_server.cpp b/servers/rendering/rendering_server.cpp
+index d2b235f..ec24672 100644
+--- a/servers/rendering/rendering_server.cpp
++++ b/servers/rendering/rendering_server.cpp
+@@ -2839,6 +2839,7 @@ void RenderingServer::_bind_methods() {
+ 	ClassDB::bind_method(D_METHOD("camera_set_perspective", "camera", "fovy_degrees", "z_near", "z_far"), &RenderingServer::camera_set_perspective);
+ 	ClassDB::bind_method(D_METHOD("camera_set_orthogonal", "camera", "size", "z_near", "z_far"), &RenderingServer::camera_set_orthogonal);
+ 	ClassDB::bind_method(D_METHOD("camera_set_frustum", "camera", "size", "offset", "z_near", "z_far"), &RenderingServer::camera_set_frustum);
++	ClassDB::bind_method(D_METHOD("camera_set_override_projection", "camera", "matrix"), &RenderingServer::camera_set_override_projection);
+ 	ClassDB::bind_method(D_METHOD("camera_set_transform", "camera", "transform"), &RenderingServer::camera_set_transform);
+ 	ClassDB::bind_method(D_METHOD("camera_set_cull_mask", "camera", "layers"), &RenderingServer::camera_set_cull_mask);
+ 	ClassDB::bind_method(D_METHOD("camera_set_environment", "camera", "env"), &RenderingServer::camera_set_environment);
+diff --git a/servers/rendering/rendering_server.h b/servers/rendering/rendering_server.h
+index 4a5f852..cccf01c 100644
+--- a/servers/rendering/rendering_server.h
++++ b/servers/rendering/rendering_server.h
+@@ -524,6 +524,7 @@ public:
+ 	virtual void camera_set_perspective(RID p_camera, float p_fovy_degrees, float p_z_near, float p_z_far) = 0;
+ 	virtual void camera_set_orthogonal(RID p_camera, float p_size, float p_z_near, float p_z_far) = 0;
+ 	virtual void camera_set_frustum(RID p_camera, float p_size, Vector2 p_offset, float p_z_near, float p_z_far) = 0;
++	virtual void camera_set_override_projection(RID p_camera, const Projection &p_matrix) = 0;
+ 	virtual void camera_set_transform(RID p_camera, const Transform3D &p_transform) = 0;
+ 	virtual void camera_set_cull_mask(RID p_camera, uint32_t p_layers) = 0;
+ 	virtual void camera_set_environment(RID p_camera, RID p_env) = 0;
+diff --git a/servers/rendering/rendering_server_default.h b/servers/rendering/rendering_server_default.h
+index 30d52d8..3118779 100644
+--- a/servers/rendering/rendering_server_default.h
++++ b/servers/rendering/rendering_server_default.h
+@@ -711,6 +711,7 @@ public:
+ 	FUNC4(camera_set_perspective, RID, float, float, float)
+ 	FUNC4(camera_set_orthogonal, RID, float, float, float)
+ 	FUNC5(camera_set_frustum, RID, float, Vector2, float, float)
++	FUNC2(camera_set_override_projection, RID, const Projection &)
+ 	FUNC2(camera_set_transform, RID, const Transform3D &)
+ 	FUNC2(camera_set_cull_mask, RID, uint32_t)
+ 	FUNC2(camera_set_environment, RID, RID)
