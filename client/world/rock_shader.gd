@@ -164,8 +164,12 @@ void fragment() {
 		SPECULAR = 0.15;
 		AO = 1.0;
 	} else if (use_object_space_normal) {
-		vec3 n_obj = normalize(texture(tex_normal, UV).rgb * 2.0 - 1.0);
-		vec3 n_w = normalize(MODEL_NORMAL_MATRIX * n_obj);
+		vec3 n_raw = texture(tex_normal, UV).rgb * 2.0 - 1.0;
+		vec3 n_w = normalize(MODEL_NORMAL_MATRIX * normalize(n_raw));
+		// texels the bake did not fill (flat 0.5 grey decodes to a zero vector) or whose normal faces away from the surface fall back to the
+		// geometric normal instead of shading black
+		float n_ok = smoothstep(0.25, 0.6, length(n_raw)) * smoothstep(-0.05, 0.2, dot(n_w, wn_geo));
+		n_w = normalize(mix(wn_geo, n_w, n_ok));
 		n_w = normalize(mix(wn_geo, n_w, clamp(macro_normal_scale, 0.0, 1.5)));
 		if (debug_view == 0 && micro_normal_strength > 0.001) {
 			eval_micro_fracture(v_world_pos, n_w, curv, delta_n_w, grain_tint, rough_mod);

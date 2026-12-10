@@ -34,3 +34,21 @@ checks). `glb2/` holds T1-T3 glbs (each under 5 MB) and all four json; T4 (leave
     PRIM_WORLD=$PWD/worlds/grown-theater/glb2/T3-cave-sparse.glb ./run.sh --desktop
 
 Limits: the world loader has no collision support, and the desktop mover and VR origin have no floor lookup, so the stepped or ramped floor is visual only.
+
+## Theater rock round 1: slanted strata, floor tiles, screen light (2026-12)
+
+Rock and floor only (no ornament, nothing in the rock glows). Generator `build_theater_r1.py`; judging loop `tools/theater-stills.py`.
+
+    uv run worlds/grown-theater/build_theater_r1.py --variant strata --out OUT --workers 8          # cluster job, about 8 min on 8 cores
+    uv run worlds/grown-theater/build_theater_r1.py --variant strata --preview --out OUT           # coarse unbaked mesh, about a minute
+    tools/theater-stills.py --world OUT/theater_r1_strata.glb --frame film.png --out DIR --energy 1 --assert-light   # on the GPU host, under its GPU lock
+
+Both variants share the floor (0.6 m dark granite tiles, 8 mm grout line with a 5 mm bevel normal map, roughness about 0.5, no clearcoat), a
+micro normal tile (0.5 m, tiled in the shader), a 2560 px baked object-space normal/AO/curvature/albedo, about 130k rock triangles, and a
+screen light of energy 14 (R3 used 1.0 with a 5 % albedo and a teal baked emissive, which hid the light).
+
+- `strata`: every block tier is tabular, dipped 24 degrees (7 degrees plunge), so the beds read as slanted slabs on every wall and the vault (8A/8B layout).
+- `strata-blocks`: the foreground tier is the many-faced rhombohedral blocks; the deeper tiers are the same dipping strata, so a block network shows through the slabs.
+
+Built glbs (23 and 25 MB) are not in git; they sit in `out-r1/` (CACHEDIR.TAG). Known artefacts: vertical texel streaks on a few steep block undersides (UV stretch
+in the bake), and black speckle at the light terminator where bake normals are noisy and there is no ambient.

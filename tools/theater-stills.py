@@ -21,6 +21,7 @@ ap.add_argument("--frame", required=True)
 ap.add_argument("--out", required=True)
 ap.add_argument("--energy", default="1.0")
 ap.add_argument("--measure-only", action="store_true")
+ap.add_argument("--assert-light", action="store_true", help="fail unless the screen light visibly lights the side-wall rock and nothing glows with it off")
 ap.add_argument("--bundle")
 ap.add_argument("--client")
 ap.add_argument("--godot")
@@ -32,4 +33,22 @@ cmd = [str(Path(__file__).with_name("grown-stills.py")), "--mode", "worldstills5
 for k in ("bundle", "client", "godot"):
     if getattr(a, k):
         cmd += [f"--{k}", getattr(a, k)]
-sys.exit(subprocess.run(cmd, env=env).returncode)
+rc = subprocess.run(cmd, env=env).returncode
+if a.assert_light and rc == 0:
+    import json
+    m = json.loads((Path(a.out) / "measure.json").read_text())
+    bad = []
+    for v in ("rock-near", "rock-mid", "rock-far"):
+        r = m[v]
+        # the film's light is the only light: with it off the rock is near black (nothing glows), with it on the rock is clearly lit
+        if r["off"] > 0.003:
+            bad.append(f"{v}: light off still shows {r['off']:.4f} (something glows or ambient is too high; limit 0.003)")
+        if r["delta"] < 0.015:
+            bad.append(f"{v}: light adds only {r['delta']:.4f} (needs 0.015)")
+        if r["ratio"] < 10.0:
+            bad.append(f"{v}: on/off ratio {r['ratio']:.1f} (needs 10)")
+    print("ASSERT-LIGHT " + ("FAIL" if bad else "PASS"))
+    for b in bad:
+        print("  " + b)
+    rc = 1 if bad else 0
+sys.exit(rc)
