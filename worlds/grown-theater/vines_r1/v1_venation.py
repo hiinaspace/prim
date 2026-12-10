@@ -86,7 +86,7 @@ def build(surf, seed=11, n_seeds=6, dom_r=0.7, spacing=0.046, leaf_prob=0.5):
     noise = smooth_noise(seed)
     # seeds: low-AO crevices on the wall / vault between 0.3 and 3.4 m, away from the cut edges
     c = surf.pos
-    mask = (c[:, 1] > 0.3) & (c[:, 1] < 3.4) & (c[:, 2] > -2.0) & (c[:, 2] < 1.0)
+    mask = (c[:, 1] > 0.3) & (c[:, 1] < 3.4) & (c[:, 2] > -2.0) & (c[:, 2] < 1.0) & (surf.nrm[:, 0] > 0.15)
     seeds = pick_seeds(surf, rng, n_seeds, 0.85, mask=mask)
     P, Nn, par, na, left = grow(surf, rng, seeds, dom_r, spacing, noise=noise)
     n = len(P)
@@ -96,7 +96,7 @@ def build(surf, seed=11, n_seeds=6, dom_r=0.7, spacing=0.046, leaf_prob=0.5):
             ch[p].append(i)
     # radii: pipe model, bottom-up (children have larger indices than parents)
     r3 = np.zeros(n)
-    tip_r = 0.0018
+    tip_r = 0.0022
     dist_tip = np.full(n, 1e9)
     for i in range(n - 1, -1, -1):
         if not ch[i]:
@@ -106,7 +106,7 @@ def build(surf, seed=11, n_seeds=6, dom_r=0.7, spacing=0.046, leaf_prob=0.5):
             dist_tip[i] = min(dist_tip[c_] + np.linalg.norm(P[c_] - P[i]) for c_ in ch[i])
         if par[i] >= 0:
             r3[par[i]] += r3[i]
-    R = np.minimum(np.cbrt(r3), 0.010)
+    R = np.minimum(np.cbrt(r3), 0.012)
     glow = np.clip(0.20 + 0.30 * np.exp(-dist_tip / 0.04), 0, 0.5)
     # paths: a branch continues through its thickest child; others start at the parent
     paths = []
@@ -139,18 +139,18 @@ def build(surf, seed=11, n_seeds=6, dom_r=0.7, spacing=0.046, leaf_prob=0.5):
         tip = idx[-1]
         if not ch[tip] and len(p) > 5 and rng.random() < 0.9:
             d = norm(P[tip] - P[idx[-2]])
-            leaf_base.append(P[tip]); leaf_dir.append(d); leaf_n.append(Nn[tip]); leaf_u.append(1.0); leaf_len.append(rng.uniform(0.014, 0.022))
+            leaf_base.append(P[tip]); leaf_dir.append(d); leaf_n.append(Nn[tip]); leaf_u.append(1.0); leaf_len.append(rng.uniform(0.024, 0.038))
         # a few side leaves along thicker runs (alternate sides, phyllotaxis-ish spacing)
         if len(idx) > 8 and R[idx].mean() < 0.003:
-            for q in range(3, len(idx) - 2, 3):
+            for q in range(2, len(idx) - 2, 2):
                 if rng.random() < 0.75:
                     t = norm(P[idx[q + 1]] - P[idx[q - 1]])
-                    side = norm(np.cross(Nn[idx[q]], t)) * (1 if (q // 3) % 2 else -1)
+                    side = norm(np.cross(Nn[idx[q]], t)) * (1 if (q // 2) % 2 else -1)
                     leaf_base.append(P[idx[q]]); leaf_dir.append(norm(t * 0.6 + side * 0.8)); leaf_n.append(Nn[idx[q]])
-                    leaf_u.append(0.85); leaf_len.append(rng.uniform(0.010, 0.016))
+                    leaf_u.append(0.85); leaf_len.append(rng.uniform(0.016, 0.028))
     if leaf_base:
         L = np.array(leaf_len)
-        mb.leaf(np.array(leaf_base), np.array(leaf_dir), np.array(leaf_n), L, L * 0.45, np.array(leaf_u))
+        mb.leaf(np.array(leaf_base), np.array(leaf_dir), np.array(leaf_n), L, L * 0.55, np.array(leaf_u))
         for b, nn_, u, l in zip(leaf_base, leaf_n, leaf_u, leaf_len):
             emit.append((b + nn_ * 0.003, nn_, np.asarray(RGB) * 0.9 * u))
     pos, nrm, uv, idx = mb.cat()

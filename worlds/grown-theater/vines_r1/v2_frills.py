@@ -74,6 +74,8 @@ def grow_loop(surf, rng, center, normal, noise, n0=16, r0=0.012, l0=0.0055, snap
 def build(surf, seed=21, n_rosettes=7):
     rng = np.random.default_rng(seed)
     noise = smooth_noise(seed, kmin=14, kmax=30)
+    noise2 = smooth_noise(seed + 5, kmin=60, kmax=110)
+    bud_b, bud_d, bud_n = [], [], []
     c = surf.pos
     # faces that look into the room, mid-height, not in a crevice
     mask = (surf.nrm[:, 0] > 0.35) & (c[:, 1] > 0.5) & (c[:, 1] < 3.3) & (c[:, 2] > -1.9) & (c[:, 2] < 0.9) & (surf.ao > 0.55)
@@ -93,7 +95,7 @@ def build(surf, seed=21, n_rosettes=7):
             S1 = max(S - 1, 1)
             last = si == S - 1
             outv = norm(np.cross(t2 + t1, Nn))
-            h = (0.016 + 0.009 * (S - 1 - si)) * (0.55 + 0.45 * np.clip(0.5 + 0.5 * noise(P * 1.7), 0, 1)) * (0.8 + 0.2 * np.tanh(2.0 * kap))
+            h = (0.013 + 0.007 * (S - 1 - si)) * (0.5 + 0.5 * np.clip(0.5 + 0.5 * noise(P * 1.7), 0, 1)) * (0.65 + 0.35 * np.clip(0.5 + 0.5 * noise2(P), 0, 1)) * (0.8 + 0.2 * np.tanh(2.0 * kap))
             base = P + Nn * 0.001
             top = P + Nn * h[:, None] + outv * (0.8 * h)[:, None]
             ut = (0.95 if last else 0.22 + 0.18 * si / S1) * (0.85 + 0.15 * np.clip(0.5 + 0.5 * noise(P), 0, 1)) * np.ones(n)
@@ -104,11 +106,17 @@ def build(surf, seed=21, n_rosettes=7):
             j = np.arange(n); j2 = (j + 1) % n
             I = np.concatenate([np.stack([j, j2, n + j2], 1), np.stack([j, n + j2, n + j], 1)])
             mb.add(V, Nf, UVf, I)
+            if last:
+                for q in range(0, n, 3):
+                    bud_b.append(top[q]); bud_d.append(norm(outv[q] * 0.5 + Nn[q])); bud_n.append(Nn[q])
             loop = np.concatenate([np.arange(n), [0]])
             e_pts = top[loop]
             emit += sample_path_emitters(e_pts, Nn[loop], ut[loop] if last else ut[loop] * 0.35, RGB, step=0.03)
             allp.append(P); alln.append(Nn)
             nsnap += n
+    if bud_b:
+        Lb = np.full(len(bud_b), 0.0075)
+        mb.leaf(np.array(bud_b), np.array(bud_d), np.array(bud_n), Lb, Lb * 0.6, np.full(len(bud_b), 1.0), lift=0.0)
     pos, nrm, uv, idx = mb.cat()
     ap = np.concatenate(allp); an = np.concatenate(alln)
     focus = make_focus(ap, an)
