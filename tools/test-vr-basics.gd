@@ -29,6 +29,7 @@ class _Session extends Node:
 	var phase := "in_room"
 	var error := ""
 	var attached := true
+	var solo := false # voice_panel reads it (the stub went stale when solo rooms landed)
 	var lifecycle := "open"
 	var invite := ""
 	var starting_kind := ""
@@ -161,6 +162,7 @@ func _initialize() -> void:
 	await _vr()
 	await _vr_keyboard()
 	await _vr_keyboard_fix()
+	await _vr_keyboard_layout()
 	await _vr_keyboard_media()
 	await _desktop_no_keyboard()
 	await _drift()
@@ -866,7 +868,11 @@ func kb_click(vr, side: String, id: String) -> void:
 
 func kb_type(vr, side: String, s: String) -> void:
 	for ch in s:
-		await kb_click(vr, side, ch)
+		var keys: Array = vr.kb.keys_for(ch)
+		if keys.is_empty():
+			check(false, "the keyboard has no way to type '%s'" % ch)
+		for k in keys:
+			await kb_click(vr, side, k)
 
 
 ## A fresh headset rig with the menu open on the Room page (name field) and a session.
@@ -973,8 +979,10 @@ func _vr_keyboard() -> void:
 			smallest = m
 			smallest_id = id
 	check(smallest >= 0.04, "the smallest key ('%s') is %.1f cm across (at least 4 cm)" % [smallest_id, smallest * 100.0])
-	for need in ["back", "clear", "paste", "copy", "enter", "cancel", "shift", "space", ":", "/", ".", "-", "_", "?", "=", "&", "%", "@", "#", "a", "z", "0", "9"]:
+	for need in ["back", "clear", "paste", "copy", "enter", "cancel", "shift", "shift_r", "caps", "tab", "space", "left", "right", "up", "down"]:
 		check(kb.key_control(need) != null, "there is a '%s' key" % need)
+	for ch in ":/.-_?=&%@#aZ09 ":
+		check(not kb.keys_for(ch).is_empty(), "the character '%s' can be typed" % ch)
 
 	# -- type a URL with the laser, then commit it
 	await kb_click(vr, "right", "clear")
@@ -1017,8 +1025,8 @@ func _vr_keyboard() -> void:
 	await kb_click(vr, "right", "shift")
 	check(not kb.shift, "Shift twice is off again")
 	await kb_click(vr, "right", "shift")
-	await kb_click(vr, "right", ":")
-	check(kb.buffer == "Aa:" and not kb.shift, "Shift before a symbol just lets go; the symbol is typed as is")
+	await kb_click(vr, "right", ";")
+	check(kb.buffer == "Aa:" and not kb.shift, "Shift before the ; key types its shifted character ':' and lets go: '%s'" % kb.buffer)
 	await kb_click(vr, "right", "back")
 	check(kb.buffer == "Aa", "backspace removes the last character")
 	await kb_click(vr, "right", "space")
@@ -1287,10 +1295,7 @@ func away(side: String) -> void:
 
 
 func type_any(vr, side: String, str_: String) -> void:
-	for ch in str_:
-		if vr.kb.needs_sym(ch):
-			await kb_click(vr, side, "sym")
-		await kb_click(vr, side, ch)
+	await kb_type(vr, side, str_)
 
 
 func _vr_keyboard_fix() -> void:
@@ -1342,18 +1347,16 @@ func _vr_keyboard_fix() -> void:
 	# 4. every RFC 3986 reserved and unreserved character can be typed, and every key is big
 	var rfc := ":/?#[]@!$&'()*+,;=-._~%"
 	for ch in rfc:
-		check(kb.key_control(ch) != null, "the character '%s' has a key" % ch)
+		check(not kb.keys_for(ch).is_empty(), "the character '%s' has a key (with Shift or without)" % ch)
 	var smallest := 99.0
 	for id in kb.key_ids():
 		var sz: Vector2 = kb.key_world_size(id)
 		smallest = minf(smallest, minf(sz.x, sz.y))
-	check(smallest >= 0.04, "with the symbols page every key is still at least 4 cm (%.1f)" % (smallest * 100.0))
+	check(smallest >= 0.04, "with every key of the layout, each is still at least 4 cm (%.1f)" % (smallest * 100.0))
 	await kb_click_menu(menu, "right", "room.token")
 	await kb_click(vr, "right", "clear")
-	await kb_click(vr, "right", "sym")
-	check(kb.sym, "Sym shows the symbols page")
-	await kb_click(vr, "right", "~")
-	check(kb.buffer == "~" and not kb.sym, "a symbol is typed and the page goes back by itself")
+	await kb_type(vr, "right", "~")
+	check(kb.buffer == "~" and not kb.shift, "a shifted symbol is typed with Shift and the shift lets go: '%s'" % kb.buffer)
 	await kb_type(vr, "right", "prim1ab")
 	await kb_click(vr, "right", "enter")
 	var tok_vr := field_dump(menu, "room.token")
@@ -1477,6 +1480,123 @@ func _vr_keyboard_fix() -> void:
 		victim.queue_free()
 	await frames(2)
 
+
+## The layout is an ANSI PC keyboard's main block: where a key starts and how wide it is, in key units from the block's left
+## edge, for the keys a touch typist finds by position; the shifted characters; Caps; the caret keys; Tab.
+func _vr_keyboard_layout() -> void:
+	var w := vr_rig("choose")
+	var menu = w["menu"]
+	var vr = menu.vr
+	var kb = vr.get("kb")
+	if kb == null:
+		check(false, "layout: the keyboard exists")
+		return
+	for side in ["left", "right"]:
+		pose(side, Transform3D(Basis.IDENTITY, Vector3(side == "left" and -0.2 or 0.2, 1.2, -0.3)))
+		put(side, "trigger", 0.0)
+	menu.set_open(true)
+	await frames(3)
+	await kb_click_menu(menu, "right", "room.name")
+	check(kb.open, "layout: the keyboard is open")
+	var unit: float = kb.UNIT * kb.PX_PER_UNIT
+	var left: float = kb.LEFT * kb.PX_PER_UNIT
+	var top: float = kb.ROWS_TOP * kb.PX_PER_UNIT
+	# [key, row, start unit, width in units]
+	var want := [
+		["`", 0, 0.0, 1.0], ["1", 0, 1.0, 1.0], ["0", 0, 10.0, 1.0], ["-", 0, 11.0, 1.0], ["=", 0, 12.0, 1.0], ["back", 0, 13.0, 2.0],
+		["tab", 1, 0.0, 1.5], ["q", 1, 1.5, 1.0], ["p", 1, 10.5, 1.0], ["[", 1, 11.5, 1.0], ["]", 1, 12.5, 1.0], ["\\", 1, 13.5, 1.5],
+		["caps", 2, 0.0, 1.75], ["a", 2, 1.75, 1.0], ["l", 2, 9.75, 1.0], [";", 2, 10.75, 1.0], ["'", 2, 11.75, 1.0], ["enter", 2, 12.75, 2.25],
+		["shift", 3, 0.0, 2.25], ["z", 3, 2.25, 1.0], ["m", 3, 8.25, 1.0], [",", 3, 9.25, 1.0], [".", 3, 10.25, 1.0], ["/", 3, 11.25, 1.0], ["shift_r", 3, 12.25, 2.75],
+		["space", 4, 3.75, 6.25], ["up", 3, 16.5, 1.0], ["left", 4, 15.5, 1.0], ["down", 4, 16.5, 1.0], ["right", 4, 17.5, 1.0]]
+	for k in want:
+		var c: Control = kb.key_control(k[0])
+		if c == null:
+			check(false, "layout: key '%s' exists" % k[0])
+			continue
+		var x: float = (c.position.x - left) / unit
+		var wd: float = (c.size.x + kb.GAP * kb.PX_PER_UNIT) / unit
+		var row: float = (c.position.y - top) / unit
+		check(absf(x - k[2]) < 0.01 and absf(wd - k[3]) < 0.01 and absf(row - k[1]) < 0.01,
+			"layout: '%s' is in row %d at %.2f, %.2f wide (as a standard keyboard; found row %.0f at %.2f, %.2f wide)" % [k[0], k[1], k[2], k[3], row, x, wd])
+	for id in ["back", "\\", "enter", "shift_r"]:
+		var c2: Control = kb.key_control(id)
+		check(absf((c2.position.x + c2.size.x + kb.GAP * kb.PX_PER_UNIT - left) / unit - 15.0) < 0.01, "layout: '%s' ends the main block's right edge" % id)
+	# the keys this panel adds sit right of the block, never inside it
+	for id in ["copy", "paste", "clear", "cancel"]:
+		var c3: Control = kb.key_control(id)
+		check((c3.position.x - left) / unit >= 15.5 - 0.01, "layout: '%s' is right of the main block" % id)
+
+	# shifted characters: the number row
+	await kb_click(vr, "right", "clear")
+	await kb_type(vr, "right", "1234567890")
+	check(kb.buffer == "1234567890", "layout: the number row types digits: '%s'" % kb.buffer)
+	await kb_click(vr, "right", "clear")
+	await kb_type(vr, "right", "!@#$%^&*()_+{}|:\"<>?~")
+	check(kb.buffer == "!@#$%^&*()_+{}|:\"<>?~", "layout: every shifted symbol of a US keyboard types with Shift ('%s')" % kb.buffer)
+	await kb_click(vr, "right", "clear")
+	await kb_type(vr, "right", "`-=[]\\;',./")
+	check(kb.buffer == "`-=[]\\;',./", "layout: the unshifted ones as they are ('%s')" % kb.buffer)
+	check(kb.key_label("1") == "1" and str(kb.key_control("1").text) == "!\n1", "layout: a number key shows its shifted character over its plain one ('%s')" % str(kb.key_control("1").text).replace("\n", "/"))
+
+	# either Shift key, one-shot; Caps locks letters; Shift under Caps gives lower case
+	await kb_click(vr, "right", "clear")
+	await kb_click(vr, "right", "shift_r")
+	check(kb.shift, "layout: the right Shift lights up too")
+	await kb_click(vr, "right", "q")
+	check(kb.buffer == "Q" and not kb.shift, "layout: the right Shift makes a capital and lets go")
+	await kb_click(vr, "right", "caps")
+	check(kb.caps and kb.key_label("a") == "A", "layout: Caps shows capitals")
+	await kb_type(vr, "right", "ab")
+	check(kb.buffer == "QAB" and kb.caps, "layout: Caps stays on ('%s')" % kb.buffer)
+	await kb_click(vr, "right", "shift")
+	await kb_click(vr, "right", "c")
+	check(kb.buffer == "QABc", "layout: Shift under Caps gives a lower-case letter ('%s')" % kb.buffer)
+	await kb_click(vr, "right", "4")
+	check(kb.buffer == "QABc4", "layout: Caps does not touch digits")
+	await kb_click(vr, "right", "caps")
+	check(not kb.caps, "layout: Caps again turns it off")
+
+	# Tab does nothing in a single line
+	var before: String = kb.buffer
+	await kb_click(vr, "right", "tab")
+	check(kb.buffer == before and kb.open, "layout: Tab changes nothing and closes nothing")
+
+	# the caret keys
+	await kb_click(vr, "right", "clear")
+	await kb_type(vr, "right", "abcd")
+	await kb_click(vr, "right", "left")
+	await kb_click(vr, "right", "left")
+	check(kb.caret == 2 and kb.line_text() == "ab|cd", "layout: Left twice puts the caret between b and c ('%s')" % kb.line_text())
+	await kb_type(vr, "right", "X")
+	check(kb.buffer == "abXcd" and kb.caret == 3, "layout: a typed character goes in at the caret ('%s')" % kb.buffer)
+	await kb_click(vr, "right", "back")
+	check(kb.buffer == "abcd" and kb.caret == 2, "layout: Backspace removes the character before the caret ('%s')" % kb.buffer)
+	await kb_click(vr, "right", "up")
+	check(kb.caret == 0, "layout: Up goes to the start")
+	await kb_click(vr, "right", "back")
+	check(kb.buffer == "abcd", "layout: Backspace at the start does nothing")
+	await kb_click(vr, "right", "left")
+	check(kb.caret == 0, "layout: Left at the start stays")
+	await kb_click(vr, "right", "down")
+	check(kb.caret == 4, "layout: Down goes to the end")
+	await kb_click(vr, "right", "right")
+	check(kb.caret == 4, "layout: Right at the end stays")
+	await kb_click(vr, "right", "left")
+	await kb_click(vr, "right", "space")
+	check(kb.buffer == "abc d", "layout: space goes in at the caret ('%s')" % kb.buffer)
+	var store := {"t": "ZZ"}
+	kb.clip_get = func(): return store["t"]
+	kb.clip_set = func(t): store["t"] = t
+	await kb_click(vr, "right", "paste")
+	check(kb.buffer == "abc ZZd", "layout: Paste goes in at the caret ('%s')" % kb.buffer)
+	await kb_click(vr, "right", "enter")
+	check(not kb.open, "layout: Enter commits")
+	await frames(2)
+	var after_commit: String = (menu.voice_panel._controls["room.name"] as LineEdit).text
+	check(after_commit == "abc ZZd", "layout: and the field has the text as typed ('%s')" % after_commit)
+	for victim in [menu, w["rig"], w["s"]]:
+		victim.queue_free()
+	await frames(2)
 
 func _vr_keyboard_media() -> void:
 	var w := vr_rig("in_room", true)
