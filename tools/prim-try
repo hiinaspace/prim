@@ -1,0 +1,1221 @@
+#!/usr/bin/env python3
+"""prim-try: run a Prim commit from a CI-built bundle, with no checkout on this machine.
+
+  prim-try [REF] [-- client args]      fetch (building on CI if needed) and start the room client
+  prim-try REF --xr                    start it in VR instead of on the desktop (the client's output
+                                       and exit code go to <profile>/client.log, or prim-try/client.log)
+  prim-try REF --tool cowatch-loop -- --desktop
+                                       run tools/<name> from that commit instead of the client
+  prim-try REF --check                 fetch, then only check that it can load here (no window)
+  prim-try REF --fetch                 fetch only
+  prim-try --list                      what is cached
+  prim-try REF --ctl NAME -- ARGS      run this bundle's `prim ctl ARGS` against profile NAME's session
+                                       (a and b in --pair), e.g.:  prim-try main --ctl a -- session status
+
+Two clients on one machine (side by side, switch windows to switch person):
+  prim-try REF --pair                  profiles a and b: a hosts (or resumes) a room, b joins it
+                                       by itself, both windows open. Run it again later and both
+                                       come back into the same room with no invite.
+  prim-try REF --pair --xr             a in the headset, b on the desktop
+  prim-try REF --pair --check          the same, headless: exits 0 when each client sees the
+                                       other member and its pose
+  prim-try REF --pair --fresh          forget the pair's room and identities first
+  prim-try --pair --stop               stop both profiles' sessions
+  prim-try REF --profile NAME          one client as profile NAME (its own identity, rooms,
+                                       sockets and audio settings), e.g. to join a remote room
+
+A profile lives in ~/.local/state/prim-try/profiles/NAME and its sockets in
+$XDG_RUNTIME_DIR/prim-try/NAME. The display name is HOST-NAME. In --pair only a's voice runs
+(--voice a|b|both|none), so one microphone is not heard twice; closing a pair window
+keeps its session, and the next --pair reattaches.
+
+REF is a branch, tag or sha of the public repository (default: main). `c2-pose-avatars`
+also finds `claude/c2-pose-avatars`. `--mirror` looks in the private CI mirror instead
+(also tries `ci/REF`), for commits that are not public yet.
+
+A local bundle store (optional): when PRIM_TRY_STORE is set to a base URL, or ~/.config/prim-try/store
+holds one, prim-try looks there first for <URL>/try/<sha>/bundle.tar.gz, verifies it against
+<URL>/try/<sha>/bundle.sha256 and uses it; a miss, an incomplete upload or a checksum mismatch
+falls back to the GitHub artifact and then to a CI build, as before. Unset (the default): GitHub only.
+
+The OpenXR runtime is the desktop session's (systemctl --user show-environment), even when this
+shell inherited a different XR_RUNTIME_JSON from before a runtime switch; PRIM_TRY_XR_RUNTIME_JSON=PATH
+overrides. Desktop clients start with `--xr-mode off`, so they never open a session on the headset.
+
+Needs on PATH: gh (logged in, with access to the CI mirror) and nix (for the engine's
+store path). Bundles are kept under ~/.cache/prim-try (newest 5; --keep N).
+
+The same file is meant to be copied to ~/.local/bin on each test machine: it depends on
+nothing in a checkout.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import http.client
+import json
+import os
+import re
+import shlex
+import shutil
+import struct
+import subprocess
+import sys
+import tarfile
+import threading
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+OWNER = "hiinaspace"
+PUBLIC = "prim"
+MIRROR = os.environ.get("PRIM_TRY_MIRROR", "prim-ci")
+WORKFLOW = "try.yml"
+CACHE = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "prim-try"
+BUILDS = CACHE / "builds"
+ROOTS = CACHE / "roots"
+
+
+def say(msg: str) -> None:
+    print(f"prim-try: {msg}", file=sys.stderr, flush=True)
+
+
+def die(msg: str, code: int = 1) -> "NoReturn":  # noqa: F821
+    say(msg)
+    sys.exit(code)
+
+
+def gh(*args: str, check: bool = True) -> subprocess.CompletedProcess:
+    p = subprocess.run(["gh", *args], text=True, capture_output=True)
+    if check and p.returncode != 0:
+        die(f"gh {' '.join(args)} failed:\n{p.stderr.strip()}")
+    return p
+
+
+def resolve(ref: str, mirror: bool) -> tuple[str, str, str]:
+    """-> (sha, repo, the ref name that matched)"""
+    repo = MIRROR if mirror else PUBLIC
+    candidates = [ref, f"claude/{ref}"] + ([f"ci/{ref}"] if mirror else [])
+    for c in candidates:
+        p = gh("api", f"repos/{OWNER}/{repo}/commits/{c}", "--jq", ".sha", check=False)
+        sha = p.stdout.strip()
+        if p.returncode == 0 and len(sha) == 40:
+            return sha, repo, c
+    hint = "" if mirror else " (not pushed to the public repository? try --mirror)"
+    die(f"no commit found for '{ref}' in {OWNER}/{repo}{hint}")
+
+
+def find_artifact(sha: str) -> int | None:
+    """Run id that holds an unexpired bundle for sha, if any."""
+    p = gh("api", f"repos/{OWNER}/{MIRROR}/actions/artifacts?name=prim-try-{sha}&per_page=10")
+    for a in json.loads(p.stdout).get("artifacts", []):
+        if not a.get("expired"):
+            return a["workflow_run"]["id"]
+    return None
+
+
+def find_run(sha: str) -> dict | None:
+    p = gh("run", "list", "-R", f"{OWNER}/{MIRROR}", "--workflow", WORKFLOW, "-L", "40",
+           "--json", "databaseId,displayTitle,status,conclusion,createdAt")
+    runs = [r for r in json.loads(p.stdout) if r["displayTitle"] == f"try {sha}"]
+    return runs[0] if runs else None  # newest first
+
+
+def build_on_ci(sha: str, repo: str) -> int:
+    run = find_run(sha)
+    # Called only when no bundle exists: a completed run is a failed one, or one whose
+    # bundle has expired, so it is built again either way.
+    if run is None or run["status"] == "completed":
+        say(f"no bundle for {sha[:12]} yet; asking CI to build it (a few minutes when its caches are warm)")
+        gh("workflow", "run", WORKFLOW, "-R", f"{OWNER}/{MIRROR}", "-f", f"sha={sha}", "-f", f"repo={repo}")
+        previous = run["databaseId"] if run else None
+        for _ in range(30):
+            time.sleep(2)
+            run = find_run(sha)
+            if run and run["databaseId"] != previous:
+                break
+        else:
+            die("CI did not register the build request; look at: "
+                f"gh run list -R {OWNER}/{MIRROR} --workflow {WORKFLOW}")
+    else:
+        say(f"a build for {sha[:12]} is already running on CI; waiting for it")
+    rid = run["databaseId"]
+    started = time.time()
+    last = ""
+    while True:
+        p = gh("run", "view", str(rid), "-R", f"{OWNER}/{MIRROR}", "--json", "status,conclusion")
+        r = json.loads(p.stdout)
+        if r["status"] == "completed":
+            if r["conclusion"] != "success":
+                die(f"the CI build ended as '{r['conclusion']}'. Log: "
+                    f"gh run view {rid} -R {OWNER}/{MIRROR} --log-failed")
+            return rid
+        if r["status"] != last:
+            last = r["status"]
+            say(f"CI run {rid}: {last}")
+        if time.time() - started > 3600:
+            die(f"gave up after an hour; run {rid} is still '{last}'")
+        time.sleep(10)
+
+
+def store_url() -> str | None:
+    """Base URL of the local bundle store: $PRIM_TRY_STORE, else the first line of
+    ~/.config/prim-try/store that is not a comment. None means GitHub only."""
+    url = os.environ.get("PRIM_TRY_STORE", "").strip()
+    if not url:
+        cfg = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "prim-try" / "store"
+        try:
+            lines = [l.strip() for l in cfg.read_text().splitlines()]
+        except (OSError, ValueError):  # missing, unreadable or not text
+            return None
+        url = next((l for l in lines if l and not l.startswith("#")), "")
+    return url.rstrip("/") or None
+
+
+def _get(url: str):
+    return urllib.request.urlopen(url, timeout=30)
+
+
+def store_fetch(sha: str, dest: Path) -> Path | None:
+    """Download and verify the bundle for sha from the local store into dest. None on any miss
+    (not configured, unknown sha, no completion marker, unreachable, checksum mismatch); never raises."""
+    base = store_url()
+    if not base:
+        return None
+    root = f"{base}/try/{sha}"
+    try:
+        # bundle.sha256 is uploaded last: its presence means the bundle is complete.
+        with _get(f"{root}/bundle.sha256") as r:
+            fields = r.read(4096).decode("ascii", "replace").split()
+    except urllib.error.HTTPError as e:
+        if e.code != 404:
+            say(f"local store answered {e.code} for {sha[:12]}; using GitHub")
+        return None
+    except (OSError, ValueError) as e:
+        say(f"local store not reachable ({e}); using GitHub")
+        return None
+    want = fields[0].lower() if fields else ""
+    if len(want) != 64 or any(c not in "0123456789abcdef" for c in want):
+        say(f"local store has a malformed checksum for {sha[:12]}; using GitHub")
+        return None
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    part = dest.with_name(dest.name + ".part")
+    h = hashlib.sha256()
+    try:
+        with _get(f"{root}/bundle.tar.gz") as r, open(part, "wb") as f:
+            while chunk := r.read(1 << 20):
+                h.update(chunk)
+                f.write(chunk)
+    except (OSError, ValueError, http.client.HTTPException) as e:
+        say(f"local store download failed ({e}); using GitHub")
+        part.unlink(missing_ok=True)
+        return None
+    if h.hexdigest() != want:
+        say(f"local store bundle for {sha[:12]} does not match its checksum; using GitHub")
+        part.unlink(missing_ok=True)
+        return None
+    built = bundle_sha(part)
+    if built != sha:
+        what = f"was built from {built[:12]}" if built else "has no readable prim-try.json"
+        say(f"local store bundle for {sha[:12]} {what}; using GitHub")
+        part.unlink(missing_ok=True)
+        return None
+    part.rename(dest)
+    return dest
+
+
+def bundle_sha(tarball: Path) -> str | None:
+    """The commit a bundle says it was built from (its prim-try.json), or None if it cannot be read.
+    The checksum only shows the download matches the store's marker; this ties it to the commit asked for."""
+    try:
+        with tarfile.open(tarball) as t:
+            # Exactly one member may land on prim-try.json, however its path is spelled: a second
+            # one would overwrite the first on extraction.
+            hits = [m for m in t if os.path.normpath(m.name) == "prim-try.json"]
+            if len(hits) != 1 or not hits[0].isfile():
+                return None
+            v = json.loads(t.extractfile(hits[0]).read(1 << 16)).get("sha")
+            return v if isinstance(v, str) else None
+    except (OSError, tarfile.TarError, ValueError, AttributeError):
+        return None
+
+
+def github_download(sha: str, rid: int, dl: Path) -> Path:
+    gh("run", "download", str(rid), "-R", f"{OWNER}/{MIRROR}", "-n", f"prim-try-{sha}", "-D", str(dl))
+    return dl / "bundle.tar.gz"
+
+
+FROM_STORE = False  # whether the last obtain_tarball answer came from the local store
+
+
+def obtain_tarball(sha: str, repo: str, dl: Path, use_store: bool = True) -> Path:
+    """The bundle tarball for sha: the local store, else the GitHub artifact, else a CI build
+    (whose result is looked for in the store again, then on GitHub)."""
+    global FROM_STORE
+    dest = dl / "bundle.tar.gz"
+    FROM_STORE = True
+    got = store_fetch(sha, dest) if use_store else None
+    if got:
+        say(f"bundle for {sha[:12]} from the local store (checksum verified)")
+        return got
+    rid = find_artifact(sha)
+    if rid is None:
+        rid = build_on_ci(sha, repo)
+        got = store_fetch(sha, dest) if use_store else None
+        if got:
+            say(f"bundle for {sha[:12]} from the local store (checksum verified)")
+            return got
+    FROM_STORE = False
+    say(f"downloading the bundle for {sha[:12]} from GitHub")
+    dl.mkdir(parents=True, exist_ok=True)
+    return github_download(sha, rid, dl)
+
+
+def fetch(sha: str, repo: str, ref: str) -> Path:
+    dest = BUILDS / sha[:12]
+    if (dest / ".complete").exists():
+        os.utime(dest)
+        return dest
+    BUILDS.mkdir(parents=True, exist_ok=True)
+    tag = CACHE / "CACHEDIR.TAG"
+    if not tag.exists():
+        tag.write_text("Signature: 8a477f597d28d172789f06886806bc55\n# prim-try: bundles re-fetchable from CI\n")
+    tmp = BUILDS / f".{sha[:12]}.{os.getpid()}"
+    shutil.rmtree(tmp, ignore_errors=True)
+    (tmp / "dl").mkdir(parents=True)
+    tarball = obtain_tarball(sha, repo, tmp / "dl")
+    try:
+        with tarfile.open(tarball) as t:
+            t.extractall(tmp / "tree", filter="tar")
+    except (OSError, tarfile.TarError) as e:
+        if not FROM_STORE:
+            shutil.rmtree(tmp, ignore_errors=True)
+            raise
+        say(f"local store bundle for {sha[:12]} does not unpack ({e}); using GitHub")
+        shutil.rmtree(tmp / "tree", ignore_errors=True)
+        tarball.unlink(missing_ok=True)
+        try:
+            tarball = obtain_tarball(sha, repo, tmp / "dl", use_store=False)
+            with tarfile.open(tarball) as t:
+                t.extractall(tmp / "tree", filter="tar")
+        except BaseException:
+            shutil.rmtree(tmp, ignore_errors=True)
+            raise
+    shutil.rmtree(dest, ignore_errors=True)
+    (tmp / "tree").rename(dest)
+    shutil.rmtree(tmp, ignore_errors=True)
+    (dest / "prim-try-local.json").write_text(json.dumps({"ref": ref, "fetched": time.strftime("%F %T")}))
+    (dest / ".complete").write_text("")
+    return dest
+
+
+def manifest(build: Path) -> dict:
+    return json.loads((build / "prim-try.json").read_text())
+
+
+def gc_root(name: str, store_path: str) -> None:
+    """Keep a store path this tool depends on from being garbage-collected."""
+    ROOTS.mkdir(parents=True, exist_ok=True)
+    link = ROOTS / name
+    if link.is_symlink() and os.readlink(link) == store_path:
+        return
+    p = subprocess.run(["nix-store", "--add-root", str(link), "--realise", store_path],
+                       text=True, capture_output=True)
+    if p.returncode != 0:
+        say(f"could not register a GC root for {store_path} (continuing): {p.stderr.strip()[:200]}")
+
+
+def engine(build: Path) -> Path:
+    path = os.environ.get("PRIM_GODOT")
+    if path and os.access(path, os.X_OK):
+        return Path(path)
+    store = manifest(build)["engine"]
+    exe = Path(store) / "bin/godot"
+    if not exe.exists():
+        die(f"this build wants the engine at {store}, which is not on this machine.\n"
+            f"  Either copy it from a machine that has it:  nix copy --from ssh-ng://HOST {store}\n"
+            f"  or build it here (about 16 cores for many minutes):  {build}/tools/build-godot.sh\n"
+            f"  or point PRIM_GODOT at another engine binary.")
+    gc_root("godot-" + Path(store).name[:12], store)
+    return exe
+
+
+def mesa() -> str | None:
+    """Off NixOS the engine needs Mesa from the same package set (see tools/run-client)."""
+    try:
+        if "ID=nixos" in Path("/etc/os-release").read_text().split():
+            return None
+    except OSError:
+        pass
+    icd = "share/vulkan/icd.d/radeon_icd.x86_64.json"
+    candidates = [os.environ.get("PRIM_MESA")]
+    candidates += sorted(str(p) for p in ROOTS.glob("mesa-*")) if ROOTS.exists() else []
+    candidates += [str(Path.home() / "code/prim-gw/.local/mesa")]
+    for c in candidates:
+        if c and (Path(c) / icd).exists():
+            real = os.path.realpath(c)
+            if real.startswith("/nix/store/"):
+                gc_root("mesa-" + Path(real).name[:12], real)
+            return real
+    say("no Mesa found for the engine (set PRIM_MESA); using the system Vulkan driver, which may crash at start")
+    return None
+
+
+PROFILES = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "prim-try/profiles"
+
+
+def runtime_dir() -> Path:
+    d = os.environ.get("XDG_RUNTIME_DIR")
+    return Path(d) if d else Path(f"/tmp/prim-{os.getuid()}")
+
+
+def default_socket() -> Path:
+    return runtime_dir() / "prim/room.sock"
+
+
+def profile_socket(name: str) -> Path:
+    return runtime_dir() / "prim-try" / name / "room.sock"
+
+
+def profile_env(env: dict, name: str) -> dict:
+    """Everything Prim keeps per person, moved under the profile. Only Prim's own paths move:
+    XDG_RUNTIME_DIR, XDG_CONFIG_HOME and XDG_DATA_HOME stay, because the display, PipeWire
+    and Vulkan are found through them. rt.sock, session.sock and voice.levels follow
+    PRIM_SOCKET; identities, rooms and session logs follow XDG_STATE_HOME."""
+    home = PROFILES / name
+    (home / "state").mkdir(parents=True, exist_ok=True)
+    sock = profile_socket(name)
+    sock.parent.mkdir(parents=True, exist_ok=True)
+    os.chmod(sock.parent, 0o700)
+    e = dict(env)
+    e["PRIM_SOCKET"] = str(sock)
+    e["XDG_STATE_HOME"] = str(home / "state")
+    e["PRIM_AUDIO_SETTINGS"] = str(home / "audio.json")
+    e["PRIM_EVENT_LOG"] = str(home / "events.jsonl")
+    e.setdefault("PRIM_NAME", f"{os.uname().nodename}-{name}")
+    if env.get("PRIM_NAME"):
+        e["PRIM_NAME"] = f"{env['PRIM_NAME']}-{name}"
+    return e
+
+
+def _socket_of(argv: list[bytes], environ: dict[bytes, bytes]) -> Path:
+    for i, a in enumerate(argv):
+        if a.startswith(b"--socket="):
+            return Path(os.fsdecode(a[len(b"--socket="):]))
+        if a == b"--socket" and i + 1 < len(argv):
+            return Path(os.fsdecode(argv[i + 1]))
+    if environ.get(b"PRIM_SOCKET"):
+        return Path(os.fsdecode(environ[b"PRIM_SOCKET"]))
+    rt = environ.get(b"XDG_RUNTIME_DIR")
+    return (Path(os.fsdecode(rt)) if rt else Path(f"/tmp/prim-{os.getuid()}")) / "prim/room.sock"
+
+
+def all_sessions() -> list[tuple[int, str, Path]]:
+    """(pid, exe, room socket) of this user's `prim session` processes."""
+    found = []
+    for proc in Path("/proc").iterdir():
+        if not proc.name.isdigit():
+            continue
+        try:
+            if proc.stat().st_uid != os.getuid():
+                continue
+            argv = (proc / "cmdline").read_bytes().split(b"\0")
+            if len(argv) < 2 or argv[1] != b"session":
+                continue
+            exe = os.readlink(proc / "exe")
+            environ = dict(kv.split(b"=", 1) for kv in (proc / "environ").read_bytes().split(b"\0") if b"=" in kv)
+        except OSError:
+            continue
+        if exe.endswith(" (deleted)"):
+            exe = exe[: -len(" (deleted)")]
+        if Path(exe).name.startswith("prim"):
+            found.append((int(proc.name), exe, _socket_of(argv, environ)))
+    return found
+
+
+def other_sessions(build: Path, socket: Path) -> list[tuple[int, str]]:
+    """Sessions on `socket` that are not from this build: the client would attach to them."""
+    return [(pid, exe) for pid, exe, s in all_sessions()
+            if s == socket and not exe.startswith(str(build) + "/")]
+
+
+def stop_stale_sessions(build: Path, socket: Path | None = None) -> None:
+    for pid, exe in other_sessions(build, socket or default_socket()):
+        if exe.startswith(str(BUILDS) + "/"):
+            say(f"stopping the session left by another tried build (pid {pid}, {Path(exe).parents[2].name})")
+            subprocess.run([exe, "ctl", "--socket", str(socket or default_socket()), "session", "quit"],
+                           capture_output=True, timeout=20)
+            for _ in range(50):
+                if not Path(f"/proc/{pid}").exists():
+                    break
+                time.sleep(0.1)
+            else:
+                say(f"it did not exit; the client may attach to it. Stop it with: "
+                    f"{exe} ctl --socket {socket or default_socket()} session quit")
+        else:
+            say(f"a Prim session from elsewhere is already running (pid {pid}, {exe}).\n"
+                f"  The client will attach to THAT session, not this build's. To test this build alone, stop it first:\n"
+                f"  {exe} ctl --socket {socket or default_socket()} session quit")
+
+
+def env_for(build: Path) -> dict:
+    env = dict(os.environ)
+    env["PRIM_GODOT"] = str(engine(build))
+    env["PRIM_BIN"] = str(build / "target/debug/prim")
+    env["PRIM_LOCAL_DEV_SHELL"] = "1"  # never start a nix build from a bundle
+    m = mesa()
+    if m:
+        env["PRIM_MESA"] = m
+        env["VK_DRIVER_FILES"] = f"{m}/share/vulkan/icd.d/radeon_icd.x86_64.json"
+        env["VK_LOADER_LAYERS_DISABLE"] = "~implicit~"
+    return env
+
+
+def stage(build: Path, env: dict, quiet: bool = True) -> subprocess.CompletedProcess | None:
+    """Put the native library where the client loads it; import once."""
+    if not (build / "client/project.godot").exists():
+        die("this commit has no client/ (it predates the Godot room client)")
+    lib = build / "client/bin/linux/libprim_native.so"
+    lib.parent.mkdir(parents=True, exist_ok=True)
+    if not lib.exists():
+        shutil.copy2(build / "target/debug/libprim_native.so", lib)
+    if (build / "client/.godot/extension_list.cfg").exists():
+        return None
+    return subprocess.run([env["PRIM_GODOT"], "--headless", "--path", "client", "--import"],
+                          cwd=build, env=env, text=True, capture_output=quiet)
+
+
+# ---- the engine's glibc against the host's OpenXR runtime ---------------------------------
+# The OpenXR loader dlopens the runtime (WiVRn, Monado, SteamVR) into the engine's process. The
+# engine brings its own glibc from the nix store; a runtime built against a newer glibc than that
+# fails to load ("version GLIBC_2.43 not found"), and Godot then quietly runs as a desktop app.
+
+GLIBC_RE = re.compile(rb"GLIBC_(\d+(?:\.\d+)+)\x00")
+
+
+def glibc_versions(path: Path) -> list[tuple[int, ...]]:
+    """Every GLIBC_x.y version string in a file: what a runtime needs, or what a libc defines."""
+    return sorted({tuple(int(n) for n in m.group(1).decode().split(".")) for m in GLIBC_RE.finditer(path.read_bytes())})
+
+
+def fmt_version(v: tuple[int, ...]) -> str:
+    return ".".join(map(str, v))
+
+
+def elf_interp(path: Path) -> Path | None:
+    """The dynamic loader an ELF64 file names (PT_INTERP); its directory holds the libc it runs on."""
+    with open(path, "rb") as f:
+        eh = f.read(64)
+        if len(eh) < 64 or eh[:4] != b"\x7fELF" or eh[4] != 2:
+            return None
+        phoff, = struct.unpack_from("<Q", eh, 32)
+        phentsize, phnum = struct.unpack_from("<HH", eh, 54)
+        for i in range(phnum):
+            f.seek(phoff + i * phentsize)
+            ph = f.read(56)
+            ptype, _, off, _, _, filesz = struct.unpack_from("<IIQQQQ", ph)
+            if ptype == 3:
+                f.seek(off)
+                return Path(f.read(filesz).split(b"\0")[0].decode())
+    return None
+
+
+def session_xr_runtime() -> str | None:
+    """XR_RUNTIME_JSON as the graphical session has it now (systemd --user's environment), or
+    None when there is no user manager or it sets none."""
+    try:
+        p = subprocess.run(["systemctl", "--user", "show-environment"], text=True,
+                           capture_output=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if p.returncode != 0:
+        return None
+    for l in p.stdout.splitlines():
+        if l.startswith("XR_RUNTIME_JSON="):
+            return l.split("=", 1)[1].strip("'\"") or None
+    return None
+
+
+_xr_runtime_settled = False
+
+
+def settle_xr_runtime() -> None:
+    """Point this process (and the clients it starts) at the session's OpenXR runtime.
+
+    A shell that was started before the host switched runtimes keeps the old XR_RUNTIME_JSON:
+    on the GPU desktop (2026-12-07), Claude's desktop app and the terminals it opens still named Monado
+    after the switch to WiVRn, so `--xr` went to a Monado with no headset and the client quit
+    at once. The session's value (systemctl --user show-environment) is what the desktop and the
+    runtime service use, so it wins over an inherited one that differs.
+    PRIM_TRY_XR_RUNTIME_JSON=PATH picks a runtime explicitly."""
+    global _xr_runtime_settled
+    if _xr_runtime_settled:
+        return
+    _xr_runtime_settled = True
+    explicit = os.environ.get("PRIM_TRY_XR_RUNTIME_JSON")
+    if explicit:
+        os.environ["XR_RUNTIME_JSON"] = explicit
+        return
+    inherited = os.environ.get("XR_RUNTIME_JSON")
+    session = session_xr_runtime()
+    if not session:
+        return
+    if inherited and os.path.realpath(inherited) != os.path.realpath(session):
+        say(f"this shell's XR_RUNTIME_JSON ({inherited}) is not the desktop session's ({session}); "
+            f"it was probably inherited from before a runtime switch. Using the session's. "
+            f"PRIM_TRY_XR_RUNTIME_JSON={inherited} keeps the shell's.")
+    os.environ["XR_RUNTIME_JSON"] = session
+
+
+def find_runtime_manifest() -> Path | None:
+    """The active OpenXR runtime manifest, in the order the loader looks."""
+    env = os.environ.get("XR_RUNTIME_JSON")
+    if env:
+        return Path(env) if Path(env).exists() else None
+    dirs = [os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")]
+    dirs += (os.environ.get("XDG_CONFIG_DIRS") or "/etc/xdg").split(":")
+    for d in dirs:
+        m = Path(d) / "openxr/1/active_runtime.json"
+        if m.exists():
+            return m
+    return None
+
+
+def runtime_library(manifest_path: Path) -> Path:
+    lib = json.loads(manifest_path.read_text())["runtime"]["library_path"]
+    return Path(lib) if os.path.isabs(lib) else manifest_path.parent / lib
+
+
+def ldd_output(lib: Path) -> str:
+    """What the host's ldd resolves for a library: the libc, libstdc++ and loader it really links."""
+    p = subprocess.run(["ldd", str(lib)], text=True, capture_output=True, timeout=30)
+    return p.stdout
+
+
+def parse_ldd(text: str) -> tuple[Path | None, list[Path]]:
+    """The dynamic loader and the directories of libc / libstdc++ / libgcc_s from ldd output."""
+    ld, dirs, libc_dir = None, [], None
+    for l in text.splitlines():
+        m = re.match(r"\s*(/\S*/ld-linux[^\s/]*)\s", l)
+        if m:
+            ld = Path(m.group(1))
+        m = re.match(r"\s*(libc|libstdc\+\+|libgcc_s)\.so\.\d+ => (/\S+)/[^/\s]+ ", l)
+        if m:
+            d = Path(m.group(2))
+            if m.group(1) == "libc":
+                libc_dir = d
+                if d in dirs:
+                    dirs.remove(d)
+                dirs.insert(0, d)
+            elif d not in dirs:
+                dirs.append(d)
+    if ld is None and libc_dir is not None:
+        ld = libc_dir / "ld-linux-x86-64.so.2"
+    return ld, dirs
+
+
+def xr_glibc_needs(engine_exe: Path) -> tuple[Path, list, list] | None:
+    """(runtime library, versions it needs, versions the engine's libc has) when both are
+    readable, else None. Raises OSError/ValueError/KeyError/TypeError on an unreadable runtime."""
+    manifest_path = find_runtime_manifest()
+    if manifest_path is None:
+        return None
+    lib_path = runtime_library(manifest_path)
+    needs = glibc_versions(lib_path)
+    try:
+        interp = elf_interp(engine_exe)
+        have = glibc_versions(interp.parent / "libc.so.6") if interp else []
+    except OSError:
+        have = []
+    if not needs or not have:
+        return None
+    return lib_path, needs, have
+
+
+def xr_loader_plan(engine_exe: Path) -> dict | None:
+    """When the active runtime needs a newer glibc than the engine has: how to start the engine
+    on the runtime's own glibc (its loader, library dirs, version), if that glibc really is new
+    enough. None when nothing is needed or no usable loader exists."""
+    if os.environ.get("PRIM_TRY_IGNORE_XR_GLIBC"):
+        return None
+    try:
+        got = xr_glibc_needs(engine_exe)
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    if got is None or max(got[1]) <= max(got[2]):
+        return None
+    lib_path, needs, _ = got
+    try:
+        ld, dirs = parse_ldd(ldd_output(lib_path))
+        if ld is None or not ld.exists() or not dirs:
+            return None
+        provided = [v for d in dirs if (d / "libc.so.6").exists() for v in glibc_versions(d / "libc.so.6")]
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if not provided or max(provided) < max(needs):
+        return None
+    return {"ld": ld, "dirs": dirs, "glibc": max(provided), "runtime": lib_path,
+            "vulkan": engine_vulkan_loader(engine_exe)}
+
+
+VULKAN_LOADER_RE = re.compile(rb"/nix/store/[0-9a-z]{32}-vulkan-loader-[^/\x00]+/lib/libvulkan\.so(?=\x00)")
+
+
+def engine_vulkan_loader(engine_exe: Path) -> Path | None:
+    """The Vulkan loader a nixpkgs Godot opens by absolute store path (its dlopen of libvulkan.so).
+    The OpenXR runtime and libplacebo (video) pull in the host's libvulkan.so.1 by soname; two
+    different loaders in one process leave libplacebo with null Vulkan entry points and a crash
+    in vk_cmdpool_create, so the engine's own loader is preloaded to be the only one."""
+    import mmap
+    try:
+        with open(engine_exe, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as m:
+            hit = VULKAN_LOADER_RE.search(m)
+            found = hit.group(0).decode() if hit else None
+    except (OSError, ValueError):
+        return None
+    if not found:
+        return None
+    path = Path(found)
+    return path if path.exists() else None
+
+
+def xr_loader_note(engine_exe: Path) -> str | None:
+    plan = xr_loader_plan(engine_exe)
+    if not plan:
+        return None
+    vk = " and its own Vulkan loader" if plan.get("vulkan") else ""
+    return f"engine will run under the runtime's glibc {fmt_version(plan['glibc'])}{vk} ({plan['ld']})"
+
+
+def write_engine_wrapper(build: Path, engine_exe: Path, plan: dict) -> Path:
+    """A launcher the bundle's PRIM_GODOT can point at: the engine started through the runtime's
+    glibc loader, whose --library-path comes before the engine's own RUNPATH, so the newer libc
+    (and libstdc++) win. --argv0 keeps the engine's own path as its executable path."""
+    w = build / ".prim-try-xr-engine"
+    libs = ":".join(map(str, plan["dirs"]))
+    pre = f"--preload {shlex.quote(str(plan['vulkan']))} " if plan.get("vulkan") else ""
+    w.write_text("#!/bin/sh\n# written by prim-try: the engine on the OpenXR runtime's glibc\n"
+                 f"exec {shlex.quote(str(plan['ld']))} {pre}--library-path {shlex.quote(libs)} "
+                 f"--argv0 {shlex.quote(str(engine_exe))} {shlex.quote(str(engine_exe))} \"$@\"\n")
+    w.chmod(0o755)
+    return w
+
+
+def xr_runtime_problem(engine_exe: Path) -> str | None:
+    """None when the engine can load the active OpenXR runtime (or there is none to check, or
+    xr_loader_plan can run it on a newer glibc), otherwise a plain explanation.
+    PRIM_TRY_IGNORE_XR_GLIBC=1 skips the check."""
+    if os.environ.get("PRIM_TRY_IGNORE_XR_GLIBC"):
+        return None
+    manifest_path = find_runtime_manifest()
+    if manifest_path is None:
+        return None
+    lib = "?"
+    try:
+        lib = json.loads(manifest_path.read_text())["runtime"]["library_path"]
+        got = xr_glibc_needs(engine_exe)
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        return f"the OpenXR runtime library {lib} named by {manifest_path} cannot be read ({e}); the headset will not start"
+    if got is None:
+        return None  # not enough to judge; the engine's own log still shows a load failure
+    lib_path, needs, have = got
+    if max(needs) <= max(have):
+        return None
+    if xr_loader_plan(engine_exe):
+        return None
+    return (f"the engine's glibc is {fmt_version(max(have))} but the OpenXR runtime {lib_path.name} "
+            f"(from {manifest_path}) needs {fmt_version(max(needs))}, no loader with a glibc that new was "
+            f"found among the runtime's own libraries, so the loader will refuse it and "
+            f"the client would silently open a desktop window. Use a build whose engine was built from "
+            f"a nixpkgs with glibc >= {fmt_version(max(needs))}; PRIM_TRY_IGNORE_XR_GLIBC=1 skips this check.")
+
+
+def check(build: Path) -> int:
+    env = env_for(build)
+    ok = True
+
+    def line(good: bool, what: str, detail: str = "") -> None:
+        nonlocal ok
+        ok = ok and good
+        print(f"  {'ok  ' if good else 'FAIL'} {what}{(': ' + detail) if detail else ''}")
+
+    print(f"check of {manifest(build)['sha'][:12]} on {os.uname().nodename} (no window opened):")
+    p = subprocess.run([env["PRIM_BIN"], "--help"], text=True, capture_output=True)
+    helptext = p.stdout + p.stderr
+    line("prim room" in helptext, "prim binary runs")
+    p = subprocess.run([env["PRIM_GODOT"], "--version"], text=True, capture_output=True)
+    line(p.returncode == 0, "engine runs", p.stdout.strip())
+    shutil.rmtree(build / "client/.godot", ignore_errors=True)
+    p = stage(build, env)
+    out = (p.stdout + p.stderr) if p else ""
+    listed = (build / "client/.godot/extension_list.cfg")
+    line(listed.exists() and "prim" in listed.read_text(), "headless import lists the native extension")
+    bad = [l for l in out.splitlines() if "Can't open dynamic library" in l or "SCRIPT ERROR" in l or "Parse Error" in l]
+    line(not bad, "import log has no library or script errors", "; ".join(bad[:3]))
+    if "prim session" not in helptext:
+        print("  note this commit predates `prim session`; the client starts its own daemon")
+    if not (build / "tools/run-client").exists():
+        print("  note no tools/run-client in this commit; prim-try starts the client itself")
+    xr_msg = xr_runtime_problem(Path(env["PRIM_GODOT"]))
+    if find_runtime_manifest() is None:
+        print("  note no OpenXR runtime is configured here; engine glibc vs runtime not checked")
+    else:
+        print(f"  note OpenXR runtime: {find_runtime_manifest()}")
+        line(xr_msg is None, "engine glibc can load the active OpenXR runtime",
+             xr_msg or xr_loader_note(Path(env["PRIM_GODOT"])) or "")
+    print("  not checked: a real window, Vulkan on this GPU, voice, a headset, joining a room")
+    return 0 if ok else 1
+
+
+# ---- profiles and --pair ---------------------------------------------------------------
+
+PAIR = ("a", "b")
+
+
+def ctl(env: dict, *args: str, timeout: float = 30) -> subprocess.CompletedProcess:
+    return subprocess.run([env["PRIM_BIN"], "ctl", "--socket", env["PRIM_SOCKET"], *args],
+                          env=env, text=True, capture_output=True, timeout=timeout)
+
+
+def ctl_json(env: dict, *args: str) -> dict | None:
+    p = ctl(env, *args)
+    if p.returncode != 0:
+        return None
+    try:
+        return json.loads(p.stdout)
+    except ValueError:
+        return None
+
+
+def room_status(env: dict) -> dict | None:
+    """The daemon's status, or None when no room is up on this profile."""
+    return ctl_json(env, "status", "--json")
+
+
+def saved_rooms(name: str) -> set[str]:
+    d = PROFILES / name / "state/prim/rooms"
+    return {r.name for r in d.iterdir() if (r / "room.bin").exists()} if d.exists() else set()
+
+
+def stop_profile(name: str) -> None:
+    sock = profile_socket(name)
+    for pid, exe, s in all_sessions():
+        if s == sock:
+            say(f"stopping {name}'s session (pid {pid})")
+            subprocess.run([exe, "ctl", "--socket", str(sock), "session", "quit"], capture_output=True, timeout=20)
+
+
+def start_room(env: dict, name: str, how: list[str]) -> None:
+    st = ctl_json(env, "session", *how)
+    if st is None or st.get("error"):
+        die(f"{name}: `prim ctl session {how[0]}` failed: {st and st.get('error') or 'no reply'}\n"
+            f"  log: {PROFILES / name / 'state/prim/session'}")
+
+
+def wait_room(env: dict, name: str, secs: float = 20) -> dict:
+    end = time.time() + secs
+    while time.time() < end:
+        st = room_status(env)
+        if st and st.get("room") and st.get("lifecycle") == "open":
+            return st
+        time.sleep(0.3)
+    die(f"{name}: no open room after {secs:.0f} s; log: {PROFILES / name / 'state/prim/session'}")
+
+
+def pair_up(build: Path, env: dict, voice: str, fresh: bool) -> dict[str, dict]:
+    """Bring both profiles into one room; returns their envs. Reuses whatever is already up."""
+    envs = {n: profile_env(env, n) for n in PAIR}
+    # --pair is a dev mode: its sessions are started by `prim ctl session ensure` and its headless
+    # check starts bare engines, so the dev flag is set on purpose (the windows themselves still
+    # go through `prim open`, and a session-owned window ignores it).
+    for e in envs.values():
+        e["PRIM_DEV_ENSURE_SESSION"] = "1"
+    for n in PAIR:
+        stop_stale_sessions(build, profile_socket(n))
+    if fresh:
+        for n in PAIR:
+            stop_profile(n)
+            shutil.rmtree(PROFILES / n / "state/prim/rooms", ignore_errors=True)
+        (PROFILES / "pair.json").unlink(missing_ok=True)
+    pair_file = PROFILES / "pair.json"
+    want = json.loads(pair_file.read_text()).get("room") if pair_file.exists() else None
+    for n in PAIR:
+        if ctl_json(envs[n], "session", "ensure") is None:
+            die(f"{n}: could not start `prim session`; log: {PROFILES / n / 'state/prim/session'}")
+        on = voice in (n, "both")
+        ctl(envs[n], "session", "voice", "on" if on else "off")
+
+    a, b = envs[PAIR[0]], envs[PAIR[1]]
+    st = room_status(a)
+    if st and st.get("room") and (want is None or st["room"] == want):
+        pass  # already in the room
+    elif want and want in saved_rooms(PAIR[0]):
+        if st and st.get("room"):
+            ctl(a, "session", "leave")
+        say(f"{PAIR[0]}: resuming room {want[:12]}")
+        start_room(a, PAIR[0], ["resume", want])
+    else:
+        if st and st.get("room"):
+            ctl(a, "session", "leave")
+        say(f"{PAIR[0]}: hosting a new room")
+        start_room(a, PAIR[0], ["create", "pair"])
+    room = wait_room(a, PAIR[0])["room"]
+    if room != want:
+        pair_file.write_text(json.dumps({"room": room}))
+
+    st = room_status(b)
+    if st and st.get("room") == room:
+        pass
+    else:
+        if st and st.get("room"):
+            ctl(b, "session", "leave")
+        if room in saved_rooms(PAIR[1]):
+            say(f"{PAIR[1]}: resuming room {room[:12]}")
+            start_room(b, PAIR[1], ["resume", room])
+        else:
+            shutil.rmtree(PROFILES / PAIR[1] / "state/prim/rooms" / room, ignore_errors=True)
+            tok = ctl(a, "invite").stdout.strip()
+            if not tok.startswith("prim1"):
+                die(f"{PAIR[0]}: could not make an invite")
+            say(f"{PAIR[1]}: joining with {PAIR[0]}'s invite")
+            start_room(b, PAIR[1], ["join", tok])
+    wait_room(b, PAIR[1])
+
+    # Both ends see the other connected (a direct path over the local machine).
+    end = time.time() + 20
+    while time.time() < end:
+        sa, sb = room_status(a), room_status(b)
+        def sees(s: dict | None) -> bool:
+            return bool(s) and sum(1 for m in s["members"] if m["connected"]) >= 1
+        if sees(sa) and sees(sb):
+            paths = sorted({r.get("path", "?") for r in sa.get("routes", [])})
+            say(f"pair is up in room {room[:12]}: {len(sa['members'])} members, path {', '.join(paths) or '?'}")
+            return envs
+        time.sleep(0.3)
+    die("the two profiles are in the room but do not see each other connected after 20 s; logs in "
+        f"{PROFILES}/{{a,b}}/state/prim/session")
+
+
+def client_log_path(env: dict) -> Path:
+    """Where a client's output goes: next to its profile's events.jsonl, else prim-try's state dir."""
+    ev = env.get("PRIM_EVENT_LOG")
+    if ev:
+        return Path(ev).parent / "client.log"
+    return PROFILES.parent / "client.log"
+
+
+class LoggedClient:
+    """A client whose stdout and stderr go both to this terminal and to a log file (the previous
+    run's log is kept as client.log.1), and whose exit code is written at the end of the log and,
+    for a profile, to its events.jsonl. A client that quits at once is then diagnosable."""
+
+    def __init__(self, cmd: list[str], cwd: Path, env: dict, xr: bool):
+        self.log = client_log_path(env)
+        self.log.parent.mkdir(parents=True, exist_ok=True)
+        if self.log.exists():
+            self.log.replace(self.log.with_name(self.log.name + ".1"))
+        self.env, self.xr = env, xr
+        self.f = open(self.log, "ab", buffering=0)
+        self.f.write((f"# prim-try {time.strftime('%Y-%m-%d %H:%M:%S %z')} xr={int(xr)} "
+                      f"XR_RUNTIME_JSON={env.get('XR_RUNTIME_JSON', '')}\n# {' '.join(cmd)}\n").encode())
+        self.p = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        self.t = threading.Thread(target=self._copy, daemon=True)
+        self.t.start()
+
+    def _copy(self) -> None:
+        fd = self.p.stdout.fileno()
+        while chunk := os.read(fd, 65536):
+            self.f.write(chunk)
+            try:
+                sys.stderr.buffer.write(chunk)
+                sys.stderr.buffer.flush()
+            except OSError:
+                pass
+
+    def terminate(self) -> None:
+        self.p.terminate()
+
+    def wait(self) -> int:
+        try:
+            code = self.p.wait()
+        except KeyboardInterrupt:
+            self.p.terminate()
+            code = self.p.wait()
+        self.t.join(timeout=5)
+        self.f.write(f"# exit {code}\n".encode())
+        self.f.close()
+        ev = self.env.get("PRIM_EVENT_LOG")
+        if ev:
+            rec = {"ev": "client_exit", "src": "prim-try", "code": code, "xr": self.xr,
+                   "t_unix_ms": int(time.time() * 1000), "log": str(self.log)}
+            try:
+                with open(ev, "a") as f:
+                    f.write(json.dumps(rec) + "\n")
+            except OSError:
+                pass
+        if code != 0:
+            say(f"the client exited with code {code}{' (3: VR was asked for but OpenXR did not start)' if code == 3 else ''}; "
+                f"its output is in {self.log}")
+        return code
+
+
+def client_cmd(build: Path, env: dict, xr: bool, rest: list[str]) -> list[str]:
+    """A VR client goes through the commit's tools/run-client --xr when it has one. A desktop client
+    starts the engine directly with `--xr-mode off`: the project enables OpenXR, so a desktop window
+    would otherwise open its own session on the headset's runtime, and under `--pair --xr` that
+    second session can take the headset's focus from the VR client. stage() and env_for() already
+    did what run-client does before it starts the engine."""
+    # Only for a bundle from before `prim open`: a directly started engine is a dev run that may
+    # start the session it attaches to. Everything else goes through session_open_cmd.
+    env["PRIM_DEV_ENSURE_SESSION"] = "1"
+    runner = build / "tools/run-client"
+    if xr and runner.exists():
+        return [str(runner), "--xr", "--", *rest]
+    mode = ["--require-xr"] if xr else ["--desktop"]
+    return [env["PRIM_GODOT"], *([] if xr else ["--xr-mode", "off"]), "--path", "client", "--", *mode, *rest]
+
+
+def bundle_has_open(build: Path) -> bool:
+    """Decided from the bundle's own files, not from running its binary: its run-client uses
+    `prim open` from the commit that introduced it. Only a run-client that is read and does not
+    use it identifies a bundle from before `prim open` (False, the dev fallback). One that is
+    missing or unreadable says nothing, so this fails closed: no bare engine."""
+    runner = build / "tools/run-client"
+    try:
+        text = runner.read_text()
+    except OSError as e:
+        die(f"cannot tell whether this bundle has `prim open` ({runner}: {e}); not starting a bare engine")
+    return "open --wait" in text
+
+
+def session_open_cmd(build: Path, env: dict, rest: list[str], xr: bool = False) -> list[str] | None:
+    """`prim open` with the engine command, or None when this bundle's prim predates it. Every
+    mode (desktop, VR, each --pair profile) goes through it: the session starts the window and the
+    window never starts a session. A VR window asks for OpenXR (`--require-xr`) and leaves the
+    project's OpenXR on; a desktop one turns it off so it never opens a session on the headset."""
+    prim = env["PRIM_BIN"]
+    if not bundle_has_open(build):
+        return None  # a bundle from before `prim open`: the dev fallback is for this case only
+    p = subprocess.run([prim, "open", "--help"], text=True, capture_output=True)
+    if "prim open" not in p.stderr:
+        # The bundle says it has `prim open` and its binary does not answer: fail closed. Falling
+        # back to a bare engine here would start the product the way it must no longer start.
+        die(f"this bundle has `prim open` but `{prim} open --help` did not answer (exit {p.returncode}); not starting a bare engine")
+    engine_args = ["--path", "client", "--", "--require-xr", *rest] if xr else ["--xr-mode", "off", "--path", "client", "--", "--desktop", *rest]
+    return [prim, "open", "--wait", "--client", env["PRIM_GODOT"], "--client-cwd", str(build),
+            *[f"--client-arg={x}" for x in engine_args]]
+
+
+def launch_client(build: Path, env: dict, xr: bool, rest: list[str]) -> LoggedClient:
+    # Through `prim open`; only a bundle that predates it falls back to a directly started engine.
+    return LoggedClient(session_open_cmd(build, env, rest, xr) or client_cmd(build, env, xr, rest), build, env, xr)
+
+
+def pair(build: Path, env: dict, a) -> int:
+    envs = pair_up(build, env, a.voice, a.fresh)
+    stage(build, env)
+    if not env.get("DISPLAY") and not env.get("WAYLAND_DISPLAY") and Path("/tmp/.X11-unix/X0").exists():
+        for e in envs.values():
+            e["DISPLAY"] = ":0"
+    for i, e in enumerate(envs.values()):
+        e.setdefault("PRIM_SPAWN_X", ("-0.9", "0.9")[i % 2])  # start side by side, not inside each other
+    if a.check:
+        return pair_check(build, envs)
+    procs = []
+    for i, n in enumerate(PAIR):
+        say(f"opening {n} ({envs[n]['PRIM_NAME']}){' in the headset' if a.xr and i == 0 else ''}")
+        # `--keep-session` is on this window's command line, not in the session's environment: a
+        # later `--profile` relaunch (a new window) does not inherit it.
+        procs.append(launch_client(build, envs[n], a.xr and i == 0, [*a.rest, "--keep-session"]))
+    say("close a window and its session stays; `prim-try --pair` reopens it. "
+        "`prim-try --pair --stop` ends both.")
+    codes = []
+    try:
+        for p in procs:
+            codes.append(p.wait())
+    except KeyboardInterrupt:
+        for p in procs:
+            p.terminate()
+    return next((c for c in codes if c), 0)
+
+
+def pair_check(build: Path, envs: dict[str, dict]) -> int:
+    """Headless: each client attaches to its own profile's session and must see the other."""
+    out = PROFILES / "check"
+    shutil.rmtree(out, ignore_errors=True)
+    out.mkdir(parents=True)
+    procs = {}
+    # Commits with desktop movement: a walks (strafes) the whole time, and b must see it move.
+    walks = (build / "client/desktop_move.gd").exists()
+    for n in PAIR:
+        cmd = [envs[n]["PRIM_GODOT"], "--headless", "--path", "client", "--",
+               "--desktop", "--verify", "--hold", "6", "--report", str(out / f"{n}.json")]
+        if walks and n == PAIR[0]:
+            cmd += ["--walk", "60"]
+        procs[n] = subprocess.Popen(cmd, cwd=build, env=envs[n], stdout=open(out / f"{n}.log", "w"),
+                                    stderr=subprocess.STDOUT)
+    ok = True
+    for n, p in procs.items():
+        try:
+            p.wait(timeout=90)
+        except subprocess.TimeoutExpired:
+            p.kill()
+        try:
+            rep = json.loads((out / f"{n}.json").read_text())
+        except (OSError, ValueError):
+            print(f"  FAIL {n}: no report (log {out / f'{n}.log'})")
+            ok = False
+            continue
+        for c in rep["checks"]:
+            # The verify oracles were written for a moving bot. Only a walks (when the
+            # commit can); a still client is not a failure.
+            name = c["name"]
+            # A walking peer trails its newest pose by design (interpolation, up to 0.35 s),
+            # so the 10 cm "follows" bound is for still peers only.
+            if walks and n == PAIR[1] and "follows pose" in name:
+                continue
+            if "moves" in name:
+                if not (walks and n == PAIR[1]):
+                    continue
+                name = f"sees {PAIR[0]} walking (last 3 s)"
+            print(f"  {'ok  ' if c['pass'] else 'FAIL'} {n}: {name}")
+            ok = ok and c["pass"]
+    for n in PAIR:
+        st = room_status(envs[n])
+        alive = bool(st and st.get("lifecycle") == "open")
+        print(f"  {'ok  ' if alive else 'FAIL'} {n}: session still in the room after its client quit")
+        ok = ok and alive
+    print("  not checked: a real window, input, voice, a headset")
+    return 0 if ok else 1
+
+
+def prune(keep: int, current: Path | None) -> None:
+    builds = sorted((b for b in BUILDS.iterdir() if (b / ".complete").exists()),
+                    key=lambda b: b.stat().st_mtime, reverse=True)
+    running = {exe for _, exe, _ in all_sessions()}
+    for b in builds[keep:]:
+        if b == current or any(e.startswith(str(b) + "/") for e in running):
+            continue
+        shutil.rmtree(b, ignore_errors=True)
+    for stale in BUILDS.glob(".*"):
+        if stale.is_dir() and time.time() - stale.stat().st_mtime > 3600:
+            shutil.rmtree(stale, ignore_errors=True)
+
+
+def listing() -> int:
+    if not BUILDS.exists():
+        print("nothing cached")
+        return 0
+    for b in sorted(BUILDS.iterdir(), key=lambda b: b.stat().st_mtime, reverse=True):
+        if not (b / ".complete").exists():
+            continue
+        local = json.loads((b / "prim-try-local.json").read_text())
+        m = manifest(b)
+        print(f"{b.name}  {local['ref']:<32} fetched {local['fetched']}  built {m['built']}")
+    return 0
+
+
+def main() -> int:
+    argv = sys.argv[1:]
+    rest: list[str] = []
+    if "--" in argv:
+        i = argv.index("--")
+        argv, rest = argv[:i], argv[i + 1:]
+    ap = argparse.ArgumentParser(prog="prim-try", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("ref", nargs="?", default="main")
+    ap.add_argument("--xr", action="store_true")
+    ap.add_argument("--tool")
+    ap.add_argument("--check", action="store_true")
+    ap.add_argument("--fetch", action="store_true")
+    ap.add_argument("--list", action="store_true")
+    ap.add_argument("--mirror", action="store_true")
+    ap.add_argument("--keep", type=int, default=5)
+    ap.add_argument("--pair", action="store_true")
+    ap.add_argument("--profile")
+    ap.add_argument("--ctl", metavar="PROFILE", help="run `prim ctl ARGS` (after --) for this profile's session")
+    ap.add_argument("--fresh", action="store_true")
+    ap.add_argument("--stop", action="store_true")
+    ap.add_argument("--voice", choices=["a", "b", "both", "none"], default="a")
+    a = ap.parse_args(argv)
+    a.rest = rest
+    settle_xr_runtime()
+    if a.list:
+        return listing()
+    if a.stop:
+        names = list(PAIR) if a.pair else [a.profile] if a.profile else []
+        if not names:
+            die("--stop goes with --pair or --profile NAME")
+        for n in names:
+            stop_profile(n)
+        return 0
+    if a.profile and a.pair:
+        die("--profile and --pair do not go together")
+    if a.ctl and (a.pair or a.profile or a.tool):
+        die("--ctl NAME goes alone (NAME is the profile: a or b for --pair, or the one you passed to --profile)")
+    if a.ctl and not rest:
+        die("--ctl NAME needs the `prim ctl` words after --, e.g.:  prim-try main --ctl a -- session status")
+    for name in (a.profile, a.ctl):
+        if name and not name.replace("-", "").replace("_", "").isalnum():
+            die("a profile name is letters, digits, - and _")
+    if a.profile and not a.profile.replace("-", "").replace("_", "").isalnum():
+        die("a profile name is letters, digits, - and _")
+    for tool in ("gh", "nix-store"):
+        if not shutil.which(tool):
+            die(f"`{tool}` is not on PATH")
+
+    sha, repo, matched = resolve(a.ref, a.mirror)
+    build = fetch(sha, repo, matched)
+    prune(max(a.keep, 1), build)
+    say(f"{matched} = {sha[:12]} in {build}")
+    if a.fetch:
+        return 0
+    if a.check and not a.pair:
+        return check(build)
+
+    env = env_for(build)
+    if a.xr and not a.tool and not a.ctl:
+        problem = xr_runtime_problem(Path(env["PRIM_GODOT"]))
+        if problem:
+            die(f"refusing --xr: {problem}")
+        plan = xr_loader_plan(Path(env["PRIM_GODOT"]))
+        if plan:
+            say(xr_loader_note(Path(env["PRIM_GODOT"])))
+            env["PRIM_GODOT"] = str(write_engine_wrapper(build, Path(env["PRIM_GODOT"]), plan))
+    if a.ctl:
+        # The bundle's own prim, on that profile's socket: what `prim ctl` needs, with nothing to look up.
+        env = profile_env(env, a.ctl)
+        prim = env["PRIM_BIN"]
+        os.execve(prim, [prim, "ctl", "--socket", env["PRIM_SOCKET"], *rest], env)
+    if a.pair:
+        return pair(build, env, a)
+    socket = None
+    if a.profile:
+        env = profile_env(env, a.profile)
+        socket = Path(env["PRIM_SOCKET"])
+        say(f"profile {a.profile}: {PROFILES / a.profile}, name {env['PRIM_NAME']}")
+    if a.tool:
+        tool = build / "tools" / a.tool
+        if not os.access(tool, os.X_OK):
+            die(f"this commit has no executable tools/{a.tool}")
+        stage(build, env)
+        os.chdir(build)
+        os.execve(tool, [str(tool), *rest], env)
+    stop_stale_sessions(build, socket)
+    stage(build, env)
+    os.chdir(build)
+    if not env.get("DISPLAY") and not env.get("WAYLAND_DISPLAY") and Path("/tmp/.X11-unix/X0").exists():
+        env["DISPLAY"] = ":0"
+    if not a.xr:
+        # A desktop window is the session's child: it shows the tray icon, close hides the window,
+        # Quit in the tray ends everything. Commits from before the tray round have no `prim open`.
+        cmd = session_open_cmd(build, env, rest)
+        if cmd:
+            os.execve(cmd[0], cmd, env)
+    # VR (and the fallback for old bundles): logged, so a client that quits at once is diagnosable.
+    return launch_client(build, env, a.xr, rest).wait()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# Check a signed Velopack channel feed the way the Prim updater does.
+#   tools/verify-feed PACK_ID CHANNEL FEED_JSON PUBKEY_FILE [PUBKEY_FILE ...]
+# FEED_JSON.sig must hold the detached signature. Each PUBKEY_FILE is an OpenSSH public key file
+# (the same lines baked into the build). Passes when any one key verifies the signature in the
+# namespace prim-release:PACK_ID:CHANNEL. Exit 0 on a good signature, 1 otherwise.
+set -euo pipefail
+if [[ $# -lt 4 ]]; then
+    echo "usage: $0 PACK_ID CHANNEL FEED_JSON PUBKEY_FILE [PUBKEY_FILE ...]" >&2; exit 2
+fi
+PACK=$1 CHANNEL=$2 FEED=$3; shift 3
+re='^[A-Za-z0-9._-]+$'
+[[ $PACK =~ $re && $CHANNEL =~ $re ]] || { echo "pack id and channel may only use letters, digits and ._-" >&2; exit 2; }
+[[ $(basename -- "$FEED") == "releases.$CHANNEL.json" ]] || { echo "the feed file must be named releases.$CHANNEL.json for channel $CHANNEL (got $(basename -- "$FEED"))" >&2; exit 2; }
+[[ -f $FEED && -f $FEED.sig ]] || { echo "need $FEED and $FEED.sig" >&2; exit 1; }
+NS="prim-release:$PACK:$CHANNEL"
+tmp=$(mktemp); trap 'rm -f "$tmp"' EXIT
+for k in "$@"; do
+    # allowed_signers: any principal, this namespace only, the key's "type base64" fields.
+    while read -r type blob _; do
+        [[ -z $type || $type == \#* ]] && continue
+        printf '* namespaces="%s" %s %s\n' "$NS" "$type" "$blob" >> "$tmp"
+    done < "$k"
+done
+[[ -s $tmp ]] || { echo "no usable keys" >&2; exit 1; }
+if ssh-keygen -Y verify -f "$tmp" -I any -n "$NS" -s "$FEED.sig" < "$FEED" >/dev/null 2>&1; then
+    echo "good signature for $NS"
+else
+    # sk keys need the user-presence flag to count; ssh-keygen needs -Overify-required for the
+    # opposite. Report plainly.
+    echo "BAD signature for $NS" >&2; exit 1
+fi

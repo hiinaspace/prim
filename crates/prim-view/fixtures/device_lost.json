@@ -1,0 +1,120 @@
+{
+ "name": "device_lost",
+ "title": "A saved headset is unplugged: voice uses the default and says so",
+ "source": "synthesized from the shape of the audio-state.json voice writes (crates/prim-voice/src/devstate.rs); tools/test-voice-devices.py exercises the real writer",
+ "frames": [
+  {
+   "t_ms": 0,
+   "ok": true,
+   "voice": {
+    "running": true,
+    "wanted": true,
+    "mic": false,
+    "deaf": false,
+    "state": "running",
+    "detail": "",
+    "pid": 4242,
+    "starts": 1,
+    "audio_open": true,
+    "audio_error": "",
+    "phase": "ready",
+    "audio": {
+     "inputs": [
+      {
+       "id": "usb",
+       "name": "USB microphone",
+       "default": true
+      },
+      {
+       "id": "built-in",
+       "name": "Built-in microphone",
+       "default": false
+      }
+     ],
+     "outputs": [
+      {
+       "id": "hp",
+       "name": "Headphones",
+       "default": true
+      },
+      {
+       "id": "spk",
+       "name": "Speakers",
+       "default": false
+      }
+     ],
+     "input": {
+      "selected": "gone-headset",
+      "active": "USB microphone"
+     },
+     "output": {
+      "selected": "hp",
+      "active": "Headphones"
+     },
+     "voice_cdb": 0,
+     "people": {},
+     "notice": "",
+     "seq": 0
+    }
+   }
+  },
+  {
+   "t_ms": 1500,
+   "ok": true,
+   "voice": {
+    "running": true,
+    "wanted": true,
+    "mic": false,
+    "deaf": false,
+    "state": "running",
+    "detail": "",
+    "pid": 4242,
+    "starts": 1,
+    "audio_open": true,
+    "audio_error": "",
+    "phase": "ready",
+    "audio": {
+     "inputs": [
+      {
+       "id": "usb",
+       "name": "USB microphone",
+       "default": true
+      },
+      {
+       "id": "built-in",
+       "name": "Built-in microphone",
+       "default": false
+      }
+     ],
+     "outputs": [
+      {
+       "id": "hp",
+       "name": "Headphones",
+       "default": true
+      },
+      {
+       "id": "spk",
+       "name": "Speakers",
+       "default": false
+      }
+     ],
+     "input": {
+      "selected": "gone-headset",
+      "active": "USB microphone"
+     },
+     "output": {
+      "selected": "hp",
+      "active": "Headphones"
+     },
+     "voice_cdb": 0,
+     "people": {},
+     "notice": "Gone Headset Mic is not connected; using the system default microphone",
+     "seq": 0
+    }
+   }
+  }
+ ],
+ "phases": [
+  "ready"
+ ]
+}

@@ -59,7 +59,7 @@ func _initialize() -> void:
 	check(not PrimPlayback.valid_snapshot(malformed), "malformed live intent rejected")
 	malformed.live = true
 	check(PrimPlayback.valid_snapshot(malformed), "boolean live snapshot accepted")
-	check(PrimPlayback.is_remote_source("rtsp://c.hiina.space/test") and not PrimPlayback.is_remote_source("file:///etc/passwd"), "network source allowlist admits RTSP but not local-file URLs")
+	check(PrimPlayback.is_remote_source("rtsp://example.com/test") and not PrimPlayback.is_remote_source("file:///etc/passwd"), "network source allowlist admits RTSP but not local-file URLs")
 	playback.local_only = false
 	playback.sample.clear()
 	playback.session.host = true

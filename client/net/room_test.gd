@@ -33,6 +33,7 @@ func run(main, r: String, d: String) -> void:
 	app = main
 	session = main.session
 	menu = main.menu
+	menu.set_open(true) # the Room page's controls exist while the menu is open
 	role = r
 	dir = d
 	_go.call_deferred()
@@ -86,6 +87,7 @@ func _go() -> void:
 		"reattach1": await _reattach1()
 		"reattach2": await _reattach2()
 		"closer": await _closer()
+		"hider": await _hider()
 		"host": await _host()
 		"guest": await _guest()
 		"forged", "forgedsig", "replay", "expired": await _intruder()
@@ -165,6 +167,42 @@ func _closer() -> void:
 	_drop("closer.json", {"tray_live": session.tray_live})
 	session.on_close_request()
 	await get_tree().create_timer(30.0).timeout
+
+
+## Round T1: with a tray live, the window's close ends this engine (the session and voice stay).
+## The driver's Show then starts a new engine with this same role: it finds the room already up,
+## says so, and then closes on command (`close-now` once, `close-twice` twice in the same frame).
+func _hider() -> void:
+	await _wait(func(): return session.phase == "choose" or session.phase == "in_room", 20.0)
+	if session.phase == "in_room":
+		await _wait(func(): return session.me != "", 20.0)
+		await get_tree().create_timer(1.5).timeout
+		_drop("shown.json", {"phase": session.phase, "me": session.me, "room": session.room_name, "tray_live": session.tray_live})
+		await _wait_close_commands()
+		return
+	menu.name_edit.text = "Hider"
+	menu.host_button.pressed.emit()
+	await _wait(func(): return session.phase == "in_room" and session.me != "", 40.0)
+	await _wait(func(): return session.voice.get("running", false), 30.0)
+	session.set_mic(true)
+	await _wait(func(): return session.voice.get("mic", false) and session.tray_live, 30.0)
+	_drop("hider.json", {"tray_live": session.tray_live, "me": session.me, "room": session.room_name})
+	await get_tree().create_timer(3.0).timeout # the driver reads this window's pid from the session first
+	session.on_close_request()
+	await get_tree().create_timer(30.0).timeout
+
+
+func _wait_close_commands() -> void:
+	var until := Time.get_ticks_msec() + 60000
+	while Time.get_ticks_msec() < until and is_inside_tree():
+		if FileAccess.file_exists(_file("close-twice")):
+			DirAccess.remove_absolute(_file("close-twice"))
+			session.on_close_request()
+			session.on_close_request()
+		elif FileAccess.file_exists(_file("close-now")):
+			DirAccess.remove_absolute(_file("close-now"))
+			session.on_close_request()
+		await get_tree().create_timer(0.1).timeout
 
 
 func _host() -> void:

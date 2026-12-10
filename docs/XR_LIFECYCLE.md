@@ -47,6 +47,23 @@ proof, not a feature of this scene-session change.
    `docs/BETA_PLAYBACK_FOLLOWUP_PLAN.md`. With a friend, toggle modes during a movie
    and conversation; record any audible gap, pose jump or reconnect.
 
+## Engine glibc
+
+An engine from the nix store runs on that store's glibc, and the OpenXR loader `dlopen`s the host's
+runtime (WiVRn, Monado) into the same process. If the runtime was built against a newer glibc than
+the engine's, the load fails (`version GLIBC_2.43 not found`), Godot logs "OpenXR was requested but
+failed to start" and, before `--require-xr`, silently ran as a desktop window.
+
+The rule: the engine's glibc must be at least the host runtime's. So the engine is built from the root
+flake's nixpkgs (`build-support/godot/engine.nix`, the one expression `tools/build-godot.sh` and the
+try workflow share), and bumping that nixpkgs is what moves the engine to a newer glibc. When a host
+upgrades past the engine, the fix is a bump and a rebuild.
+
+Guards: `prim-try --xr` refuses, and `prim-try --check` fails, when the active runtime
+(`XR_RUNTIME_JSON`, then `~/.config` and `/etc/xdg` `openxr/1/active_runtime.json`) needs a newer
+glibc than the engine's libc defines (`tools/test-prim-try-xr.py`). `tools/run-client --xr` and
+`prim-try --xr` pass `--require-xr`, so the client exits 3 with the reason when OpenXR fails to start.
+
 ## Engine boundary
 
 `build-support/godot/default.nix` adds the restartable OpenXR and stereo re-entry patches

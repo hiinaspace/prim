@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# Sign a Velopack channel feed for the Prim updater.
+#   tools/sign-feed PACK_ID CHANNEL FEED_JSON [KEY]
+# Writes FEED_JSON.sig, a detached sshsig made by `ssh-keygen -Y sign` in the namespace
+# prim-release:PACK_ID:CHANNEL, so the signature is valid for that pack and channel only.
+# KEY is a private key file, or a public key file to sign through ssh-agent (a hardware sk key works
+# through ssh-agent or by naming its key handle file). With no KEY the agent's first key is used.
+# Publish the packages first, then the feed, then the .sig.
+set -euo pipefail
+if [[ $# -lt 3 || $# -gt 4 ]]; then
+    echo "usage: $0 PACK_ID CHANNEL FEED_JSON [KEY]" >&2; exit 2
+fi
+PACK=$1 CHANNEL=$2 FEED=$3 KEY=${4:-}
+re='^[A-Za-z0-9._-]+$'
+[[ $PACK =~ $re && $CHANNEL =~ $re ]] || { echo "pack id and channel may only use letters, digits and ._-" >&2; exit 2; }
+[[ -f $FEED ]] || { echo "no such feed: $FEED" >&2; exit 2; }
+[[ $(basename -- "$FEED") == "releases.$CHANNEL.json" ]] || { echo "the feed file must be named releases.$CHANNEL.json for channel $CHANNEL (got $(basename -- "$FEED"))" >&2; exit 2; }
+NS="prim-release:$PACK:$CHANNEL"
+rm -f -- "$FEED.sig"
+if [[ -n $KEY ]]; then
+    ssh-keygen -q -Y sign -f "$KEY" -n "$NS" "$FEED"
+else
+    first=$(ssh-add -L | head -n1) || { echo "no key given and the agent has none" >&2; exit 1; }
+    tmp=$(mktemp); trap 'rm -f "$tmp"' EXIT
+    printf '%s\n' "$first" > "$tmp"
+    ssh-keygen -q -Y sign -f "$tmp" -U -n "$NS" "$FEED"
+fi
+echo "signed $FEED as $NS -> $FEED.sig"

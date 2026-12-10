@@ -51,6 +51,7 @@ and the voice then uses the member's table seat. It does not hold the last posit
 Outputs: OUT/result.json, OUT/probe.jsonl, OUT/bot.log.jsonl, OUT/a.wav, stills, logs.
 """
 import argparse, glob, json, math, os, re, shutil, signal, subprocess, sys, time, wave
+import os as _os; _os.environ.setdefault("PRIM_DEV_ENSURE_SESSION", "1")  # dev harness: the engine may start the session it attaches to
 from pathlib import Path
 import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent))

@@ -12,7 +12,10 @@ pub mod clock;
 pub mod config;
 pub mod control;
 pub mod device;
+pub mod devstate;
+pub mod gains;
 pub mod hist;
+pub mod loopback;
 pub mod mixer;
 pub mod output;
 pub mod poses;
@@ -111,8 +114,14 @@ fn run_client(
     socket: &std::path::Path,
     duration: Option<Duration>,
 ) -> Result<ExitCode> {
-    let mut cfg = Config::from_flags(f)?;
-    let audio = audio::from_flags(f)?;
+    let (mut cfg, audio) = match Config::from_flags(f).and_then(|c| Ok((c, audio::from_flags(f)?))) {
+        Ok(v) => v,
+        Err(e) => {
+            // A usage or configuration error: retrying will not help (exit 2).
+            eprintln!("prim voice: {e:#}");
+            return Ok(ExitCode::from(2));
+        }
+    };
     cfg.audio = Some(audio.clone());
     cfg.rt_socket = Some(socket.to_path_buf());
     if cfg.room_frame && cfg.room_socket.is_none() {
@@ -133,6 +142,10 @@ fn run_client(
                     HandshakeError::Revoked(_) => 4,
                     _ => 1,
                 }));
+            }
+            if let Some(d) = e.chain().find_map(|c| c.downcast_ref::<client::DeviceOpenError>()) {
+                eprintln!("prim voice: audio devices would not open: {d}");
+                return Ok(ExitCode::from(6));
             }
             return Err(e);
         }

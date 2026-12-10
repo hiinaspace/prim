@@ -9,7 +9,7 @@ use anyhow::{bail, Context, Result};
 use prim_room::daemon::{Daemon, DaemonOpts, Start};
 use prim_room::local;
 use prim_room::transport::iroh::{IrohConfig, IrohTransport, RelaySetting};
-use room_core::ids::{Key, RoomId};
+use room_core::ids::Key;
 
 use crate::Args;
 
@@ -26,6 +26,8 @@ options:
   --relay n0|none|URL    relay mode; repeat URL for several relays (default n0)
   --bind IP:PORT         bind one socket instead of the defaults
   --peer-addr KEY=IP:PORT  extra direct address for a member (repeatable)
+  --closed               start reachable by nobody: loopback only, no relay, nothing published.
+                         The first `prim ctl invite` opens it with the other options (found only)
   --dns IP[:PORT]        nameserver to use instead of the system's (also env PRIM_DNS)
 ";
 
@@ -33,17 +35,7 @@ pub async fn run(args: Vec<String>) -> Result<ExitCode> {
     init_tracing();
     let args = Args::parse(
         args,
-        &[
-            "state-dir",
-            "socket",
-            "rt-socket",
-            "rt-clock-offset-us",
-            "relay",
-            "bind",
-            "peer-addr",
-            "meta",
-            "dns",
-        ],
+        prim_room::daemon::ROOM_VALUED,
     )?;
     if args.has("help") || args.positional.is_empty() {
         eprint!("{HELP}");
@@ -53,14 +45,21 @@ pub async fn run(args: Vec<String>) -> Result<ExitCode> {
         .value("socket")
         .map(PathBuf::from)
         .unwrap_or_else(local::default_socket_path);
-    let rt_socket = args
-        .value("rt-socket")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| socket.with_file_name("rt.sock"));
+    // The realtime voice lane is Linux-only so far (round W2 adds the Windows transport).
+    let rt_socket = if cfg!(unix) {
+        Some(args.value("rt-socket").map(PathBuf::from).unwrap_or_else(|| socket.with_file_name("rt.sock")))
+    } else {
+        if args.value("rt-socket").is_some() {
+            eprintln!("prim room: --rt-socket is ignored: the voice lane is not available on Windows yet");
+        }
+        None
+    };
+    let target = prim_room::daemon::target_from_args(&args.0)?;
     let mut opts = DaemonOpts {
-        state_dir: args.value("state-dir").map(PathBuf::from),
+        state_dir: target.state_dir,
+        resume_room: target.resume_room,
         socket: Some(socket),
-        rt_socket: Some(rt_socket),
+        rt_socket,
         rt_clock_offset_us: match args.value("rt-clock-offset-us") {
             Some(v) => v.parse().context("--rt-clock-offset-us")?,
             None => 0,
@@ -68,28 +67,7 @@ pub async fn run(args: Vec<String>) -> Result<ExitCode> {
         ..Default::default()
     };
     let rt_socket_shown = opts.rt_socket.clone();
-    let start = match args.positional[0].as_str() {
-        "found" => Start::Found {
-            meta: args.value("meta").unwrap_or("").as_bytes().to_vec(),
-        },
-        "join" => Start::Join(
-            args.positional
-                .get(1)
-                .context("join needs an invite token")?
-                .clone(),
-        ),
-        "resume" => {
-            if opts.state_dir.is_none() {
-                let hex = args
-                    .positional
-                    .get(1)
-                    .context("resume needs a room id (hex)")?;
-                opts.resume_room = Some(RoomId::from_hex(hex).context("bad room id")?);
-            }
-            Start::Resume
-        }
-        other => bail!("unknown mode {other:?} (found, join or resume)"),
-    };
+    let start = target.start;
 
     let mut cfg = IrohConfig::default();
     let relays = args.values("relay");
@@ -123,13 +101,35 @@ pub async fn run(args: Vec<String>) -> Result<ExitCode> {
     }
     *cfg.peer_addrs.lock().unwrap() = peer_addrs;
 
+    let closed = args.has("closed");
+    if closed && !matches!(start, Start::Found { .. }) {
+        bail!("--closed is for `found` only: a joined or resumed room has people to reach");
+    }
     let listen: std::sync::Arc<std::sync::Mutex<Vec<SocketAddr>>> = Default::default();
     let listen2 = listen.clone();
+    // The closed transport is made reachable from the first invite (see `Daemon` `net`).
+    let slot: std::sync::Arc<std::sync::Mutex<Option<IrohTransport>>> = Default::default();
+    if closed {
+        let slot = slot.clone();
+        opts.net = Some(std::sync::Arc::new(move || {
+            let t = slot.lock().unwrap().clone();
+            Box::pin(async move {
+                match t {
+                    Some(t) => t.make_reachable().await.map_err(|e| e.to_string()),
+                    None => Err("no transport".to_string()),
+                }
+            })
+        }));
+    }
     let mut daemon = Daemon::start(opts, start, move |identity| async move {
-        let t = IrohTransport::bind(identity.secret(), cfg)
-            .await
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let t = if closed {
+            IrohTransport::bind_closed(identity.secret(), cfg).await
+        } else {
+            IrohTransport::bind(identity.secret(), cfg).await
+        }
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
         *listen2.lock().unwrap() = t.bound_sockets();
+        *slot.lock().unwrap() = Some(t.clone());
         Ok(t)
     })
     .await?;
@@ -150,7 +150,7 @@ pub async fn run(args: Vec<String>) -> Result<ExitCode> {
     use std::io::Write;
     let _ = std::io::stdout().flush();
 
-    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let mut term = prim_sys::signals::Terminate::new()?;
     let quit = daemon.quit.clone();
     tokio::select! {
         _ = tokio::signal::ctrl_c() => {}
@@ -159,6 +159,7 @@ pub async fn run(args: Vec<String>) -> Result<ExitCode> {
         _ = daemon.wait() => {}
     }
     daemon.shutdown().await;
+    prim_sys::signals::cleanup_finished();
     Ok(ExitCode::SUCCESS)
 }
 

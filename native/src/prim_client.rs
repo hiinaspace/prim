@@ -8,7 +8,7 @@
 //! Also here: `PrimEvents`, the JSONL event sink for GDScript (see `prim-events`).
 
 use godot::prelude::*;
-use prim_client::transport::UnixTransport;
+use prim_client::transport::LocalTransport;
 use prim_client::wire::{unb64, Event, ReplyJson, UpdateJson};
 use prim_client::chat::Clients;
 use prim_client::room::{Room, RoomOpts};
@@ -170,7 +170,7 @@ impl PrimClient {
         prim_client::paths::room_socket().to_string_lossy().as_ref().into()
     }
 
-    /// Start the worker against a Unix socket. It connects (and reconnects) in the
+    /// Start the worker against the local endpoint (a Unix socket; on Windows an endpoint file). It connects (and reconnects) in the
     /// background; watch `connected`. Empty `path` = the default socket.
     #[func]
     fn connect_to(&mut self, path: GString) -> bool {
@@ -180,24 +180,16 @@ impl PrimClient {
             path.to_string()
         };
         self.room_socket = Some(std::path::PathBuf::from(&p));
-        #[cfg(unix)]
-        {
-            let name = (!self.default_name.is_empty()).then(|| self.default_name.clone());
-            self.room = Some(Room::start(
-                UnixTransport::new(p),
-                RoomOpts {
-                    default_name: name,
-                    chat: true,
-                    repaint: None,
-                },
-            ));
-            true
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = p;
-            false
-        }
+        let name = (!self.default_name.is_empty()).then(|| self.default_name.clone());
+        self.room = Some(Room::start(
+            LocalTransport::new(p),
+            RoomOpts {
+                default_name: name,
+                chat: true,
+                repaint: None,
+            },
+        ));
+        true
     }
 
     #[func]
@@ -419,9 +411,10 @@ impl PrimClient {
     // ---- the session supervisor (`prim session`) -----------------------------------
 
     /// Ask the session to do something, off the main thread: returns an id; the answer
-    /// comes as `session_reply(id, data)`. `op`: ensure (start one if none runs), status,
+    /// comes as `session_reply(id, data)`. `op`: attach (the running session; never starts one), ensure (dev only: start one if none runs), status,
     /// create (arg = room name), join (arg = invite), resume (arg = room id), leave,
-    /// cancel, voice_on, voice_off, mic_on, mic_off, deafen_on, deafen_off, quit.
+    /// cancel, voice_on, voice_off, mic_on, mic_off, deafen_on, deafen_off, show_window, hide_window,
+    /// window_visible / window_hidden (the window reports its own state), quit.
     #[func]
     fn session_request(&mut self, op: GString, arg: GString, extra: PackedStringArray) -> i64 {
         let id = self.next_session_req;
@@ -434,10 +427,26 @@ impl PrimClient {
             .clone()
             .unwrap_or_else(prim_client::paths::room_socket);
         std::thread::spawn(move || {
-            let sc = SessionClient::new(&sock);
+            let mut sc = SessionClient::new(&sock);
+            // A window the session started talks to that session only (refused before a byte is
+            // sent when the socket belongs to another process).
+            sc.expect_pid = std::env::var("PRIM_SESSION_PID").ok().and_then(|p| p.parse().ok());
             let req = match op.as_str() {
+                // Attach to the running session; never start one.
+                "attach" => {
+                    let _ = tx.send((id, sc.status().map_err(|e| e.to_string())));
+                    return;
+                }
+                // Dev only (`PRIM_DEV_ENSURE_SESSION`, see room_session.gd): start one if none runs.
+                // Enforced here, so no script in the engine can start a session by itself.
                 "ensure" => {
-                    let _ = tx.send((id, sc.ensure_running(&sock).map_err(|e| e.to_string())));
+                    let args: Vec<String> = std::env::args().collect();
+                    let r = if may_start_session(|k| std::env::var(k).ok(), &args) {
+                        sc.ensure_running(&sock).map_err(|e| e.to_string())
+                    } else {
+                        Err("this window does not start a Prim session; start Prim with `prim open` (a dev run sets PRIM_DEV_ENSURE_SESSION=1)".to_string())
+                    };
+                    let _ = tx.send((id, r));
                     return;
                 }
                 "status" => SessionRequest::Status,
@@ -452,7 +461,40 @@ impl PrimClient {
                 "mic_off" => SessionRequest::SetMic { on: false },
                 "deafen_on" => SessionRequest::SetDeafen { on: true },
                 "deafen_off" => SessionRequest::SetDeafen { on: false },
+                // The microphone's level meter: `arg` names the requester, one lease each.
+                "monitor_on" => SessionRequest::VoiceMonitor { on: true, who: arg },
+                "monitor_off" => SessionRequest::VoiceMonitor { on: false, who: arg },
+                // The loopback test: `arg` is the seconds ("" = the default).
+                "test_start" => SessionRequest::VoiceTest { seconds: arg.parse().unwrap_or(0), cancel: false, renew: false },
+                "test_cancel" => SessionRequest::VoiceTest { seconds: 0, cancel: true, renew: false },
+                "test_renew" => SessionRequest::VoiceTest { seconds: 0, cancel: false, renew: true },
+                // Devices and gains: `arg` is the device id ("" the system default) or the member's
+                // key; `args[0]` is the gain in hundredths of a dB.
+                "voice_input" | "voice_output" => SessionRequest::VoiceSetting {
+                    what: op.trim_start_matches("voice_").to_string(),
+                    id: (!arg.is_empty()).then_some(arg),
+                    key: None,
+                    cdb: None,
+                },
+                "voice_gain" | "person_gain" => {
+                    let Some(cdb) = args.first().and_then(|s| s.parse::<i32>().ok()) else {
+                        let _ = tx.send((id, Err("a gain needs a number".to_string())));
+                        return;
+                    };
+                    SessionRequest::VoiceSetting {
+                        what: op.clone(),
+                        id: None,
+                        key: (op == "person_gain").then_some(arg),
+                        cdb: Some(cdb),
+                    }
+                }
+                "show_window" => SessionRequest::ShowWindow { launch: None },
+                "hide_window" => SessionRequest::HideWindow,
+                // The window's own state, sent about 5 times a second while it is hidden.
+                "window_visible" => SessionRequest::WindowReport { visible: true },
+                "window_hidden" => SessionRequest::WindowReport { visible: false },
                 "quit" => SessionRequest::Quit,
+                "leave_quit" => SessionRequest::LeaveQuit,
                 other => {
                     let _ = tx.send((id, Err(format!("unknown session op {other:?}"))));
                     return;
@@ -656,5 +698,48 @@ impl PrimEvents {
     #[func]
     fn mono_us() -> i64 {
         prim_events::mono_us() as i64
+    }
+}
+
+
+/// May this engine start a session by itself? Never when a session started it (`prim open`);
+/// otherwise only a dev run that asked for it: `PRIM_DEV_ENSURE_SESSION=1`, `--ensure-session`,
+/// or a test role (`--role`, `--verify`). Mirrors `_may_start_session` in room_session.gd, and this
+/// copy is the one that is enforced.
+pub fn may_start_session(env: impl Fn(&str) -> Option<String>, args: &[String]) -> bool {
+    if env("PRIM_SESSION_CLIENT").as_deref() == Some("1") {
+        return false;
+    }
+    env("PRIM_DEV_ENSURE_SESSION").as_deref() == Some("1")
+        || args.iter().any(|a| matches!(a.as_str(), "--ensure-session" | "--role" | "--verify"))
+}
+
+#[cfg(test)]
+mod session_start_tests {
+    use super::may_start_session;
+
+    fn run(env: &[(&str, &str)], args: &[&str]) -> bool {
+        let e: Vec<(String, String)> = env.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        let a: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        may_start_session(|k| e.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone()), &a)
+    }
+
+    #[test]
+    fn a_bare_engine_never_starts_a_session() {
+        assert!(!run(&[], &["godot", "--path", "client", "--", "--desktop"]));
+        assert!(!run(&[("PRIM_DEV_ENSURE_SESSION", "0")], &[]));
+    }
+
+    #[test]
+    fn only_an_explicit_dev_request_may() {
+        assert!(run(&[("PRIM_DEV_ENSURE_SESSION", "1")], &[]));
+        assert!(run(&[], &["--", "--ensure-session"]));
+        assert!(run(&[], &["--", "--role", "hider"]));
+        assert!(run(&[], &["--", "--verify"]));
+    }
+
+    #[test]
+    fn a_window_a_session_started_never_does_even_with_the_flag_inherited() {
+        assert!(!run(&[("PRIM_SESSION_CLIENT", "1"), ("PRIM_DEV_ENSURE_SESSION", "1")], &["--role", "x"]));
     }
 }

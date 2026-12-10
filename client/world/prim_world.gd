@@ -14,11 +14,39 @@ const RockShader := preload("res://world/rock_shader.gd")
 static var _ext: GLTFDocumentExtension
 
 
-## Returns {root: Node3D, placement: Dictionary}; root is null and placement empty on failure.
-static func load_file(path: String) -> Dictionary:
+## Registers the PRIM_world extension, once. Call it on the main thread before loading on a thread.
+static func ensure_extension() -> void:
 	if _ext == null:
 		_ext = Extension.new()
 		GLTFDocument.register_gltf_document_extension(_ext)
+
+
+## Local catalog options for a loaded world (world_catalog.gd, not part of the glTF): `hide` is node names to hide,
+## `shader_params` is {name: value} set on every ShaderMaterial the world uses (a variant of one file).
+static func apply_options(root: Node, entry: Dictionary) -> void:
+	for n in entry.get("hide", []):
+		var node := root.find_child(str(n), true, false)
+		if node is Node3D:
+			(node as Node3D).visible = false
+	var params: Dictionary = entry.get("shader_params", {})
+	if params.is_empty():
+		return
+	var seen := {}
+	for mi in root.find_children("*", "MeshInstance3D", true, false):
+		var mesh: Mesh = (mi as MeshInstance3D).mesh
+		if mesh == null:
+			continue
+		for i in mesh.get_surface_count():
+			var m := mesh.surface_get_material(i) as ShaderMaterial
+			if m != null and not seen.has(m):
+				seen[m] = true
+				for k in params:
+					m.set_shader_parameter(k, params[k])
+
+
+## Returns {root: Node3D, placement: Dictionary}; root is null and placement empty on failure.
+static func load_file(path: String) -> Dictionary:
+	ensure_extension()
 	var doc := GLTFDocument.new()
 	var state := GLTFState.new()
 	var err := doc.append_from_file(path, state)
@@ -148,6 +176,10 @@ static func _apply(root: Node3D, placement: Dictionary) -> void:
 			e.ssr_fade_in = 0.1
 			e.ssr_fade_out = 2.0
 			e.ssr_depth_tolerance = 0.3
+	if placement.screen != null:
+		var warn := ensure_screen_uvs(root.get_node(placement.screen.path))
+		if warn != "":
+			(placement.warnings as Array).append(warn)
 	if placement.screen != null and placement.screen.get("light") is Dictionary:
 		add_screen_light(root.get_node(placement.screen.path) as Node3D, placement.screen)
 	var shadows := bool(env.get("shadows", true))
@@ -232,6 +264,47 @@ static func _configure_material(m: BaseMaterial3D, cfg, textures: Array) -> void
 		m.clearcoat_enabled = float(cfg.clearcoat) > 0.0
 		m.clearcoat = float(cfg.clearcoat)
 		m.clearcoat_roughness = float(cfg.get("clearcoat_roughness", 0.5))
+
+
+## The screen's mesh needs texture coordinates: the film is a texture on it, and a quad with none samples one texel at (0, 0), so the whole
+## screen shows a single colour (while the screen light, which has its own mapping, shows the moving picture). A surface without UV0 gets
+## the screen's own: u runs left to right and v top to bottom over the surface's extent in the screen plane (local X and Y, the screen
+## faces +Z), the way the greybox quad is authored. Returns a warning text when it had to do this ("" when the mesh was fine).
+static func ensure_screen_uvs(node: Node) -> String:
+	if not node is MeshInstance3D or (node as MeshInstance3D).mesh == null:
+		return ""
+	var mi := node as MeshInstance3D
+	var src: Mesh = mi.mesh
+	var missing := false
+	for i in src.get_surface_count():
+		var tex = src.surface_get_arrays(i)[Mesh.ARRAY_TEX_UV]
+		if not (tex is PackedVector2Array) or (tex as PackedVector2Array).is_empty():
+			missing = true
+	if not missing:
+		return ""
+	var out := ArrayMesh.new()
+	out.resource_name = src.resource_name
+	for i in src.get_surface_count():
+		var arrays: Array = src.surface_get_arrays(i)
+		var tex = arrays[Mesh.ARRAY_TEX_UV]
+		if not (tex is PackedVector2Array) or (tex as PackedVector2Array).is_empty():
+			var verts: PackedVector3Array = arrays[Mesh.ARRAY_VERTEX]
+			var lo := Vector2(INF, INF)
+			var hi := Vector2(-INF, -INF)
+			for v in verts:
+				lo = Vector2(minf(lo.x, v.x), minf(lo.y, v.y))
+				hi = Vector2(maxf(hi.x, v.x), maxf(hi.y, v.y))
+			var span := Vector2(maxf(hi.x - lo.x, 1e-6), maxf(hi.y - lo.y, 1e-6))
+			var uv := PackedVector2Array()
+			uv.resize(verts.size())
+			for j in verts.size():
+				uv[j] = Vector2((verts[j].x - lo.x) / span.x, 1.0 - (verts[j].y - lo.y) / span.y)
+			arrays[Mesh.ARRAY_TEX_UV] = uv
+		out.add_surface_from_arrays(src.surface_get_primitive_type(i), arrays)
+		out.surface_set_material(out.get_surface_count() - 1, src.surface_get_material(i))
+		out.surface_set_name(out.get_surface_count() - 1, src.surface_get_name(i))
+	mi.mesh = out
+	return "screen mesh %s has no texture coordinates; mapped the film over its extent" % mi.name
 
 
 ## Optional `light` on the screen role ({energy, range}): an AreaLight3D the size of the screen, facing the room (the screen quad faces +Z, a

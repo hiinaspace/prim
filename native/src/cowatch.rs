@@ -8,7 +8,7 @@
 //! peers key their clock estimate by writer, so a restarted process must keep its timebase).
 
 use godot::prelude::*;
-use prim_client::transport::UnixTransport;
+use prim_client::transport::LocalTransport;
 use prim_client::{Client, ClientEvent};
 use prim_cowatch::{Config, Cowatch, Event, Notice, PlayerCmd, PlayerReport, PlayerState, UserCommand};
 use prim_cowatch::wire::SourceKind;
@@ -240,7 +240,7 @@ impl PrimCowatch {
     fn start(&mut self, socket: GString, me_hex: GString) -> bool {
         let Some(me) = hex_key(&me_hex.to_string()) else { return false };
         self.stop();
-        let client = Client::start(UnixTransport::new(std::path::Path::new(&socket.to_string())));
+        let client = Client::start(LocalTransport::new(std::path::Path::new(&socket.to_string())));
         let Ok(subs) = host::attach(&client) else { return false };
         self.pre = Some(Pre { client, subs, me });
         self.has_src = false;

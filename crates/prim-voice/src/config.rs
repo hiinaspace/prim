@@ -42,6 +42,7 @@ pub const VALUED_FLAGS: &[&str] = &[
     "levels",
     "seconds",
     "yaw",
+    "audio-state",
 ];
 
 pub const HELP: &str = "\
@@ -57,6 +58,7 @@ options:
   --capture SRC         device (default input) | wav:PATH (looped) | tone:HZ | tone:auto | none
   --skew-ppm N          pace a wav/tone capture N ppm fast (negative: slow)
   --output SINK         device (default output) | wav:PATH | null
+  --audio-state PATH    publish the device lists and gains there (the session reads it)
   --room-socket PATH    room daemon's local socket, for members' avatar poses (default: room.sock beside rt.sock)
   --seat-frame          legacy geometry: talkers on the fixed table around the listener's own seat frame, whatever
                         poses the room has (implied by --seat / --seat-index; the R0 harness)
@@ -75,8 +77,15 @@ options:
   --test-seat-shift     TEST ONLY: a talker with no pose is put on the next member's seat (V1 oracle fault)
   --test-no-fade        TEST ONLY: mute and unmute without the 10 ms fade (clicks)
   --start-muted         start with the microphone muted (change it with `prim ctl voice`)
+  --supervised          a supervisor (`prim session`) owns the user's mute: start muted whatever else
+                        is given, and mute when no controller has spoken for 3 s
   --start-deaf          start deafened (nothing is rendered; the outgoing stream is unaffected)
-  --tray-live           the tracking process is the mute authority: do not mute when it goes away
+  --tray-stdin          the supervising session wrote this process's stdin as a pipe nobody else can
+                        write: a byte 1 about once a second means its tray or window is live. Voice
+                        counts it live only while the last byte was a 1 and arrived within 3 s; end
+                        of file, an error, any other byte or silence means not live (the microphone
+                        then needs a held tracking lease)
+  --tray-live           (debug builds, tests only) count the tray as live without a pipe
   --input-device ID     microphone to use instead of the saved choice or the system default
   --output-device ID    speakers, likewise
   --gain-db N           microphone gain before the encoder and the meter
@@ -165,13 +174,20 @@ pub struct Config {
     /// Start with the microphone muted / the output deafened.
     pub start_muted: bool,
     pub start_deaf: bool,
-    /// The tracking process (the tray) is the mute authority: losing it does not mute.
+    /// A supervisor owns the user's mute: the microphone starts muted whatever else is
+    /// given, and a controller that goes quiet for [`crate::control::LINK_GRACE_US`] mutes it.
+    pub supervised: bool,
+    /// Test-only (debug builds): count the control surface as live without a pipe.
     pub tray_live: bool,
     /// The daemon's rt socket, so the reader can connect again after a lost lease.
     /// None (library tests with a socket pair): a lost lease ends the client.
     pub rt_socket: Option<PathBuf>,
     /// Per-computer audio settings, gain and meter (None in library tests).
     pub audio: Option<Arc<crate::audio::Audio>>,
+    /// Where to publish the device lists and gains for the session (`audio-state.json`).
+    pub audio_state: Option<PathBuf>,
+    /// The supervising session's pipe is this process's stdin (`--tray-stdin`).
+    pub tray_stdin: bool,
 }
 
 impl Default for Config {
@@ -200,9 +216,12 @@ impl Default for Config {
             test_seat_shift: false,
             start_muted: false,
             start_deaf: false,
+            supervised: false,
             tray_live: false,
             rt_socket: None,
             audio: None,
+            audio_state: None,
+            tray_stdin: false,
         }
     }
 }
@@ -299,6 +318,8 @@ impl Config {
         c.test_keep_last_pose = f.has("test-keep-last-pose");
         c.test_seat_shift = f.has("test-seat-shift");
         c.stats_path = f.value("stats").map(PathBuf::from);
+        c.audio_state = f.value("audio-state").map(PathBuf::from);
+        c.tray_stdin = f.has("tray-stdin");
         c.stats_tone = f.has("stats-tone");
         c.dtx = !f.has("no-dtx");
         if let Some(v) = f.value("incarnation") {
@@ -327,7 +348,11 @@ impl Config {
         c.test_no_fade = f.has("test-no-fade");
         c.start_muted = f.has("start-muted");
         c.start_deaf = f.has("start-deaf");
+        c.supervised = f.has("supervised");
         c.tray_live = f.has("tray-live");
+        if c.tray_live && !cfg!(debug_assertions) {
+            bail!("--tray-live is for tests and is not available in this build");
+        }
         if let Some(v) = f.value("min-delay-ms") {
             c.min_delay_ms = Some(v.parse().with_context(|| format!("--min-delay-ms {v:?}"))?);
         }

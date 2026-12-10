@@ -6,8 +6,28 @@ license = "Unlicense"
 publish = false
 description = "The session supervisor (`prim session`): starts and keeps the room daemon and the voice client, and answers create/join/leave/voice requests on session.sock. No GUI; Godot, `prim ctl` and a later tray are its clients."
 
+# Test-only mutants (unoptimised test builds only): each breaks one T1 property so the test that
+# guards it can be seen red. See crates/prim/tests/tray.rs.
+[features]
+mutant-tray-quit-noop = []
+mutant-hide-leaves-room = []
+mutant-window-death-quits = []
+mutant-hide-from-anyone = []
+
 [dependencies]
 anyhow = "1"
 libc = "0.2"
+prim-sys = { path = "../prim-sys" }
 prim-client = { path = "../prim-client" }
+room-core = { path = "../room-core" }
+prim-room = { path = "../prim-room" }
+getrandom = "0.4"
 serde_json = "1"
+
+# The tray: a StatusNotifierItem on D-Bus, pure Rust (no GTK). Linux only for now; Windows has no
+# tray yet and follows the no-tray rule (closing the window quits).
+[target.'cfg(target_os = "linux")'.dependencies]
+ksni = { version = "0.3.8", features = ["blocking"] }
+
+[dev-dependencies]
+proptest = "1"

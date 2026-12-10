@@ -16,3 +16,6 @@ result
 result-*
 launcher/**/bin/
 launcher/**/obj/
+client/bin/windows/
+client/.godot/
+client/override.cfg

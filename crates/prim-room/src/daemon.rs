@@ -1,7 +1,7 @@
 //! Glue: state dir + identity + transport + `Room` + driver + local socket.
 
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
@@ -27,6 +27,104 @@ pub enum Start {
     Resume,
 }
 
+/// What can be known about a start before anything is created or any room given up: a bad token,
+/// a state dir that already holds a room (join, found: "use resume"), a resume with no saved room.
+/// Nothing here depends on another peer. `Daemon::start` runs it, and so does the session before
+/// it lets a join or resume replace the implicit room, so the two cannot disagree.
+pub fn preflight(start: &Start, state_dir: Option<&Path>, resume_room: Option<RoomId>) -> Result<()> {
+    let token = match start {
+        Start::Join(t) => Some(InviteToken::decode(t).map_err(|e| anyhow::anyhow!("bad invite token: {e}"))?),
+        _ => None,
+    };
+    let dir: Option<PathBuf> = match (state_dir, start) {
+        (Some(p), _) => Some(p.to_path_buf()),
+        (None, Start::Found { .. }) => None, // a fresh staging dir
+        (None, Start::Join(_)) => token.as_ref().map(|t| state::room_dir(&t.room)),
+        (None, Start::Resume) => match resume_room {
+            Some(r) => Some(state::room_dir(&r)),
+            None => bail!("resume needs a state dir or a room id"),
+        },
+    };
+    let room_bin = dir.as_ref().map(|d| d.join("room.bin"));
+    let stored = room_bin.as_ref().is_some_and(|p| p.is_file());
+    match start {
+        Start::Found { .. } | Start::Join(_) if stored => {
+            bail!("{} already holds a room; use resume", dir.unwrap().display())
+        }
+        Start::Resume if !stored => bail!("nothing to resume: no room.bin in the state dir"),
+        Start::Resume => {
+            // The daemon decodes the saved room next: one that does not decode cannot be resumed.
+            let room_bin = room_bin.unwrap();
+            let bytes = std::fs::read(&room_bin).context("room.bin")?;
+            let p = Persisted::decode(&bytes).map_err(|e| anyhow::anyhow!("room.bin: {e}"))?;
+            // The same files the daemon reads before it builds the room: a key that is not 32
+            // bytes or a counter that is not 4 cannot be resumed from.
+            let sibling = |n: &str| room_bin.with_file_name(n);
+            let secret = match std::fs::read(sibling("identity.key")) {
+                Ok(b) => <[u8; 32]>::try_from(b.as_slice()).map_err(|_| anyhow::anyhow!("identity.key is not 32 bytes"))?,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => [1u8; 32], // the daemon makes one
+                Err(e) => return Err(anyhow::Error::new(e).context("identity.key")),
+            };
+            let incarnation = match std::fs::read(sibling("incarnation")) {
+                Ok(b) => u32::from_le_bytes(<[u8; 4]>::try_from(b.as_slice()).map_err(|_| anyhow::anyhow!("incarnation is not 4 bytes"))?),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+                Err(e) => return Err(anyhow::Error::new(e).context("incarnation")),
+            };
+            // And the room itself, built the way `Room::resume` will build it (genesis, records,
+            // state), on a throwaway configuration.
+            let config = Config {
+                identity: Identity::from_secret(secret),
+                member_incarnation: incarnation.saturating_add(1),
+                daemon_incarnation: 1,
+                entropy_seed: [0u8; 32],
+                timing: Timing::default(),
+                caps: caps::R0,
+            };
+            Room::resume(config, p, now()).map_err(|e| anyhow::anyhow!("room.bin: {e}"))?;
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// The flags of `prim room` that take a value (the rest are booleans).
+pub const ROOM_VALUED: &[&str] =
+    &["state-dir", "socket", "rt-socket", "rt-clock-offset-us", "relay", "bind", "peer-addr", "meta", "dns"];
+
+/// What a `prim room` argument list (`found|join|resume ...`) asks to start, and where its state
+/// is: parsed once, here, for the daemon and for anyone who must predict what the daemon will say.
+pub struct Target {
+    pub start: Start,
+    pub state_dir: Option<PathBuf>,
+    pub resume_room: Option<RoomId>,
+}
+
+pub fn target_from_args(args: &crate::args::Args) -> Result<Target> {
+    let state_dir = args.value("state-dir").map(PathBuf::from);
+    let mut resume_room = None;
+    let start = match args.positional.first().map(String::as_str) {
+        Some("found") => Start::Found { meta: args.value("meta").unwrap_or("").as_bytes().to_vec() },
+        Some("join") => Start::Join(args.positional.get(1).context("join needs an invite token")?.clone()),
+        Some("resume") => {
+            if state_dir.is_none() {
+                let hex = args.positional.get(1).context("resume needs a room id (hex)")?;
+                resume_room = Some(RoomId::from_hex(hex).context("bad room id")?);
+            }
+            Start::Resume
+        }
+        Some(other) => bail!("unknown mode {other:?} (found, join or resume)"),
+        None => bail!("no mode (found, join or resume)"),
+    };
+    Ok(Target { start, state_dir, resume_room })
+}
+
+/// [`preflight`] for a `prim room` argument list, read the way the daemon reads it.
+pub fn preflight_args(args: Vec<String>) -> Result<()> {
+    let a = crate::args::Args::parse(args, ROOM_VALUED)?;
+    let t = target_from_args(&a)?;
+    preflight(&t.start, t.state_dir.as_deref(), t.resume_room)
+}
+
 pub struct DaemonOpts {
     /// Explicit state dir. Otherwise `$XDG_STATE_HOME/prim/rooms/<room-hex>/`.
     pub state_dir: Option<PathBuf>,
@@ -40,6 +138,9 @@ pub struct DaemonOpts {
     pub rt_socket: Option<PathBuf>,
     /// Fault hook: added to every `received_at_mono_us` the lane hands out.
     pub rt_clock_offset_us: i64,
+    /// Called before an invite is minted, to open a room that listens on loopback only to the
+    /// network. `None`: the transport is reachable from the start.
+    pub net: Option<local::NetSwitch>,
 }
 
 impl Default for DaemonOpts {
@@ -52,6 +153,7 @@ impl Default for DaemonOpts {
             persist_debounce: Duration::from_millis(500),
             rt_socket: None,
             rt_clock_offset_us: 0,
+            net: None,
         }
     }
 }
@@ -98,7 +200,9 @@ impl Daemon {
         F: FnOnce(Identity) -> Fut,
         Fut: Future<Output = Result<T>>,
     {
-        // Parse the token first: it names the room, hence the default state dir.
+        // Everything knowable without creating anything, first.
+        preflight(&start, opts.state_dir.as_deref(), opts.resume_room)?;
+        // Parse the token: it names the room, hence the default state dir.
         let token = match &start {
             Start::Join(t) => {
                 Some(InviteToken::decode(t).map_err(|e| anyhow::anyhow!("bad invite token: {e}"))?)
@@ -198,7 +302,7 @@ impl Daemon {
                 let listener = local::bind(path)
                     .await
                     .with_context(|| path.display().to_string())?;
-                Some(tokio::spawn(local::serve(listener, handle.clone(), rt_shared.clone(), quit.clone())))
+                Some(tokio::spawn(local::serve(listener, handle.clone(), rt_shared.clone(), quit.clone(), opts.net.clone())))
             }
             None => None,
         };
@@ -232,7 +336,7 @@ impl Daemon {
             l.stop();
         }
         if let Some(p) = &self.socket {
-            let _ = std::fs::remove_file(p);
+            let _ = prim_sys::ipc::unlink(p);
         }
     }
 }

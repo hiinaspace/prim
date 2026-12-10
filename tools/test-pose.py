@@ -18,6 +18,7 @@ raised, and a headless Godot on A (client/avatar/pose_test.gd). Scenarios:
 matching check must go red and the run must exit non-zero.
 """
 import argparse, json, math, os, re, shutil, signal, subprocess, sys, time
+import os as _os; _os.environ.setdefault("PRIM_DEV_ENSURE_SESSION", "1")  # dev harness: the engine may start the session it attaches to
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]

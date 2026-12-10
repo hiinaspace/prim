@@ -285,6 +285,10 @@ pub struct GenSync {
     /// stream). The device manager's watchdog reads these.
     pub out_cb_us: AtomicU64,
     pub in_cb_us: AtomicU64,
+    /// The latest stream error (a device that went away), until the next successful open.
+    pub last_error: Mutex<String>,
+    /// Live device switches and the notice about them, see `devstate`.
+    pub switch: crate::devstate::Switch,
 }
 
 pub struct Shared {
@@ -315,9 +319,32 @@ pub struct Shared {
     /// apart add up). The mixer keeps at least this much (plus a quarter) rendered ahead.
     pub out_burst: AtomicUsize,
     pub last_send_us: AtomicU64,
+    /// The loopback test (record, then play back), see `loopback`.
+    pub loopback: crate::loopback::Loopback,
 }
 
 impl Shared {
+    /// Let the loopback test notice a microphone or speakers that will not come up. Called
+    /// by the control thread every turn (at least every 50 ms); cheap while no test runs.
+    pub fn loopback_tick(&self) {
+        use crate::control::dev;
+        use std::sync::atomic::Ordering;
+        if !self.loopback.active() {
+            return;
+        }
+        let inp = self.ctl.audio_in.load(Ordering::SeqCst);
+        let out = self.ctl.audio_out.load(Ordering::SeqCst);
+        let why = self.gen.last_error.lock().unwrap().clone();
+        self.loopback.tick(
+            crate::clock::mono_us(),
+            matches!(inp, dev::FAILED | dev::LOST),
+            self.ctl.wants_output() && out != dev::OPEN,
+            // The requester renews the test's own lease while it waits for the recording.
+            !self.ctl.test_leased(),
+            &why,
+        );
+    }
+
     pub fn stop(&self, why: ExitReason) {
         let mut e = self.exit.lock().unwrap();
         if e.is_none() {

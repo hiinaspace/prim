@@ -200,12 +200,43 @@ fn handle(sh: &Shared, m: RtMsg, read_us: u64, matched: &mut bool) -> Flow {
             mic,
             deaf,
             tray_live,
-        } => sh.send_cmd(crate::control::Cmd::Apply {
-            req,
-            mic,
-            deaf,
-            tray_live,
-        }),
+        } => {
+            // A controller that was silent past its deadline finds the microphone muted, not
+            // renewed behind its back.
+            if sh.ctl.enforce_deadline() {
+                sh.stats.bump("link_mutes");
+                sh.send_cmd(crate::control::Cmd::Announce);
+            }
+            // Whoever controls this client is there (see `control::LINK_GRACE_US`).
+            sh.ctl.last_ctl_us.store(crate::clock::mono_us(), Ordering::SeqCst);
+            sh.send_cmd(if mic.is_none() && deaf.is_none() && tray_live.is_none() {
+                crate::control::Cmd::Query { req }
+            } else {
+                crate::control::Cmd::Apply {
+                    req,
+                    mic,
+                    deaf,
+                    tray_live,
+                }
+            });
+        }
+        RtMsg::VoiceAudioControl { req, monitor, test } => {
+            // A meter or a test is not the controller: it does not renew the deadline, and a
+            // deadline already past is enforced before the request is looked at.
+            if sh.ctl.diagnostic_arrived() {
+                sh.stats.bump("link_mutes");
+                sh.send_cmd(crate::control::Cmd::Announce);
+            }
+            sh.send_cmd(crate::control::Cmd::Audio { req, monitor, test });
+        }
+        RtMsg::VoiceSetting { req, setting } => {
+            // Like a meter request: not the controller, so it does not renew the deadline.
+            if sh.ctl.diagnostic_arrived() {
+                sh.stats.bump("link_mutes");
+                sh.send_cmd(crate::control::Cmd::Announce);
+            }
+            sh.send_cmd(crate::control::Cmd::Setting { req, setting });
+        }
         RtMsg::TrackingLease { held } => tracking_lease(sh, held),
         RtMsg::Revoked { reason } => {
             if sh.cfg.rt_socket.is_some() && reconnectable_revoke(reason) {

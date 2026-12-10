@@ -37,6 +37,27 @@ fn settle_peak(p: &Path, want: f32, within: Duration) -> Result<f32, f32> {
 
 /// The meter shows what is sent: gain is applied before it, the saved gain is picked up
 /// when the process starts, and a change in the settings file moves it while it runs.
+/// A helper process that ends when the test does, however it ends (an assertion unwinding
+/// included): killed and waited for the moment it exists.
+pub struct Reaped(pub std::process::Child);
+impl std::ops::Deref for Reaped {
+    type Target = std::process::Child;
+    fn deref(&self) -> &std::process::Child {
+        &self.0
+    }
+}
+impl std::ops::DerefMut for Reaped {
+    fn deref_mut(&mut self) -> &mut std::process::Child {
+        &mut self.0
+    }
+}
+impl Drop for Reaped {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 #[test]
 fn meter_reads_saved_gain_and_follows_changes() {
     let dir = tempfile::tempdir().unwrap();
@@ -48,6 +69,7 @@ fn meter_reads_saved_gain_and_follows_changes() {
         .env("PRIM_AUDIO_SETTINGS", &cfg)
         .stdout(Stdio::null())
         .spawn()
+        .map(Reaped)
         .unwrap();
     // tone amplitude 0.3, +6 dB is x1.995
     let r = settle_peak(&lv, 0.3 * 1.9953, Duration::from_secs(5));
@@ -74,6 +96,7 @@ fn meter_counts_clipping() {
         .env("PRIM_AUDIO_SETTINGS", &cfg)
         .stdout(Stdio::null())
         .spawn()
+        .map(Reaped)
         .unwrap();
     let t = Instant::now();
     while t.elapsed() < Duration::from_secs(5) && levels(&lv).is_none_or(|r| r.clips == 0) {

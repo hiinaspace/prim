@@ -15,8 +15,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -26,14 +25,13 @@ use room_core::api::{ConnId, LocalCommand, LocalEvent, Update};
 use room_core::frame::{datagram_kind, dgram_kind, Datagram};
 use room_core::ids::Key;
 use room_core::rt::{
-    peer_flags, refuse, report_bits, revoke, Role, RtMsg, RT_MAX_MESSAGE, RT_PROTO,
+    peer_flags, refuse, report_bits, revoke, Role, RtMsg, RT_PROTO,
 };
 use room_core::staterec::{Class, Lifetime, Scope};
 use room_core::voice::{
     voice_state, Fence, IncarnationFence, VoiceEnvelope, VoiceState, VOICE_KEY,
 };
 use serde::{Deserialize, Serialize};
-use tokio::io::unix::AsyncFd;
 use tokio::sync::{mpsc, oneshot, Notify};
 use tokio::time::Instant;
 
@@ -50,7 +48,6 @@ pub const IN_PER_SENDER_MAX: usize = 32;
 pub const IN_MAX_AGE_US: u64 = 100_000;
 /// `max_age_ms` of an outbound voice datagram in the per-peer driver queue.
 pub const OUT_MAX_AGE_MS: u32 = 40;
-const SOCK_BUF: libc::c_int = 64 * 1024;
 const INGRESS_CAP: usize = 1024;
 const HELLO_TIMEOUT: Duration = Duration::from_secs(2);
 const CLOSE_GRACE: Duration = Duration::from_millis(200);
@@ -71,263 +68,37 @@ enum LaneCmd {
         tray_live: Option<bool>,
         reply: oneshot::Sender<Result<VoiceStatusJson, &'static str>>,
     },
+    /// Hold the microphone open for a meter, start or cancel the loopback test.
+    Audio {
+        monitor: Option<bool>,
+        test: room_core::rt::TestOp,
+        reply: oneshot::Sender<Result<VoiceStatusJson, &'static str>>,
+    },
+    /// Change a device choice or a gain in the voice client (its answer is a `VoiceAudio`).
+    Setting {
+        setting: room_core::rt::Setting,
+        reply: oneshot::Sender<Result<VoiceStatusJson, &'static str>>,
+    },
 }
 
 // ---- clock ------------------------------------------------------------------------
 
-/// CLOCK_MONOTONIC in microseconds: the one clock domain shared by the daemon and its
-/// local clients.
+/// Monotonic microseconds: the one clock domain shared by the daemon and its local clients.
 pub fn mono_us() -> u64 {
-    let mut ts = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // SAFETY: `ts` is a valid out-pointer; CLOCK_MONOTONIC always exists on Linux.
-    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
-    ts.tv_sec as u64 * 1_000_000 + ts.tv_nsec as u64 / 1000
+    prim_sys::clock::mono_us()
 }
 
-// ---- SOCK_SEQPACKET ----------------------------------------------------------------
+// ---- socket layer ------------------------------------------------------------------
 
-fn sockaddr_un(path: &Path) -> io::Result<(libc::sockaddr_un, libc::socklen_t)> {
-    use std::os::unix::ffi::OsStrExt;
-    let bytes = path.as_os_str().as_bytes();
-    // SAFETY: sockaddr_un is plain old data; all-zero is a valid value.
-    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
-    if bytes.len() >= addr.sun_path.len() || bytes.contains(&0) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "socket path too long",
-        ));
-    }
-    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
-    for (d, s) in addr.sun_path.iter_mut().zip(bytes) {
-        *d = *s as libc::c_char;
-    }
-    Ok((
-        addr,
-        std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t,
-    ))
-}
+#[cfg(unix)]
+#[path = "rt_seq_unix.rs"]
+mod seq;
+#[cfg(not(unix))]
+#[path = "rt_seq_stub.rs"]
+mod seq;
 
-fn new_seqpacket() -> io::Result<OwnedFd> {
-    // SAFETY: plain syscall; the fd is wrapped immediately.
-    let fd = unsafe {
-        libc::socket(
-            libc::AF_UNIX,
-            libc::SOCK_SEQPACKET | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
-            0,
-        )
-    };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: `fd` is a fresh, owned descriptor.
-    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
-}
-
-fn set_bufs(fd: RawFd) {
-    for opt in [libc::SO_SNDBUF, libc::SO_RCVBUF] {
-        // SAFETY: valid fd, pointer to a c_int of the stated size.
-        unsafe {
-            libc::setsockopt(
-                fd,
-                libc::SOL_SOCKET,
-                opt,
-                &SOCK_BUF as *const _ as *const libc::c_void,
-                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-            );
-        }
-    }
-}
-
-fn raw_recv(fd: RawFd, buf: &mut [u8]) -> io::Result<usize> {
-    // SAFETY: `buf` is valid for `buf.len()` bytes.
-    let n = unsafe {
-        libc::recv(
-            fd,
-            buf.as_mut_ptr() as *mut _,
-            buf.len(),
-            libc::MSG_DONTWAIT,
-        )
-    };
-    if n < 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(n as usize)
-    }
-}
-
-fn raw_send(fd: RawFd, data: &[u8]) -> io::Result<()> {
-    // SAFETY: `data` is valid for `data.len()` bytes.
-    let n = unsafe {
-        libc::send(
-            fd,
-            data.as_ptr() as *const _,
-            data.len(),
-            libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
-        )
-    };
-    if n < 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
-}
-
-/// One connected `SOCK_SEQPACKET` endpoint: one message per packet.
-pub struct SeqSocket {
-    fd: AsyncFd<OwnedFd>,
-}
-
-impl SeqSocket {
-    fn from_fd(fd: OwnedFd) -> io::Result<SeqSocket> {
-        set_bufs(fd.as_raw_fd());
-        // SAFETY: the AsyncFd takes ownership of `fd`; nothing else holds, closes or replaces
-        // that descriptor while it is registered.
-        let fd = unsafe { AsyncFd::register(fd) }?;
-        Ok(SeqSocket { fd })
-    }
-
-    /// Connect to a daemon's `rt.sock` (clients and tests).
-    pub fn connect(path: &Path) -> io::Result<SeqSocket> {
-        let fd = new_seqpacket()?;
-        let (addr, len) = sockaddr_un(path)?;
-        // SAFETY: `addr` is a valid sockaddr_un of length `len`.
-        let r = unsafe { libc::connect(fd.as_raw_fd(), &addr as *const _ as *const _, len) };
-        if r < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        SeqSocket::from_fd(fd)
-    }
-
-    /// The next message; `None` once the peer closed.
-    pub async fn recv_raw(&self) -> io::Result<Option<Vec<u8>>> {
-        let mut buf = vec![0u8; RT_MAX_MESSAGE + 1];
-        loop {
-            let mut g = self.fd.readable().await?;
-            match g.try_io(|f| raw_recv(f.as_raw_fd(), &mut buf)) {
-                Ok(Ok(0)) => return Ok(None),
-                Ok(Ok(n)) => {
-                    buf.truncate(n);
-                    return Ok(Some(buf));
-                }
-                Ok(Err(e)) if e.kind() == io::ErrorKind::ConnectionReset => return Ok(None),
-                Ok(Err(e)) => return Err(e),
-                Err(_would_block) => continue,
-            }
-        }
-    }
-
-    /// The next decoded message. A message that fails to decode is an `InvalidData` error.
-    pub async fn recv_msg(&self) -> io::Result<Option<RtMsg>> {
-        match self.recv_raw().await? {
-            None => Ok(None),
-            Some(b) => RtMsg::decode(&b)
-                .map(Some)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string())),
-        }
-    }
-
-    /// Send one message, waiting while the socket buffer is full.
-    pub async fn send_msg(&self, m: &RtMsg) -> io::Result<()> {
-        let b = m.encode();
-        loop {
-            let mut g = self.fd.writable().await?;
-            match g.try_io(|f| raw_send(f.as_raw_fd(), &b)) {
-                Ok(r) => return r,
-                Err(_would_block) => continue,
-            }
-        }
-    }
-
-    /// Non-blocking send; `Ok(false)` when the buffer is full.
-    pub fn try_send_msg(&self, m: &RtMsg) -> io::Result<bool> {
-        match raw_send(self.fd.as_raw_fd(), &m.encode()) {
-            Ok(()) => Ok(true),
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(false),
-            Err(e) => Err(e),
-        }
-    }
-}
-
-struct SeqListener {
-    fd: AsyncFd<OwnedFd>,
-}
-
-/// Bind (blocking, before the lane thread starts): create the directory (0700), replace
-/// a stale socket file, refuse to steal a live one.
-fn bind_listener(path: &Path) -> io::Result<OwnedFd> {
-    use std::os::unix::fs::PermissionsExt;
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
-    }
-    if path.exists() {
-        if SeqSocket::connect_blocking_probe(path) {
-            return Err(io::Error::new(
-                io::ErrorKind::AddrInUse,
-                format!("a daemon is already listening on {}", path.display()),
-            ));
-        }
-        std::fs::remove_file(path)?;
-    }
-    let fd = new_seqpacket()?;
-    let (addr, len) = sockaddr_un(path)?;
-    // SAFETY: valid fd and sockaddr.
-    if unsafe { libc::bind(fd.as_raw_fd(), &addr as *const _ as *const _, len) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-    // SAFETY: valid fd.
-    if unsafe { libc::listen(fd.as_raw_fd(), 16) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(fd)
-}
-
-impl SeqSocket {
-    fn connect_blocking_probe(path: &Path) -> bool {
-        let Ok(fd) = new_seqpacket() else {
-            return false;
-        };
-        let Ok((addr, len)) = sockaddr_un(path) else {
-            return false;
-        };
-        // SAFETY: valid fd and sockaddr.
-        unsafe { libc::connect(fd.as_raw_fd(), &addr as *const _ as *const _, len) == 0 }
-    }
-}
-
-impl SeqListener {
-    async fn accept(&self) -> io::Result<SeqSocket> {
-        loop {
-            let mut g = self.fd.readable().await?;
-            let r = g.try_io(|f| {
-                // SAFETY: accept4 with null address pointers is allowed.
-                let fd = unsafe {
-                    libc::accept4(
-                        f.as_raw_fd(),
-                        std::ptr::null_mut(),
-                        std::ptr::null_mut(),
-                        libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
-                    )
-                };
-                if fd < 0 {
-                    Err(io::Error::last_os_error())
-                } else {
-                    // SAFETY: fresh descriptor.
-                    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
-                }
-            });
-            match r {
-                Ok(Ok(fd)) => return SeqSocket::from_fd(fd),
-                Ok(Err(e)) => return Err(e),
-                Err(_would_block) => continue,
-            }
-        }
-    }
-}
+pub use seq::SeqSocket;
+use seq::{bind_listener, SeqListener};
 
 // ---- statistics --------------------------------------------------------------------
 
@@ -471,8 +242,65 @@ pub struct VoiceStatusJson {
     /// The client has sent a `VoiceReport` on this session (before it, `muted`/`deaf` are
     /// derived from the wire flags and `tray_live` is false).
     pub reported: bool,
+    /// The client says every audio device its settings need is open (`report_bits::AUDIO_OPEN`).
+    /// False before its first report.
+    #[serde(default)]
+    pub audio_open: bool,
+    /// Why not, in the client's words (empty while open).
+    #[serde(default)]
+    pub audio_error: String,
     /// A `tracking_source` lease is held.
     pub tracking_held: bool,
+    /// The microphone level over the client's last ~50 ms window, in dBFS, measured before
+    /// the mute gate. `null` (absent, not zero) while no microphone stream is delivering
+    /// samples: muted with no meter attached, no device, or before the first report.
+    #[serde(default)]
+    pub mic_level: Option<MicLevelJson>,
+    /// The loopback test (record then play back), as the client reports it.
+    #[serde(default)]
+    pub loopback: LoopbackJson,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct MicLevelJson {
+    pub rms_db: f32,
+    pub peak_db: f32,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct LoopbackJson {
+    /// "idle", "recording", "playing" or "failed".
+    pub state: String,
+    /// Seconds into the phase and how long it is (0 when idle).
+    pub t: f32,
+    pub of: f32,
+    /// Why the last test failed (while `state` is "failed").
+    pub reason: String,
+    /// Set only in the reply to a request that was not taken (a test already runs). It is
+    /// not part of the state: the next report has it empty.
+    pub refused: String,
+}
+
+impl Default for LoopbackJson {
+    fn default() -> Self {
+        LoopbackJson {
+            state: "idle".into(),
+            t: 0.0,
+            of: 0.0,
+            reason: String::new(),
+            refused: String::new(),
+        }
+    }
+}
+
+/// What the voice client last said about its microphone and the loopback test.
+#[derive(Clone, Debug, Default)]
+struct AudioInfo {
+    mic: Option<room_core::rt::MicLevel>,
+    state: u8,
+    t_ds: u16,
+    of_ds: u16,
+    reason: String,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
@@ -692,6 +520,48 @@ impl RtShared {
         }
     }
 
+    /// Hold the voice client's microphone open for a level meter even while muted (`monitor:
+    /// Some(true)`, a lease that lapses in a few seconds unless asked again; `Some(false)`
+    /// ends it), and start or cancel its loopback test. Waits for the client's `VoiceAudio`
+    /// answer like [`RtShared::voice_control`] waits for its report; the reply's
+    /// `loopback.refused` says why a request was not taken. Same errors as `voice_control`.
+    pub async fn voice_audio(
+        &self,
+        monitor: Option<bool>,
+        test: room_core::rt::TestOp,
+    ) -> Result<VoiceStatusJson, &'static str> {
+        let (reply, rx) = oneshot::channel();
+        self.0
+            .lane_tx
+            .send(LaneCmd::Audio { monitor, test, reply })
+            .map_err(|_| "voice_not_running")?;
+        match tokio::time::timeout(VOICE_ACK_TIMEOUT, rx).await {
+            Ok(Ok(r)) => r,
+            Ok(Err(_)) => Err("voice_reconnecting"),
+            Err(_) => Err("voice_no_ack"),
+        }
+    }
+
+    /// Change a device choice or a gain in the voice client and wait for its `VoiceAudio`
+    /// answer; the reply's `loopback.refused` says why a change was not taken (this is the
+    /// same field every `VoiceAudio` answer uses). Same errors as `voice_control`. A device
+    /// change may take a moment: the client answers within 900 ms either way.
+    pub async fn voice_setting(
+        &self,
+        setting: room_core::rt::Setting,
+    ) -> Result<VoiceStatusJson, &'static str> {
+        let (reply, rx) = oneshot::channel();
+        self.0
+            .lane_tx
+            .send(LaneCmd::Setting { setting, reply })
+            .map_err(|_| "voice_not_running")?;
+        match tokio::time::timeout(VOICE_ACK_TIMEOUT * 2, rx).await {
+            Ok(Ok(r)) => r,
+            Ok(Err(_)) => Err("voice_reconnecting"),
+            Err(_) => Err("voice_no_ack"),
+        }
+    }
+
     pub fn snapshot(&self) -> RtJson {
         let s = &self.0;
         let c = &s.counters;
@@ -861,16 +731,14 @@ async fn lane_main(
     shared: RtShared,
     driver: DriverHandle,
     opts: RtOptions,
-    listener_fd: OwnedFd,
+    listener_fd: seq::ListenerFd,
     mut ingress_rx: mpsc::Receiver<Ingress>,
     mut view_rx: mpsc::UnboundedReceiver<()>,
     mut lane_rx: mpsc::UnboundedReceiver<LaneCmd>,
     stop: Arc<Notify>,
 ) {
-    // SAFETY: the AsyncFd takes ownership of `listener_fd`; nothing else holds, closes or
-    // replaces that descriptor while it is registered.
-    let listener = match unsafe { AsyncFd::register(listener_fd) } {
-        Ok(fd) => SeqListener { fd },
+    let listener = match SeqListener::register(listener_fd) {
+        Ok(l) => l,
         Err(e) => {
             tracing::error!("rt listener: {e}");
             return;
@@ -1107,7 +975,23 @@ impl Core {
             },
             tray_live: report.is_some_and(|r| r & report_bits::TRAY_LIVE != 0),
             reported: report.is_some(),
+            audio_open: report.is_some_and(|r| r & report_bits::AUDIO_OPEN != 0),
+            audio_error: report.map(report_bits::audio_reason).unwrap_or("").to_string(),
             tracking_held,
+            mic_level: v.audio.borrow().mic.map(|m| MicLevelJson {
+                rms_db: m.rms_cdb as f32 / 100.0,
+                peak_db: m.peak_cdb as f32 / 100.0,
+            }),
+            loopback: {
+                let a = v.audio.borrow();
+                LoopbackJson {
+                    state: room_core::rt::loopback::name(a.state).into(),
+                    t: a.t_ds as f32 / 10.0,
+                    of: a.of_ds as f32 / 10.0,
+                    reason: a.reason.clone(),
+                    refused: String::new(),
+                }
+            },
         }
     }
 
@@ -1128,6 +1012,42 @@ impl Core {
 
     fn on_lane_cmd(&mut self, cmd: LaneCmd) {
         match cmd {
+            LaneCmd::Audio { monitor, test, reply } => {
+                let Some(v) = self.voice.clone().filter(|v| v.close_by.get().is_none()) else {
+                    let recent = self
+                        .voice_lost_at
+                        .is_some_and(|t| t.elapsed() < VOICE_RECONNECT_GRACE);
+                    let _ = reply.send(Err(if recent {
+                        "voice_reconnecting"
+                    } else {
+                        "voice_not_running"
+                    }));
+                    return;
+                };
+                let req = self.next_voice_req;
+                self.next_voice_req = self.next_voice_req.wrapping_add(1).max(1);
+                v.waiters.borrow_mut().insert(req, reply);
+                v.out.borrow_mut().ctl.push_back(RtMsg::VoiceAudioControl { req, monitor, test });
+                v.wake.notify_one();
+            }
+            LaneCmd::Setting { setting, reply } => {
+                let Some(v) = self.voice.clone().filter(|v| v.close_by.get().is_none()) else {
+                    let recent = self
+                        .voice_lost_at
+                        .is_some_and(|t| t.elapsed() < VOICE_RECONNECT_GRACE);
+                    let _ = reply.send(Err(if recent {
+                        "voice_reconnecting"
+                    } else {
+                        "voice_not_running"
+                    }));
+                    return;
+                };
+                let req = self.next_voice_req;
+                self.next_voice_req = self.next_voice_req.wrapping_add(1).max(1);
+                v.waiters.borrow_mut().insert(req, reply);
+                v.out.borrow_mut().ctl.push_back(RtMsg::VoiceSetting { req, setting });
+                v.wake.notify_one();
+            }
             LaneCmd::Control {
                 mic,
                 deaf,
@@ -1476,6 +1396,25 @@ impl Core {
         self.publish_holders();
     }
 
+    /// What the voice client says about its microphone and the loopback test. Sent before
+    /// every report, and as the answer (`ack`) to a `VoiceAudioControl`.
+    #[allow(clippy::too_many_arguments)]
+    fn on_voice_audio(&mut self, s: &Rc<Session>, ack: u32, info: AudioInfo, refused: String) {
+        if !self.is_holder(s) || s.role != Role::Voice {
+            bump(&self.shared.counters.bad_role);
+            return;
+        }
+        *s.audio.borrow_mut() = info;
+        self.publish_holders();
+        if ack != 0 {
+            if let Some(w) = s.waiters.borrow_mut().remove(&ack) {
+                let mut j = self.voice_json();
+                j.loopback.refused = refused;
+                let _ = w.send(Ok(j));
+            }
+        }
+    }
+
     /// The voice client's own account of what it is doing, after `SetState` (same socket,
     /// so in order). Answers the control request `ack`, if one waits.
     fn on_voice_report(&mut self, s: &Rc<Session>, ack: u32, state: u8) {
@@ -1541,6 +1480,8 @@ struct Session {
     wake: Notify,
     /// Voice: the last `VoiceReport` state, and the control requests waiting for theirs.
     report: Cell<Option<u8>>,
+    /// Voice: the last `VoiceAudio` (microphone level, loopback test).
+    audio: RefCell<AudioInfo>,
     waiters: RefCell<HashMap<u32, oneshot::Sender<Result<VoiceStatusJson, &'static str>>>>,
 }
 
@@ -1573,6 +1514,7 @@ impl Session {
             out: RefCell::new(Out::default()),
             wake: Notify::new(),
             report: Cell::new(None),
+            audio: RefCell::new(AudioInfo::default()),
             waiters: RefCell::new(HashMap::new()),
         }
     }
@@ -1714,18 +1656,18 @@ impl Session {
                 self.wake.notified().await;
                 continue;
             }
-            let mut g = sock.fd.writable().await?;
+            let mut g = sock.writable().await?;
             // The queue may have changed (or aged) while we waited.
             let Some(c) = self.candidate(shared) else {
                 continue;
             };
-            match g.try_io(|f| raw_send(f.as_raw_fd(), &c.bytes)) {
-                Ok(Ok(())) => {
+            match g.try_send(&c.bytes) {
+                Some(Ok(())) => {
                     self.commit(&c, shared);
                     return Ok(c.terminal);
                 }
-                Ok(Err(e)) => return Err(e),
-                Err(_would_block) => continue,
+                Some(Err(e)) => return Err(e),
+                None => continue,
             }
         }
     }
@@ -1809,6 +1751,26 @@ fn on_client_msg(core: &CoreRef, sess: &Rc<Session>, m: RtMsg) {
         } => c.on_pose(sess, source_mono_us, seq, pose),
         RtMsg::SetState { flags, incarnation } => c.on_set_state(sess, flags, incarnation),
         RtMsg::VoiceReport { ack, state } => c.on_voice_report(sess, ack, state),
+        RtMsg::VoiceAudio {
+            ack,
+            mic,
+            state,
+            t_ds,
+            of_ds,
+            reason,
+            refused,
+        } => c.on_voice_audio(
+            sess,
+            ack,
+            AudioInfo {
+                mic,
+                state,
+                t_ds,
+                of_ds,
+                reason,
+            },
+            refused,
+        ),
         RtMsg::Keepalive => {}
         // A second hello, or a daemon-to-client message: ignored (but it renewed the lease).
         _ => bump(&c.shared.counters.decode),

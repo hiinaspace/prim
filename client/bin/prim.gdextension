@@ -5,3 +5,4 @@ reloadable = false
 
 [libraries]
 linux.x86_64 = "res://bin/linux/libprim_native.so"
+windows.x86_64 = "res://bin/windows/prim_native.dll"

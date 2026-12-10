@@ -1,4 +1,5 @@
 @tool
+# Prim: diagnostics print fixed messages only; names, paths and strings from the avatar file never reach the log (they are the owner's).
 extends GLTFDocumentExtension
 
 const vrm_constants_class = preload("../vrm_constants.gd")
@@ -87,7 +88,6 @@ static func _validate_meta(vrm_meta: vrm_meta_class) -> PackedStringArray:
 	var missing: PackedStringArray = []
 	for prop in ["allowed_user_name", "violent_usage", "sexual_usage", "commercial_usage_type", "political_religious_usage", "antisocial_hate_usage", "credit_notation", "allow_redistribution", "modification", "title", "author"]:
 		var val: Variant = vrm_meta.get(prop)
-		print(str(prop) + ":" + str(val))
 		if typeof(val) != TYPE_STRING or val.strip_edges() == "":
 			missing.append(prop)
 	return missing
@@ -193,7 +193,7 @@ func _create_animation(default_values: Dictionary, default_blend_shapes: Diction
 				if smat.next_pass != null:
 					property_path2 = "next_pass:" + property_path1
 			else:
-				printerr("Unknown type for tex transform parameter" + " surface " + node.name + "/" + str(surface_idx))
+				printerr("VRM1: a texture transform bind has a parameter of unknown type")
 		elif mat is BaseMaterial3D:
 			var smat: BaseMaterial3D = mat
 			property_path1 = "uv1_offset"
@@ -248,7 +248,7 @@ func _create_animation(default_values: Dictionary, default_blend_shapes: Diction
 				if matbind["type"] == "outlineColor":
 					property_path = "next_pass:" + property_path
 			else:
-				printerr("Unknown type for parameter " + matbind["type"] + " surface " + node.name + "/" + str(surface_idx))
+				printerr("VRM1: a material bind has a parameter of unknown type")
 		elif mat is BaseMaterial3D:
 			var smat: BaseMaterial3D = mat
 			if matbind["type"] == "color":
@@ -272,13 +272,13 @@ func _create_animation(default_values: Dictionary, default_blend_shapes: Diction
 			push_warning("Morph target bind is null")
 			continue
 		if not node_maybe is ImporterMeshInstance3D:
-			push_warning("Morph target bind is a " + str(node_maybe.get_class()))
+			push_warning("VRM1: a morph target bind points at something that is not a mesh")
 			continue
 		var node: ImporterMeshInstance3D = node_maybe as ImporterMeshInstance3D
 		var nodeMesh: ImporterMesh = node.mesh
 
 		if nodeMesh == null || bind["index"] < 0 || bind["index"] >= nodeMesh.get_blend_shape_count():
-			printerr("Invalid blend shape index in bind " + str(expression) + " for mesh " + str(node.name))
+			printerr("VRM1: an expression bind has an invalid blend shape index")
 			continue
 		var animtrack: int = anim.add_track(Animation.TYPE_BLEND_SHAPE)
 		# nodeMesh.set_blend_shape_name(int(bind["index"]), shape["name"] + "_" + str(bind["index"]))
@@ -613,7 +613,7 @@ func _export_animations(root_node: Node, skel: Skeleton3D, animplayer: Animation
 				morph_target_binds.push_back({"node": gstate.get_node_index(meshinst), "index": gltf_blendshape_idx, "weight": val})
 			elif anim.track_get_type(i) == Animation.TYPE_VALUE:
 				if anim_path.get_subname_count() < 3 or anim_path.get_subname(0) != "mesh" or not anim_path.get_subname(1).begins_with("surface_") or not anim_path.get_subname(1).ends_with("/material"):
-					push_warning("Ignoring unsupported animation value track " + str(anim_path))
+					push_warning("VRM1: ignoring an unsupported animation value track")
 					continue
 				var material_idx = int(anim_path.get_subname(1).split("/")[0].split("_")[1])
 				var gltf_material_idx: int
@@ -638,7 +638,7 @@ func _export_animations(root_node: Node, skel: Skeleton3D, animplayer: Animation
 					}
 					var shader_prop = anim_path.get_subname(2)
 					if not property_mapping.has(shader_prop):
-						push_warning("Unable to serialize color animation " + str(shader_prop) + " for material " + str(gltf_materials[gltf_material_idx].resource_name))
+						push_warning("VRM1: unable to serialize a color animation")
 						continue
 					var material_bind = {"material": gltf_material_idx, "type": property_mapping[shader_prop], "targetValue": [val.r, val.g, val.b, val.a]}
 					material_color_binds.push_back(material_bind)
@@ -856,7 +856,7 @@ static func _validate_humanoid(root_node: Node3D) -> Dictionary:
 			vrm_bone_mapping[human_to_vrm_bone[bone_name]] = bone_name
 	for bone_name in required_bones:
 		if not vrm_bone_mapping.has(bone_name):
-			push_warning("Skeleton " + str(humanoid_skeleton.name) + " missing required humanoid bone " + str(bone_name))
+			push_warning("VRM1: the skeleton is missing a required humanoid bone")
 			return {}
 
 	return vrm_bone_mapping

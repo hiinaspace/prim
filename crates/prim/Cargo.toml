@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 license = "Unlicense"
 publish = false
+build = "build.rs"
 description = "Multi-call binary: prim room (the daemon), prim ctl (its local client) and prim voice (the voice client)"
 
 [[bin]]
@@ -18,6 +19,7 @@ ui = ["prim-ui/gui"]
 [dependencies]
 anyhow = "1"
 prim-client = { path = "../prim-client" }
+prim-sys = { path = "../prim-sys" }
 prim-room = { path = "../prim-room" }
 prim-session = { path = "../prim-session" }
 prim-ui = { path = "../prim-ui", default-features = false }
@@ -27,8 +29,22 @@ room-core = { path = "../room-core" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "time", "net", "io-util"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 serde_json = "1"
+libc = "0.2"
+
+# The installed-copy launcher and updater are unix-only for now.
+[target.'cfg(unix)'.dependencies]
+prim-update = { path = "../prim-update" }
+semver = "1"
+url = "2"
 
 [dev-dependencies]
 tempfile = "3"
-libc = "0.2"
 hound = "3"
+
+# The tray tests play a StatusNotifierWatcher and a tray host on a private bus (tests/tray.rs).
+# Same zbus backend as ksni's (tokio), so the workspace has one.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+zbus = { version = "5", default-features = false, features = ["tokio"] }
+
+[build-dependencies]
+serde_json = "1"

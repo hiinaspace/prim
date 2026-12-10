@@ -12,6 +12,7 @@
 //! voice client reads that frame unless it was started with `--seat-frame`.
 
 use std::io;
+#[cfg(unix)]
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -21,17 +22,10 @@ use std::time::Duration;
 
 use room_core::rt::{Pose, Role, RtMsg, RT_MAX_MESSAGE, RT_PROTO};
 
-/// CLOCK_MONOTONIC in microseconds: the clock the daemon, the voice client and pose stamps
-/// share on one host.
+/// Monotonic microseconds: the clock the daemon, the voice client and pose stamps share on
+/// one host.
 pub fn mono_us() -> u64 {
-    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-    // SAFETY: valid out-pointer; CLOCK_MONOTONIC exists on Linux.
-    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
-    ts.tv_sec as u64 * 1_000_000 + ts.tv_nsec as u64 / 1000
-}
-
-struct Sock {
-    fd: OwnedFd,
+    prim_sys::clock::mono_us()
 }
 
 #[derive(PartialEq, Eq)]
@@ -41,79 +35,110 @@ enum Sent {
     Closed,
 }
 
-impl Sock {
-    fn connect(path: &Path) -> io::Result<Sock> {
-        use std::os::unix::ffi::OsStrExt;
-        let bytes = path.as_os_str().as_bytes();
-        // SAFETY: plain libc calls; the fd is wrapped at once so it cannot leak.
-        unsafe {
-            let fd = libc::socket(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0);
-            if fd < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            let fd = OwnedFd::from_raw_fd(fd);
-            let mut addr: libc::sockaddr_un = std::mem::zeroed();
-            addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
-            if bytes.len() >= addr.sun_path.len() {
-                return Err(io::Error::new(io::ErrorKind::InvalidInput, "socket path too long"));
-            }
-            for (i, b) in bytes.iter().enumerate() {
-                addr.sun_path[i] = *b as libc::c_char;
-            }
-            let len = std::mem::size_of::<libc::sa_family_t>() + bytes.len() + 1;
-            if libc::connect(fd.as_raw_fd(), &addr as *const _ as *const libc::sockaddr, len as libc::socklen_t) < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(Sock { fd })
-        }
+#[cfg(unix)]
+mod sock {
+    use super::*;
+
+    pub struct Sock {
+        fd: OwnedFd,
     }
 
-    fn send(&self, m: &RtMsg) -> Sent {
-        let b = m.encode();
-        // SAFETY: `b` is valid for its length for the call.
-        let r = unsafe {
-            libc::send(self.fd.as_raw_fd(), b.as_ptr() as *const libc::c_void, b.len(), libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL)
-        };
-        if r >= 0 {
-            return Sent::Ok;
+    impl Sock {
+        pub fn connect(path: &Path) -> io::Result<Sock> {
+            use std::os::unix::ffi::OsStrExt;
+            let bytes = path.as_os_str().as_bytes();
+            // SAFETY: plain libc calls; the fd is wrapped at once so it cannot leak.
+            unsafe {
+                let fd = libc::socket(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0);
+                if fd < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                let fd = OwnedFd::from_raw_fd(fd);
+                let mut addr: libc::sockaddr_un = std::mem::zeroed();
+                addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+                if bytes.len() >= addr.sun_path.len() {
+                    return Err(io::Error::new(io::ErrorKind::InvalidInput, "socket path too long"));
+                }
+                for (i, b) in bytes.iter().enumerate() {
+                    addr.sun_path[i] = *b as libc::c_char;
+                }
+                let len = std::mem::size_of::<libc::sa_family_t>() + bytes.len() + 1;
+                if libc::connect(fd.as_raw_fd(), &addr as *const _ as *const libc::sockaddr, len as libc::socklen_t) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(Sock { fd })
+            }
         }
-        match io::Error::last_os_error().kind() {
-            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted => Sent::Full,
-            _ => Sent::Closed,
-        }
-    }
 
-    /// One message within `timeout`; `Ok(None)` is a timeout, a closed peer is an error.
-    fn recv(&self, timeout: Duration) -> io::Result<Option<Vec<u8>>> {
-        let mut pfd = libc::pollfd { fd: self.fd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
-        // SAFETY: one valid pollfd.
-        let n = unsafe { libc::poll(&mut pfd, 1, timeout.as_millis().min(i32::MAX as u128) as i32) };
-        if n < 0 {
-            let e = io::Error::last_os_error();
-            return if e.kind() == io::ErrorKind::Interrupted { Ok(None) } else { Err(e) };
+        pub fn send(&self, m: &RtMsg) -> Sent {
+            let b = m.encode();
+            // SAFETY: `b` is valid for its length for the call.
+            let r = unsafe {
+                libc::send(self.fd.as_raw_fd(), b.as_ptr() as *const libc::c_void, b.len(), libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL)
+            };
+            if r >= 0 {
+                return Sent::Ok;
+            }
+            match io::Error::last_os_error().kind() {
+                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted => Sent::Full,
+                _ => Sent::Closed,
+            }
         }
-        if n == 0 {
-            return Ok(None);
-        }
-        let mut buf = vec![0u8; RT_MAX_MESSAGE + 64];
-        // SAFETY: `buf` is valid for its length.
-        let r = unsafe { libc::recv(self.fd.as_raw_fd(), buf.as_mut_ptr() as *mut libc::c_void, buf.len(), libc::MSG_DONTWAIT) };
-        if r < 0 {
-            let e = io::Error::last_os_error();
-            return if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) { Ok(None) } else { Err(e) };
-        }
-        if r == 0 {
-            return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "realtime socket closed"));
-        }
-        buf.truncate(r as usize);
-        Ok(Some(buf))
-    }
 
-    fn shutdown(&self) {
-        // SAFETY: shutdown on an fd we own.
-        unsafe { libc::shutdown(self.fd.as_raw_fd(), libc::SHUT_RDWR) };
+        /// One message within `timeout`; `Ok(None)` is a timeout, a closed peer is an error.
+        pub fn recv(&self, timeout: Duration) -> io::Result<Option<Vec<u8>>> {
+            let mut pfd = libc::pollfd { fd: self.fd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+            // SAFETY: one valid pollfd.
+            let n = unsafe { libc::poll(&mut pfd, 1, timeout.as_millis().min(i32::MAX as u128) as i32) };
+            if n < 0 {
+                let e = io::Error::last_os_error();
+                return if e.kind() == io::ErrorKind::Interrupted { Ok(None) } else { Err(e) };
+            }
+            if n == 0 {
+                return Ok(None);
+            }
+            let mut buf = vec![0u8; RT_MAX_MESSAGE + 64];
+            // SAFETY: `buf` is valid for its length.
+            let r = unsafe { libc::recv(self.fd.as_raw_fd(), buf.as_mut_ptr() as *mut libc::c_void, buf.len(), libc::MSG_DONTWAIT) };
+            if r < 0 {
+                let e = io::Error::last_os_error();
+                return if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) { Ok(None) } else { Err(e) };
+            }
+            if r == 0 {
+                return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "realtime socket closed"));
+            }
+            buf.truncate(r as usize);
+            Ok(Some(buf))
+        }
+
+        pub fn shutdown(&self) {
+            // SAFETY: shutdown on an fd we own.
+            unsafe { libc::shutdown(self.fd.as_raw_fd(), libc::SHUT_RDWR) };
+        }
     }
 }
+
+/// Windows: the realtime voice lane is not built yet (W2), so no tracking lease can be taken.
+#[cfg(not(unix))]
+mod sock {
+    use super::*;
+
+    pub struct Sock;
+
+    impl Sock {
+        pub fn connect(_: &Path) -> io::Result<Sock> {
+            Err(io::Error::new(io::ErrorKind::Unsupported, "the realtime voice socket is not available on Windows yet"))
+        }
+        pub fn send(&self, _: &RtMsg) -> Sent {
+            Sent::Closed
+        }
+        pub fn recv(&self, _: Duration) -> io::Result<Option<Vec<u8>>> {
+            Err(io::Error::new(io::ErrorKind::Unsupported, "no realtime socket"))
+        }
+        pub fn shutdown(&self) {}
+    }
+}
+use sock::Sock;
 
 /// Take the tracking lease on a fresh connection: `Welcome` means held.
 fn acquire(path: &Path, takeover: bool) -> Result<Sock, String> {

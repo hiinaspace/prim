@@ -2,7 +2,7 @@ extends Node3D
 ## Loop room shell: owns the daemon connection (PrimClient), the shared room model, hot
 ## reload of res://room/*, VR/desktop view setup, and the --verify oracles.
 ##
-## User args (after `--`): --socket PATH  --desktop  --verify  --hold SECS
+## User args (after `--`): --socket PATH  --desktop  --require-xr (exit 3 instead of falling back to the desktop when OpenXR fails)  --verify  --hold SECS
 ##   --name DISPLAY_NAME  (C1) --role host|guest|forged|replay|expired --test-dir DIR
 ##   --report FILE  --screenshot FILE  --walk SECS (desktop: strafe left/right, for tests)
 ## Env: PRIM_SOCKET, PRIM_EVENT_LOG (JSONL event sink), PRIM_FAULT (views1: attach the
@@ -56,11 +56,15 @@ var xrprobe: XRProbe
 var probe_vp: SubViewport
 var session # RoomSession (net/room_session.gd): host/join/invite/identity/profile
 var menu # RoomMenu (ui/room_menu.gd)
+var xr_move # XrMove (xr_move.gd): sticks walk and snap-turn, headset only
+var world_sync # WorldSync (world/world_sync.gd): the room's current world
 var video # RoomVideo (media/room_video.gd): the screen's video, kept in step by prim-cowatch
 var avatars # AvatarManager (avatar/avatar_manager.gd): remote members' heads and hands
 var local_body # LocalBody (avatar/local_body.gd): my own Alicia, its IK, the solved-body sender, tracking
 var publisher # PosePublisher (avatar/pose_publisher.gd): my head and hands, 20 Hz
 var listener_sender # ListenerSender (avatar/listener_sender.gd): my head to voice, every frame
+var avatar_picker # AvatarPicker (avatar/avatar_picker.gd): the menu's Avatars page
+var fit # FitDebug (avatar/fit_debug.gd): the menu's Fit page
 var hand_nodes := {} # "left"/"right" -> XRController3D when in VR
 var sub_pose := -1
 var sub_profile := -1
@@ -132,8 +136,27 @@ func _ready() -> void:
 	video.setup(session)
 	menu = preload("res://ui/room_menu.gd").new()
 	menu.name = "RoomMenu"
+	menu.rig = self # in the headset the menu is a quad in the room (ui/vr_menu.gd)
 	add_child(menu)
 	menu.setup(session, video if video.available else null)
+	menu.voice_panel.worlds = self # the Worlds page
+	world_sync = preload("res://world/world_sync.gd").new()
+	add_child(world_sync)
+	world_sync.setup(client, func(): return session.phase == "in_room" and session.lifecycle == "open" and session.me != "")
+	world_sync.seed_choice = func() -> String:
+		if not session.solo or session.members.size() > 1 or view == null:
+			return ""
+		var Cat = preload("res://world/world_catalog.gd")
+		var want: String = Cat.load_choice()
+		var e: Dictionary = Cat.find(view.catalog, want)
+		return "" if e.is_empty() or bool(e.get("local", false)) else want
+	world_sync.room_world_changed.connect(_on_room_world)
+	world_sync.write_failed.connect(func(m): if view != null: view.world_write_failed(m))
+	world_sync.room_left.connect(func(): if view != null: view.leave_room())
+	if xr_active:
+		xr_move = preload("res://xr_move.gd").new()
+		add_child(xr_move)
+		xr_move.setup(self)
 	avatars = preload("res://avatar/avatar_manager.gd").new()
 	add_child(avatars)
 	avatars.setup(client, func(): return session.me, func(k): return session.names.get(k, ""))
@@ -141,6 +164,16 @@ func _ready() -> void:
 	local_body = preload("res://avatar/local_body.gd").new()
 	add_child(local_body)
 	local_body.setup(self, client, avatars, func(): return session.lifecycle == "open" and session.me != "")
+	if not args.has("drive"): # a driven stand-in keeps the spawn it was sized at (local_body.start_drive)
+		_place_at_spawn() # again: the desktop camera goes to the avatar's eye height, which is known only now
+	avatar_picker = preload("res://avatar/avatar_picker.gd").new()
+	add_child(avatar_picker)
+	avatar_picker.setup(local_body)
+	menu.voice_panel.avatars = avatar_picker # the Avatars page
+	fit = preload("res://avatar/fit_debug.gd").new()
+	add_child(fit)
+	fit.setup(self, local_body)
+	menu.voice_panel.fit = fit # the Fit page
 	if args.has("drive"):
 		local_body.start_drive(str(args["drive"]))
 	if args.has("no-avatars"):
@@ -151,7 +184,8 @@ func _ready() -> void:
 		avatars.body_log_path = str(args["body-log"])
 	publisher = preload("res://avatar/pose_publisher.gd").new()
 	add_child(publisher)
-	publisher.setup(client, self, func(): return session.lifecycle == "open" and session.me != "")
+	# --no-publish: a parked extra window of a person that must not fight the real one over the pose
+	publisher.setup(client, self, func(): return session.lifecycle == "open" and session.me != "" and not args.has("no-publish"))
 	listener_sender = preload("res://avatar/listener_sender.gd").new()
 	add_child(listener_sender)
 	listener_sender.setup(self, _rt_socket_path(sock))
@@ -177,6 +211,27 @@ func _ready() -> void:
 		at.name = "AvatarTest"
 		add_child(at)
 		at.run(self, args["avatar-test"], args.get("test-dir", ""))
+	if args.has("menu-test"):
+		var mt = preload("res://net/menu_test.gd").new()
+		mt.name = "MenuTest"
+		add_child(mt)
+		mt.run(self, str(args["menu-test"]), args.has("menu-host"))
+	if args.has("solo-test") and preload("res://avatar/test_hook.gd").native_debug():
+		var st = preload("res://net/solo_test.gd").new()
+		st.name = "SoloTest"
+		add_child(st)
+		st.run(self, str(args["solo-test"]), str(args.get("solo-media", "")))
+	if args.has("world-test"):
+		# The role scripts drop invite tokens into --test-dir: it must be a directory the harness made, never the current one.
+		var wdir := str(args.get("test-dir", ""))
+		if wdir == "" or not DirAccess.dir_exists_absolute(wdir):
+			printerr("prim: --world-test needs --test-dir naming an existing directory")
+			get_tree().quit(2)
+			return
+		var wt = preload("res://net/world_test.gd").new()
+		wt.name = "WorldTest"
+		add_child(wt)
+		wt.run(self, str(args["world-test"]), args.get("test-dir", ""))
 	if args.has("role"):
 		var t = preload("res://net/room_test.gd").new()
 		t.name = "RoomTest"
@@ -200,6 +255,18 @@ func _rt_socket_path(sock: String) -> String:
 	var xdg := OS.get_environment("XDG_RUNTIME_DIR")
 	if xdg != "":
 		return xdg.path_join("prim/rt.sock")
+	if OS.get_name() == "Windows":
+		# Windows, as prim-sys: %LOCALAPPDATA%\prim\run, else the temp directory.
+		var base := OS.get_environment("LOCALAPPDATA")
+		# std::env::temp_dir order: TMP, TEMP, USERPROFILE.
+		if base == "":
+			base = OS.get_environment("TMP")
+		if base == "":
+			base = OS.get_environment("TEMP")
+		if base == "":
+			base = OS.get_environment("USERPROFILE")
+		if base != "":
+			return base.path_join("prim/run/rt.sock")
 	return "/tmp/prim-%s/rt.sock" % _uid()
 
 
@@ -218,7 +285,7 @@ func _parse_args() -> void:
 	var i := 0
 	while i < a.size():
 		var k: String = a[i]
-		if k in ["--socket", "--hold", "--report", "--screenshot", "--name", "--walk", "--role", "--test-dir", "--pose-test", "--rt-socket", "--voice-test", "--drive", "--sent-log", "--body-log", "--avatar-test", "--video-test"]:
+		if k in ["--socket", "--hold", "--report", "--screenshot", "--name", "--walk", "--role", "--test-dir", "--pose-test", "--rt-socket", "--voice-test", "--drive", "--sent-log", "--body-log", "--avatar-test", "--video-test", "--menu-test", "--world-test", "--solo-test", "--solo-media"]:
 			args[k.substr(2)] = a[i + 1]
 			i += 2
 		else:
@@ -238,8 +305,16 @@ func _place_at_spawn() -> void:
 	if xr_active:
 		xr_origin.transform = sp
 	else:
-		camera.global_transform = sp * Transform3D(Basis.IDENTITY, Vector3(desk_dx, 1.7, 0.0)) # facing the spawn's -Z
+		camera.global_transform = sp * Transform3D(Basis.IDENTITY, Vector3(desk_dx, local_body.avatar_eye_height() if local_body != null else 1.7, 0.0)) # facing the spawn's -Z, eyes at the avatar's eyes
 		mover.setup(camera) # re-read the look angles
+
+
+## One line on stderr per OpenXR session change (visible = headset off the head or the overlay up, focussed = in use), so a log
+## that shows a slow frame rate also shows whether the runtime had parked the session.
+func _log_xr_session(xr: XRInterface) -> void:
+	for sig in ["session_begun", "session_synchronized", "session_visible", "session_focussed", "session_stopping", "session_loss_pending"]:
+		if xr.has_signal(sig):
+			xr.connect(sig, func(): print("prim: xr %s at %.1f s" % [sig, Time.get_ticks_msec() / 1000.0]))
 
 
 func _setup_camera() -> void:
@@ -248,6 +323,13 @@ func _setup_camera() -> void:
 		if xr != null and xr.is_initialized():
 			get_viewport().use_xr = true
 			xr_active = true
+			_log_xr_session(xr)
+		elif args.has("require-xr"):
+			# Asked for VR (prim-try --xr, tools/run-client --xr): say so and stop, rather than
+			# quietly becoming a desktop window the person in the headset cannot see.
+			var why := "no OpenXR interface in this engine" if xr == null else "the OpenXR runtime failed to start"
+			printerr("prim: VR was requested but %s. Check the engine log above (a runtime that cannot load, e.g. 'GLIBC_x.y not found', or no active runtime). Not falling back to the desktop; run with --desktop for that." % why)
+			get_tree().quit(3)
 	var origin := XROrigin3D.new()
 	origin.name = "XROrigin3D"
 	xr_origin = origin
@@ -294,8 +376,56 @@ func _load_view() -> void:
 	view.name = "RoomView"
 	view.set_script(script)
 	add_child(view)
-	view.setup(model, not xr_active)
+	view.setup(model, not xr_active, world_sync != null and world_sync.is_in_room())
+	if world_sync != null:
+		view.sync_ok = world_sync.room_synced
+	view.world_replacing.connect(_on_world_replacing)
+	view.world_changed.connect(_on_world_changed)
+	if world_sync != null and world_sync.announced != "":
+		view.follow_room_world(world_sync.announced) # a reloaded view lands where the room is
 	_snapshot_mtimes()
+
+
+## The old world is about to be freed: the screen, speakers and spawn it held must not be used again.
+func _on_world_replacing() -> void:
+	if video != null:
+		video.world_replacing()
+
+
+## A world is on screen (picked here or by the room): stand at its spawn point, and bind the video to its screen now.
+func _on_world_changed() -> void:
+	_place_at_spawn()
+	if video != null:
+		video.world_changed()
+
+
+## The menu's Worlds page asks these (ui/voice_panel.gd); the room view may be reloaded under it, so ask it fresh each time.
+func worlds_report() -> Dictionary:
+	return view.worlds_report() if view != null else {}
+
+
+## In a room the choice is room state: it is sent, and this client switches (like everyone's) when the room says so. With no
+## room it is a local choice.
+func choose_world(id: String) -> void:
+	if view == null:
+		return
+	if world_sync != null and world_sync.is_in_room():
+		var e: Dictionary = preload("res://world/world_catalog.gd").find(view.catalog, id)
+		var why := ""
+		if e.is_empty():
+			return
+		if bool(e.get("local", false)):
+			why = "%s is only on this machine and cannot be shared with the room." % e.get("name", id)
+		else:
+			why = world_sync.choose(id)
+		view.set_pick_note(why, "unavailable" if not world_sync.room_synced() else "refused")
+		return
+	view.choose_world(id)
+
+
+func _on_room_world(id: String) -> void:
+	if view != null:
+		view.follow_room_world(id)
 
 
 func _snapshot_mtimes() -> bool:
@@ -343,6 +473,8 @@ func _on_reply(_req: int, data: Dictionary) -> void:
 	if data.get("kind", "") != "status":
 		return
 	var st: Dictionary = data["status"]
+	if world_sync != null:
+		world_sync.set_status(st)
 	model.me = st.get("me", "")
 	model.lifecycle = st.get("lifecycle", "dead")
 	var coord = st.get("coordinator")

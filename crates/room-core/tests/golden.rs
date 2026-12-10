@@ -404,7 +404,7 @@ fn vectors() -> BTreeMap<String, String> {
 const RT_NEGATIVES: &[(&str, &[u8])] = &[
     ("rtbad.control_req_0", &[0x87, 0, 0, 0, 0, 1, 0, 0]),
     ("rtbad.control_tristate_3", &[0x87, 1, 0, 0, 0, 3, 0, 0]),
-    ("rtbad.report_bit_3", &[0x06, 1, 0, 0, 0, 0x08]),
+    ("rtbad.report_bit_6", &[0x06, 1, 0, 0, 0, 0x40]),
     ("rtbad.tracking_held_2", &[0x88, 2]),
 ];
 

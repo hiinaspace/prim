@@ -7,7 +7,7 @@ started or changed for this research.
 ## Recommendation and scope
 
 Start with **Prim controlling the existing OBS installation**, and use the
-existing **OBS → chirashi MediaMTX → RTSP/TCP → player** setup as the reference.
+existing **OBS → home-server MediaMTX → RTSP/TCP → player** setup as the reference.
 The user reports sub-second latency with this exact class of path in VRChat's
 embedded AVPro player. The first experiment should therefore establish Prim
 receiver parity, rather than re-proving whether RTMP ingest and RTSP/TCP can
@@ -48,7 +48,7 @@ left untouched.
   capture. Saved obs-websocket configuration has the server disabled and
   authentication enabled. These are configuration observations, not a fresh
   recording or streaming test.
-- The user has working local OBS recording and MediaMTX on chirashi with RTMP
+- The user has working local OBS recording and MediaMTX on the home server with RTMP
   ingest and RTSP/HLS output. The user additionally reports sub-second RTSP/TCP
   playback in VRChat. That working setup should be preserved as a comparison.
 
@@ -163,7 +163,7 @@ latency: the user's existing setup already does.
 flowchart LR
     C[Selected game video and audio] --> O[OBS capture and encode]
     P[Prim share controls] -. WebSocket .-> O
-    O -->|RTMP: existing reference| M[MediaMTX on chirashi]
+    O -->|RTMP: existing reference| M[MediaMTX on the home server]
     M -->|RTSP over TCP| V[Prim live player]
     O -->|Local RTMP: later candidate| I[Prim live ingest and Iroh delivery]
     I --> R[Receiver media adapter]
@@ -210,12 +210,12 @@ Encode once for the initial quality profile. With direct fanout, five viewers
 at a hypothetical 4–6 Mbit/s video bitrate need roughly 20–30 Mbit/s uploader
 capacity, plus audio and overhead. A media server can instead receive one upload
 and fan out at server egress. Keep that deployment choice separate from capture;
-the chirashi reference is useful without becoming a mandatory service.
+the home-server reference is useful without becoming a mandatory service.
 
 ## Proposed sequence and stopping points
 
 1. **Receiver parity with the working reference.** Use the known OBS stream and
-   chirashi RTSP/TCP output. Compare Prim with the known AVPro result and, if
+   home-server RTSP/TCP output. Compare Prim with the known AVPro result and, if
    helpful, standalone mpv using the same media. Establish an explicit live
    playback mode and identify any added Prim delay. Keep known-good encoder
    settings until there is a reason to change them.

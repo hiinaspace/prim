@@ -58,7 +58,102 @@ pub mod report_bits {
     pub const DEAF: u8 = 1 << 1;
     /// The supervisor said a tracking-lease loss is not a reason to mute.
     pub const TRAY_LIVE: u8 = 1 << 2;
-    pub const ALL: u8 = MUTED | DEAF | TRAY_LIVE;
+    /// Every audio device the current settings need is open and has called back. The
+    /// voice client answers this itself: nothing else can know it.
+    pub const AUDIO_OPEN: u8 = 1 << 3;
+    /// Bits 4 and 5: why audio is not open (`AUDIO_*`), meaningful while `AUDIO_OPEN` is 0.
+    pub const AUDIO_WHY_SHIFT: u8 = 4;
+    pub const AUDIO_WHY_MASK: u8 = 0b11 << AUDIO_WHY_SHIFT;
+    /// Starting, or opening a device the settings just asked for.
+    pub const AUDIO_WHY_OPENING: u8 = 0;
+    pub const AUDIO_WHY_OUTPUT: u8 = 1;
+    pub const AUDIO_WHY_INPUT: u8 = 2;
+    /// A device stopped answering or went away after it had been open.
+    pub const AUDIO_WHY_LOST: u8 = 3;
+    pub const ALL: u8 = MUTED | DEAF | TRAY_LIVE | AUDIO_OPEN | AUDIO_WHY_MASK;
+
+    /// The line the room menu shows for `state`'s audio reason (empty when audio is open).
+    pub fn audio_reason(state: u8) -> &'static str {
+        if state & AUDIO_OPEN != 0 {
+            return "";
+        }
+        match (state & AUDIO_WHY_MASK) >> AUDIO_WHY_SHIFT {
+            AUDIO_WHY_OUTPUT => "no usable audio output (speakers)",
+            AUDIO_WHY_INPUT => "no usable audio input (microphone)",
+            AUDIO_WHY_LOST => "the audio device stopped responding",
+            _ => "opening the audio devices",
+        }
+    }
+}
+
+/// The loopback test's states in `RtMsg::VoiceAudio::state` (the voice client's own words).
+pub mod loopback {
+    pub const IDLE: u8 = 0;
+    pub const RECORDING: u8 = 1;
+    pub const PLAYING: u8 = 2;
+    /// The last test failed; `reason` says why. It stays until the next request.
+    pub const FAILED: u8 = 3;
+    /// The last test played back to its end (cancel and failure never read as this). It stays
+    /// until the next request or a cancel.
+    pub const DONE: u8 = 4;
+    /// Longest reason carried (bytes).
+    pub const REASON_MAX: usize = 120;
+    /// The longest test a request may ask for, in seconds (bounds the voice client's memory).
+    pub const MAX_SECONDS: u8 = 10;
+    /// What a test of 0 seconds means.
+    pub const DEFAULT_SECONDS: u8 = 4;
+    pub fn name(state: u8) -> &'static str {
+        match state {
+            IDLE => "idle",
+            RECORDING => "recording",
+            PLAYING => "playing",
+            DONE => "done",
+            _ => "failed",
+        }
+    }
+}
+
+/// What a `VoiceAudioControl` asks of the loopback test.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TestOp {
+    /// Leave the test as it is.
+    Leave,
+    /// Stop a running test (idle afterwards; a failure is cleared).
+    Cancel,
+    /// Record this many seconds (0: the default) then play them back.
+    Start { seconds: u8 },
+    /// The requester is still here: keeps a running test's lease (it lapses about 3 s after
+    /// the last start or renewal, and a recording nobody waits for is abandoned).
+    Renew,
+}
+
+/// Gain in hundredths of a dB (`i16`); this value is silence (minus infinity).
+pub const GAIN_SILENT: i16 = i16::MIN;
+/// Longest device id carried (bytes). Longer ids are refused by the caller.
+pub const DEVICE_ID_MAX: usize = 200;
+
+/// What a `VoiceSetting` changes in the voice client. The client keeps the choice (its
+/// per-profile `audio.json`) and answers with a `VoiceAudio` whose `refused` says why not.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Setting {
+    /// The microphone to use (`None`: follow the system default), by backend id.
+    Input(Option<String>),
+    /// The speakers to use (`None`: follow the system default).
+    Output(Option<String>),
+    /// Master gain on everyone's received voice, in hundredths of a dB (`GAIN_SILENT`: off).
+    VoiceGain(i16),
+    /// Gain on one member's received voice, same unit.
+    PersonGain(Key, i16),
+    /// List the devices again now (the client also looks every second or so).
+    Rescan,
+}
+
+/// The microphone level as the client measured it: RMS and peak in hundredths of a dBFS
+/// over its last ~50 ms window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MicLevel {
+    pub rms_cdb: i16,
+    pub peak_cdb: i16,
 }
 
 pub mod peer_flags {
@@ -112,6 +207,24 @@ pub enum RtMsg {
         /// `report_bits`.
         state: u8,
     },
+    /// Voice client -> daemon: what only the client knows about its microphone and the
+    /// loopback test. Sent right before every `VoiceReport` and after every
+    /// `VoiceAudioControl`; `ack` is that request's `req` (0: otherwise). `mic` is absent
+    /// (not zero) while no microphone stream is delivering samples.
+    VoiceAudio {
+        ack: u32,
+        mic: Option<MicLevel>,
+        /// `loopback::*`.
+        state: u8,
+        /// Seconds into the recording / playback, and its length, in tenths of a second.
+        t_ds: u16,
+        of_ds: u16,
+        /// Why the test failed (empty unless `state` is `FAILED`).
+        reason: String,
+        /// Why the request this answers (`ack` != 0) was not taken, e.g. a test already runs.
+        /// The state is whatever it was; empty when the request was taken.
+        refused: String,
+    },
     // daemon -> client
     Welcome {
         proto: u16,
@@ -151,6 +264,20 @@ pub enum RtMsg {
         /// `Some(true)`: deafened.
         deaf: Option<bool>,
         tray_live: Option<bool>,
+    },
+    /// Daemon -> voice client: hold the microphone open for a level meter even while muted
+    /// (`monitor`: a lease that lapses unless renewed), and start or cancel the loopback test.
+    /// `req` is nonzero and is echoed in the `VoiceAudio` that answers.
+    VoiceAudioControl {
+        req: u32,
+        monitor: Option<bool>,
+        test: TestOp,
+    },
+    /// Daemon -> voice client: change a device choice or a gain. `req` is nonzero and is
+    /// echoed in the `VoiceAudio` that answers (`refused` empty: taken).
+    VoiceSetting {
+        req: u32,
+        setting: Setting,
     },
     /// Daemon -> voice client: whether a `tracking_source` lease is held now. Sent when
     /// the voice lease starts and on every change.
@@ -235,6 +362,39 @@ impl RtMsg {
             RtMsg::VoiceReport { ack, state } => {
                 w.u8(0x06).u32(*ack).u8(*state);
             }
+            RtMsg::VoiceAudio {
+                ack,
+                mic,
+                state,
+                t_ds,
+                of_ds,
+                reason,
+                refused,
+            } => {
+                let (present, rms, peak) = match mic {
+                    Some(m) => (1u8, m.rms_cdb, m.peak_cdb),
+                    None => (0u8, 0, 0),
+                };
+                // Cut on a char boundary: the reason is for people and may not be exact.
+                let cut = |t: &String| {
+                    let mut n = t.len().min(loopback::REASON_MAX);
+                    while !t.is_char_boundary(n) {
+                        n -= 1;
+                    }
+                    n
+                };
+                let n = cut(reason);
+                w.u8(0x07)
+                    .u32(*ack)
+                    .u8(present)
+                    .u16(rms as u16)
+                    .u16(peak as u16)
+                    .u8(*state)
+                    .u16(*t_ds)
+                    .u16(*of_ds)
+                    .bytes8(&reason.as_bytes()[..n])
+                    .bytes8(&refused.as_bytes()[..cut(refused)]);
+            }
             RtMsg::Welcome {
                 proto,
                 self_key,
@@ -295,6 +455,35 @@ impl RtMsg {
             RtMsg::TrackingLease { held } => {
                 w.u8(0x88).u8(*held as u8);
             }
+            RtMsg::VoiceAudioControl { req, monitor, test } => {
+                let (op, secs) = match test {
+                    TestOp::Leave => (0u8, 0u8),
+                    TestOp::Cancel => (1, 0),
+                    TestOp::Start { seconds } => (2, *seconds),
+                    TestOp::Renew => (3, 0),
+                };
+                w.u8(0x89).u32(*req).u8(tri(*monitor)).u8(op).u8(secs);
+            }
+            RtMsg::VoiceSetting { req, setting } => {
+                w.u8(0x8A).u32(*req);
+                match setting {
+                    Setting::Input(id) => {
+                        w.u8(1).bytes8(id.as_deref().unwrap_or("").as_bytes());
+                    }
+                    Setting::Output(id) => {
+                        w.u8(2).bytes8(id.as_deref().unwrap_or("").as_bytes());
+                    }
+                    Setting::VoiceGain(g) => {
+                        w.u8(3).u16(*g as u16);
+                    }
+                    Setting::PersonGain(k, g) => {
+                        w.u8(4).raw(&k.0).u16(*g as u16);
+                    }
+                    Setting::Rescan => {
+                        w.u8(5);
+                    }
+                }
+            }
         }
         w.finish()
     }
@@ -343,6 +532,39 @@ impl RtMsg {
                 }
                 RtMsg::VoiceReport { ack, state }
             }
+            0x07 => {
+                let ack = r.u32()?;
+                let present = r.u8()?;
+                let rms_cdb = r.u16()? as i16;
+                let peak_cdb = r.u16()? as i16;
+                let mic = match present {
+                    0 if rms_cdb == 0 && peak_cdb == 0 => None,
+                    1 => Some(MicLevel { rms_cdb, peak_cdb }),
+                    _ => return Err(DecodeError::Field("mic level")),
+                };
+                let state = r.u8()?;
+                if state > loopback::DONE {
+                    return Err(DecodeError::Field("loopback state"));
+                }
+                let t_ds = r.u16()?;
+                let of_ds = r.u16()?;
+                let mut text = || -> Result<String, DecodeError> {
+                    Ok(std::str::from_utf8(r.bytes8(loopback::REASON_MAX, "loopback reason")?)
+                        .map_err(|_| DecodeError::Field("loopback reason"))?
+                        .to_string())
+                };
+                let reason = text()?;
+                let refused = text()?;
+                RtMsg::VoiceAudio {
+                    ack,
+                    mic,
+                    state,
+                    t_ds,
+                    of_ds,
+                    reason,
+                    refused,
+                }
+            }
             0x81 => RtMsg::Welcome {
                 proto: r.u16()?,
                 self_key: Key(r.array()?),
@@ -386,6 +608,43 @@ impl RtMsg {
                     _ => return Err(DecodeError::Field("held")),
                 },
             },
+            0x89 => {
+                let req = r.u32()?;
+                if req == 0 {
+                    return Err(DecodeError::Field("voice audio control req"));
+                }
+                let monitor = untri(r.u8()?)?;
+                let op = r.u8()?;
+                let seconds = r.u8()?;
+                let test = match (op, seconds) {
+                    (0, 0) => TestOp::Leave,
+                    (1, 0) => TestOp::Cancel,
+                    (3, 0) => TestOp::Renew,
+                    (2, s) if s <= loopback::MAX_SECONDS => TestOp::Start { seconds: s },
+                    _ => return Err(DecodeError::Field("test op")),
+                };
+                RtMsg::VoiceAudioControl { req, monitor, test }
+            }
+            0x8A => {
+                let req = r.u32()?;
+                if req == 0 {
+                    return Err(DecodeError::Field("voice setting req"));
+                }
+                let dev = |r: &mut Reader| -> Result<Option<String>, DecodeError> {
+                    let b = r.bytes8(DEVICE_ID_MAX, "device id")?;
+                    let t = std::str::from_utf8(b).map_err(|_| DecodeError::Field("device id"))?;
+                    Ok((!t.is_empty()).then(|| t.to_string()))
+                };
+                let setting = match r.u8()? {
+                    1 => Setting::Input(dev(&mut r)?),
+                    2 => Setting::Output(dev(&mut r)?),
+                    3 => Setting::VoiceGain(r.u16()? as i16),
+                    4 => Setting::PersonGain(Key(r.array()?), r.u16()? as i16),
+                    5 => Setting::Rescan,
+                    _ => return Err(DecodeError::Field("setting")),
+                };
+                RtMsg::VoiceSetting { req, setting }
+            }
             k => return Err(DecodeError::Kind(k)),
         };
         r.end()?;
@@ -470,6 +729,57 @@ mod tests {
                 tray_live: Some(true),
             },
             RtMsg::TrackingLease { held: true },
+            RtMsg::VoiceAudioControl {
+                req: 4,
+                monitor: Some(true),
+                test: TestOp::Start { seconds: 4 },
+            },
+            RtMsg::VoiceAudioControl {
+                req: 5,
+                monitor: None,
+                test: TestOp::Cancel,
+            },
+            RtMsg::VoiceAudioControl {
+                req: 6,
+                monitor: Some(false),
+                test: TestOp::Renew,
+            },
+            RtMsg::VoiceSetting { req: 1, setting: Setting::Input(Some("pulse:alsa_input.usb-X".into())) },
+            RtMsg::VoiceSetting { req: 2, setting: Setting::Output(None) },
+            RtMsg::VoiceSetting { req: 3, setting: Setting::VoiceGain(-600) },
+            RtMsg::VoiceSetting { req: 4, setting: Setting::VoiceGain(GAIN_SILENT) },
+            RtMsg::VoiceSetting { req: 5, setting: Setting::PersonGain(k, 300) },
+            RtMsg::VoiceSetting { req: 6, setting: Setting::Rescan },
+            RtMsg::VoiceAudio {
+                ack: 4,
+                mic: Some(MicLevel {
+                    rms_cdb: -2310,
+                    peak_cdb: -1000,
+                }),
+                state: loopback::RECORDING,
+                t_ds: 12,
+                of_ds: 40,
+                reason: String::new(),
+                refused: "a test is already running".into(),
+            },
+            RtMsg::VoiceAudio {
+                ack: 0,
+                mic: None,
+                state: loopback::DONE,
+                t_ds: 40,
+                of_ds: 40,
+                reason: String::new(),
+                refused: String::new(),
+            },
+            RtMsg::VoiceAudio {
+                ack: 0,
+                mic: None,
+                state: loopback::FAILED,
+                t_ds: 0,
+                of_ds: 0,
+                reason: "no microphone".into(),
+                refused: String::new(),
+            },
         ] {
             let b = m.encode();
             assert_eq!(RtMsg::decode(&b).unwrap(), m);
@@ -486,10 +796,26 @@ mod tests {
             vec![0x87, 1, 0, 0, 0, 3, 0, 0],
             vec![0x87, 0, 0, 0, 0, 1, 0, 0],
             vec![0x87, 1, 0, 0, 0, 0, 0, 9],
-            vec![0x06, 0, 0, 0, 0, 8],
+            vec![0x06, 0, 0, 0, 0, 0x40],
             vec![0x88, 2],
             vec![0x88],
             vec![0x87, 1, 0, 0, 0, 1, 1],
+            // audio control: req 0, unknown op, a seconds value on a cancel, too long a test
+            vec![0x89, 0, 0, 0, 0, 0, 0, 0],
+            vec![0x89, 1, 0, 0, 0, 0, 4, 0],
+            vec![0x89, 1, 0, 0, 0, 0, 3, 2],
+            vec![0x89, 1, 0, 0, 0, 0, 1, 4],
+            vec![0x89, 1, 0, 0, 0, 0, 2, 11],
+            // setting: req 0, unknown setting, a device id that is not text, a gain cut short, trailing byte on a rescan
+            vec![0x8A, 0, 0, 0, 0, 5],
+            vec![0x8A, 1, 0, 0, 0, 9],
+            vec![0x8A, 1, 0, 0, 0, 1, 1, 0xff],
+            vec![0x8A, 1, 0, 0, 0, 3, 7],
+            vec![0x8A, 1, 0, 0, 0, 5, 0],
+            // audio report: absent level with numbers, unknown state, a reason that is not text
+            vec![0x07, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            vec![0x07, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9, 0, 0, 0, 0, 0],
+            vec![0x07, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 1, 0xff],
         ] {
             assert!(RtMsg::decode(&bad).is_err(), "{bad:?}");
         }

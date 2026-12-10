@@ -8,10 +8,9 @@
 //! `audio.json` (the same file `prim voice` reads), never in room state.
 
 use std::io::BufRead;
-use std::os::unix::fs::FileExt;
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use prim_sys::proc::{Child, Io, Spawn};
+use std::process::{Command, Stdio};
 use std::sync::mpsc::{channel, Receiver};
 use std::time::{Duration, Instant};
 
@@ -34,11 +33,14 @@ pub struct Settings {
     pub output: Option<DeviceRef>,
     pub gain_db: f32,
     pub volume: f32,
+    /// This window picked a device since it loaded: only then does a save write the devices.
+    /// Otherwise the file's own (which `prim voice` and the Esc menu keep up to date) stay.
+    pub devices_dirty: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { input: None, output: None, gain_db: 0.0, volume: 1.0 }
+        Settings { input: None, output: None, gain_db: 0.0, volume: 1.0, devices_dirty: false }
     }
 }
 
@@ -56,11 +58,7 @@ pub fn settings_path() -> PathBuf {
     if let Some(p) = std::env::var_os("PRIM_AUDIO_SETTINGS").filter(|v| !v.is_empty()) {
         return PathBuf::from(p);
     }
-    let base = std::env::var_os("XDG_CONFIG_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
-        .unwrap_or_else(|| PathBuf::from("."));
+    let base = prim_sys::paths::config_home();
     base.join("prim").join("audio.json")
 }
 
@@ -78,6 +76,7 @@ impl Settings {
             output: v.get("output").and_then(dev_from),
             gain_db: v.get("gain_db").and_then(Value::as_f64).map_or(0.0, |g| (g as f32).clamp(GAIN_DB_RANGE.0, GAIN_DB_RANGE.1)),
             volume: v.get("volume").and_then(Value::as_f64).map_or(1.0, |g| (g as f32).clamp(0.0, 2.0)),
+            devices_dirty: false,
         }
     }
 
@@ -89,11 +88,26 @@ impl Settings {
         if let Some(d) = path.parent() {
             std::fs::create_dir_all(d)?;
         }
-        let v = json!({"v": 1, "input": dev_json(&self.input), "output": dev_json(&self.output),
-                       "gain_db": self.gain_db, "volume": self.volume});
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(&v).unwrap())?;
-        std::fs::rename(&tmp, path)
+        // Read-modify-write: what this window owns is written, every other key stays as the
+        // file has it (voice and per-person volume, the devices another writer chose).
+        let mut v = std::fs::read(path)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+            .filter(serde_json::Value::is_object)
+            .unwrap_or_else(|| json!({"v": 1}));
+        v["gain_db"] = json!(self.gain_db);
+        v["volume"] = json!(self.volume);
+        if self.devices_dirty || v.get("input").is_none() && v.get("output").is_none() {
+            v["input"] = dev_json(&self.input);
+            v["output"] = dev_json(&self.output);
+        }
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let tmp = path.with_extension(format!("json.tmp.{}.{}", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+        let r = std::fs::write(&tmp, serde_json::to_vec_pretty(&v).unwrap()).and_then(|_| std::fs::rename(&tmp, path));
+        if r.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        r
     }
 }
 
@@ -133,7 +147,7 @@ pub struct Reading {
 pub fn read_levels(path: &Path) -> Option<Reading> {
     let f = std::fs::File::open(path).ok()?;
     let mut b = [0u8; 32];
-    f.read_exact_at(&mut b, 0).ok()?;
+    prim_sys::fs::read_exact_at(&f, &mut b, 0).ok()?;
     if &b[0..4] != b"LVL1" {
         return None;
     }
@@ -141,16 +155,18 @@ pub fn read_levels(path: &Path) -> Option<Reading> {
     Some(Reading { seq: u(4), peak: f32::from_bits(u(8)), rms: f32::from_bits(u(12)), clips: u(16), out_peak: f32::from_bits(u(20)) })
 }
 
-/// Helpers die with the window: unlike voice (which keeps you in the room), the meter and
-/// the test only make sense while the panel is on screen.
-fn die_with_parent(c: &mut Command) -> &mut Command {
-    unsafe {
-        c.pre_exec(|| {
-            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
-            Ok(())
-        });
-    }
-    c
+/// Start a helper that dies with the window: unlike voice (which keeps you in the room),
+/// the meter and the test only make sense while the panel is on screen. The child is born
+/// tied (parent-death signal; on Windows created inside the window's kill-on-close job),
+/// so a window that dies at any point leaves nothing behind.
+fn spawn_tied(args: &[String], pipe_stdout: bool) -> std::io::Result<Child> {
+    prim_sys::proc::spawn_tied(
+        Spawn::new(supervise::exe())
+            .args(args)
+            .stdin(Io::Null)
+            .stdout(if pipe_stdout { Io::Pipe } else { Io::Null })
+            .stderr(Io::Null),
+    )
 }
 
 /// Frequency of the private tone "microphone" in test mode (0: silence).
@@ -272,12 +288,7 @@ impl Panel {
             args.push(format!("--capture=tone:{}", test_tone()));
             args.push("--output=null".into());
         }
-        let spawned = die_with_parent(Command::new(supervise::exe()).args(&args))
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .process_group(0)
-            .spawn();
+        let spawned = spawn_tied(&args, true);
         match spawned {
             Ok(mut child) => {
                 let out = child.stdout.take().unwrap();
@@ -322,13 +333,7 @@ impl Panel {
         if self.test_mode {
             args.push(format!("--capture=tone:{}", test_tone()));
         }
-        self.meter = die_with_parent(Command::new(supervise::exe()).args(&args))
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .process_group(0)
-            .spawn()
-            .ok();
+        self.meter = spawn_tied(&args, false).ok();
     }
 
     /// The meter child must follow the settings that choose the device.
@@ -505,6 +510,7 @@ mod gui {
             } else {
                 p.settings.output = c;
             }
+            p.settings.devices_dirty = true;
             p.save(true);
             return true;
         }
@@ -672,13 +678,41 @@ mod tests {
             output: None,
             gain_db: 4.5,
             volume: 0.8,
+            ..Default::default()
         };
         v.save_to(&p).unwrap();
         let w = Settings::load_from(&p);
         assert_eq!((w.input.as_ref().map(|d| d.name.as_str()), w.output.is_none(), w.gain_db, w.volume), (Some("In"), true, 4.5, 0.8));
-        Settings { input: None, output: Some(DeviceRef { id: "o".into(), name: "Out".into() }), gain_db: -3.0, volume: 1.5 }.save_to(&p).unwrap();
+        Settings { input: None, output: Some(DeviceRef { id: "o".into(), name: "Out".into() }), gain_db: -3.0, volume: 1.5, devices_dirty: true }.save_to(&p).unwrap();
         let v2 = prim_voice::audio::Settings::load_from(&p);
         assert_eq!((v2.input.is_none(), v2.output.map(|d| d.name), v2.gain_db, v2.volume), (true, Some("Out".to_string()), -3.0, 1.5));
+    }
+
+    /// The window keeps a copy of the file from when it opened. Saving a gain from it must not
+    /// put back a device another writer (Esc, `prim ctl`) chose since.
+    #[test]
+    fn a_stale_window_does_not_restore_a_device_another_writer_chose() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("audio.json");
+        let dev = |id: &str| Some(prim_voice::audio::DeviceRef { id: id.into(), name: id.into() });
+        let old = prim_voice::audio::Settings { output: dev("speakers-a"), ..Default::default() };
+        old.save_to(&p).unwrap();
+        let mut window = Settings::load_from(&p);
+        prim_voice::audio::Settings { output: dev("speakers-b"), ..Default::default() }.save_to(&p).unwrap();
+        window.gain_db = 3.0;
+        window.save_to(&p).unwrap();
+        let now = prim_voice::audio::Settings::load_from(&p);
+        assert_eq!(now.output.map(|d| d.id), Some("speakers-b".to_string()), "the newer choice stays");
+        assert_eq!(now.gain_db, 3.0, "and the gain is saved");
+    }
+
+    #[test]
+    fn a_leftover_temp_name_does_not_stop_the_window_saving() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("audio.json");
+        std::fs::create_dir(d.path().join("audio.json.tmp")).unwrap();
+        Settings { gain_db: 2.0, ..Default::default() }.save_to(&p).expect("a temp name of its own");
+        assert_eq!(Settings::load_from(&p).gain_db, 2.0);
     }
 
     #[test]

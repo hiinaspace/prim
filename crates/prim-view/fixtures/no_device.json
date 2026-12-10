@@ -1,0 +1,149 @@
+{
+ "name": "no_device",
+ "title": "No sound server or device at all",
+ "source": "captured from a real prim session (CI bundle) on a private sound-server graph by tools/record-voice-states.py; `phase` added offline by the session's phase_of rule (re-record with tools/record-voice-states.py once the session emits it)",
+ "frames": [
+  {
+   "t_ms": 0,
+   "ok": true,
+   "voice": {
+    "running": false,
+    "wanted": true,
+    "mic": false,
+    "deaf": false,
+    "state": "off",
+    "detail": "",
+    "pid": null,
+    "starts": 0,
+    "audio_open": false,
+    "audio_error": "voice is not running",
+    "phase": "off"
+   }
+  },
+  {
+   "t_ms": 250,
+   "ok": true,
+   "voice": {
+    "running": false,
+    "wanted": true,
+    "mic": false,
+    "deaf": false,
+    "state": "failed",
+    "detail": "no usable audio output (speakers): audio devices would not open: opening the output stream (48 kHz stereo f32): The requested audio device is not available. It may have been disconnected.",
+    "pid": null,
+    "starts": 1,
+    "audio_open": false,
+    "audio_error": "no usable audio output (speakers): audio devices would not open: opening the output stream (48 kHz stereo f32): The requested audio device is not available. It may have been disconnected.",
+    "phase": "device_error"
+   }
+  },
+  {
+   "t_ms": 1751,
+   "ok": true,
+   "voice": {
+    "running": false,
+    "wanted": true,
+    "mic": false,
+    "deaf": false,
+    "state": "failed",
+    "detail": "no usable audio output (speakers): audio devices would not open: opening the output stream (48 kHz stereo f32): The requested audio device is not available. It may have been disconnected.",
+    "pid": null,
+    "starts": 1,
+    "audio_open": false,
+    "audio_error": "no usable audio output (speakers): audio devices would not open: opening the output stream (48 kHz stereo f32): The requested audio device is not available. It may have been disconnected.",
+    "phase": "device_error"
+   }
+  },
+  {
+   "t_ms": 3251,
+   "ok": true,
+   "voice": {
+    "running": false,
+    "wanted": true,
+    "mic": false,
+    "deaf": false,
+    "state": "failed",
+    "detail": "no usable audio output (speakers): audio devices would not open: opening the output stream (48 kHz stereo f32): The requested audio device is not available. It may have been disconnected.",
+    "pid": null,
+    "starts": 1,
+    "audio_open": false,
+    "audio_error": "no usable audio output (speakers): audio devices would not open: opening the output stream (48 kHz stereo f32): The requested audio device is not available. It may have been disconnected.",
+    "phase": "device_error"
+   }
+  },
+  {
+   "t_ms": 4752,
+   "ok": true,
+   "voice": {
+    "running": false,
+    "wanted": true,
+    "mic": false,
+    "deaf": false,
+    "state": "failed",
+    "detail": "no usable audio output (speakers): audio devices would not open: opening the output stream (48 kHz stereo f32): The requested audio device is not available. It may have been disconnected.",
+    "pid": null,
+    "starts": 1,
+    "audio_open": false,
+    "audio_error": "no usable audio output (speakers): audio devices would not open: opening the output stream (48 kHz stereo f32): The requested audio device is not available. It may have been disconnected.",
+    "phase": "device_error"
+   }
+  },
+  {
+   "t_ms": 5502,
+   "ok": true,
+   "voice": {
+    "running": true,
+    "wanted": true,
+    "mic": false,
+    "deaf": false,
+    "state": "running",
+    "detail": "",
+    "pid": 2395782,
+    "starts": 2,
+    "audio_open": false,
+    "audio_error": "starting voice",
+    "phase": "starting"
+   }
+  },
+  {
+   "t_ms": 5752,
+   "ok": true,
+   "voice": {
+    "running": false,
+    "wanted": true,
+    "mic": false,
+    "deaf": false,
+    "state": "failed",
+    "detail": "no usable audio output (speakers): audio devices would not open: opening the output stream (48 kHz stereo f32): The requested audio device is not available. It may have been disconnected.",
+    "pid": null,
+    "starts": 2,
+    "audio_open": false,
+    "audio_error": "no usable audio output (speakers): audio devices would not open: opening the output stream (48 kHz stereo f32): The requested audio device is not available. It may have been disconnected.",
+    "phase": "device_error"
+   }
+  },
+  {
+   "t_ms": 7254,
+   "ok": true,
+   "voice": {
+    "running": false,
+    "wanted": true,
+    "mic": false,
+    "deaf": false,
+    "state": "failed",
+    "detail": "no usable audio output (speakers): audio devices would not open: opening the output stream (48 kHz stereo f32): The requested audio device is not available. It may have been disconnected.",
+    "pid": null,
+    "starts": 2,
+    "audio_open": false,
+    "audio_error": "no usable audio output (speakers): audio devices would not open: opening the output stream (48 kHz stereo f32): The requested audio device is not available. It may have been disconnected.",
+    "phase": "device_error"
+   }
+  }
+ ],
+ "phases": [
+  "off",
+  "device_error",
+  "starting",
+  "device_error"
+ ]
+}

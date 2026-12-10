@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
-use prim_client::transport::UnixTransport;
+use prim_client::transport::LocalTransport;
 use prim_client::wire::{ReplyJson, Request};
 use prim_client::{Client, ClientEvent};
 use prim_cowatch::{Config, Cowatch, Event, Notice, PlayerCmd, UserCommand};
@@ -59,10 +59,6 @@ pub trait Flags {
 
 static STOP: AtomicBool = AtomicBool::new(false);
 
-extern "C" fn on_term(_: libc::c_int) {
-    STOP.store(true, Ordering::Relaxed);
-}
-
 pub fn run(args: &dyn Flags) -> Result<ExitCode> {
     if args.has("help") {
         eprint!("{HELP}");
@@ -85,7 +81,7 @@ pub fn run(args: &dyn Flags) -> Result<ExitCode> {
     let ipc = args
         .value("ipc")
         .map(PathBuf::from)
-        .unwrap_or_else(|| socket.with_file_name(format!("mpv-{}.sock", std::process::id())));
+        .unwrap_or_else(|| prim_sys::mpv_ipc::endpoint(socket.parent().unwrap_or(std::path::Path::new(".")), std::process::id()));
     let source = args
         .positional()
         .first()
@@ -94,13 +90,17 @@ pub fn run(args: &dyn Flags) -> Result<ExitCode> {
         .map(|s| player::normalize_source(&s));
     let verbose = std::env::var_os("PRIM_WATCH_DEBUG").is_some();
 
-    // SAFETY: the handler only stores to an atomic.
-    unsafe {
-        libc::signal(libc::SIGTERM, on_term as *const () as usize);
-        libc::signal(libc::SIGINT, on_term as *const () as usize);
-    }
+    prim_sys::signals::install_stop(&STOP)?;
+    // A helper the window starts lives exactly as long as the session, not as long as the
+    // window: the session's pid arrives in the environment and its end ends this process.
+    prim_sys::proc::die_with_session(|| {
+        STOP.store(true, Ordering::SeqCst);
+        // The main loop notices `STOP` and closes mpv; if it is stuck, do not linger.
+        std::thread::sleep(Duration::from_secs(3));
+        std::process::exit(0);
+    });
 
-    let client = Client::start(UnixTransport::new(&socket));
+    let client = Client::start(LocalTransport::new(&socket));
     let t0 = Instant::now();
     loop {
         match client.recv_timeout(Duration::from_millis(100)) {
