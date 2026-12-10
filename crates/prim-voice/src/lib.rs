@@ -29,6 +29,7 @@ pub mod signals;
 pub mod stats;
 pub mod testfault;
 pub mod tone;
+pub mod visemes;
 pub mod track;
 
 pub use client::Client;

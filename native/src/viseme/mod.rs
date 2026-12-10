@@ -1,3 +1,4 @@
 mod controller;
-pub mod frontend;
+pub use prim_viseme::frontend;
 pub mod model;
+mod mouth;

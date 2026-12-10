@@ -4855,6 +4855,7 @@ dependencies = [
 name = "prim-viseme"
 version = "0.1.0"
 dependencies = [
+ "rustfft",
  "serde_json",
 ]
 
@@ -4870,6 +4871,7 @@ dependencies = [
  "prim-client",
  "prim-hrtf",
  "prim-sys",
+ "prim-viseme",
  "room-core",
  "serde_json",
  "voice-core",
@@ -4910,7 +4912,6 @@ dependencies = [
  "prim-view",
  "prim-viseme",
  "prim-watch",
- "rustfft",
  "serde",
  "serde_json",
  "tinyvec",
