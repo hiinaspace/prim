@@ -57,6 +57,10 @@ func run(main, m: String, d: String) -> void:
 		var ws = load("res://world/tests/%s.gd" % mode.replace("worldstills", "world_stills")).new()
 		add_child(ws)
 		ws.run(main, d)
+	elif mode == "vinestills": # vine auditions (worlds/grown-theater/vines_r1)
+		var vs = load("res://world/tests/vine_stills.gd").new()
+		add_child(vs)
+		vs.run(main, d)
 
 
 func _check(n: String, ok: bool, detail := {}) -> bool:
