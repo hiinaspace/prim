@@ -42,8 +42,8 @@ from build_theater_r2 import make_theater_chamber, taubin_smooth
 
 DIP_DEG = 24.0      # beds dip across the room (rotation about the long axis)
 PLUNGE_DEG = 7.0    # and a little along it
-FINE_AMP = 0.011    # bake-only fine chip relief amplitude, metres
-FINE_SCALE = 2.7    # its triplanar scale (cycles per metre of the 256 px relief tile)
+FINE_AMP = 0.013    # bake-only fine chip relief amplitude, metres
+FINE_SCALE = 4.0    # its triplanar scale (cycles per metre of the 256 px relief tile)
 
 
 def strata_rotation(dip=DIP_DEG, plunge=PLUNGE_DEG) -> np.ndarray:
@@ -54,24 +54,35 @@ def strata_rotation(dip=DIP_DEG, plunge=PLUNGE_DEG) -> np.ndarray:
 
 
 VARIANTS = {
-    # (archetype, tile size m, seed offset, lattice centre, host-depth band lo/hi, rounding radius lo/hi, rotated?)
+    # (archetype, tile size m, seed offset, lattice centre, host-depth band lo/hi, rounding radius lo/hi)
     "strata": [
-        ("tabular", 4.6, 0, (0.0, 2.0, 0.2), -1.00, 0.14, 0.007, 0.016),
-        ("tabular", 6.2, 777, (1.1, 1.5, 1.4), -1.25, -0.02, 0.008, 0.017),
-        ("tabular", 8.0, 1337, (-0.9, 2.8, -1.1), -1.50, -0.14, 0.009, 0.018),
+        ("tabular", 4.6, 0, (0.0, 2.0, 0.2), -1.2, 0.6, 0.006, 0.012),
+        ("tabular", 6.2, 777, (1.1, 1.5, 1.4), -1.7, 0.7, 0.006, 0.012),
+        ("tabular", 8.0, 1337, (-0.9, 2.8, -1.1), -2.4, 0.8, 0.006, 0.012),
     ],
     "strata-blocks": [
-        ("rhombohedral", 3.7, 0, (0.0, 2.0, 0.2), -1.00, 0.14, 0.007, 0.015),
-        ("tabular", 6.2, 777, (1.1, 1.5, 1.4), -1.25, -0.02, 0.008, 0.017),
-        ("tabular", 8.0, 1337, (-0.9, 2.8, -1.1), -1.50, -0.14, 0.009, 0.018),
+        ("rhombohedral", 3.7, 0, (0.0, 2.0, 0.2), -0.9, 0.6, 0.006, 0.012),
+        ("tabular", 6.2, 777, (1.1, 1.5, 1.4), -1.7, 0.7, 0.006, 0.012),
+        ("tabular", 8.0, 1337, (-0.9, 2.8, -1.1), -2.4, 0.8, 0.006, 0.012),
     ],
 }
+# per tier (finest first): block-height scatter, tilt slope scatter, joint depth, joint half width (m)
+T_PARAMS = {
+    "strata": dict(hamp=(0.030, 0.070, 0.120), tilt=(0.030, 0.045, 0.060), gdep=(0.070, 0.140, 0.300), gw=(0.016, 0.020, 0.028)),
+    "strata-blocks": dict(hamp=(0.012, 0.060, 0.100), tilt=(0.025, 0.025, 0.030), gdep=(0.035, 0.120, 0.300), gw=(0.012, 0.026, 0.036)),
+}
+G_MAX = 0.32
+GRID_LO = np.array([-6.45, -0.08, -6.85], np.float32)
+GRID_HI = np.array([7.45, 6.25, 6.85], np.float32)
+SURF_IN = 0.10      # the un-jointed rock surface sits this far behind the host wall; block heights and joints move it around that
 
 
 class StrataRockField(r3.FullCaveRockField):
-    """The R3 cave (walls and vault down to the level floor) filled with dipping tabular block tiers."""
+    """The R3 cave (walls and vault down to the level floor) as ONE fractured rock mass: the host surface is displaced per block (height and a small tilt,
+    so every block face is a facet of the wall) and cut by joints (narrow V grooves along each tier's block boundaries, mostly shallow, deep in places).
+    Nothing floats: the surface is always the wall, so there is no backing matrix and no unsupported slab."""
 
-    def __init__(self, variant: str = "strata", seed: int = 2026, warp_macro: float = 0.085, base_inf: float = 0.032, tile_scale: float = 1.0):
+    def __init__(self, variant: str = "strata", seed: int = 2026, warp_macro: float = 0.06, base_inf: float = 0.0, tile_scale: float = 1.0):
         self.seed = seed
         self.variant = variant
         self.ch = make_theater_chamber()
@@ -83,11 +94,11 @@ class StrataRockField(r3.FullCaveRockField):
         self.bed_normal = (self.R @ np.array([0.0, 1.0, 0.0], np.float32)).astype(np.float32)
         rng = np.random.default_rng(seed + 404)
         placed: list[pb.ImplicitBlock] = []
-        for arch, ts, soff, ctr, hf_lo, hf_hi, sr_lo, sr_hi in VARIANTS[variant]:
+        tier_of: list[int] = []
+        for k, (arch, ts, soff, ctr, hf_lo, hf_hi, sr_lo, sr_hi) in enumerate(VARIANTS[variant]):
             ts = ts * (tile_scale if arch == "tabular" else 1.0)
             raw = pb.generate_block_tile(arch, seed=seed + soff, tile_size=ts)
             ctr = np.array(ctr, np.float32)
-            # the rhombohedral tier keeps the world axes (its cleavage angles are the R-line look); tabular tiers are dipped
             R = np.eye(3, dtype=np.float32) if arch == "rhombohedral" else self.R
             span = int(np.ceil(11.0 / ts))
             n_before = len(placed)
@@ -97,22 +108,20 @@ class StrataRockField(r3.FullCaveRockField):
                     for iz in range(-span, span + 1):
                         offset = ctr + np.array([ix * ts, iy * ts, iz * ts], np.float32)
                         c_w = (centers + offset) @ R.T
-                        ok = ((c_w[:, 0] > -7.0) & (c_w[:, 0] < 8.0) & (c_w[:, 1] > -0.55) & (c_w[:, 1] < 6.6)
-                              & (c_w[:, 2] > -6.55) & (c_w[:, 2] < 7.2))
-                        ok &= ~((np.abs(c_w[:, 0]) < 2.45) & (c_w[:, 1] > 0.40) & (c_w[:, 1] < 3.25) & (c_w[:, 2] < -5.35))
+                        ok = ((c_w[:, 0] > -7.5) & (c_w[:, 0] < 8.5) & (c_w[:, 1] > -1.2) & (c_w[:, 1] < 7.4)
+                              & (c_w[:, 2] > -7.2) & (c_w[:, 2] < 7.9))
                         if not np.any(ok):
                             continue
                         sel = np.nonzero(ok)[0]
                         fh = -self.wall_ceil_sdf(c_w[sel, 0].astype(np.float32), c_w[sel, 1].astype(np.float32), c_w[sel, 2].astype(np.float32))
-                        for k, j in enumerate(sel):
+                        for kk, j in enumerate(sel):
                             blk = raw[j]
-                            # a thick slab centred deep in the rock still reaches the wall: widen the depth band by its half thickness
-                            if fh[k] < hf_lo - 1.4 * blk.inscribed_r or fh[k] > hf_hi:
+                            if fh[kk] < hf_lo - 1.4 * blk.inscribed_r or fh[kk] > hf_hi + 1.4 * blk.inscribed_r:
                                 continue
                             n_w = (blk.normals @ R.T).astype(np.float32)
                             off_w = (blk.offsets + blk.normals @ offset).astype(np.float32)
-                            sr_w = float(np.clip(blk.smooth_r * 0.58, sr_lo, sr_hi))
-                            pad = sr_w + 0.20
+                            sr_w = float(np.clip(blk.smooth_r * 0.30, sr_lo, sr_hi))
+                            pad = sr_w + 0.30
                             lo_l = blk.bbox_lo - blk.center + centers[j] + offset - pad
                             hi_l = blk.bbox_hi - blk.center + centers[j] + offset + pad
                             corners = np.array([[x, y, z] for x in (lo_l[0], hi_l[0]) for y in (lo_l[1], hi_l[1]) for z in (lo_l[2], hi_l[2])], np.float32) @ R.T
@@ -121,45 +130,102 @@ class StrataRockField(r3.FullCaveRockField):
                                 bbox_lo=corners.min(axis=0), bbox_hi=corners.max(axis=0),
                                 center=c_w[j].astype(np.float32), inscribed_r=blk.inscribed_r,
                                 phase_shift=rng.uniform(0.0, 1.0, size=3).astype(np.float32)))
+                            tier_of.append(k)
             print(f"  tier {arch} tile {ts} m: {len(placed) - n_before} blocks")
         self.blocks = placed
+        n = len(placed)
+        self.tier_of = np.array(tier_of, np.int32)
         self.b_lo = np.array([b.bbox_lo for b in placed], dtype=np.float32)
         self.b_hi = np.array([b.bbox_hi for b in placed], dtype=np.float32)
-        self.b_tone = rng.uniform(0.84, 1.18, size=len(placed)).astype(np.float32)
-        print(f"StrataRockField[{variant}]: {len(placed)} blocks, bed normal {self.bed_normal}")
+        self.b_tone = rng.uniform(0.84, 1.18, size=n).astype(np.float32)
+        kt = self.tier_of
+        tp = T_PARAMS[variant]
+        self.t_gw = tp['gw']
+        self.b_h = (rng.uniform(-1.0, 1.0, size=n) * np.array(tp['hamp'], np.float32)[kt]).astype(np.float32)
+        tv = rng.normal(size=(n, 3)).astype(np.float32)
+        self.b_tilt = (tv / np.linalg.norm(tv, axis=1, keepdims=True) * (rng.uniform(0.3, 1.0, size=n) * np.array(tp['tilt'], np.float32)[kt])[:, None]).astype(np.float32)
+        deep = np.where(rng.uniform(size=n) < 0.14, 2.2, 1.0)
+        self.b_gd = (np.array(tp['gdep'], np.float32)[kt] * (0.35 + 0.65 * rng.uniform(size=n)) * deep).astype(np.float32)
+        self.b_center = np.array([b.center for b in placed], np.float32)
+        print(f"StrataRockField[{variant}]: {n} blocks, bed normal {self.bed_normal}")
+
+    def host(self, P: np.ndarray):
+        x, y, z = P[:, 0], P[:, 1], P[:, 2]
+        f_host = (-self.wall_ceil_sdf(x, y, z)).astype(np.float32)
+        rm = self.cave_relief_mask(P)
+        return f_host, rm
+
+    def sdf(self, P: np.ndarray, fine: bool = False, want_bid: bool = False, active=None):
+        """Signed distance (solid is negative) of the fractured shell. `active` limits the block loop to those global block indices (bake chunks)."""
+        f_host, rm = self.host(P)
+        base = f_host + SURF_IN * rm
+        band = np.abs(f_host) < 1.0
+        bid_out = np.full(len(P), -1, dtype=np.int32) if want_bid else None
+        f = base.copy()
+        if np.any(band):
+            b_idx = np.nonzero(band)[0]
+            Pb, rmb = P[b_idx], rm[b_idx]
+            p_lo, p_hi = Pb.min(axis=0), Pb.max(axis=0)
+            D = np.zeros(len(Pb), np.float32)
+            G = np.zeros(len(Pb), np.float32)
+            n_tiers = int(self.tier_of.max()) + 1
+            tier_best = [np.full(len(Pb), 1e3, np.float32) for _ in range(n_tiers)]
+            tier_bi = [np.full(len(Pb), -1, np.int32) for _ in range(n_tiers)]
+            cand = range(len(self.blocks)) if active is None else active
+            for bi in cand:
+                lo, hi = self.b_lo[bi], self.b_hi[bi]
+                if hi[0] < p_lo[0] or lo[0] > p_hi[0] or hi[1] < p_lo[1] or lo[1] > p_hi[1] or hi[2] < p_lo[2] or lo[2] > p_hi[2]:
+                    continue
+                m = ((Pb[:, 0] >= lo[0]) & (Pb[:, 0] <= hi[0]) & (Pb[:, 1] >= lo[1]) & (Pb[:, 1] <= hi[1]) & (Pb[:, 2] >= lo[2]) & (Pb[:, 2] <= hi[2]))
+                if not np.any(m):
+                    continue
+                loc = np.nonzero(m)[0]
+                blk = self.blocks[bi]
+                Pm = Pb[loc]
+                d0, g0 = pb.block_val_and_grad(blk, Pm)
+                nrm = g0 / np.maximum(np.linalg.norm(g0, axis=1, keepdims=True), 1e-8)
+                r_mac = pb.triplanar_relief(Pm, nrm, blk.phase_shift, self.bed_map, self.steep_map, self.tex_scale_macro)
+                # relief on the joint edge: the groove edge wanders and chips by up to warp_macro
+                dd = d0 - self.warp_macro * (r_mac - 0.5) * 2.0 * 0.5
+                k = self.tier_of[bi]
+                imp = dd < tier_best[k][loc]
+                if np.any(imp):
+                    tier_best[k][loc[imp]] = dd[imp]
+                    tier_bi[k][loc[imp]] = bi
+            for k in range(n_tiers):
+                bi_k = tier_bi[k]
+                ok = bi_k >= 0
+                if not np.any(ok):
+                    continue
+                bsel = bi_k[ok]
+                c = self.b_center[bsel]
+                D[ok] += self.b_h[bsel] + np.sum((Pb[ok] - c) * self.b_tilt[bsel], axis=1)
+                gw = self.t_gw[min(k, 2)]
+                prof = np.clip(1.0 + tier_best[k][ok] / gw, 0.0, 1.0)
+                prof = np.where(tier_best[k][ok] < 0.3, prof, 0.0)
+                G[ok] = np.maximum(G[ok], np.minimum(self.b_gd[bsel], G_MAX) * prof)
+                if want_bid and k == 0:
+                    bid_out[b_idx[ok]] = bsel
+            # a joint never cuts through to the edge of the modelled volume (thin rock at the front, back and top)
+            Pg = Pb
+            avail = np.minimum.reduce([Pg[:, 0] - GRID_LO[0], GRID_HI[0] - Pg[:, 0], GRID_HI[1] - Pg[:, 1], Pg[:, 2] - GRID_LO[2], GRID_HI[2] - Pg[:, 2]])
+            G = np.minimum(G, np.maximum(avail - SURF_IN - 0.18, 0.0))
+            fine_term = 0.0
+            if fine:  # chips and steps at 0.5-8 cm, only visible through the bake's normals
+                e = 0.02
+                gx = (self.host(Pb + np.array([e, 0, 0], np.float32))[0] - self.host(Pb - np.array([e, 0, 0], np.float32))[0])
+                gy = (self.host(Pb + np.array([0, e, 0], np.float32))[0] - self.host(Pb - np.array([0, e, 0], np.float32))[0])
+                gz = (self.host(Pb + np.array([0, 0, e], np.float32))[0] - self.host(Pb - np.array([0, 0, e], np.float32))[0])
+                nh = np.stack([gx, gy, gz], axis=1)
+                nh /= np.maximum(np.linalg.norm(nh, axis=1, keepdims=True), 1e-8)
+                r_f = pb.triplanar_relief(Pb, nh, np.zeros(3, np.float32), _FINE[0], _FINE[1], FINE_SCALE)
+                fine_term = FINE_AMP * (r_f - 0.5) * 2.0
+            f[b_idx] = base[b_idx] + rmb * (D + G + fine_term)
+        f = np.minimum(f, P[:, 1].astype(np.float32))
+        return (f, bid_out) if want_bid else f
 
     def eval_slab(self, P: np.ndarray) -> np.ndarray:
-        """r3's slab evaluation with this field's relief parameters."""
-        f_host, rm, best = self.backing_sdf(P)
-        band = np.abs(f_host) < 0.82
-        if not np.any(band):
-            return np.minimum(best, P[:, 1].astype(np.float32))
-        b_idx = np.nonzero(band)[0]
-        Pb = P[b_idx]
-        rmb = rm[b_idx]
-        p_lo, p_hi = Pb.min(axis=0), Pb.max(axis=0)
-        max_reach = self.base_inf + self.warp_macro + 0.06
-        for bi, blk in enumerate(self.blocks):
-            lo, hi = self.b_lo[bi], self.b_hi[bi]
-            if hi[0] < p_lo[0] or lo[0] > p_hi[0] or hi[1] < p_lo[1] or lo[1] > p_hi[1] or hi[2] < p_lo[2] or lo[2] > p_hi[2]:
-                continue
-            mask = ((Pb[:, 0] >= lo[0]) & (Pb[:, 0] <= hi[0]) & (Pb[:, 1] >= lo[1]) & (Pb[:, 1] <= hi[1]) & (Pb[:, 2] >= lo[2]) & (Pb[:, 2] <= hi[2]))
-            if not np.any(mask):
-                continue
-            loc = np.nonzero(mask)[0]
-            gidx = b_idx[loc]
-            Pm = Pb[loc]
-            d0, g0 = pb.block_val_and_grad(blk, Pm)
-            near = d0 < (best[gidx] + max_reach)
-            if not np.any(near):
-                continue
-            loc2, gidx2, Pn, gn = loc[near], gidx[near], Pm[near], g0[near]
-            n_unit = gn / np.maximum(np.linalg.norm(gn, axis=1, keepdims=True), 1e-8)
-            r_mac = pb.triplanar_relief(Pn, n_unit, blk.phase_shift, self.bed_map, self.steep_map, self.tex_scale_macro)
-            s = (self.base_inf + self.warp_macro * r_mac) * rmb[loc2]
-            dw = pb.block_val_only(blk, Pn - n_unit * s[:, None]).astype(np.float32)
-            best[gidx2] = np.minimum(best[gidx2], dw + (1.0 - rmb[loc2]) * 0.28)
-        return np.minimum(best, P[:, 1].astype(np.float32))
+        return self.sdf(P)
 
 
 # ---------------------------------------------------------------------------------------------------------------------------------
@@ -180,44 +246,14 @@ def _eval_z_slab_worker(args):
 def _bake_chunk_worker(args):
     P0, N_lo = args
     fld = _FIELD
-    p_lo = P0.min(axis=0) - 0.08
-    p_hi = P0.max(axis=0) + 0.08
-    reach = fld.base_inf + fld.warp_macro + FINE_AMP + 0.06
-    active = []
-    for bi, blk in enumerate(fld.blocks):
-        lo, hi = fld.b_lo[bi] - 0.06, fld.b_hi[bi] + 0.06
-        if hi[0] < p_lo[0] or lo[0] > p_hi[0] or hi[1] < p_lo[1] or lo[1] > p_hi[1] or hi[2] < p_lo[2] or lo[2] > p_hi[2]:
-            continue
-        m = ((P0[:, 0] >= lo[0]) & (P0[:, 0] <= hi[0]) & (P0[:, 1] >= lo[1]) & (P0[:, 1] <= hi[1]) & (P0[:, 2] >= lo[2]) & (P0[:, 2] <= hi[2]))
-        if not np.any(m):
-            continue
-        idx = np.nonzero(m)[0]
-        kept = idx[pb.block_val_only(blk, P0[idx]) < reach].astype(np.int32)
-        if len(kept) > 0:
-            active.append((bi, kept))
+    p_lo = P0.min(axis=0) - 0.15
+    p_hi = P0.max(axis=0) + 0.15
+    active = [bi for bi in range(len(fld.blocks))
+              if not (fld.b_hi[bi][0] < p_lo[0] or fld.b_lo[bi][0] > p_hi[0] or fld.b_hi[bi][1] < p_lo[1] or fld.b_lo[bi][1] > p_hi[1]
+                      or fld.b_hi[bi][2] < p_lo[2] or fld.b_lo[bi][2] > p_hi[2])]
 
     def eval_local(P, return_bid=False, fine=True):
-        _, rm, best = fld.backing_sdf(P)
-        bid = np.full(len(P), -1, dtype=np.int32) if return_bid else None
-        for bi, idx in active:
-            blk = fld.blocks[bi]
-            Pn = P[idx]
-            rmb = rm[idx]
-            _, gn = pb.block_val_and_grad(blk, Pn)
-            n_unit = gn / np.maximum(np.linalg.norm(gn, axis=1, keepdims=True), 1e-8)
-            r_mac = pb.triplanar_relief(Pn, n_unit, blk.phase_shift, fld.bed_map, fld.steep_map, fld.tex_scale_macro)
-            s = (fld.base_inf + fld.warp_macro * r_mac) * rmb
-            if fine:  # chips and steps at 2-10 cm, only visible through the bake's normals
-                r_f = pb.triplanar_relief(Pn, n_unit, blk.phase_shift * 0.37 + 0.11, _FINE[0], _FINE[1], FINE_SCALE)
-                s = s + FINE_AMP * (r_f - 0.5) * 2.0 * rmb
-            dw = pb.block_val_only(blk, Pn - n_unit * s[:, None]).astype(np.float32) + (1.0 - rmb) * 0.28
-            imp = dw < best[idx]
-            if np.any(imp):
-                upd = idx[imp]
-                best[upd] = dw[imp]
-                if return_bid:
-                    bid[upd] = bi
-        return (best, bid) if return_bid else best
+        return fld.sdf(P, fine=fine, want_bid=return_bid, active=active)
 
     def grad_local(P, eps):
         k = float(eps / np.sqrt(3.0))
@@ -226,25 +262,32 @@ def _bake_chunk_worker(args):
         return sum(f[:, None] * e for f, e in zip(fs_, es)) / (4.0 * k * k)
 
     P = P0.copy()
-    for _ in range(3):
+    for _ in range(4):
         fv = eval_local(P)
         gv = grad_local(P, 0.008)
         gn = np.maximum(np.linalg.norm(gv, axis=1), 1e-6)
-        step = np.clip(fv / gn, -0.024, 0.024)
+        step = np.clip(fv / gn, -0.03, 0.03)
         P = P - (gv / gn[:, None]) * step[:, None]
         drift = P - P0
         dlen = np.linalg.norm(drift, axis=1, keepdims=True)
-        far = dlen[:, 0] > 0.045
+        far = dlen[:, 0] > 0.06
         if np.any(far):
-            P[far] = P0[far] + drift[far] * (0.045 / dlen[far])
+            P[far] = P0[far] + drift[far] * (0.06 / dlen[far])
+    final_f = eval_local(P)
+    clamped = (np.linalg.norm(P - P0, axis=1) > 0.059) | (np.abs(final_f) > 0.01)   # never reached the surface
 
-    gv = grad_local(P, 0.006)  # 6 mm stencil: the fine chips (2 cm and up) stay in the normal
+    gv = grad_local(P, 0.006)  # 6 mm stencil: the fine chips (cm scale) stay in the normal
     n_hi = gv / np.maximum(np.linalg.norm(gv, axis=1, keepdims=True), 1e-8)
     ndot = np.sum(n_hi * N_lo, axis=1, keepdims=True)
-    bad = ndot[:, 0] < 0.12
-    if np.any(bad):
-        n_hi[bad] = n_hi[bad] + (0.18 - ndot[bad]) * N_lo[bad]
-        n_hi[bad] /= np.maximum(np.linalg.norm(n_hi[bad], axis=1, keepdims=True), 1e-8)
+    ndot_raw = ndot[:, 0].copy()
+    # a baked normal far from the mesh's own normal comes from a texel whose projection landed on a neighbouring block or a joint wall (or never
+    # reached the surface): blend it toward the mesh normal instead of letting it shade as speckle or a streak
+    wgt = np.clip((ndot_raw - 0.45) / 0.30, 0.0, 1.0)
+    wgt = wgt * wgt * (3.0 - 2.0 * wgt)
+    wgt = np.where(clamped, np.minimum(wgt, 0.25), wgt)
+    n_hi = n_hi * wgt[:, None] + N_lo * (1.0 - wgt[:, None])
+    n_hi /= np.maximum(np.linalg.norm(n_hi, axis=1, keepdims=True), 1e-8)
+    diag = np.stack([ndot_raw, clamped.astype(np.float32), wgt], axis=1).astype(np.float32)
 
     vol, v_lo, v_sp = _VOL, _VOL_LO, _VOL_SP
     occ = np.zeros(len(P), dtype=np.float32)
@@ -280,16 +323,15 @@ def _bake_chunk_worker(args):
     bed_tone = 0.80 + 0.40 * (h - np.floor(h))
     frac = sc - band
     bed_edge = 0.82 + 0.18 * np.clip(np.minimum(frac, 1.0 - frac) * 9.0, 0.0, 1.0)  # darker where one bed meets the next
-    base_lin = np.array([0.100, 0.093, 0.086], dtype=np.float32)
-    warm_lin = np.array([0.134, 0.117, 0.100], dtype=np.float32)
+    base_lin = np.array([0.092, 0.096, 0.104], dtype=np.float32)  # neutral cool grey stone
+    warm_lin = np.array([0.118, 0.119, 0.121], dtype=np.float32)
     mix_t = np.clip((blk_tone - 0.84) / 0.34, 0.0, 1.0)[:, None]
     rock_lin = ((1.0 - mix_t) * base_lin[None, :] + mix_t * warm_lin[None, :]) * (bed_tone * bed_edge)[:, None]
     calm_z = np.clip((P[:, 2] + 5.7) / 2.0, 0.0, 1.0)[:, None]
     rock_lin = rock_lin * (0.62 + 0.38 * calm_z)
     rock_lin *= (0.62 + 0.38 * ao[:, None]) * (1.0 + 0.14 * edge_boost[:, None])
-    rock_lin[~vb] *= 0.5  # the smooth backing that shows only in the joints between blocks reads as dark matrix, not as a pale wall
     alb_srgb = np.clip(rock_lin, 0.0, 1.0) ** (1.0 / 2.2)
-    return (n_hi.astype(np.float32), ao.astype(np.float32), rough.astype(np.float32), curv.astype(np.float32), alb_srgb.astype(np.float32))
+    return (n_hi.astype(np.float32), ao.astype(np.float32), rough.astype(np.float32), curv.astype(np.float32), alb_srgb.astype(np.float32), diag)
 
 
 # ---------------------------------------------------------------------------------------------------------------------------------
@@ -314,15 +356,36 @@ def _normal_from_height(h: np.ndarray, strength: float) -> np.ndarray:
     return np.clip((n * 0.5 + 0.5) * 255.0 + 0.5, 0, 255).astype(np.uint8)
 
 
+def _crisp(h: np.ndarray, steps: int = 7, mix: float = 0.55) -> np.ndarray:
+    """Terrace a height field so it reads as cleavage steps with hard lips instead of soft noise."""
+    lo, hi = np.percentile(h, 1.0), np.percentile(h, 99.0)
+    u = np.clip((h - lo) / (hi - lo), 0.0, 1.0)
+    q = np.floor(u * steps) / steps
+    t = u * steps - np.floor(u * steps)
+    q = q + (1.0 / steps) * np.clip((t - 0.78) * 4.5, 0.0, 1.0)  # a steep riser at the top of each terrace
+    return (1.0 - mix) * u + mix * q
+
+
+def make_fine_relief(seed: int, res: int = 512) -> np.ndarray:
+    """Periodic crisp fracture relief in 0..1 for the bake-only chip pass: ridged creases, conchoidal steps, grit."""
+    rng = np.random.default_rng(seed)
+    base = _periodic_fbm(res, 0.8, 3.0, res / 6.0, rng)
+    ridge = 1.0 - np.abs(_periodic_fbm(res, 0.7, 5.0, res / 4.0, rng)) * 0.9
+    h = 0.55 * base + 0.9 * ridge
+    h = _crisp(h)
+    h = h + 0.10 * _periodic_fbm(res, 0.4, res / 8.0, res / 2.5, rng) * 0.2
+    return np.clip((h - h.min()) / (h.max() - h.min()), 0.0, 1.0).astype(np.float32)
+
+
 def make_micro_normal(res: int = 1024, seed: int = 4242) -> np.ndarray:
-    """Tiling fractured-stone micro relief. The tile covers 0.5 m (shader `micro_tile`), so one texel is about 0.5 mm; content runs from about
-    2 mm (conchoidal grit, hackle) to 10 cm (shallow undulation), all self-affine (H about 0.85)."""
+    """Tiling fractured-stone micro relief (0.5 m tile, about 0.5 mm per texel): sharp creases, terraced chips, grit; no soft noise."""
     rng = np.random.default_rng(seed)
     h = _periodic_fbm(res, 0.85, 3.0, res / 3.0, rng)
-    ridge = 1.0 - np.abs(_periodic_fbm(res, 0.75, 6.0, res / 5.0, rng)) * 0.8   # chip lips: abs() creases
-    grit = _periodic_fbm(res, 0.45, res / 10.0, res / 2.5, rng)               # 1-3 mm tooth
-    height = 0.60 * h + 0.55 * ridge + 0.22 * grit
-    return _normal_from_height(height, 1.15 * res / 512.0)
+    ridge = 1.0 - np.abs(_periodic_fbm(res, 0.75, 6.0, res / 5.0, rng)) * 0.9
+    ridge = ridge ** 2
+    grit = _periodic_fbm(res, 0.45, res / 10.0, res / 2.5, rng)
+    height = _crisp(0.45 * h + 0.9 * ridge, steps=9, mix=0.6) * 2.0 + 0.10 * grit
+    return _normal_from_height(height, 1.7 * res / 512.0)
 
 
 def make_tile_floor(seed: int = 905, res: int = 1536, tile: float = 0.6, n_tiles: int = 3, grout: float = 0.008):
@@ -369,11 +432,11 @@ def main():
     ap.add_argument("--variant", choices=list(VARIANTS), default="strata")
     ap.add_argument("--out", default=str(Path(__file__).resolve().parent / "theater_r1"))
     ap.add_argument("--tris", type=int, default=130000)
-    ap.add_argument("--res", type=int, default=2560, help="UV1 object-space normal bake resolution")
-    ap.add_argument("--h", type=float, default=0.032, help="Marching cubes pitch in metres")
+    ap.add_argument("--res", type=int, default=4096, help="UV1 object-space normal bake resolution")
+    ap.add_argument("--h", type=float, default=0.022, help="Marching cubes pitch in metres")
     ap.add_argument("--seed", type=int, default=2026)
     ap.add_argument("--preview", action="store_true", help="coarse, unbaked, plain-grey rock for macro judging (h=0.06, 60k tris)")
-    ap.add_argument("--normal-format", choices=["png", "jpg"], default="png")
+    ap.add_argument("--normal-format", choices=["png", "jpg"], default="jpg")
     ap.add_argument("--warp", type=float, default=0.06, help="block relief amplitude (m)")
     ap.add_argument("--base-inf", type=float, default=0.02, help="block outward inflation (m)")
     ap.add_argument("--tile-scale", type=float, default=1.2, help="scales the tabular tile sizes (bed thickness is tile/10)")
@@ -381,7 +444,7 @@ def main():
     ap.add_argument("--energy", type=float, default=14.0, help="screen AreaLight3D energy written to the world (R3 shipped 1.0)")
     a = ap.parse_args()
     if a.preview:
-        a.h, a.tris = 0.06, 60000
+        a.h, a.tris = 0.04, 70000
 
     t0 = time.time()
     out_dir = Path(a.out)
@@ -390,11 +453,11 @@ def main():
 
     _FIELD = StrataRockField(variant=a.variant, seed=a.seed, warp_macro=a.warp, base_inf=a.base_inf, tile_scale=a.tile_scale)
     r3._FIELD = _FIELD
-    _FINE = r3.make_clean_block_warp_maps(seed=a.seed + 977, res=256)
+    ft = make_fine_relief(seed=a.seed + 977)
+    _FINE = (ft, ft)
     n_workers = max(1, a.workers)
 
-    lo = np.array([-6.45, -0.08, -6.25], dtype=np.float32)
-    hi = np.array([7.45, 6.25, 6.85], dtype=np.float32)
+    lo, hi = GRID_LO.copy(), GRID_HI.copy()
     nx, ny, nz = (int(np.ceil((hi[i] - lo[i]) / a.h)) + 1 for i in range(3))
     xs, ys, zs = (np.linspace(lo[i], hi[i], n, dtype=np.float32) for i, n in enumerate((nx, ny, nz)))
     print(f"SDF grid {nx}x{ny}x{nz} (h={a.h * 100:.1f} cm), {n_workers} workers")
@@ -481,7 +544,10 @@ def main():
         with Pool(n_workers) as pool:
             res_chunks = pool.map(_bake_chunk_worker, [c for c in chunks if len(c[0])])
         cat = lambda i: np.concatenate([r[i] for r in res_chunks], axis=0)[inv_order]
-        n_hi, ao, rough, curv, alb = cat(0), cat(1), cat(2), cat(3), cat(4)
+        n_hi, ao, rough, curv, alb, diag = cat(0), cat(1), cat(2), cat(3), cat(4), cat(5)
+        bake_diag = {"frac_ndot_lt_0.45": round(float((diag[:, 0] < 0.45).mean()), 4), "frac_ndot_lt_0.12": round(float((diag[:, 0] < 0.12).mean()), 4),
+                     "frac_never_reached_surface": round(float(diag[:, 1].mean()), 4), "frac_blended_to_mesh_normal": round(float((diag[:, 2] < 0.99).mean()), 4)}
+        print("  bake diagnostics (before the blend):", bake_diag)
         print(f"  bake done ({time.time() - t0:.1f}s)")
 
         def pack(vals, fill):
@@ -492,20 +558,20 @@ def main():
         nrm_u8 = pack(np.clip(n_hi * 0.5 + 0.5, 0.0, 1.0), 0.5)
         orm_u8 = pack(np.stack([ao, rough, curv], axis=1), 0.5)
         alb_u8 = pack(alb, 0.16)
-        t_rk_alb = g.texture(alb_u8, kind="jpg", quality=90)
-        t_rk_nrm = g.texture(nrm_u8, kind=a.normal_format, quality=93)
-        t_rk_orm = g.texture(orm_u8, kind="jpg", quality=90)
+        t_rk_alb = g.texture(alb_u8, kind="jpg", quality=88)
+        t_rk_nrm = g.texture(nrm_u8, kind=a.normal_format, quality=95)
+        t_rk_orm = g.texture(orm_u8, kind="jpg", quality=85)
         t_micro = g.texture(make_micro_normal(), kind="jpg", quality=93)
         # no emissive texture: nothing in the rock glows. The shader's tex_emissive slot (glTF emissiveTexture) is the place for baked light later.
         m_rock = g.material("TheaterRock", base_tex=t_rk_alb, normal_tex=t_rk_nrm, normal_scale=1.0, orm_tex=t_rk_orm, rough=1.0, metal=0.0)
         meshes.append(("TheaterRock", g.mesh("TheaterRock", pos, nrm, idx, m_rock, uv=uv)))
         g.markup = {"TheaterRock": {
             "shader": "rock_fracture", "normal_space": "object", "macro_normal_scale": 1.0,
-            "micro_normal_strength": 0.30, "micro_scale": 14.0,
+            "micro_normal_strength": 0.0, "micro_scale": 14.0,
             "micro_normal": t_micro, "micro_tile": 0.5, "micro_tile_strength": 0.55,
             "ao_strength": 0.90, "ao_light_affect": 0.70, "edge_sheen": 0.08, "baked_light_strength": 1.0}}
         stats.update(rock_tris=int(len(idx)), uv_coverage=round(float(mask.mean()), 3), ao_mean=round(float(ao.mean()), 3), res=a.res,
-                     albedo_mean_srgb=round(float(alb.mean()), 3))
+                     albedo_mean_srgb=round(float(alb.mean()), 3), bake_diag=bake_diag)
     meshes.append(("Floor", g.mesh("Floor", fpos, fnrm, fidx, m_floor, uv=fuv)))
     g.build(meshes, screen_light={"energy": a.energy, "range": 14.0}, ssr=True, ambient=(0.24, 0.24, 0.27), ambient_energy=0.16)
     glb_path = out_dir / f"theater_r1_{a.variant}{'_preview' if a.preview else ''}.glb"
