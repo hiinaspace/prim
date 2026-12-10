@@ -275,6 +275,20 @@ fn a_solo_session_has_a_room_of_one_before_anyone_asks() {
     assert_eq!(st.room_pid, Some(s.status().room_pid.unwrap()));
 }
 
+/// An idle session is quiet: nothing the session itself does while nobody asks for anything (its
+/// watchers of the room) may look like a client that cannot keep up. Bug: the watcher's probe
+/// connected and hung up at once, and the daemon, finding the queue of that gone client closed,
+/// logged "not keeping up; detaching it" twice a second for the whole session.
+#[test]
+fn an_idle_session_detaches_no_client() {
+    let s = Solo::start(tmp(), "--relay=none");
+    s.wait_room();
+    std::thread::sleep(Duration::from_secs(10));
+    let log = std::fs::read_to_string(s.dir.path().join("state/prim/session/room.log")).unwrap_or_default();
+    let n = log.matches("not keeping up").count();
+    assert_eq!(n, 0, "the daemon detached clients while idle ({n} times):\n{log}");
+}
+
 /// Before an invite the room listens on loopback only and holds no connection to anything (on its
 /// default configuration it would also home on a relay and publish its address: that is covered
 /// where the relay can be a listener of the test's own, `prim-room` tests/closed.rs); the first

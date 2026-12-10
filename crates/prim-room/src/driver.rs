@@ -661,12 +661,18 @@ impl<T: Transport> Driver<T> {
                     None
                 };
                 let promoted = self.promotion.as_ref().is_some_and(|p| p.committed);
-                let overflow = match self.clients.get(&client) {
-                    Some(tx) => tx.try_send(ClientMsg { event, routes, rt, promoted }).is_err(),
-                    None => false,
+                // Full: the client reads too slowly. Closed: it already hung up (a probe that
+                // connects and leaves), which is nothing to complain about.
+                let failed = match self.clients.get(&client) {
+                    Some(tx) => tx.try_send(ClientMsg { event, routes, rt, promoted }).err(),
+                    None => None,
                 };
-                if overflow {
-                    tracing::warn!("client {client} is not keeping up; detaching it");
+                if let Some(e) = failed {
+                    if matches!(e, mpsc::error::TrySendError::Full(_)) {
+                        tracing::warn!("client {client} is not keeping up; detaching it");
+                    } else {
+                        tracing::debug!("client {client} is gone; detaching it");
+                    }
                     self.clients.remove(&client);
                     let now = self.now();
                     self.room.handle(
