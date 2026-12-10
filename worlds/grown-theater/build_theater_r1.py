@@ -42,7 +42,7 @@ from build_theater_r2 import make_theater_chamber, taubin_smooth
 
 DIP_DEG = 24.0      # beds dip across the room (rotation about the long axis)
 PLUNGE_DEG = 7.0    # and a little along it
-FINE_AMP = 0.013    # bake-only fine chip relief amplitude, metres
+FINE_AMP = 0.011    # bake-only fine chip relief amplitude, metres
 FINE_SCALE = 4.0    # its triplanar scale (cycles per metre of the 256 px relief tile)
 
 
@@ -366,14 +366,18 @@ def _crisp(h: np.ndarray, steps: int = 7, mix: float = 0.55) -> np.ndarray:
     return (1.0 - mix) * u + mix * q
 
 
-def make_fine_relief(seed: int, res: int = 512) -> np.ndarray:
-    """Periodic crisp fracture relief in 0..1 for the bake-only chip pass: ridged creases, conchoidal steps, grit."""
+def make_fine_relief(seed: int, res: int = 256, k_max: float = 6.0) -> np.ndarray:
+    """Periodic fracture relief in 0..1 for the bake-only chip pass (tile = 1/FINE_SCALE m). Band-limited to k_max cycles per tile
+    (about 4 texels of the bake), because anything finer aliases into pepper noise in the baked normals; the sub-cm detail is the tiled
+    micro normal in the shader. Ridged creases and terraced steps, low-passed after the terracing."""
     rng = np.random.default_rng(seed)
-    base = _periodic_fbm(res, 0.8, 3.0, res / 6.0, rng)
-    ridge = 1.0 - np.abs(_periodic_fbm(res, 0.7, 5.0, res / 4.0, rng)) * 0.9
-    h = 0.55 * base + 0.9 * ridge
-    h = _crisp(h)
-    h = h + 0.10 * _periodic_fbm(res, 0.4, res / 8.0, res / 2.5, rng) * 0.2
+    base = _periodic_fbm(res, 0.8, 2.0, 4.0, rng)
+    ridge = 1.0 - np.abs(_periodic_fbm(res, 0.7, 2.5, k_max, rng)) * 0.9
+    h = _crisp(0.55 * base + 0.9 * ridge)
+    fx = np.fft.fftfreq(res) * res
+    kx, ky = np.meshgrid(fx, fx, indexing="xy")
+    lp = np.clip(1.0 - (np.hypot(kx, ky) - k_max) / 2.0, 0.0, 1.0)
+    h = np.fft.ifft2(np.fft.fft2(h) * lp).real
     return np.clip((h - h.min()) / (h.max() - h.min()), 0.0, 1.0).astype(np.float32)
 
 
@@ -440,6 +444,9 @@ def main():
     ap.add_argument("--warp", type=float, default=0.06, help="block relief amplitude (m)")
     ap.add_argument("--base-inf", type=float, default=0.02, help="block outward inflation (m)")
     ap.add_argument("--tile-scale", type=float, default=1.2, help="scales the tabular tile sizes (bed thickness is tile/10)")
+    ap.add_argument("--part", default="", help="i/n: build the grid and mesh, bake only chunks c %% n == i, save bake_part<i>.npz and mesh.npz, stop")
+    ap.add_argument("--assemble", action="store_true", help="read mesh.npz and bake_part*.npz from --out and write the glb (no field evaluation)")
+    ap.add_argument("--chunks", type=int, default=96, help="bake chunks (fixed so parts agree)")
     ap.add_argument("--workers", type=int, default=int(os.environ.get("CC_JOB_CPU", "6")))
     ap.add_argument("--energy", type=float, default=14.0, help="screen AreaLight3D energy written to the world (R3 shipped 1.0)")
     a = ap.parse_args()
@@ -451,54 +458,59 @@ def main():
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / "CACHEDIR.TAG").write_text("Signature: 8a477f597d28d172789f06886806bc55\n")
 
-    _FIELD = StrataRockField(variant=a.variant, seed=a.seed, warp_macro=a.warp, base_inf=a.base_inf, tile_scale=a.tile_scale)
-    r3._FIELD = _FIELD
-    ft = make_fine_relief(seed=a.seed + 977)
-    _FINE = (ft, ft)
-    n_workers = max(1, a.workers)
+    n_blocks = 0
+    raw_tris = 0
+    if not a.assemble:
+        _FIELD = StrataRockField(variant=a.variant, seed=a.seed, warp_macro=a.warp, base_inf=a.base_inf, tile_scale=a.tile_scale)
+        r3._FIELD = _FIELD
+        ft = make_fine_relief(seed=a.seed + 977)
+        _FINE = (ft, ft)
+        n_workers = max(1, a.workers)
 
-    lo, hi = GRID_LO.copy(), GRID_HI.copy()
-    nx, ny, nz = (int(np.ceil((hi[i] - lo[i]) / a.h)) + 1 for i in range(3))
-    xs, ys, zs = (np.linspace(lo[i], hi[i], n, dtype=np.float32) for i, n in enumerate((nx, ny, nz)))
-    print(f"SDF grid {nx}x{ny}x{nz} (h={a.h * 100:.1f} cm), {n_workers} workers")
-    slab_sz = max(8, nz // (n_workers * 3))
-    slabs = [(xs, ys, zs[z0:min(z0 + slab_sz, nz)]) for z0 in range(0, nz, slab_sz)]
-    with Pool(n_workers) as pool:
-        vol = np.concatenate(pool.map(_eval_z_slab_worker, slabs), axis=2)
-    sp = (float(xs[1] - xs[0]), float(ys[1] - ys[0]), float(zs[1] - zs[0]))
-    print(f"  SDF grid done ({time.time() - t0:.1f}s)")
+        lo, hi = GRID_LO.copy(), GRID_HI.copy()
+        nx, ny, nz = (int(np.ceil((hi[i] - lo[i]) / a.h)) + 1 for i in range(3))
+        xs, ys, zs = (np.linspace(lo[i], hi[i], n, dtype=np.float32) for i, n in enumerate((nx, ny, nz)))
+        print(f"SDF grid {nx}x{ny}x{nz} (h={a.h * 100:.1f} cm), {n_workers} workers")
+        slab_sz = max(8, nz // (n_workers * 3))
+        slabs = [(xs, ys, zs[z0:min(z0 + slab_sz, nz)]) for z0 in range(0, nz, slab_sz)]
+        with Pool(n_workers) as pool:
+            vol = np.concatenate(pool.map(_eval_z_slab_worker, slabs), axis=2)
+        sp = (float(xs[1] - xs[0]), float(ys[1] - ys[0]), float(zs[1] - zs[0]))
+        print(f"  SDF grid done ({time.time() - t0:.1f}s)")
 
-    V, F, _, _ = marching_cubes(vol, level=0.0, spacing=sp)
-    V = V.astype(np.float32) + lo[None, :]
-    F = F.astype(np.int32)
-    tri = V[F]
-    fn = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
-    if float(np.mean(np.sum(fn * (np.array([0.0, 1.8, 0.0], np.float32)[None, :] - tri.mean(axis=1)), axis=1))) < 0.0:
-        F = F[:, [0, 2, 1]]
-    tri = V[F]
-    fn = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
-    fn_u = fn / np.maximum(np.linalg.norm(fn, axis=1, keepdims=True), 1e-12)
-    cent = tri.mean(axis=1)
-    F = F[~((cent[:, 1] < 0.025) & (fn_u[:, 1] > 0.88))]
-    V[np.abs(V[:, 1]) < 0.018, 1] = 0.0
-    V, F = rb.weld_and_clean(V, F)
-    raw_tris = len(F)
-    V = taubin_smooth(V, F, iters=3, lam=0.33, mu=-0.35)
-    v_s, f_s = V.astype(np.float32), F.astype(np.uint32)
-    for _ in range(8):
-        if len(f_s) <= a.tris:
-            break
-        red = min(0.85, 1.0 - a.tris / len(f_s))
-        v_s, f_s = fs.simplify(v_s, f_s, target_reduction=red, agg=7)
-        v_s, f_s = v_s.astype(np.float32), f_s.astype(np.uint32)
-    V_lo, F_lo = rb.weld_and_clean(v_s.astype(np.float32), f_s.astype(np.int32))
-    print(f"  rock mesh {raw_tris} -> {len(F_lo)} tris ({time.time() - t0:.1f}s)")
-    tri = V_lo[F_lo]
-    fn_raw = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
-    vn = np.zeros_like(V_lo)
-    for c in range(3):
-        np.add.at(vn, F_lo[:, c], fn_raw)
-    vn /= np.maximum(np.linalg.norm(vn, axis=1, keepdims=True), 1e-12)
+        V, F, _, _ = marching_cubes(vol, level=0.0, spacing=sp)
+        V = V.astype(np.float32) + lo[None, :]
+        F = F.astype(np.int32)
+        tri = V[F]
+        fn = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+        if float(np.mean(np.sum(fn * (np.array([0.0, 1.8, 0.0], np.float32)[None, :] - tri.mean(axis=1)), axis=1))) < 0.0:
+            F = F[:, [0, 2, 1]]
+        tri = V[F]
+        fn = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+        fn_u = fn / np.maximum(np.linalg.norm(fn, axis=1, keepdims=True), 1e-12)
+        cent = tri.mean(axis=1)
+        F = F[~((cent[:, 1] < 0.025) & (fn_u[:, 1] > 0.88))]
+        V[np.abs(V[:, 1]) < 0.018, 1] = 0.0
+        V, F = rb.weld_and_clean(V, F)
+        raw_tris = len(F)
+        V = taubin_smooth(V, F, iters=3, lam=0.33, mu=-0.35)
+        v_s, f_s = V.astype(np.float32), F.astype(np.uint32)
+        for _ in range(8):
+            if len(f_s) <= a.tris:
+                break
+            red = min(0.85, 1.0 - a.tris / len(f_s))
+            v_s, f_s = fs.simplify(v_s, f_s, target_reduction=red, agg=7)
+            v_s, f_s = v_s.astype(np.float32), f_s.astype(np.uint32)
+        V_lo, F_lo = rb.weld_and_clean(v_s.astype(np.float32), f_s.astype(np.int32))
+        print(f"  rock mesh {raw_tris} -> {len(F_lo)} tris ({time.time() - t0:.1f}s)")
+        tri = V_lo[F_lo]
+        fn_raw = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+        vn = np.zeros_like(V_lo)
+        for c in range(3):
+            np.add.at(vn, F_lo[:, c], fn_raw)
+        vn /= np.maximum(np.linalg.norm(vn, axis=1, keepdims=True), 1e-12)
+
+        n_blocks = len(_FIELD.blocks)
 
     g = Glb3(generator=f"prim-theater-r1-{a.variant}")
     fl_alb, fl_nrm, fl_orm, period = make_tile_floor(seed=a.seed + 7)
@@ -522,27 +534,57 @@ def main():
         g.markup = {}
         stats["rock_tris"] = int(len(idx))
     else:
-        vmapping, indices, uvs = xatlas.parametrize(V_lo, F_lo.astype(np.uint32))
-        pos, nrm, uv, idx = V_lo[vmapping].astype(np.float32), vn[vmapping].astype(np.float32), uvs.astype(np.float32), indices.astype(np.int32)
-        print(f"  xatlas UV1: {len(pos)} verts, {len(idx)} tris ({time.time() - t0:.1f}s)")
-        tan_dummy = np.zeros((len(pos), 4), dtype=np.float32)
-        tan_dummy[:, 0] = 1.0
-        tan_dummy[:, 3] = 1.0
-        rast = rb.rasterize_uv_attributes(pos, nrm, tan_dummy, uv, idx, res=a.res)
-        mask = rast["mask"]
-        ys_uv, xs_uv = np.nonzero(mask)
-        P0, N_lo = rast["pos"][ys_uv, xs_uv], rast["nrm"][ys_uv, xs_uv]
-        print(f"  baking {a.res}x{a.res} ({len(P0)} texels, coverage {mask.mean():.3f})")
-        _VOL, _VOL_LO, _VOL_SP = vol, lo.copy(), np.array(sp, dtype=np.float32)
-        order = np.argsort(P0[:, 2])
-        inv_order = np.empty_like(order)
-        inv_order[order] = np.arange(len(order))
-        P0_s, N_s = P0[order], N_lo[order]
-        n_chunks = n_workers * 12
-        chunks = [(P0_s[(c * len(P0_s)) // n_chunks:((c + 1) * len(P0_s)) // n_chunks], N_s[(c * len(P0_s)) // n_chunks:((c + 1) * len(P0_s)) // n_chunks])
-                  for c in range(n_chunks)]
-        with Pool(n_workers) as pool:
-            res_chunks = pool.map(_bake_chunk_worker, [c for c in chunks if len(c[0])])
+        if a.assemble:
+            mz = np.load(out_dir / "mesh.npz")
+            pos, nrm, uv, idx = mz["pos"], mz["nrm"], mz["uv"], mz["idx"]
+            ys_uv, xs_uv, inv_order = mz["ys_uv"], mz["xs_uv"], mz["inv_order"]
+            mask = np.zeros((a.res, a.res), bool)
+            mask[ys_uv, xs_uv] = True
+            raw_tris, n_blocks = int(mz["raw_tris"]), int(mz["n_blocks"])
+            res_chunks = []
+            allp = {}
+            for f in sorted(out_dir.glob("bake_part*.npz")):
+                z = np.load(f)
+                for key in z.files:
+                    cid, j6 = key[1:].split("_")
+                    allp.setdefault(int(cid), {})[int(j6)] = z[key]
+            for cid in sorted(allp):
+                res_chunks.append(tuple(allp[cid][j6] for j6 in range(6)))
+            stats["raw_tris"] = raw_tris
+            print(f"  assembled {len(res_chunks)} chunks")
+        else:
+            vmapping, indices, uvs = xatlas.parametrize(V_lo, F_lo.astype(np.uint32))
+            pos, nrm, uv, idx = V_lo[vmapping].astype(np.float32), vn[vmapping].astype(np.float32), uvs.astype(np.float32), indices.astype(np.int32)
+            print(f"  xatlas UV1: {len(pos)} verts, {len(idx)} tris ({time.time() - t0:.1f}s)")
+            tan_dummy = np.zeros((len(pos), 4), dtype=np.float32)
+            tan_dummy[:, 0] = 1.0
+            tan_dummy[:, 3] = 1.0
+            rast = rb.rasterize_uv_attributes(pos, nrm, tan_dummy, uv, idx, res=a.res)
+            mask = rast["mask"]
+            ys_uv, xs_uv = np.nonzero(mask)
+            P0, N_lo = rast["pos"][ys_uv, xs_uv], rast["nrm"][ys_uv, xs_uv]
+            print(f"  baking {a.res}x{a.res} ({len(P0)} texels, coverage {mask.mean():.3f})")
+            _VOL, _VOL_LO, _VOL_SP = vol, lo.copy(), np.array(sp, dtype=np.float32)
+            order = np.argsort(P0[:, 2])
+            inv_order = np.empty_like(order)
+            inv_order[order] = np.arange(len(order))
+            P0_s, N_s = P0[order], N_lo[order]
+            n_chunks = a.chunks
+            chunks = [(P0_s[(c * len(P0_s)) // n_chunks:((c + 1) * len(P0_s)) // n_chunks], N_s[(c * len(P0_s)) // n_chunks:((c + 1) * len(P0_s)) // n_chunks])
+                      for c in range(n_chunks)]
+            todo = [(c, ch) for c, ch in enumerate(chunks) if len(ch[0])]
+            if a.part:
+                pi, pn = (int(x) for x in a.part.split("/"))
+                todo = [(c, ch) for c, ch in todo if c % pn == pi]
+            with Pool(n_workers) as pool:
+                outs = pool.map(_bake_chunk_worker, [ch for _, ch in todo])
+            if a.part:
+                np.savez(out_dir / f"bake_part{pi}.npz", **{f"c{c}_{j6}": o[j6] for (c, _), o in zip(todo, outs) for j6 in range(6)})
+                np.savez(out_dir / "mesh.npz", pos=pos, nrm=nrm, uv=uv, idx=idx, ys_uv=ys_uv.astype(np.int32), xs_uv=xs_uv.astype(np.int32),
+                         inv_order=inv_order, raw_tris=raw_tris, n_blocks=n_blocks)
+                print(f"  part {pi}/{pn} saved ({time.time() - t0:.1f}s)")
+                return
+            res_chunks = outs
         cat = lambda i: np.concatenate([r[i] for r in res_chunks], axis=0)[inv_order]
         n_hi, ao, rough, curv, alb, diag = cat(0), cat(1), cat(2), cat(3), cat(4), cat(5)
         bake_diag = {"frac_ndot_lt_0.45": round(float((diag[:, 0] < 0.45).mean()), 4), "frac_ndot_lt_0.12": round(float((diag[:, 0] < 0.12).mean()), 4),
@@ -576,7 +618,7 @@ def main():
     g.build(meshes, screen_light={"energy": a.energy, "range": 14.0}, ssr=True, ambient=(0.24, 0.24, 0.27), ambient_energy=0.16)
     glb_path = out_dir / f"theater_r1_{a.variant}{'_preview' if a.preview else ''}.glb"
     total = g.write(glb_path, f"TheaterR1{a.variant}")
-    stats.update(glb_path=str(glb_path), glb_mb=round(total / 2**20, 2), blocks=len(_FIELD.blocks), floor_tile_m=0.6, floor_repeat_m=period,
+    stats.update(glb_path=str(glb_path), glb_mb=round(total / 2**20, 2), blocks=n_blocks, floor_tile_m=0.6, floor_repeat_m=period,
                  screen_energy=a.energy, seconds=round(time.time() - t0, 1))
     (out_dir / f"theater_r1_{a.variant}{'_preview' if a.preview else ''}.json").write_text(json.dumps(stats, indent=2))
     print(f"wrote {glb_path} ({stats['glb_mb']} MB, rock {stats['rock_tris']} tris) in {stats['seconds']}s")
