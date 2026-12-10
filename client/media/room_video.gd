@@ -122,33 +122,58 @@ func _session_changed() -> void:
 # ---- person commands (the menu and the test driver call these) ----------------------
 
 func load_source(src: String) -> void:
-	if available:
-		cowatch.load_source(src)
+	if _blocked("Load"):
+		return
+	cowatch.load_source(src)
 
 
 func toggle() -> void:
-	if available:
+	if not _blocked("Play/Pause"):
 		cowatch.user_toggle()
 
 
 func play() -> void:
-	if available:
+	if not _blocked("Play"):
 		cowatch.user_play()
 
 
 func pause() -> void:
-	if available and fault != "ignore_pause":
+	if fault != "ignore_pause" and not _blocked("Pause"):
 		cowatch.user_pause()
 
 
 func seek_to(t: float) -> void:
-	if available:
+	if not _blocked("Seek"):
 		cowatch.user_seek_to(t)
 
 
 func seek_by(dt: float) -> void:
-	if available:
+	if not _blocked("Seek"):
 		cowatch.user_seek_by(dt)
+
+
+## True (and the theater says why) when a person command cannot act right now. A press is never
+## dropped silently: the status line of the Theater page and the notice carry the reason.
+func _blocked(what: String) -> bool:
+	var why := block_reason()
+	if why == "":
+		return false
+	status_text = "%s did nothing: %s" % [what, why]
+	notice_text = status_text
+	print("room-video: ", status_text)
+	changed.emit()
+	return true
+
+
+## Why a command cannot reach the shared player right now, or "" when it can.
+func block_reason() -> String:
+	if not available:
+		return "video is unavailable here (%s)." % why_not
+	if started_me == "":
+		return "you are not in a room yet (one starts when Prim opens; try again in a moment)."
+	if not cowatch.is_ready():
+		return "the room has not answered yet; try again in a moment."
+	return ""
 
 
 ## The bus all film sound plays on (stereo and speakers), so one slider scales it and nothing else.
@@ -323,7 +348,25 @@ func _process(dt: float) -> void:
 
 # ---- the screen ----------------------------------------------------------------------
 
+## The world that holds the screen is about to be freed: forget the screen now, so nothing touches the freed mesh in the
+## quarter second before the next poll. (`_screen` is also checked with is_instance_valid wherever it is used.)
+func world_replacing() -> void:
+	_screen = null
+	_shown = false
+	if movie != null:
+		movie.world_replacing()
+
+
+## The new world is in the tree: bind to its screen and speakers at once (no wait for the poll).
+func world_changed() -> void:
+	_find_screen()
+	if movie != null:
+		movie.rescan()
+
 func _find_screen() -> void:
+	if _screen != null and not is_instance_valid(_screen):
+		_screen = null
+		_shown = false
 	var s := get_tree().get_first_node_in_group("prim_screen")
 	if s != _screen:
 		_screen = s
@@ -352,7 +395,7 @@ func _show_screen() -> void:
 ## Where the screen is in window pixels, for the oracles: the bounding rect of its four
 ## corners as the camera sees them, or an empty Rect2 when it is not in view.
 func screen_rect(camera: Camera3D) -> Rect2:
-	if _screen == null or not (_screen is MeshInstance3D):
+	if _screen == null or not is_instance_valid(_screen) or not (_screen is MeshInstance3D):
 		return Rect2()
 	var mesh: Mesh = (_screen as MeshInstance3D).mesh
 	var aabb := mesh.get_aabb()

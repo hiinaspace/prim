@@ -10,14 +10,19 @@ extends Node
 ##
 ## phase: connecting -> choose (no room; see `error`) | pending (starting, or joining
 ##        and nobody has answered yet) | in_room | removed (the room removed me)
-## Closing the window leaves the session running only when a tray is live (`tray_live`) or
-## PRIM_CLOSE_KEEPS_SESSION=1; otherwise it leaves the room and quits. Killing Godot never
-## touches the session. `quit_prim()` ends everything.
+## Closing the window of a session-started engine with a tray live (`tray_live`) tells the
+## session and ends this engine (S, 2026-12-08: hide = end the engine); the session, room and
+## voice go on, and the tray's Show (or a second `prim open`) starts a new engine that attaches
+## to the same session. With no tray it leaves the room and quits. PRIM_CLOSE_KEEPS_SESSION=1 /
+## --keep-session close Godot alone instead. Killing Godot never touches the session.
+## `quit_prim()` ends everything. The session owns what the window should be doing (see
+## prim-session `lifecycle`); this node reports that it is alive and raises itself when asked.
 
 signal changed
 
 const POLL_S := 0.15
 const SESSION_POLL_S := 0.5
+const HIDE_ANSWER_S := 5.0 # a session that does not answer a close for this long: close means quit
 const CONNECT_WAIT_S := 3.0
 const INTENT_WAIT_MS := 3000
 ## A session snapshot older than this is not shown as current (the session may be stalled).
@@ -39,9 +44,14 @@ var daemon_pid := -1 # always -1: Godot does not own the daemon (kept for older 
 var max_members_seen := 0
 var removed_members: Array = [] # keys the daemon told us were removed
 var starting_kind := ""
+var solo := false # the room running now is the implicit private room of one (closed until the first invite)
+var solo_mode := false # the session keeps me in a room whichever room I am in (prim session --solo)
 var voice := {} # last session voice state: running, wanted, mic, deaf, state, detail, pid, starts, audio_open, audio_error
 var session_ready := false
 var tray_live := false # the session has a tray icon (round T1); false until then
+var _raise_seen := -1
+var _logged_phase := ""
+var _report_t := 0.0
 var _t := 0.0
 var _poll := 0.0
 var _session_poll := 0.0
@@ -49,8 +59,14 @@ var _pending_name := ""
 var _last := ""
 var _cancelling := false
 var _starting := false
-var _reviving := false
-var _session_room := "none"
+## Started by a session (`prim open`): that session is this window's parent and the only one it talks to.
+var session_owned := OS.get_environment("PRIM_SESSION_CLIENT") == "1"
+var _lost_n := 0 # consecutive failed replies from the session
+var _hiding := false # a hide request is in flight: a close that arrives now is the same click
+var _quitting := false # this window is ending (asked to, or the session said it is quitting): never start another session
+# A window started by the session while a room is up begins as if told so: pending until the
+# snapshot arrives or the session says there is no room (never the host/join screen on a timer).
+var _session_room := "up" if OS.get_environment("PRIM_SESSION_ROOM_UP") == "1" else "none"
 var _session_error := ""
 var _calls := {} # session request id -> [Callable(data), request number]
 var _intents := {} # "mic" / "deafen" -> {want, dirty, sent_at}
@@ -62,6 +78,8 @@ var _voice_at := 0 # when the current `voice` snapshot arrived (ms)
 
 func setup(c: PrimClient, sock: String, default_name: String) -> void:
 	client = c
+	# Close is ours to answer: hide to the tray, or leave and quit (see on_close_request).
+	get_tree().set_auto_accept_quit(false)
 	socket = sock if sock != "" else c.default_socket_path()
 	var env_args := OS.get_environment("PRIM_DAEMON_ARGS").strip_edges()
 	if env_args != "":
@@ -77,12 +95,35 @@ func setup(c: PrimClient, sock: String, default_name: String) -> void:
 	client.member_event.connect(_on_member_event)
 	client.removed.connect(_on_removed)
 	client.connect_to(socket)
-	# No session running: start one. One running: adopt it (nothing is restarted).
-	_request("ensure", "", [], func(d):
+	# The window never starts a session: `prim open` starts the product and then this window.
+	# Only a dev run (see `_may_start_session`) may start one, and only here at startup.
+	_request("ensure" if _may_start_session() else "attach", "", [], func(d):
 		session_ready = d.get("ok", false)
 		if not session_ready:
-			_session_error = "Could not start the Prim session: %s" % d.get("error", "unknown error")
+			_session_error = "No Prim session to attach to: %s" % d.get("error", "unknown error")
+			_gone(_session_error + "\nStart Prim with `prim open` (or tools/prim-try); this window does not start a session itself.")
+			return
 		_apply_session(d))
+
+
+## A directly started engine (`godot --path client`, no session behind it) may start a session
+## only when asked to, explicitly: PRIM_DEV_ENSURE_SESSION=1, `--ensure-session`, or a test role.
+func _may_start_session() -> bool:
+	if session_owned:
+		return false
+	var a := OS.get_cmdline_user_args()
+	return OS.get_environment("PRIM_DEV_ENSURE_SESSION") == "1" or "--ensure-session" in a or "--role" in a or "--verify" in a
+
+
+## The session is gone and there is nothing to bring it back: say so and end this window.
+func _gone(msg: String) -> void:
+	if _quitting:
+		return
+	_quitting = true
+	# Printed (the launcher's terminal and client.log carry it) and then out: no dialog, which
+	# blocks until answered and would keep a hidden or unattended window alive.
+	printerr("prim: ", msg)
+	get_tree().quit(2)
 
 
 func short(key: String) -> String:
@@ -180,24 +221,55 @@ func close_window() -> void:
 	get_tree().quit()
 
 
-## The window's close request. With no tray there would be a live microphone and nothing
-## visible, so close means leave the room and stop everything; with a tray (or the
-## override) it only closes Godot.
+## The window's close request. A directly started engine (dev) has no session behind it and
+## quits. A session-owned engine never decides what the close means: it sends one request (or,
+## in XR, none) and exits; the session's rules decide (hide to a live tray; with no tray, leave
+## the room and quit). A session-owned engine therefore never sends `leave_quit` on this path.
 func on_close_request() -> void:
-	if tray_live or OS.get_environment("PRIM_CLOSE_KEEPS_SESSION") == "1" \
-			or "--keep-session" in OS.get_cmdline_user_args():
+	if OS.get_environment("PRIM_CLOSE_KEEPS_SESSION") == "1" or "--keep-session" in OS.get_cmdline_user_args():
+		close_window()
+	elif not session_owned:
+		# A directly started engine (dev): no session of ours stands behind the window, so close
+		# means quit.
+		leave_and_quit()
+	elif get_viewport().use_xr:
+		# The engine's end is the close: with no tray the session sees its window end and quits
+		# (leaving the room); with one it stays.
 		close_window()
 	else:
-		leave_and_quit()
+		hide_window()
+
+
+## Close a session-owned window: one request, whatever the answer. The session decides (it knows
+## whether an icon is live right now and who is asking): with a tray it hides (this engine
+## ends, everything else runs on); with none it leaves the room and quits itself; a refusal
+## means this process is not the window it started. This engine exits on the reply, or after
+## HIDE_ANSWER_S with none: it never sends a `leave_quit` of its own, so a late answer cannot
+## turn a hide into a quit.
+func hide_window() -> void:
+	if _hiding or _quitting:
+		return
+	_hiding = true
+	_quitting = true # no other session request from this engine from here on
+	get_tree().create_timer(HIDE_ANSWER_S).timeout.connect(func():
+		printerr("prim: the session did not answer the close; ending this window")
+		get_tree().quit())
+	_request("hide_window", "", [], func(_d): get_tree().quit())
 
 
 ## Leave the room (so friends see it), then stop the session, room daemon and voice.
 func leave_and_quit() -> void:
-	_request("leave", "", [], func(_d): quit_prim())
+	_quitting = true
+	# A session that does not answer must not leave a window nobody can close.
+	get_tree().create_timer(4.0).timeout.connect(func(): get_tree().quit())
+	# One request: the session leaves and quits on its own time, so a slow leave cannot be
+	# outlasted by this process's exit.
+	_request("leave_quit", "", [], func(_d): get_tree().quit())
 
 
 ## Stop everything (voice, the room daemon, the session), then close Godot.
 func quit_prim() -> void:
+	_quitting = true
 	_request("quit", "", [], func(_d): get_tree().quit())
 
 
@@ -227,6 +299,17 @@ func _start(op: String, arg: String, kind: String) -> void:
 		if not d.get("ok", false):
 			_fail(str(d.get("error", "Could not start the room.")))
 		_apply_session(d))
+
+
+## A new `raise_seq` (a Show that found this window up: the tray's Show, a second `prim open`)
+## raises the window.
+func _follow_window(w: Dictionary) -> void:
+	if w.is_empty():
+		return
+	var seq := int(w.get("raise_seq", 0))
+	if _raise_seen >= 0 and seq != _raise_seen:
+		get_window().grab_focus()
+	_raise_seen = seq
 
 
 ## A request to the session (see PrimClient.session_request for the ops); `cb` gets its answer.
@@ -292,19 +375,23 @@ func voice_off_reason() -> String:
 
 func _apply_session(d: Dictionary) -> void:
 	if not d.get("ok", false):
-		# The session went away (killed, crashed): bring one back. Its room daemon and voice
-		# died with it, so the call is over; the next session starts clean.
-		# What it last said about voice is stale now; do not keep showing live controls.
+		if _quitting:
+			return
+		# The session went away (quit, killed, crashed). Its room daemon and voice died with it,
+		# so the call is over. A window never starts another session: it ends, saying why. A few
+		# failures in a row, not one slow reply.
 		voice = {}
 		_emit()
-		if session_ready and not _reviving:
-			session_ready = false
-			_reviving = true
-			_request("ensure", "", [], func(r):
-				_reviving = false
-				session_ready = r.get("ok", false)
-				if session_ready:
-					_apply_session(r))
+		_lost_n += 1
+		if session_ready and _lost_n >= 4:
+			_gone("the Prim session ended (%s); closing this window." % str(d.get("error", "no answer")))
+		return
+	_lost_n = 0
+	if d.get("window", {}).get("quitting", false):
+		# Prim is quitting (the tray's Quit, `prim ctl session quit`): this window is part of it,
+		# whoever started it, and must not bring a session back.
+		_quitting = true
+		get_tree().quit()
 		return
 	# A reply older than one already applied (two requests in flight) is dropped.
 	if _cur_n != 0:
@@ -314,6 +401,11 @@ func _apply_session(d: Dictionary) -> void:
 	voice = d.get("voice", {})
 	_voice_at = Time.get_ticks_msec()
 	tray_live = d.get("tray_live", false)
+	solo = bool(d.get("solo", false))
+	solo_mode = bool(d.get("solo_mode", false))
+	if solo_mode and str(d.get("refusal", "")) != "" and error == "":
+		error = _refusal_text(str(d.get("refusal", ""))) # the session already put me back; say why
+	_follow_window(d.get("window", {}))
 	_session_room = d.get("room", "none")
 	attached = false
 	if _session_room == "failed" and error == "":
@@ -355,6 +447,11 @@ func _process(dt: float) -> void:
 	_t += dt
 	if client == null:
 		return
+	# The session counts these reports as "the window is alive and this is its state".
+	_report_t -= dt
+	if _report_t <= 0.0 and session_ready:
+		_report_t = 1.0
+		_request("window_visible", "", [], _apply_session)
 	_poll -= dt
 	if _poll <= 0.0:
 		_poll = POLL_S
@@ -398,18 +495,28 @@ func _refresh() -> void:
 	elif _s(v, "join", "none") == "refused":
 		if error == "":
 			error = _refusal_text(str(_s(v, "join_refused")))
-		phase = "choose"
+		# A solo session puts me back in a room of my own: never the host/join screen.
+		phase = "pending" if solo_mode else "choose"
 		if not _cancelling:
 			_cancelling = true
 			cancel_start() # stop the daemon so the person can try another invite
-	elif daemon_up or _starting or _session_room == "starting":
+	elif daemon_up or _starting or _session_room == "starting" or _session_room == "up":
+		# (A session whose room is up and a window that has not attached to it yet, as a new engine
+		# after a tray Show: pending, never the host/join screen.)
 		phase = "pending"
 	elif not session_ready and _t < CONNECT_WAIT_S and phase == "connecting":
 		pass
+	elif solo_mode and session_ready:
+		phase = "pending" # the session is founding my room (never the host/join screen)
 	else:
 		phase = "choose"
 		if _session_error != "" and error == "":
 			error = _session_error
+	if phase != _logged_phase:
+		# One line per change in the engine's log: how a new window after a tray Show is seen to have
+		# come back into the same room (tools/test-desktop-tray.py reads it) with no join prompt.
+		_logged_phase = phase
+		print("prim: window phase ", phase, " (member ", me.left(8), ")")
 	var sig := JSON.stringify([phase, error, me, lifecycle, room_name, members, names, invite, voice])
 	if sig != _last:
 		_last = sig

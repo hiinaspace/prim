@@ -32,6 +32,10 @@ var _shade: ColorRect
 var _hint: Label
 var _hud_holder: Control
 var _first := true
+var _pv: ColorRect # the Avatars page's turntable, beside the window (only while the page is open)
+var _pv_tex: TextureRect
+const PREVIEW_SHARE := 0.42 # of the window's width
+const PREVIEW_GAP := 0.012 # of the window's width
 
 
 var settings_path := ""  # (tests point the saved settings elsewhere)
@@ -114,8 +118,46 @@ func _layout() -> void:
 	var vp := view_size()
 	if vp == Vector2.ZERO:
 		return
-	voice_panel.set_ui_scale(minf(HEIGHT_SHARE * vp.y / logical.y, WIDTH_SHARE_MAX * vp.x / logical.x))
-	voice_panel.position = ((vp - voice_panel.size) / 2.0).round()
+	var pv := _preview_texture() != null
+	var wide := 1.0 + (PREVIEW_SHARE + PREVIEW_GAP if pv else 0.0) # the window and, when it is there, the turntable
+	voice_panel.set_ui_scale(minf(HEIGHT_SHARE * vp.y / logical.y, WIDTH_SHARE_MAX * vp.x / (logical.x * wide)))
+	var pair_w: float = voice_panel.size.x * wide
+	voice_panel.position = Vector2((vp.x - pair_w) / 2.0, (vp.y - voice_panel.size.y) / 2.0).round()
+	_place_preview(pv)
+
+
+## The turntable's texture while the Avatars page has one, else null.
+func _preview_texture() -> Texture2D:
+	var a = voice_panel.avatars if voice_panel != null else null
+	if a == null or a.preview == null or not open:
+		return null
+	return a.preview.texture()
+
+
+func _place_preview(on: bool) -> void:
+	if not on:
+		if _pv != null: # freed with the page: nothing is kept for a page that is not open
+			_pv.free()
+			_pv = null
+			_pv_tex = null
+		return
+	if _pv == null:
+		_pv = ColorRect.new()
+		_pv.name = "AvatarPreviewPanel"
+		_pv.color = Color(0.16, 0.17, 0.20)
+		_pv.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		_pv_tex = TextureRect.new()
+		_pv_tex.name = "AvatarPreviewTexture"
+		_pv_tex.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+		_pv_tex.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED
+		_pv_tex.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		_pv_tex.set_anchors_preset(Control.PRESET_FULL_RECT)
+		_pv.add_child(_pv_tex)
+		add_child(_pv)
+	var w: float = voice_panel.size.x
+	_pv.size = Vector2(w * PREVIEW_SHARE, voice_panel.size.y)
+	_pv.position = Vector2(voice_panel.position.x + w * (1.0 + PREVIEW_GAP), voice_panel.position.y)
+	_pv_tex.texture = _preview_texture()
 
 
 ## The window's size in pixels (zero before the menu is in the tree).
@@ -166,6 +208,8 @@ func set_open(on: bool) -> void:
 		opened.emit(on)
 		return
 	_shade.visible = on
+	if not on and _pv != null:
+		_place_preview(false)
 	_hint.visible = not on
 	_hud_holder.visible = not on
 	if on:

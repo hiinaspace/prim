@@ -117,6 +117,18 @@ func _process(dt: float) -> void:
 	speakers.set_scene(left_pos, right_pos, cam.global_transform)
 
 
+## The old world's speakers are about to be freed: until the new world is scanned there are none.
+func world_replacing() -> void:
+	if _have_world:
+		_have_world = false
+		_apply()
+
+
+func rescan() -> void:
+	_scan_t = 0.5
+	_scan()
+
+
 ## The world's speakers: nodes in group prim_speaker, `channel` left or right in their markup.
 func _scan() -> void:
 	var l: Node3D

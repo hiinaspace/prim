@@ -378,6 +378,19 @@ fn a_room_error_shows_in_the_notice_and_the_voice_notice_stays_on_the_voice_page
     assert_eq!(t.find("notice.action").unwrap().text, "");
 }
 
+fn fit_info() -> FitInfo {
+    FitInfo {
+        mirror: false,
+        overlay: false,
+        source: "default".into(),
+        left: FitHand { side: "left".into(), tracked: true, pos_cm: 2.04, rot_deg: 11.6, probe: String::new() },
+        right: FitHand { side: "right".into(), tracked: false, ..Default::default() },
+        eye_tracked_m: Some(1.62),
+        eye_avatar_m: Some(1.60),
+        ..Default::default()
+    }
+}
+
 fn worlds_info(current: &str, loading: &str, status: &str) -> WorldsInfo {
     let e = |id: &str, name: &str, detail: &str| WorldEntry { id: id.into(), name: name.into(), detail: detail.into() };
     WorldsInfo {
@@ -386,6 +399,197 @@ fn worlds_info(current: &str, loading: &str, status: &str) -> WorldsInfo {
         loading: loading.into(),
         status: status.into(),
     }
+}
+
+#[test]
+fn the_fit_page_shows_the_tools_and_each_control_asks_for_its_change() {
+    let mut r = in_room(1);
+    // no fit tools on this client: no tab, and a stale "fit" tab falls back to the room page
+    assert!(tree(&r, &UiState::default()).find("tab.fit").is_none());
+    assert_eq!(tree(&r, &at_tab(Tab::Fit, 0)).tab, "room");
+    let mut bound = fit_info();
+    bound.bound = true;
+    r.fit = Some(bound);
+    let t = tree(&r, &at_tab(Tab::Fit, 0));
+    assert_eq!(t.tab, "fit");
+    assert!(t.find("tab.fit").is_some());
+    // the numbers the person judges by, in words
+    assert_eq!(t.find("fit.left").unwrap().text, "Left hand: 2.0 cm off, 12 deg");
+    assert_eq!(t.find("fit.right").unwrap().text, "Right hand: no controller pose");
+    assert_eq!(t.find("fit.eye").unwrap().text, "Eye height: you 1.62 m, avatar 1.60 m (-2.0 cm)");
+    // a toggle is shown as "label: state": the state alone, not the label twice (seen in a rendered picture)
+    assert_eq!(prim_view::dump::text_of(t.find("fit.mirror").unwrap()), "Mirror: off");
+    assert_eq!(prim_view::dump::text_of(t.find("fit.probe").unwrap()), "Hand probe (next start): off");
+    // one notice slot, not an empty one above it (seen in a rendered picture); the other pages keep both
+    assert!(t.find("notice.voice").is_none() && t.find("notice.action").is_some());
+    assert!(tree(&r, &at_tab(Tab::Room, 0)).find("notice.voice").is_some());
+    // today's wrist source is the one marked (a tab-style button that looks pressed); the others can be chosen
+    assert_eq!(t.find("fit.source.default").unwrap().role, Role::Tab);
+    assert_eq!(t.find("fit.source.default").unwrap().value, Value::Bool(true));
+    assert_eq!(t.find("fit.source.aim").unwrap().value, Value::Bool(false));
+    let ask = |id: &str, r: &Reports| update(at_tab(Tab::Fit, 0), r, Event::Activate { id: id.into() }).1;
+    assert_eq!(ask("fit.mirror", &r), vec![Intent::FitMirror { on: true }]);
+    assert_eq!(ask("fit.overlay", &r), vec![Intent::FitOverlay { on: true }]);
+    assert_eq!(ask("fit.probe", &r), vec![Intent::FitProbe { on: true }]);
+    for s in ["grip", "aim", "palm", "default"] {
+        assert_eq!(ask(&format!("fit.source.{s}"), &r), vec![Intent::FitSource { source: s.into() }]);
+    }
+    // each toggle asks for the opposite of what is on
+    let mut on = fit_info();
+    on.mirror = true;
+    on.overlay = true;
+    on.probe_next = true;
+    on.source = "palm".into();
+    on.bound = true;
+    r.fit = Some(on);
+    assert_eq!(ask("fit.mirror", &r), vec![Intent::FitMirror { on: false }]);
+    assert_eq!(ask("fit.overlay", &r), vec![Intent::FitOverlay { on: false }]);
+    assert_eq!(ask("fit.probe", &r), vec![Intent::FitProbe { on: false }]);
+    let t = tree(&r, &at_tab(Tab::Fit, 0));
+    assert_eq!(t.find("fit.source.palm").unwrap().value, Value::Bool(true));
+    assert_eq!(t.find("fit.source.default").unwrap().value, Value::Bool(false));
+    // the tab is reachable from another tab
+    let (ui, _) = update(at_tab(Tab::Room, 0), &r, Event::Activate { id: "tab.fit".into() });
+    assert_eq!(ui.tab, Tab::Fit);
+}
+
+#[test]
+fn the_fit_offset_controls_show_the_edited_hand_and_ask_for_each_change() {
+    let mut r = in_room(1);
+    let mut f = fit_info();
+    f.edit_side = "right".into();
+    f.link = true;
+    f.bound = true;
+    f.profile = "Valve Index controller".into();
+    f.roll_deg = -12.0;
+    f.along_cm = 1.5;
+    f.across_cm = -0.5;
+    f.out_cm = 0.0;
+    r.fit = Some(f);
+    let p2 = || at_tab(Tab::Fit, 1);
+    let t = tree(&r, &p2());
+    assert_eq!(t.pages, 2, "the tools on the first page, the offsets on the second");
+    assert!(tree(&r, &at_tab(Tab::Fit, 0)).find("fit.roll").is_none(), "no offset control on the first page");
+    assert_eq!(t.find("fit.edit.right").unwrap().value, Value::Bool(true));
+    assert_eq!(t.find("fit.edit.left").unwrap().value, Value::Bool(false));
+    assert_eq!(prim_view::dump::text_of(t.find("fit.link").unwrap()), "Mirror to other hand: on");
+    // the numeric readout is the slider's own text
+    assert_eq!(t.find("fit.roll").unwrap().text, "-12 deg");
+    assert_eq!(t.find("fit.nudge.along").unwrap().text, "+1.5 cm");
+    assert_eq!(t.find("fit.nudge.across").unwrap().text, "-0.5 cm");
+    assert_eq!(t.find("fit.nudge.out").unwrap().text, "+0.0 cm");
+    assert_eq!(t.find("fit.profile").unwrap().text, "Controller: Valve Index controller");
+    let g = t.find("fit.roll").unwrap().range.clone().unwrap();
+    assert_eq!((g.min, g.max, g.step), (-45.0, 45.0, 1.0));
+    let g = t.find("fit.nudge.out").unwrap().range.clone().unwrap();
+    assert_eq!((g.min, g.max, g.step), (-5.0, 5.0, 0.5));
+    // each control asks for its own change; values are clamped to the range and snapped to the step (negative included)
+    let set = |id: &str, v: f64| update(p2(), &r, Event::SetValue { id: id.into(), value: v }).1;
+    assert_eq!(set("fit.roll", -30.4), vec![Intent::FitRoll { deg: -30.0 }]);
+    assert_eq!(set("fit.roll", 99.0), vec![Intent::FitRoll { deg: 45.0 }]);
+    assert_eq!(set("fit.nudge.along", 1.26), vec![Intent::FitNudge { axis: "along".into(), cm: 1.5 }]);
+    assert_eq!(set("fit.nudge.out", -9.0), vec![Intent::FitNudge { axis: "out".into(), cm: -5.0 }]);
+    // NaN and infinity are no value: nothing is emitted (it would serialize as null)
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        for id in ["fit.roll", "fit.nudge.along", "fit.nudge.across", "fit.nudge.out"] {
+            assert_eq!(set(id, bad), vec![], "{id} {bad}");
+        }
+    }
+    let ask = |id: &str| update(p2(), &r, Event::Activate { id: id.into() }).1;
+    assert_eq!(ask("fit.reset"), vec![Intent::FitReset]);
+    assert_eq!(ask("fit.link"), vec![Intent::FitLink { on: false }]);
+    assert_eq!(ask("fit.edit.left"), vec![Intent::FitEditSide { side: "left".into() }]);
+    // the controls stay in their slots whatever the numbers say
+    let mut g2 = fit_info();
+    g2.roll_deg = 45.0;
+    g2.along_cm = -5.0;
+    g2.bound = true;
+    let a = tree(&r, &p2());
+    r.fit = Some(g2);
+    let b = tree(&r, &p2());
+    let ids = ["fit.edit.left", "fit.link", "fit.roll", "fit.reset", "fit.nudge.along", "fit.nudge.across", "fit.nudge.out", "fit.profile"];
+    for id in ids {
+        assert_eq!(a.find(id).unwrap().rect, b.find(id).unwrap().rect, "{id} moved");
+    }
+    // no control's rectangle overlaps another's, and the sliders each have a whole row
+    for (i, x) in ids.iter().enumerate() {
+        for y in &ids[i + 1..] {
+            let (p, q) = (a.find(x).unwrap().rect, a.find(y).unwrap().rect);
+            let apart = p.x + p.w <= q.x || q.x + q.w <= p.x || p.y + p.h <= q.y || q.y + q.h <= p.y;
+            assert!(apart, "{x} overlaps {y}");
+        }
+    }
+    for id in ["fit.roll", "fit.nudge.along", "fit.nudge.across", "fit.nudge.out"] {
+        assert!(a.find(id).unwrap().rect.w >= 700, "{id} has a full-width row");
+    }
+    // other pages carry no fit control
+    assert!(tree(&r, &at_tab(Tab::Own, 0)).find("fit.roll").is_none());
+    // a volume slider still snaps to 5 (the fit branch does not leak)
+    let (_, out) = update(at_tab(Tab::Volumes, 0), &r, Event::SetValue { id: "volume.media".into(), value: 47.0 });
+    assert_eq!(out, vec![Intent::SetMediaVolume { percent: 45.0 }]);
+}
+
+#[test]
+fn the_fit_offset_controls_are_off_until_the_controller_is_bound() {
+    let mut r = in_room(1);
+    r.fit = Some(fit_info()); // bound: false
+    let t = tree(&r, &at_tab(Tab::Fit, 1));
+    for id in ["fit.roll", "fit.nudge.along", "fit.nudge.across", "fit.nudge.out", "fit.reset"] {
+        let n = t.find(id).unwrap();
+        assert!(!n.enabled, "{id} is off");
+        assert_eq!(n.disabled_reason.as_deref(), Some("Pick up the controller to adjust."));
+    }
+    assert_eq!(t.find("fit.profile").unwrap().text, "Pick up the controller to adjust");
+    // the source buttons (page 1) and the mirror switch are off too: a choice made now would have no controller to be saved under
+    let link = t.find("fit.link").unwrap();
+    assert!(!link.enabled, "mirror is off");
+    assert_eq!(link.disabled_reason.as_deref(), Some("Pick up the controller to adjust."));
+    let t0 = tree(&r, &at_tab(Tab::Fit, 0));
+    for id in ["fit.source.default", "fit.source.grip", "fit.source.aim", "fit.source.palm"] {
+        let n = t0.find(id).unwrap();
+        assert!(!n.enabled, "{id} is off");
+        assert_eq!(n.disabled_reason.as_deref(), Some("Pick up the controller to adjust."));
+    }
+    // the tools that need no controller stay on
+    assert!(t0.find("fit.mirror").unwrap().enabled && t0.find("fit.overlay").unwrap().enabled);
+    // and a value sent anyway (a stale caller) emits no intent
+    let (_, out) = update(at_tab(Tab::Fit, 1), &r, Event::SetValue { id: "fit.roll".into(), value: 10.0 });
+    assert_eq!(out, vec![]);
+    let mut f = fit_info();
+    f.bound = true;
+    r.fit = Some(f);
+    let t1 = tree(&r, &at_tab(Tab::Fit, 1));
+    assert!(t1.find("fit.roll").unwrap().enabled && t1.find("fit.link").unwrap().enabled);
+    assert!(tree(&r, &at_tab(Tab::Fit, 0)).find("fit.source.grip").unwrap().enabled);
+}
+
+#[test]
+fn the_fit_page_has_two_pages_in_fixed_slots_and_reads_the_probe() {
+    let mut r = in_room(1);
+    r.fit = Some(fit_info());
+    let a = tree(&r, &at_tab(Tab::Fit, 0));
+    assert_eq!(a.pages, 2);
+    assert_eq!(node(&a, "voice.page").children.len(), ROWS);
+    assert_eq!(a.find("fit.probe.state").unwrap().text, "Hand-data probe off");
+    let mut f = fit_info();
+    f.probe_next = true;
+    r.fit = Some(f.clone());
+    assert_eq!(tree(&r, &at_tab(Tab::Fit, 0)).find("fit.probe.state").unwrap().text, "Hand-data probe starts at the next launch");
+    f.probe_now = true;
+    f.left.probe = "controller, 26 joints".into();
+    f.right.probe = "no tracker".into();
+    f.status = "Triads: long aim, medium grip, short palm, thick avatar bone.".into();
+    r.fit = Some(f);
+    let b = tree(&r, &at_tab(Tab::Fit, 0));
+    assert_eq!(b.find("fit.probe.state").unwrap().text, "Probe L: controller, 26 joints   R: no tracker");
+    assert!(b.find("notice.action").unwrap().text.starts_with("Triads:"));
+    // nothing moved between the two states
+    for id in ["fit.mirror", "fit.overlay", "fit.source.grip", "fit.left", "fit.eye", "fit.probe", "fit.probe.state", "notice.action", "tab.fit"] {
+        assert_eq!(a.find(id).unwrap().rect, b.find(id).unwrap().rect, "{id} moved");
+    }
+    // the Fit page has one notice slot (its own line), not an empty voice one above it
+    assert!(a.find("notice.voice").is_none() && a.find("notice.action").is_some());
+    assert!(tree(&r, &at_tab(Tab::Room, 0)).find("notice.voice").is_some());
 }
 
 #[test]
@@ -446,6 +650,124 @@ fn more_worlds_than_rows_page() {
     assert!(t1.find("world.pick.w6").is_some() && t1.find("world.pick.greybox").is_none());
 }
 
+fn avatars_info(selected: &str, worn: &str, state: &str, status: &str) -> AvatarsInfo {
+    let e = |id: &str, name: &str, detail: &str, st: &str| AvatarEntry { id: id.into(), name: name.into(), detail: detail.into(), state: st.into() };
+    AvatarsInfo {
+        entries: vec![
+            e("default", "Sample avatar (default)", "built in", ""),
+            e("mine", "Mine", "7.5 MB", if selected == "mine" { state } else { "" }),
+            e("other", "Other", "12.0 MB, with materials", if selected == "other" { state } else { "" }),
+        ],
+        selected: selected.into(),
+        worn: worn.into(),
+        status: status.into(),
+        hint: String::new(),
+    }
+}
+
+#[test]
+fn the_avatars_page_lists_selects_and_wears() {
+    let mut r = in_room(1);
+    // no avatar list on this client: no tab, and a stale "avatars" tab falls back to the room page
+    assert!(tree(&r, &UiState::default()).find("tab.avatars").is_none());
+    assert_eq!(tree(&r, &at_tab(Tab::Avatars, 0)).tab, "room");
+    r.avatars = Some(avatars_info("", "default", "", ""));
+    let t = tree(&r, &at_tab(Tab::Avatars, 0));
+    assert_eq!(t.tab, "avatars");
+    assert!(t.find("tab.avatars").is_some());
+    // the worn one is marked, the others show their detail
+    assert_eq!(t.find("avatar.state.default").unwrap().text, "Wearing");
+    assert_eq!(t.find("avatar.state.mine").unwrap().text, "7.5 MB");
+    // nothing selected: Wear cannot be pressed and says why
+    let w = t.find("avatar.wear").unwrap();
+    assert!(!w.enabled);
+    assert_eq!(w.disabled_reason.as_deref(), Some("Select an avatar first."));
+    // selecting asks for a preview and nothing else
+    let (_, out) = update(at_tab(Tab::Avatars, 0), &r, Event::Activate { id: "avatar.pick.mine".into() });
+    assert_eq!(out, vec![Intent::AvatarSelect { id: "mine".into() }]);
+    // loading: Wear waits
+    r.avatars = Some(avatars_info("mine", "default", "loading", "Loading Mine... 1 s"));
+    let t = tree(&r, &at_tab(Tab::Avatars, 0));
+    assert_eq!(t.find("avatar.state.mine").unwrap().text, "Loading...");
+    assert_eq!(t.find("notice.action").unwrap().text, "Loading Mine... 1 s");
+    assert!(!t.find("avatar.wear").unwrap().enabled);
+    let (ui, out) = update(at_tab(Tab::Avatars, 0), &r, Event::Activate { id: "avatar.wear".into() });
+    assert!(out.is_empty());
+    assert_eq!(ui.notice.unwrap().text, "Its preview is still loading.");
+    // ready: Wear asks for exactly the selected one
+    r.avatars = Some(avatars_info("mine", "default", "ready", ""));
+    let t = tree(&r, &at_tab(Tab::Avatars, 0));
+    assert_eq!(t.find("avatar.state.mine").unwrap().text, "On the pedestal");
+    assert!(t.find("avatar.wear").unwrap().enabled);
+    let (_, out) = update(at_tab(Tab::Avatars, 0), &r, Event::Activate { id: "avatar.wear".into() });
+    assert_eq!(out, vec![Intent::AvatarWear { id: "mine".into() }]);
+    // once worn, it cannot be worn again
+    r.avatars = Some(avatars_info("mine", "mine", "ready", ""));
+    let t = tree(&r, &at_tab(Tab::Avatars, 0));
+    assert_eq!(t.find("avatar.state.mine").unwrap().text, "Wearing");
+    assert!(!t.find("avatar.wear").unwrap().enabled);
+    // the tab is reachable from another tab
+    let (ui, _) = update(at_tab(Tab::Room, 0), &r, Event::Activate { id: "tab.avatars".into() });
+    assert_eq!(ui.tab, Tab::Avatars);
+}
+
+#[test]
+fn an_avatar_that_failed_shows_the_reason_and_cannot_be_worn() {
+    let mut r = in_room(1);
+    let reason = "Could not load Other: the avatar file is not a binary glTF. Still wearing the sample avatar.";
+    r.avatars = Some(avatars_info("other", "default", "failed", reason));
+    let t = tree(&r, &at_tab(Tab::Avatars, 0));
+    assert_eq!(t.find("avatar.state.other").unwrap().text, "Could not load");
+    assert_eq!(t.find("avatar.state.other").unwrap().tone, Tone::Error);
+    assert_eq!(t.find("notice.action").unwrap().text, reason);
+    assert_eq!(t.find("notice.action").unwrap().tone, Tone::Error);
+    let w = t.find("avatar.wear").unwrap();
+    assert!(!w.enabled);
+    assert_eq!(w.disabled_reason.as_deref(), Some("That avatar could not be loaded."));
+    // a failed entry can be selected again (and tried again)
+    let (_, out) = update(at_tab(Tab::Avatars, 0), &r, Event::Activate { id: "avatar.pick.other".into() });
+    assert_eq!(out, vec![Intent::AvatarSelect { id: "other".into() }]);
+}
+
+#[test]
+fn the_avatars_page_shows_the_hint_and_keeps_every_rectangle_in_place() {
+    let mut r = in_room(1);
+    let mut a = avatars_info("", "default", "", "");
+    a.entries.truncate(1);
+    a.hint = "No avatars found. Put one folder per avatar (or a .vrm file) in the folder PRIM_AVATAR names.".into();
+    r.avatars = Some(a);
+    let t = tree(&r, &at_tab(Tab::Avatars, 0));
+    assert_eq!(t.find("avatar.hint").unwrap().text, "No avatars found. Put one folder per avatar (or a .vrm file) in the folder PRIM_AVATAR names.");
+    assert_eq!(node(&t, "voice.page").children.len(), ROWS);
+    // the hint row and the wear row sit in the last two slots whatever the list holds
+    let full = {
+        let mut r2 = in_room(1);
+        r2.avatars = Some(avatars_info("mine", "default", "ready", ""));
+        tree(&r2, &at_tab(Tab::Avatars, 0))
+    };
+    for id in ["avatar.hint", "avatar.wear", "notice.action", "tab.avatars", "avatar.pick.default"] {
+        assert_eq!(t.find(id).unwrap().rect, full.find(id).unwrap().rect, "{id} moved");
+    }
+}
+
+#[test]
+fn more_avatars_than_rows_page_and_wear_stays_on_every_page() {
+    let mut r = in_room(1);
+    let mut a = avatars_info("", "default", "", "");
+    for i in 0..9 {
+        a.entries.push(AvatarEntry { id: format!("a{i}"), name: format!("Avatar {i}"), detail: String::new(), state: String::new() });
+    }
+    r.avatars = Some(a);
+    let t0 = tree(&r, &at_tab(Tab::Avatars, 0));
+    assert_eq!(t0.pages, 2); // 12 entries, 7 a page
+    assert!(t0.find("avatar.pick.a3").is_some() && t0.find("avatar.pick.a4").is_none());
+    let t1 = tree(&r, &at_tab(Tab::Avatars, 1));
+    assert!(t1.find("avatar.pick.a4").is_some() && t1.find("avatar.pick.default").is_none());
+    assert!(t1.find("avatar.wear").is_some());
+    assert_eq!(node(&t1, "voice.page").children.len(), ROWS);
+    assert_eq!(t0.find("avatar.wear").unwrap().rect, t1.find("avatar.wear").unwrap().rect);
+}
+
 #[test]
 fn the_microphone_toggles_from_any_page() {
     // A controller button presses "voice.mic" with the Room (or Volumes) page showing: it still
@@ -479,4 +801,36 @@ fn a_row_is_about_basis_sized_at_a_76_percent_panel() {
     let row = ROW_H as f64 * scale;
     assert!((row - 48.0).abs() <= 3.0, "row {row} px at 1080p");
     assert!(ROWS >= 9, "about nine rows per page");
+}
+
+#[test]
+fn alone_in_a_room_the_page_offers_invite_and_join_not_leave() {
+    // The room you start in has nobody else: there is nothing to leave, but another room to join.
+    let mut r = in_room(1);
+    r.room.implicit = true;
+    let t = tree(&r, &at_tab(Tab::Room, 0));
+    assert!(t.find("room.invite").is_some_and(|n| n.label == "Invite people"));
+    assert!(t.find("room.join").is_some() && t.find("room.token").is_some() && t.find("room.paste").is_some());
+    assert!(t.find("room.leave").is_none() && t.find("room.host").is_none());
+    // Join is off until an invite is pasted, then it joins with what was pasted.
+    assert!(!t.find("room.join").unwrap().enabled);
+    let (ui, _) = update(at_tab(Tab::Room, 0), &r, Event::SetText { id: "room.token".into(), text: " prim1abc ".into() });
+    let (_, out) = update(ui, &r, Event::Activate { id: "room.join".into() });
+    assert_eq!(out, vec![Intent::RoomJoin { token: "prim1abc".into(), name: "Ana".into() }]);
+    // With company the page offers Leave instead.
+    let mut two = in_room(2);
+    two.room.implicit = true;
+    let t = tree(&two, &at_tab(Tab::Room, 0));
+    assert!(t.find("room.leave").is_some() && t.find("room.join").is_none());
+}
+
+#[test]
+fn an_ordinary_room_of_one_keeps_leave_and_offers_no_join() {
+    // A room you made or joined, with nobody else in it yet: Leave as ever, and no Join (the
+    // daemon would refuse it, there is a room already).
+    let r = in_room(1);
+    assert!(!r.room.implicit);
+    let t = tree(&r, &at_tab(Tab::Room, 0));
+    assert!(t.find("room.leave").is_some() && t.find("room.join").is_none() && t.find("room.token").is_none());
+    assert!(t.find("room.invite").is_some());
 }

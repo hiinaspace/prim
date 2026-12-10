@@ -57,6 +57,19 @@
       NIX_DONT_SET_RPATH_aarch64_unknown_linux_gnu = "1";
       NIX_NO_SELF_RPATH = "1";
     };
+    # Portable Linux shell (spike): cargo-zigbuild links against a pinned old glibc, so the binary runs on
+    # hosts back to that glibc. Build with
+    #   nix develop .#portable -c cargo zigbuild --release --locked -p prim --target x86_64-unknown-linux-gnu.2.31
+    # and check the result with tools/check-glibc-floor.py. Host GPU/audio/display libraries stay the host's:
+    # only link-time stubs come from here.
+    devShells.x86_64-linux.portable = pkgs.mkShell {
+      packages = with pkgs; [ cargo rustc zig cargo-zigbuild cmake ninja pkg-config python3 alsa-lib alsa-lib.dev binutils ];
+      CMAKE_POLICY_VERSION_MINIMUM = "3.5";
+      LIBOPUS_STATIC = "1";
+      # libasound is linked at build time only to be loaded from the host at run time; the store copy was
+      # built against a newer glibc than the target, so the linker's shared-library undefined check must be off.
+      RUSTFLAGS = "-C link-arg=-Wl,--allow-shlib-undefined";
+    };
     # WebAssembly shell for tools/ui-mockup: nixpkgs' rustc whose sysroot holds the wasm32-wasip1
     # std, run by the host cargo (RUSTC below), plus lld to link it. Build with
     # `nix develop .#wasm -c cargo build --release --target wasm32-wasip1 -p prim-view`.
@@ -68,14 +81,26 @@
       packages = with pkgs; [ cargo rustWithTools rustfmt clippy pkg-config cmake ninja
         (python3.withPackages (ps: [ ps.jinja2 ps.mako ])) scons clang lld patchelf binutils ffmpeg mpv yt-dlp libpulseaudio pulseaudio meson zstd nasm vulkan-headers
         # Test runner for CI: one process per test, binaries in parallel (.config/nextest.toml).
-        cargo-nextest ];
+        cargo-nextest
+        # The tray tests (crates/prim/tests/tray.rs) run a private D-Bus session bus of their own.
+        dbus.out nss_wrapper
+        # The picture runs (tools/test-fit-shots.py, a windowed client in a private headless sway with
+        # lavapipe, no GPU) and the libraries a portable engine dlopens; also in the cc-job pod image.
+        sway mesa fontconfig dejavu_fonts vulkan-loader wayland libxkbcommon alsa-lib udev ];
       buildInputs = with pkgs; [ opus openssl alsa-lib ];
+      # Read by `cc-job run --flake` (the pod image carries no shellHook or env of the shell).
+      passthru.ccJobEnv = {
+        PRIM_MESA = "${pkgs.mesa}";
+        FONTCONFIG_FILE = "${pkgs.makeFontsConf { fontDirectories = [ pkgs.dejavu_fonts ]; }}";
+        LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath (with pkgs; [ stdenv.cc.cc.lib opus alsa-lib udev vulkan-loader
+          wayland libxkbcommon fontconfig libGL ]);
+      };
       LIBCLANG_PATH = "${pkgs.libclang.lib}/lib";
       # winit and glow dlopen these at run time (`prim ui`); NixOS has no global
       # library path, so the shell provides them. /run/opengl-driver/lib is the
       # host GPU driver.
       LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath (with pkgs; [ stdenv.cc.cc.lib opus
-        wayland libxkbcommon libGL xorg.libX11 xorg.libXcursor xorg.libXi xorg.libXrandr xorg.libxcb ])
+        wayland libxkbcommon libGL fontconfig vulkan-loader alsa-lib udev xorg.libX11 xorg.libXcursor xorg.libXi xorg.libXrandr xorg.libxcb ])
         + ":/run/opengl-driver/lib";
     };
   };

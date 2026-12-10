@@ -162,6 +162,16 @@ fn slider(id: &str, label: &str, v: f64, max: f64, notches: Vec<f64>) -> Node {
     n
 }
 
+/// A slider with its own range, step and unit (the Fit page's offsets); 0 is marked.
+fn range_slider(id: &str, label: &str, v: f64, min: f64, max: f64, step: f64, unit: &str, decimals: usize) -> Node {
+    let mut n = Node::new(id, Role::Slider, label);
+    n.actions = vec![Action::SetValue];
+    n.value = Value::Number(v);
+    n.range = Some(Range { min, max, step, unit: unit.into(), notches: vec![0.0] });
+    n.text = format!("{:+.*} {}", decimals, v, unit);
+    n
+}
+
 /// The devices the panel offers: voice's own list when it has published one, else what the host
 /// found.
 pub fn devices_of(r: &Reports) -> Devices {
@@ -303,7 +313,9 @@ pub fn pages_of(tab: Tab, r: &Reports) -> usize {
         Tab::Own => 1,
         Tab::Volumes => volume_pages(r.people.len()),
         Tab::Theater => 1,
+        Tab::Fit => 2, // page 1: the tools and readouts; page 2: the wrist offsets
         Tab::Worlds => r.worlds.as_ref().map_or(1, |w| w.entries.len().div_ceil(ROWS).max(1)),
+        Tab::Avatars => r.avatars.as_ref().map_or(1, |a| a.entries.len().div_ceil(AVATARS_PER_PAGE).max(1)),
         Tab::Room => {
             if r.room.phase == "in_room" && !r.room.members.is_empty() && rule!(room_pages) {
                 1 + r.room.members.len().div_ceil(MEMBERS_PER_PAGE)
@@ -377,13 +389,22 @@ fn room_rows(r: &Reports, ui: &UiState, page: usize) -> Vec<Node> {
             let you = if room.name.is_empty() { "unnamed".to_string() } else { room.name.clone() };
             rows.push(row(0, vec![(label_node("room.you", &format!("You are {you}  (id {})", room.my_id), Tone::Normal), 1)]));
             rows.push(row(1, name_row(true)));
-            let mut inv = button("room.invite", "Invite a friend");
+            let mut inv = button("room.invite", "Invite people");
             disable(&mut inv, (room.lifecycle != "open").then(|| "The room is not open for invites right now.".to_string()));
             rows.push(row(2, vec![(inv, 1)]));
             let mut copy = button("room.copy", "Copy");
             disable(&mut copy, room.invite.is_empty().then(|| "Make an invite first.".to_string()));
             rows.push(row(3, vec![(field("room.invitetext", "one-time invite appears here", room.invite.clone(), false), 5), (copy, 2)]));
-            rows.push(row(4, vec![(button("room.leave", "Leave room"), 1)]));
+            if room.implicit && room.members.len() <= 1 {
+                // Alone in the implicit room (the one you start in): nothing to leave, but another room to join. Joining
+                // leaves this one; if it does not work out you are back in a room of your own.
+                let token = typed(ui, "room.token", "");
+                let mut join = button("room.join", "Join a room");
+                disable(&mut join, token.trim().is_empty().then(|| "Paste an invite first.".to_string()));
+                rows.push(row(4, vec![(field("room.token", "or paste an invite to join a room: prim1...", token, true), 5), (button("room.paste", "Paste"), 2), (join, 3)]));
+            } else {
+                rows.push(row(4, vec![(button("room.leave", "Leave room"), 1)]));
+            }
             rows.push(row(5, vec![(quit, 1)]));
         }
         "in_room" => {
@@ -429,6 +450,100 @@ fn theater_rows(r: &Reports, ui: &UiState) -> Vec<Node> {
     rows
 }
 
+/// The wrist-source choices, in the order they are offered: id suffix and label.
+pub const FIT_SOURCES: [(&str, &str); 4] = [("default", "Old (aim)"), ("grip", "Grip"), ("aim", "Aim"), ("palm", "Palm")];
+
+fn on_off(id: &str, label: &str, on: bool, tone_on: Tone) -> Node {
+    let mut n = Node::new(id, Role::Toggle, label);
+    n.actions = vec![Action::Activate];
+    n.label = label.into();
+    n.value = Value::Bool(on);
+    n.text = if on { "on".into() } else { "off".into() }; // shown as "label: text"
+    if on {
+        n.tone = tone_on;
+    }
+    n
+}
+
+fn hand_line(h: &FitHand, name: &str) -> (String, Tone) {
+    if !h.tracked {
+        return (format!("{name}: no controller pose"), Tone::Warn);
+    }
+    let tone = if h.pos_cm > 5.0 || h.rot_deg > 25.0 { Tone::Warn } else { Tone::Normal };
+    (format!("{name}: {:.1} cm off, {:.0} deg", h.pos_cm, h.rot_deg), tone)
+}
+
+/// The Fit page: the mirror and the triads, which pose drives the wrists, how far each avatar hand
+/// is from it, the eye height, and the hand-data probe.
+fn fit_rows(r: &Reports, page: usize) -> Vec<Node> {
+    let f = r.fit.clone().unwrap_or_default();
+    let mut rows = vec![];
+    if page == 0 {
+        rows.push(row(0, vec![(on_off("fit.mirror", "Mirror", f.mirror, Tone::Live), 1), (on_off("fit.overlay", "Pose triads", f.overlay, Tone::Live), 1)]));
+        let mut srcs = vec![];
+        // A source is saved under the selected hand's controller profile: with no controller bound there is nothing to save it under.
+        let src_why = (!f.bound).then(|| "Pick up the controller to adjust.".to_string());
+        for (id, label) in FIT_SOURCES {
+            let mut b = button(&format!("fit.source.{id}"), label);
+            disable(&mut b, src_why.clone());
+            b.role = Role::Tab; // a pressed-looking button: the source in use
+            let cur = f.source == id || (f.source.is_empty() && id == "default");
+            b.value = Value::Bool(cur);
+            if cur {
+                b.tone = Tone::Live;
+            }
+            srcs.push((b, 1));
+        }
+        rows.push(row(1, srcs));
+        let (l, lt) = hand_line(&f.left, "Left hand");
+        let (rt_text, rt) = hand_line(&f.right, "Right hand");
+        rows.push(row(2, vec![(label_node("fit.left", &l, lt), 1), (label_node("fit.right", &rt_text, rt), 1)]));
+        let eye = match (f.eye_tracked_m, f.eye_avatar_m) {
+            (Some(t), Some(a)) => (format!("Eye height: you {:.2} m, avatar {:.2} m ({:+.1} cm)", t, a, (a - t) * 100.0), if (a - t).abs() > 0.05 { Tone::Warn } else { Tone::Normal }),
+            _ => ("Eye height: no head yet".to_string(), Tone::Normal),
+        };
+        rows.push(row(3, vec![(label_node("fit.eye", &eye.0, eye.1), 1)]));
+        let probe_text = if f.probe_now {
+            format!("Probe L: {}   R: {}", if f.left.probe.is_empty() { "-" } else { &f.left.probe }, if f.right.probe.is_empty() { "-" } else { &f.right.probe })
+        } else if f.probe_next {
+            "Hand-data probe starts at the next launch".to_string()
+        } else {
+            "Hand-data probe off".to_string()
+        };
+        rows.push(row(4, vec![(on_off("fit.probe", "Hand probe (next start)", f.probe_next, Tone::Info), 1), (label_node("fit.probe.state", &probe_text, if f.probe_now { Tone::Info } else { Tone::Normal }), 1)]));
+        return rows;
+    }
+    // Page 2, wrist offsets: which hand, linked or not, the roll and the three nudges (one full-width row each, so no
+    // control touches another), and back to the defaults. Off until the hand's controller is bound: an edit has no
+    // profile to be saved under before that.
+    let left = f.edit_side != "right";
+    let mut hl = button("fit.edit.left", "Left hand");
+    hl.role = Role::Tab;
+    hl.value = Value::Bool(left);
+    let mut hr = button("fit.edit.right", "Right hand");
+    hr.role = Role::Tab;
+    hr.value = Value::Bool(!left);
+    if left { hl.tone = Tone::Live } else { hr.tone = Tone::Live }
+    let why = (!f.bound).then(|| "Pick up the controller to adjust.".to_string());
+    let mut link = on_off("fit.link", "Mirror to other hand", f.link, Tone::Live);
+    disable(&mut link, why.clone());
+    rows.push(row(0, vec![(hl, 1), (hr, 1), (link, 2)]));
+    let mut roll = range_slider("fit.roll", "Wrist roll", f.roll_deg, -FIT_ROLL_MAX, FIT_ROLL_MAX, 1.0, "deg", 0);
+    disable(&mut roll, why.clone());
+    rows.push(row(1, vec![(roll, 1)]));
+    for (i, (axis, label, v)) in [("along", "Forward", f.along_cm), ("across", "Thumb side", f.across_cm), ("out", "Palm side", f.out_cm)].into_iter().enumerate() {
+        let mut n = range_slider(&format!("fit.nudge.{axis}"), label, v, -FIT_NUDGE_MAX, FIT_NUDGE_MAX, 0.5, "cm", 1);
+        disable(&mut n, why.clone());
+        rows.push(row(2 + i, vec![(n, 1)]));
+    }
+    let mut reset = button("fit.reset", "Reset to default");
+    disable(&mut reset, why.clone());
+    rows.push(row(5, vec![(reset, 1)]));
+    let prof = if !f.bound { "Pick up the controller to adjust".to_string() } else if f.profile.is_empty() { "Controller: unknown".to_string() } else { format!("Controller: {}", f.profile) };
+    rows.push(row(6, vec![(label_node("fit.profile", &prof, if f.bound { Tone::Normal } else { Tone::Warn }), 1)]));
+    rows
+}
+
 /// The worlds page: one row per world on this page, its name to press and, beside it, where it stands
 /// ("Here now", "Loading...") or what distinguishes it. What a load is doing is in the action notice.
 fn worlds_rows(r: &Reports, page: usize) -> Vec<Node> {
@@ -459,13 +574,72 @@ fn worlds_rows(r: &Reports, page: usize) -> Vec<Node> {
     rows
 }
 
+/// Avatar entries on a page: the last two rows are the hint line and the Wear row, on every page.
+pub const AVATARS_PER_PAGE: usize = ROWS - 2;
+
+/// The avatars page: one row per avatar (its name to select, and beside it where it stands), then a line
+/// of hint and the Wear row for the selected one. Selecting only shows it on the pedestal; Wear is the press that changes the body.
+fn avatars_rows(r: &Reports, page: usize) -> Vec<Node> {
+    let a = r.avatars.clone().unwrap_or_default();
+    let mut rows = vec![];
+    for (i, e) in a.entries.iter().skip(page * AVATARS_PER_PAGE).take(AVATARS_PER_PAGE).enumerate() {
+        let worn = e.id == a.worn;
+        let selected = e.id == a.selected;
+        let mut b = button(&format!("avatar.pick.{}", e.id), &e.name);
+        if selected {
+            b.value = Value::Bool(true);
+            b.tone = Tone::Info;
+        }
+        if worn {
+            b.tone = Tone::Live;
+        }
+        let (text, tone) = if worn {
+            ("Wearing".to_string(), Tone::Live)
+        } else if e.state == "loading" {
+            ("Loading...".to_string(), Tone::Info)
+        } else if e.state == "failed" {
+            ("Could not load".to_string(), Tone::Error)
+        } else if selected && e.state == "ready" {
+            ("On the pedestal".to_string(), Tone::Info)
+        } else {
+            (e.detail.clone(), Tone::Normal)
+        };
+        rows.push(row(i, vec![(b, 4), (label_node(&format!("avatar.state.{}", e.id), &text, tone), 3)]));
+    }
+    while rows.len() < AVATARS_PER_PAGE {
+        rows.push(empty_row(rows.len()));
+    }
+    rows.push(row(AVATARS_PER_PAGE, vec![(label_node("avatar.hint", &a.hint, Tone::Normal), 1)]));
+    let sel = a.entries.iter().find(|e| e.id == a.selected);
+    let mut wear = button("avatar.wear", "Wear this avatar");
+    let why = match sel {
+        None => Some("Select an avatar first."),
+        Some(e) if e.id == a.worn => Some("You are already wearing this avatar."),
+        Some(e) if e.state == "loading" => Some("Its preview is still loading."),
+        Some(e) if e.state == "failed" => Some("That avatar could not be loaded."),
+        Some(e) if e.state != "ready" => Some("Its preview is not ready yet."),
+        _ => None,
+    };
+    if let Some(w) = why {
+        wear.enabled = false;
+        wear.disabled_reason = Some(w.into());
+    } else {
+        wear.tone = Tone::Live;
+    }
+    let who = sel.map(|e| e.name.clone()).unwrap_or_default();
+    rows.push(row(AVATARS_PER_PAGE + 1, vec![(wear, 4), (label_node("avatar.wear.state", &who, Tone::Normal), 3)]));
+    rows
+}
+
 pub fn view(r: &Reports, ui: &UiState) -> UiTree {
     let ph = phase(r);
     let unavailable = matches!(ph, Phase::Unavailable(_));
     let v = r.voice.clone().unwrap_or_default();
     let tab = match ui.tab {
         Tab::Theater if r.watch.is_none() => Tab::Room,
+        Tab::Fit if r.fit.is_none() => Tab::Room,
         Tab::Worlds if r.worlds.is_none() => Tab::Room,
+        Tab::Avatars if r.avatars.is_none() => Tab::Room,
         t => t,
     };
     let pages = pages_of(tab, r);
@@ -501,9 +675,19 @@ pub fn view(r: &Reports, ui: &UiState) -> UiTree {
         } else {
             (t, tn, action_note.clone(), if action_note.is_empty() { Tone::Normal } else { Tone::Info })
         }
+    } else if tab == Tab::Fit {
+        // The one line this page has to say: what the triads mean, or why a switch did not take.
+        let st = r.fit.as_ref().map(|f| f.status.clone()).unwrap_or_default();
+        let tn = if st.starts_with("Could not") { Tone::Error } else if st.is_empty() { Tone::Normal } else { Tone::Info };
+        (String::new(), Tone::Normal, st, tn)
     } else if tab == Tab::Worlds {
         // What a load is doing (or why the last one failed) is the one thing this page has to say.
         let st = r.worlds.as_ref().map(|w| w.status.clone()).unwrap_or_default();
+        let tn = if st.starts_with("Could not") { Tone::Error } else if st.is_empty() { Tone::Normal } else { Tone::Info };
+        (String::new(), Tone::Normal, st, tn)
+    } else if tab == Tab::Avatars {
+        // What a preview load is doing, or why a load or a swap failed, is the one thing this page has to say.
+        let st = r.avatars.as_ref().map(|a| a.status.clone()).unwrap_or_default();
         let tn = if st.starts_with("Could not") { Tone::Error } else if st.is_empty() { Tone::Normal } else { Tone::Info };
         (String::new(), Tone::Normal, st, tn)
     } else if tab == Tab::Own || tab == Tab::Volumes {
@@ -511,10 +695,15 @@ pub fn view(r: &Reports, ui: &UiState) -> UiTree {
     } else {
         (String::new(), Tone::Normal, action_note.clone(), if action_note.is_empty() { Tone::Normal } else { Tone::Info })
     };
+    // The Fit page has one line to say, so it has one notice slot (not an empty one above it).
     let status = group(
         "voice.status",
         "Status",
-        vec![notice("notice.voice", &text, tone, 2), notice("notice.action", &action_note, action_tone, 2)],
+        if tab == Tab::Fit {
+            vec![notice("notice.action", &action_note, action_tone, 1)]
+        } else {
+            vec![notice("notice.voice", &text, tone, 2), notice("notice.action", &action_note, action_tone, 2)]
+        },
     );
 
     // tabs
@@ -529,8 +718,14 @@ pub fn view(r: &Reports, ui: &UiState) -> UiTree {
     if r.watch.is_some() {
         tab_nodes.push(tab_node("tab.theater", "Theater", Tab::Theater));
     }
+    if r.fit.is_some() {
+        tab_nodes.push(tab_node("tab.fit", "Fit", Tab::Fit));
+    }
     if r.worlds.as_ref().is_some_and(|w| w.entries.len() > 1) {
         tab_nodes.push(tab_node("tab.worlds", "Worlds", Tab::Worlds));
+    }
+    if r.avatars.is_some() {
+        tab_nodes.push(tab_node("tab.avatars", "Avatars", Tab::Avatars));
     }
     let tabs = group("voice.tabs", "Tabs", tab_nodes);
 
@@ -545,7 +740,9 @@ pub fn view(r: &Reports, ui: &UiState) -> UiTree {
     match tab {
         Tab::Room => rows = room_rows(r, ui, page),
         Tab::Theater => rows = theater_rows(r, ui),
+        Tab::Fit => rows = fit_rows(r, page),
         Tab::Worlds => rows = worlds_rows(r, page),
+        Tab::Avatars => rows = avatars_rows(r, page),
         Tab::Own => {
             // mic
             let mic_slot = ui.slot(Control::Mic);

@@ -12,6 +12,7 @@ mod update;
 /// The package version as an exact, NUL-terminated marker the packers look for in the binary.
 #[used]
 static VERSION_MARKER: &str = concat!(env!("PRIM_VERSION_MARKER"), "\0");
+mod open;
 mod room;
 mod session;
 mod voice;
@@ -28,6 +29,7 @@ fn usage() -> ExitCode {
          prim voice [track] [options]\n       \
          prim watch [URL-or-file]   cowatch a video in mpv\n\
          prim session [--socket PATH] [--no-voice]   the supervisor: keeps the room daemon and voice running\n\
+         prim open [--client EXE ...]   show the room window (starting the session if needed)
          prim play [--xr] [--profile NAME] [--no-update] [-- client args]   start the room client from an installed copy\n\
          prim update [--check]      look for a newer version of this install and apply it\n\
          prim --version\n\
@@ -80,6 +82,7 @@ fn main() -> ExitCode {
         "voice" => voice::run(rest),
         "watch" => watch::run(rest),
         "session" => session::run(rest),
+        "open" => open::run(rest),
         #[cfg(unix)]
         "play" => play::run(rest),
         #[cfg(unix)]
@@ -111,55 +114,28 @@ fn run_ui(_args: Vec<String>) -> anyhow::Result<ExitCode> {
     anyhow::bail!("this build has no window (built without the `ui` feature)")
 }
 
-/// Tiny argument scanner shared by both subcommands: flags with values and booleans
-/// are pulled out, the rest are positionals.
-pub struct Args {
-    pub positional: Vec<String>,
-    flags: Vec<(String, Option<String>)>,
+/// The daemon's own argument scanner (`prim_room::args`), wrapped so this crate can implement
+/// its own traits for it.
+pub struct Args(pub prim_room::args::Args);
+
+impl std::ops::Deref for Args {
+    type Target = prim_room::args::Args;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
 }
 
 impl Args {
-    /// `valued` lists the flags that take a value; every other `--x` is a boolean.
     pub fn parse(args: Vec<String>, valued: &[&str]) -> anyhow::Result<Args> {
-        let mut positional = Vec::new();
-        let mut flags = Vec::new();
-        let mut it = args.into_iter();
-        while let Some(a) = it.next() {
-            if let Some(name) = a.strip_prefix("--") {
-                if let Some((n, v)) = name.split_once('=') {
-                    flags.push((n.to_string(), Some(v.to_string())));
-                } else if valued.contains(&name) {
-                    let v = it
-                        .next()
-                        .ok_or_else(|| anyhow::anyhow!("--{name} needs a value"))?;
-                    flags.push((name.to_string(), Some(v)));
-                } else {
-                    flags.push((name.to_string(), None));
-                }
-            } else {
-                positional.push(a);
-            }
-        }
-        Ok(Args { positional, flags })
+        prim_room::args::Args::parse(args, valued).map(Args)
     }
-
     pub fn has(&self, name: &str) -> bool {
-        self.flags.iter().any(|(n, _)| n == name)
+        self.0.has(name)
     }
-
     pub fn value(&self, name: &str) -> Option<&str> {
-        self.flags
-            .iter()
-            .rev()
-            .find(|(n, _)| n == name)
-            .and_then(|(_, v)| v.as_deref())
+        self.0.value(name)
     }
-
     pub fn values(&self, name: &str) -> Vec<&str> {
-        self.flags
-            .iter()
-            .filter(|(n, _)| n == name)
-            .filter_map(|(_, v)| v.as_deref())
-            .collect()
+        self.0.values(name)
     }
 }

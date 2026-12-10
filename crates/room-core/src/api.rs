@@ -393,4 +393,7 @@ pub struct Status {
     pub records: usize,
     pub durable_bytes_room: usize,
     pub durable_bytes_mine: usize,
+    /// This node has the room's state as of a peer's snapshot (or founded the room). False after a resume or a
+    /// reconnect until a peer's snapshot ends: what it holds may be stale.
+    pub synced: bool,
 }

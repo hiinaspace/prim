@@ -4,6 +4,7 @@ No physical headset, system VR service, or default audio device is changed.
 Run inside `nix develop` with GODOT pointing at the patched engine.
 """
 import json
+import os as _os; _os.environ.setdefault("PRIM_DEV_ENSURE_SESSION", "1")  # dev harness: the engine may start the session it attaches to
 import os
 from pathlib import Path
 import shutil

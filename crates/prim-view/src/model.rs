@@ -138,6 +138,9 @@ pub struct RoomInfo {
     pub phase: String,
     /// Pending, and the request is a join (not a host).
     pub joining: bool,
+    /// This is the implicit room of one a `--solo` session founded (not one you made or joined):
+    /// there is nothing to leave, and another room can be joined from it.
+    pub implicit: bool,
     /// "open", "closed", ... as the room reports.
     pub lifecycle: String,
     pub attached: bool,
@@ -156,6 +159,61 @@ pub struct WatchInfo {
     pub status: String,
     pub spatial: bool,
 }
+
+/// One hand on the Fit page: how far the avatar's wrist is from the pose driving it.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default)]
+pub struct FitHand {
+    /// "left" or "right".
+    pub side: String,
+    /// False: no controller pose arrives for this hand, so the errors mean nothing.
+    pub tracked: bool,
+    /// Distance between the wrist target (driving pose plus today's wrist offset) and the solved hand bone.
+    pub pos_cm: f64,
+    /// Angle between the same two.
+    pub rot_deg: f64,
+    /// The hand-data probe for this hand: "controller, 26 joints", "no tracker", ... "" when the probe is not running.
+    pub probe: String,
+}
+
+/// The Fit page (avatar fit tools; local to this client). None: this client has no such tools.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default)]
+pub struct FitInfo {
+    pub mirror: bool,
+    pub overlay: bool,
+    /// Which pose drives the wrists: "default" (what the client always did), "grip", "aim" or "palm".
+    pub source: String,
+    /// The hand-data probe is wanted at the next start / is running now.
+    pub probe_next: bool,
+    pub probe_now: bool,
+    pub left: FitHand,
+    pub right: FitHand,
+    /// The tracked eye height and the one the avatar shows, metres; None before there is a head.
+    pub eye_tracked_m: Option<f64>,
+    pub eye_avatar_m: Option<f64>,
+    /// A line for the notice slot (what the triads mean; why a switch did not take).
+    pub status: String,
+    /// Wrist offsets (round 2). The hand being edited ("left" or "right"), and whether the two hands are linked
+    /// (one edit sets both, mirrored).
+    pub edit_side: String,
+    pub link: bool,
+    /// The controller profile in words ("Valve Index controller"), for the hand being edited.
+    pub profile: String,
+    /// The edited hand's controller is bound to a known interaction profile, so its offsets can be saved. False until the
+    /// controller is picked up: the offset controls are then off ("Pick up the controller to adjust").
+    pub bound: bool,
+    /// The edited hand's offsets: roll about the forearm in degrees (positive turns the palm up), and the position
+    /// nudge in centimetres along the fingers, toward the thumb, out of the palm.
+    pub roll_deg: f64,
+    pub along_cm: f64,
+    pub across_cm: f64,
+    pub out_cm: f64,
+}
+
+/// The range the Fit page's offset controls offer.
+pub const FIT_ROLL_MAX: f64 = 45.0;
+pub const FIT_NUDGE_MAX: f64 = 5.0;
 
 /// One world the client can show (local to this client).
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
@@ -180,6 +238,36 @@ pub struct WorldsInfo {
     pub status: String,
 }
 
+/// One avatar this client can wear (local to this client; nothing here travels to peers).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default)]
+pub struct AvatarEntry {
+    pub id: String,
+    /// The file or folder stem, already cleaned for display.
+    pub name: String,
+    /// One short line: size, sidecar.
+    pub detail: String,
+    /// "" (nothing yet), "loading" (its preview is being made), "ready" (its preview is showing or can show) or
+    /// "failed" (the loader refused it; the reason is in the notice while it is the selected one).
+    pub state: String,
+}
+
+/// The avatar list, the selected entry (previewed) and the worn one. None: this client has no avatar
+/// list, and the page is absent.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default)]
+pub struct AvatarsInfo {
+    pub entries: Vec<AvatarEntry>,
+    /// The entry whose preview is on the pedestal ("" when none).
+    pub selected: String,
+    /// The entry the local body wears now.
+    pub worn: String,
+    /// One line for the notice slot: "Loading X... 2 s", why a load or a swap failed, or "".
+    pub status: String,
+    /// One line about where avatars go, when the list is only the default.
+    pub hint: String,
+}
+
 /// Everything the owners last said, with when. `now_ms` is the host's monotonic clock.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
 #[serde(default)]
@@ -197,8 +285,12 @@ pub struct Reports {
     pub room: RoomInfo,
     /// None: this client cannot play video, and the theater page is absent.
     pub watch: Option<WatchInfo>,
+    /// None: this client has no avatar fit tools, and the Fit page is absent.
+    pub fit: Option<FitInfo>,
     /// None: this client has no world list, and the worlds page is absent.
     pub worlds: Option<WorldsInfo>,
+    /// None: this client has no avatar list, and the avatars page is absent.
+    pub avatars: Option<AvatarsInfo>,
     /// What this host cannot do yet, by name: "devices", "media_volume", "voice_volume",
     /// "person_volume". Those controls are shown off, with the reason.
     pub unwired: Vec<String>,
@@ -288,7 +380,9 @@ pub enum Tab {
     Own,
     Volumes,
     Theater,
+    Fit,
     Worlds,
+    Avatars,
 }
 
 impl Tab {
@@ -298,7 +392,9 @@ impl Tab {
             Tab::Own => "own",
             Tab::Volumes => "volumes",
             Tab::Theater => "theater",
+            Tab::Fit => "fit",
             Tab::Worlds => "worlds",
+            Tab::Avatars => "avatars",
         }
     }
 }
@@ -406,7 +502,29 @@ pub enum Intent {
     WatchSeek { secs: f64 },
     WatchToggle,
     WatchSpatial { on: bool },
+    /// The personal mirror, on or off (local to this client).
+    FitMirror { on: bool },
+    /// The debug triads at controller poses and avatar bones, on or off.
+    FitOverlay { on: bool },
+    /// Which pose drives the wrists: "default", "grip", "aim" or "palm".
+    FitSource { source: String },
+    /// The hand-data probe at the next start, on or off.
+    FitProbe { on: bool },
+    /// Which hand the offset controls edit.
+    FitEditSide { side: String },
+    /// Edit both hands at once (mirrored), or each on its own.
+    FitLink { on: bool },
+    /// Wrist roll about the forearm, degrees (the edited hand; both when linked).
+    FitRoll { deg: f64 },
+    /// Position nudge along "along" (fingers), "across" (toward the thumb) or "out" (out of the palm), centimetres.
+    FitNudge { axis: String, cm: f64 },
+    /// Back to the profile's default offsets (the edited hand; both when linked).
+    FitReset,
     /// Show this world (local to this client).
     WorldChoose { id: String },
+    /// Show this avatar on the pedestal beside the menu (not worn yet).
+    AvatarSelect { id: String },
+    /// Wear this avatar (the selected one, once its preview is ready).
+    AvatarWear { id: String },
 }
 

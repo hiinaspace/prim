@@ -50,6 +50,10 @@ signal field_edit_requested(id: String, label: String, text: String)
 var session # RoomSession, or null (headless: reports come from inject())
 var video # RoomVideo or null; media volume is only wired when it can play
 var menu # PrimMenu (native)
+var _fit_stub := false # the one-time empty report that makes the Fit tab appear
+var _avatars_stub := false # the same, for the Avatars tab
+var fit # FitDebug (avatar/fit_debug.gd) or null: the Fit page is absent without it
+var avatars # AvatarPicker (avatar/avatar_picker.gd) or null: the Avatars page is absent without it
 var worlds # main.gd (worlds_report(), choose_world(id)) or null: the Worlds page is absent without it
 
 ## Everything the tree lays out is in logical units (830 x 564); the Controls are drawn `ui_scale`
@@ -137,6 +141,7 @@ func _process(dt: float) -> void:
 	if menu == null:
 		return
 	menu.set_open(is_visible_in_tree())
+	_avatars_page()
 	if session != null:
 		_sync()
 	_tick -= dt
@@ -159,6 +164,14 @@ func _process(dt: float) -> void:
 		_apply()
 	else:
 		_apply_hud()
+
+
+## The Avatars page's preview exists only while that page is the one showing; this runs hidden too, so a closed menu frees it.
+func _avatars_page() -> void:
+	if avatars == null:
+		return
+	var tab = _controls.get("tab.avatars")
+	avatars.page_open(is_visible_in_tree() and tab is Button and tab.button_pressed)
 
 
 func _apply_hud() -> void:
@@ -192,6 +205,24 @@ func _sync() -> void:
 		unwired.append("media_volume")
 	var age: int = session.voice_age_ms() if session.has_method("voice_age_ms") else 0
 	menu.sync("" if v.is_empty() else JSON.stringify(v), age, JSON.stringify(people), JSON.stringify(unwired))
+	if fit != null and menu.has_method("sync_fit") and is_visible_in_tree():
+		# Fit's numbers are sampled and sent only while its own tab is the one shown; the tab itself needs only a stub to appear.
+		var tab = _controls.get("tab.fit")
+		if tab is Button and tab.button_pressed:
+			menu.sync_fit(JSON.stringify(fit.info()))
+			_fit_stub = false
+		elif not _fit_stub:
+			menu.sync_fit("{}")
+			_fit_stub = true
+	if avatars != null and menu.has_method("sync_avatars") and is_visible_in_tree():
+		# The list is serialised and sent only while the Avatars tab is the one shown; the tab itself needs only a stub.
+		var atab = _controls.get("tab.avatars")
+		if atab is Button and atab.button_pressed:
+			menu.sync_avatars(JSON.stringify(avatars.avatars_report()))
+			_avatars_stub = false
+		elif not _avatars_stub:
+			menu.sync_avatars("{}")
+			_avatars_stub = true
 	if worlds != null and menu.has_method("sync_worlds"):
 		menu.sync_worlds(JSON.stringify(worlds.worlds_report()))
 	if session.get("phase") != null:
@@ -206,7 +237,7 @@ func _room_report() -> Dictionary:
 	keys.sort_custom(func(a, b): return (a == s.me) and (b != s.me))
 	for k in keys:
 		members.append({"id": s.short(k), "name": s.names.get(k, ""), "me": k == s.me, "online": bool(s.members[k].get("online", false))})
-	return {"phase": str(s.phase), "joining": str(s.starting_kind) == "join", "lifecycle": str(s.lifecycle),
+	return {"phase": str(s.phase), "joining": str(s.starting_kind) == "join", "implicit": bool(s.solo), "lifecycle": str(s.lifecycle),
 		"attached": bool(s.attached), "error": str(s.error), "name": s.display_name(),
 		"my_id": s.short(s.me) if s.me != "" else "", "invite": str(s.invite), "members": members}
 
@@ -297,6 +328,43 @@ func _exec(i: Dictionary) -> void:
 			video.toggle()
 		"watch_spatial":
 			video.set_spatial(bool(i["on"]))
+		"fit_mirror":
+			if fit != null:
+				fit.set_mirror(bool(i["on"]))
+		"fit_overlay":
+			if fit != null:
+				fit.set_overlay(bool(i["on"]))
+		"fit_source":
+			if fit != null:
+				fit.set_source(str(i["source"]))
+		"fit_edit_side":
+			if fit != null:
+				fit.set_edit_side(str(i["side"]))
+		"fit_link":
+			if fit != null:
+				fit.set_link(bool(i["on"]))
+		"fit_roll":
+			if fit != null:
+				var deg = i.get("deg") # null (a non-finite number serialised) or anything not a number is ignored
+				if deg is float or deg is int:
+					fit.set_roll(float(deg))
+		"fit_nudge":
+			if fit != null:
+				var cm = i.get("cm")
+				if cm is float or cm is int:
+					fit.set_nudge(str(i.get("axis", "")), float(cm))
+		"fit_reset":
+			if fit != null:
+				fit.reset_offsets()
+		"fit_probe":
+			if fit != null:
+				fit.set_probe_next(bool(i["on"]))
+		"avatar_select":
+			if avatars != null:
+				avatars.select_avatar(str(i["id"]))
+		"avatar_wear":
+			if avatars != null:
+				avatars.wear_avatar(str(i["id"]))
 		"world_choose":
 			if worlds != null:
 				worlds.choose_world(str(i["id"]))
@@ -669,17 +737,30 @@ func _update_slider(c: Control, n: Dictionary, on: bool) -> void:
 	var h := c.size.y
 	var txt: Label = c.get_node("Text")
 	txt.text = "%s %s" % [n["label"], n["text"]]
-	txt.position = Vector2(0, 0)
-	txt.size = Vector2(w, _k(22))
 	var dec: Button = c.get_node("Dec")
 	var inc: Button = c.get_node("Inc")
 	var bar: ProgressBar = c.get_node("Bar")
-	dec.position = Vector2(0, _k(24))
-	dec.size = Vector2(_k(32), h - _k(24))
-	inc.position = Vector2(w - _k(32), _k(24))
-	inc.size = Vector2(_k(32), h - _k(24))
-	bar.position = Vector2(_k(36), _k(24))
-	bar.size = Vector2(w - _k(72), h - _k(24))
+	if str(n["id"]).begins_with("fit.") and w > _k(500):
+		# The Fit offsets have a row each: the label and number on the left, then - bar +, all at the row's height.
+		var lw := _k(250)
+		txt.position = Vector2(0, 0)
+		txt.size = Vector2(lw, h)
+		txt.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+		dec.position = Vector2(lw, 0)
+		dec.size = Vector2(_k(40), h)
+		inc.position = Vector2(w - _k(40), 0)
+		inc.size = Vector2(_k(40), h)
+		bar.position = Vector2(lw + _k(44), _k(6))
+		bar.size = Vector2(w - lw - _k(88), h - _k(12))
+	else:
+		txt.position = Vector2(0, 0)
+		txt.size = Vector2(w, _k(22))
+		dec.position = Vector2(0, _k(24))
+		dec.size = Vector2(_k(32), h - _k(24))
+		inc.position = Vector2(w - _k(32), _k(24))
+		inc.size = Vector2(_k(32), h - _k(24))
+		bar.position = Vector2(_k(36), _k(24))
+		bar.size = Vector2(w - _k(72), h - _k(24))
 	var rg: Dictionary = n["range"]
 	bar.min_value = float(rg["min"])
 	bar.max_value = float(rg["max"])
@@ -823,6 +904,7 @@ func _nudge(id: String, dir: int) -> void:
 	var bar: ProgressBar = _controls[id].get_node("Bar")
 	var step := float(bar.get_meta("step", 5.0))
 	set_slider(id, clampf(bar.value + dir * step, bar.min_value, bar.max_value))
+	_fit_commit(id) # a step button is one whole edit
 
 
 var _dragging := "" # the slider whose bar the left button is held on
@@ -830,6 +912,8 @@ var _dragging := "" # the slider whose bar the left button is held on
 func _bar_input(e: InputEvent, id: String) -> void:
 	if e is InputEventMouseButton and e.button_index == MOUSE_BUTTON_LEFT:
 		if not e.pressed:
+			if _dragging == id:
+				_fit_commit(id) # the slider was let go: the one write of this drag
 			_dragging = ""
 			return
 		if _controls[id].get_meta("enabled", true) == false:
@@ -842,7 +926,14 @@ func _bar_input(e: InputEvent, id: String) -> void:
 		# motion while the button is held, even past its ends)
 		_set_from_bar(id, e.position.x)
 	elif e is InputEventMouseMotion and _dragging == id:
+		_fit_commit(id)
 		_dragging = ""
+
+
+## Fit offsets are saved when an edit is complete (a release, a step), never while a drag moves.
+func _fit_commit(id: String) -> void:
+	if fit != null and id.begins_with("fit."):
+		fit.flush()
 
 
 func _set_from_bar(id: String, x: float) -> void:

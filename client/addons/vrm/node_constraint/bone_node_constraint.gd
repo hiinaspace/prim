@@ -1,4 +1,5 @@
 ## Constrains a target bone or node, by reading a source a bone or node.
+# Prim: diagnostics print fixed messages only; names, paths and strings from the avatar file never reach the log (they are the owner's).
 @tool
 @icon("icons/bone_node_constraint.svg")
 class_name BoneNodeConstraint
@@ -172,7 +173,7 @@ static func from_dictionary(dict: Dictionary):  # -> BoneNodeConstraint:
 	elif constraint_type_string == "rotation":
 		ret.constraint_type = ConstraintType.ROTATION
 	else:
-		printerr("BoneNodeConstraint: Unknown constraint type: " + constraint_type_string)
+		printerr("BoneNodeConstraint: Unknown constraint type")
 	# Set up weight and source node index.
 	var constraint_parameters: Dictionary = constraint_dict[constraint_type_string]
 	ret.weight = constraint_dict.get("weight", 1.0)
@@ -310,7 +311,7 @@ static func _from_dictionary_get_aim_axis_from_string(aim_axis: String) -> AimRo
 			return AimRollAxis.NEGATIVE_Y
 		"NegativeZ":
 			return AimRollAxis.NEGATIVE_Z
-	printerr("BoneNodeConstraint: Unknown aim axis: " + aim_axis)
+	printerr("BoneNodeConstraint: Unknown aim axis")
 	return AimRollAxis.NONE
 
 
@@ -322,7 +323,7 @@ static func _from_dictionary_get_roll_axis_from_string(roll_axis: String) -> Aim
 			return AimRollAxis.POSITIVE_Y
 		"Z":
 			return AimRollAxis.POSITIVE_Z
-	printerr("BoneNodeConstraint: Unknown roll axis: " + roll_axis)
+	printerr("BoneNodeConstraint: Unknown roll axis")
 	return AimRollAxis.NONE
 
 
@@ -340,7 +341,7 @@ func _to_dictionary_get_string_from_aim_axis() -> String:
 			return "NegativeY"
 		AimRollAxis.NEGATIVE_Z:
 			return "NegativeZ"
-	printerr("BoneNodeConstraint: Invalid aim axis: " + str(aim_or_roll_axis))
+	printerr("BoneNodeConstraint: Invalid aim axis")
 	return ""
 
 
@@ -352,5 +353,5 @@ func _to_dictionary_get_string_from_roll_axis() -> String:
 			return "Y"
 		AimRollAxis.POSITIVE_Z:
 			return "Z"
-	printerr("BoneNodeConstraint: Invalid roll axis: " + str(aim_or_roll_axis))
+	printerr("BoneNodeConstraint: Invalid roll axis")
 	return ""

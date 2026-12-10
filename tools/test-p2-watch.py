@@ -26,6 +26,7 @@ libprim_native.so, client/bin/linux with libmpv-zero staged (tools/stage-video.p
 Outputs: OUT/result.json, OUT/{a,b}/state.jsonl, the decoded rows, and the verdict line on stdout.
 """
 import argparse, glob, http.server, importlib.util, json, os, re, shutil, signal, socket, socketserver, struct, subprocess, sys, threading, time
+import os as _os; _os.environ.setdefault("PRIM_DEV_ENSURE_SESSION", "1")  # dev harness: the engine may start the session it attaches to
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]

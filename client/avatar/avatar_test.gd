@@ -21,6 +21,7 @@ extends Node
 ## restated in this file rather than read back from the body, so a wrong body cannot agree with itself.
 
 const Body := preload("res://avatar/body.gd")
+const TestHook := preload("res://avatar/test_hook.gd")
 const Motion := preload("res://avatar/motion.gd")
 const Wire := preload("res://avatar/body_wire.gd")
 
@@ -44,6 +45,14 @@ func run(main, m: String, d: String) -> void:
 		_stat_loop.call_deferred()
 	elif mode == "greybox":
 		_greybox.call_deferred()
+	elif mode == "fit" and TestHook.native_debug():
+		var fs = preload("res://avatar/fit_shots.gd").new() # the Fit tools' pictures (tools/test-fit-shots.py)
+		add_child(fs)
+		fs.run(app, d)
+	elif mode == "avatars" and TestHook.native_debug():
+		var avs = preload("res://avatar/avatar_shots.gd").new() # the Avatars page's pictures (tools/test-avatars-shots.py)
+		add_child(avs)
+		avs.run(app, d)
 
 
 func _check(n: String, ok: bool, detail := {}) -> bool:
@@ -174,7 +183,7 @@ func _ik() -> void:
 			# the ankle may tilt in a crouch (heel up, toe down): require it above the floor and not floating
 			_check("%s: %s foot on the floor (ankle 0.02 m above ground up to 4 cm over its standing height)" % [l, side], f["y"] >= 0.02 and f["dy"] <= 0.04, f)
 			_check("%s: %s foot under the body (within 0.6 m of the head's footprint)" % [l, side], f["xz_from_head"] <= 0.6, f)
-		_check("%s: head bone under the eye point" % l, sc["head"]["xz_err"] <= 0.12 and sc["head"]["bone_y"] < sc["head"]["eye_y"] and sc["head"]["bone_y"] > sc["head"]["eye_y"] - 0.25, sc["head"])
+		_check("%s: head bone under the eye point (within 12 cm plus the avatar's own eye-forward offset)" % l, sc["head"]["xz_err"] <= 0.12 + absf(app.local_body.body.view_offset.z) * app.local_body.body.model_scale and sc["head"]["bone_y"] < sc["head"]["eye_y"] and sc["head"]["bone_y"] > sc["head"]["eye_y"] - 0.25, sc["head"])
 	# fingers: the scripted curls are what is shown
 	var lb = app.local_body
 	var curl_ok := true

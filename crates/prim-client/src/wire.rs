@@ -375,8 +375,14 @@ pub struct StatusJson {
     pub durable_bytes_room: usize,
     #[serde(default)]
     pub durable_bytes_mine: usize,
+    /// None: the daemon predates the field (not known).
+    #[serde(default)]
+    pub synced: Option<bool>,
     #[serde(default)]
     pub routes: Vec<RouteJson>,
     #[serde(default)]
     pub rt: Option<RtJson>,
+    /// The room was invited from and is kept on disk like any room (see prim-room `promoted`).
+    #[serde(default)]
+    pub promoted: bool,
 }

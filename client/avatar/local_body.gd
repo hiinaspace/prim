@@ -19,6 +19,7 @@ extends Node
 const Wire := preload("res://avatar/body_wire.gd")
 const Body := preload("res://avatar/body.gd")
 const Motion := preload("res://avatar/motion.gd")
+const LocalAvatar := preload("res://avatar/local_avatar.gd")
 
 const SEND_HZ := 20.0
 const MAX_AGE_MS := 100 # the daemon drops a body datagram that has waited this long to leave
@@ -41,12 +42,33 @@ var fault_bone_order := OS.get_environment("PRIM_FAULT") == "bone-order"
 var fault_swap_hands := OS.get_environment("PRIM_FAULT") == "swap-hands"
 var _acc := 0.0
 var _fitted := false
+var fitted_height := 1.6 # the eye height the body was fitted to (a body worn later is refitted to it)
 var chase: Camera3D # F3: a camera in front of me, looking back, to see my own body
 var send_enabled := true # test hook: stop sending the body (the log still records what would be sent)
+var wrist_nodes := {} # side -> XRController3D on the chosen wrist source's pose (FitDebug); empty = the hand nodes' own (aim) pose
+var wrist_fit # wrist_fit.gd or null: the wrist source's frame and the per-controller offsets (set by FitDebug); null = the plain grip mapping
 var script_override := {}
 func jump_seq(n: int) -> void: # test knob: advance the counter as a long pause would
 	seq = (seq + n) & 0xffff
  # test hook: a fixed tracking dictionary (the IK oracle), wins over everything
+
+
+signal body_replaced
+
+## Wear another avatar: `nb` is a Body that already adopted its model (avatar_job.gd). The old body leaves the tree and is
+## freed on the spot (its model, skeleton modifiers and materials go with it). `nb` is refitted to the current eye height.
+func replace_body(nb) -> void:
+	var old = body
+	if old != null:
+		remove_child(old)
+	nb.name = "Body"
+	add_child(nb)
+	body = nb
+	if _fitted and nb.eye_height != fitted_height:
+		nb.refit(fitted_height)
+	if old != null:
+		old.free()
+	body_replaced.emit()
 
 
 func setup(r, c: PrimClient, mgr, ready_callable: Callable) -> void:
@@ -56,14 +78,15 @@ func setup(r, c: PrimClient, mgr, ready_callable: Callable) -> void:
 	ready_fn = ready_callable
 	name = "LocalBody"
 	process_priority = 1000
-	body = Body.new()
-	body.name = "Body"
-	if body.setup(true, 1.6):
+	body = LocalAvatar.body_for(true, 1.6, true)
+	if body != null:
+		body.name = "Body"
 		add_child(body)
 	else:
-		push_error("local body: Alicia did not load: %s" % preload("res://avatar/alicia_loader.gd").last_error)
-		body.free()
-		body = null
+		push_error("local body: no avatar loaded: %s" % preload("res://avatar/alicia_loader.gd").last_error)
+	if LocalAvatar.notice != "":
+		print("avatar: ", LocalAvatar.notice)
+		_show_notice(LocalAvatar.notice)
 	chase = Camera3D.new()
 	chase.name = "ChaseCamera"
 	chase.cull_mask = 0xFFFFF & ~Body.LOCAL_FIRST
@@ -74,6 +97,23 @@ func setup(r, c: PrimClient, mgr, ready_callable: Callable) -> void:
 		var who := OS.get_environment("PRIM_NAME")
 		if parts.size() == 1 or who.ends_with("-" + parts[1]):
 			start_drive(parts[0])
+
+
+## A few seconds of plain words in front of the owner (the avatar they asked for could not be worn).
+func _show_notice(text: String) -> void:
+	var l := Label3D.new()
+	l.name = "AvatarNotice"
+	l.text = text
+	l.width = 900
+	l.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	l.pixel_size = 0.0012
+	l.font_size = 40
+	l.outline_size = 12
+	l.no_depth_test = true
+	l.position = Vector3(0, -0.12, -1.0)
+	l.layers = 1 << 17 # visible to the owner's own camera only (LOCAL_FIRST)
+	rig.camera.add_child(l)
+	get_tree().create_timer(14.0).timeout.connect(l.queue_free)
 
 
 func start_drive(motion: String) -> void:
@@ -149,6 +189,14 @@ func sample() -> Dictionary:
 	return {"head": head, "left": l, "right": r, "flags": flags, "curls": curls}
 
 
+## The pose the wrist is built from: the source's own node when it has data, else the hand node's (aim) pose.
+func wrist_pose(side: String, fallback: Transform3D) -> Transform3D:
+	var n = wrist_nodes.get(side)
+	if n != null and is_instance_valid(n) and (n as XRController3D).get_has_tracking_data():
+		return (n as XRController3D).global_transform
+	return fallback
+
+
 func _process(dt: float) -> void:
 	tracking = sample()
 	if body == null:
@@ -158,12 +206,18 @@ func _process(dt: float) -> void:
 		# first valid head), once; a crouch later must not shrink them.
 		var y: float = (tracking["head"] as Transform3D).origin.y
 		if y > 0.8:
-			body.refit(clampf(y, 1.0, 2.2))
+			fitted_height = clampf(y, 1.0, 2.2)
+			body.refit(fitted_height)
 			_fitted = true
 	var flags: int = tracking["flags"]
 	var tracked := (1 if flags & PrimPose.FLAG_LEFT != 0 else 0) | (2 if flags & PrimPose.FLAG_RIGHT != 0 else 0)
 	var lg: Transform3D = tracking["left"]
 	var rg: Transform3D = tracking["right"]
+	if wrist_fit != null and wrist_fit.active: # one cached boolean (false until a source other than Today's or an offset is set: then main's code runs unchanged); what the body is given is the grip frame after the source's geometry and the offsets; `tracking` (and what peers get as the head-and-hands record) stays the raw pose
+		if tracked & 1 != 0:
+			lg = wrist_fit.grip_for("left", wrist_pose("left", lg))
+		if tracked & 2 != 0:
+			rg = wrist_fit.grip_for("right", wrist_pose("right", rg))
 	if fault_swap_hands:
 		var tmp := lg
 		lg = rg

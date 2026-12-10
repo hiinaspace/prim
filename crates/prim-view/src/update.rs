@@ -93,7 +93,9 @@ fn activate(ui: &mut UiState, r: &Reports, id: &str, out: &mut Vec<Intent>) {
     match id {
         "tab.room" => return go_tab(ui, Tab::Room),
         "tab.theater" => return go_tab(ui, Tab::Theater),
+        "tab.fit" => return go_tab(ui, Tab::Fit),
         "tab.worlds" => return go_tab(ui, Tab::Worlds),
+        "tab.avatars" => return go_tab(ui, Tab::Avatars),
         "tab.own" => return go_tab(ui, Tab::Own),
         "tab.volumes" => return go_tab(ui, Tab::Volumes),
         "pager.prev" | "pager.next" => {
@@ -159,6 +161,16 @@ fn activate(ui: &mut UiState, r: &Reports, id: &str, out: &mut Vec<Intent>) {
         "theater.fwd30" => out.push(Intent::WatchSeek { secs: 30.0 }),
         "theater.play" => out.push(Intent::WatchToggle),
         "theater.spatial" => out.push(Intent::WatchSpatial { on: !r.watch.as_ref().is_some_and(|w| w.spatial) }),
+        "fit.mirror" => out.push(Intent::FitMirror { on: !r.fit.as_ref().is_some_and(|f| f.mirror) }),
+        "fit.overlay" => out.push(Intent::FitOverlay { on: !r.fit.as_ref().is_some_and(|f| f.overlay) }),
+        "fit.probe" => out.push(Intent::FitProbe { on: !r.fit.as_ref().is_some_and(|f| f.probe_next) }),
+        "fit.link" => out.push(Intent::FitLink { on: !r.fit.as_ref().is_some_and(|f| f.link) }),
+        "fit.reset" => out.push(Intent::FitReset),
+        "fit.edit.left" => out.push(Intent::FitEditSide { side: "left".into() }),
+        "fit.edit.right" => out.push(Intent::FitEditSide { side: "right".into() }),
+        _ if id.starts_with("fit.source.") => out.push(Intent::FitSource { source: id["fit.source.".len()..].to_string() }),
+        "avatar.wear" => out.push(Intent::AvatarWear { id: r.avatars.as_ref().map(|a| a.selected.clone()).unwrap_or_default() }),
+        _ if id.starts_with("avatar.pick.") => out.push(Intent::AvatarSelect { id: id["avatar.pick.".len()..].to_string() }),
         _ if id.starts_with("world.pick.") => out.push(Intent::WorldChoose { id: id["world.pick.".len()..].to_string() }),
         _ => {
             if let Some(pid) = id.strip_prefix("person.").and_then(|s| s.strip_suffix(".mute")) {
@@ -210,6 +222,10 @@ pub fn adopt(ui: &mut UiState, r: &Reports) {
 }
 
 fn set_value(ui: &mut UiState, r: &Reports, id: &str, value: f64, out: &mut Vec<Intent>) {
+    // NaN or infinity (a broken pointer, a bad caller) is no value: it would clamp to nothing sensible and serialize as null.
+    if rule!(finite) && !value.is_finite() {
+        return;
+    }
     // The microphone toggle works from any page (a controller button presses it with another page
     // showing), so its node is looked up as the Your voice page lays it out.
     let tree = if id == "voice.mic" { view(r, &UiState { tab: Tab::Own, ..ui.clone() }) } else { view(r, ui) };
@@ -217,6 +233,19 @@ fn set_value(ui: &mut UiState, r: &Reports, id: &str, value: f64, out: &mut Vec<
     if !node.enabled {
         let why = node.disabled_reason.clone().unwrap_or_default();
         explain(ui, r, why);
+        return;
+    }
+    // The Fit page's offset sliders have their own ranges (negative too) and steps.
+    if let Some(g) = node.range.as_ref().filter(|_| id.starts_with("fit.")) {
+        let v = (value.clamp(g.min, g.max) / g.step).round() * g.step;
+        match id {
+            "fit.roll" => out.push(Intent::FitRoll { deg: v }),
+            _ => {
+                if let Some(axis) = id.strip_prefix("fit.nudge.") {
+                    out.push(Intent::FitNudge { axis: axis.to_string(), cm: v });
+                }
+            }
+        }
         return;
     }
     let max = node.range.as_ref().map_or(100.0, |g| g.max);

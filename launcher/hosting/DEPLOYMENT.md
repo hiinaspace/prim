@@ -99,7 +99,7 @@ patches and the point-source Steam Audio patch were rebuilt. Source is the dirty
 `main` checkout based on `015ce98`, with its release-time source hash inventory
 at `.local/release-036/source-manifest.json`; this publication did not commit or
 push source changes. New full/delta packages are approximately Linux 394/101 MiB
-and Windows 303/17 MiB. Previous feeds/bootstraps are retained on chirashi in
+and Windows 303/17 MiB. Previous feeds/bootstraps are retained on the home server in
 `/mnt/nvme/prim/.backup-before-0.3.6`. Uploaded SHA256 hashes were verified before
 publication; signed feeds were replaced last. Public feeds/page, all referenced
 package ranges/cache headers and full Windows-installer/Linux-AppImage hashes
@@ -110,7 +110,7 @@ An isolated Ubuntu 0.3.5 installation authenticated the public feed, applied the
 hidden. The first isolation run made `/var/tmp` read-only, so delta extraction
 failed and the updater successfully fell back to the full package; a repeat
 with writable temporary directories verified the delta itself. Both logs are
-retained (`natto-update.log`, `natto-delta-update.log` and their verify logs).
+retained (`laptop-update.log`, `laptop-delta-update.log` and their verify logs).
 
 Evidence under `.local/release-036/`: 9 native checks (public DHT test skipped),
 23 launcher self-checks on Linux and Windows/Wine, 29 packaged Windows playback
@@ -132,7 +132,7 @@ The verified production output is also retained under the main checkout's
 `.local/launcher-production`, so later releases can generate deltas from 0.3.5.
 
 Source: Prim `0022fcf` on GitHub main, including merged visemes `31ff698`;
-public GNA `d9b61bc`. Previous bootstraps/feeds are backed up on chirashi at
+public GNA `d9b61bc`. Previous bootstraps/feeds are backed up on the home server at
 `/mnt/nvme/prim/.backup-before-0.3.5`. Upload hashes were verified before feeds
 were replaced. Public signature checks, range/cache headers, bootstrap checksums
 and a full Windows-package download hash passed. An isolated Ubuntu launcher
@@ -154,16 +154,16 @@ mujs dependency, and host graphics-library discovery. Its game input is
 dependency reference repaired. The reusable game packaging fix is in
 `tools/package-linux.py`; avatars/PCK/native source revisions are unchanged.
 Pre-release drafts remain in `.local/launcher-drafts`, not served. The previous
-Linux bootstrap/feed/page is backed up on chirashi at
+Linux bootstrap/feed/page is backed up on the home server at
 `/mnt/nvme/prim/.backup-linux-0.3.2-before-0.3.3`.
 
-Validated on natto (Ubuntu 26.04.1) with `/nix` hidden using bubblewrap: CLI,
+Validated on the laptop (Ubuntu 26.04.1) with `/nix` hidden using bubblewrap: CLI,
 23 self-checks, file verification, GUI smoke, and 90-frame desktop game smoke with
 Vulkan/llvmpipe, Steam Audio and libmpv initialization; exit 0. The same game smoke
 passed on NixOS. The old 0.3.2 launcher fails the isolated startup test. This does
-not validate natto headset behavior or hardware video decoding.
+not validate the laptop's headset behavior or hardware video decoding.
 
-The actual 0.3.1 → 0.3.2 VRM delta applied on natto with no full fallback and
+The actual 0.3.1 → 0.3.2 VRM delta applied on the laptop with no full fallback and
 restarted into 0.3.2. Linux: 38.11 MiB delta vs 373.71 MiB full. Windows package
 sizes: 29.33 MiB delta vs 283.32 MiB full (~90% savings). A subsequent update through
 the public feed also applied the 0.3.2 → 0.3.3 fix and restarted successfully.
@@ -176,11 +176,11 @@ feeds/bootstraps are retained in `/mnt/nvme/prim/.backup-0.3.1-before-0.3.2`.
 The user tested single-player headset use successfully; scaled-foot log spam
 and preview mirroring fixes have automated regression coverage.
 
-- Host: `chirashi`; root: `/mnt/nvme/prim` (separate from the miscellaneous file site).
+- Host: the home server; root: `/mnt/nvme/prim` (separate from the miscellaneous file site).
 - nginx: `/etc/nginx/sites-available/prim.hiina.space`, symlink in `sites-enabled`.
   The local source is `prim.hiina.space.conf` beside this document.
 - TLS: existing `/etc/letsencrypt/live/hiina.space/` wildcard certificate.
-- DNS already resolved to chirashi's public address; no DNS change or Cloudflare
+- DNS already resolved to the home server's public address; no DNS change or Cloudflare
   reverse proxy was needed.
 - Feed base: `https://prim.hiina.space/downloads`; channels `friends-linux` and
   `friends-windows`. Signed manifests use no-store; versioned nupkgs are immutable.
@@ -210,7 +210,7 @@ Repeat for Windows with its staged game directory. Retain the previous productio
 full nupkgs locally so vpk can create deltas. Never mix the localhost evaluation
 output into this production directory or rebuild the same release version.
 
-Upload new immutable nupkgs to a hidden staging directory on chirashi, verify SHA256
+Upload new immutable nupkgs to a hidden staging directory on the home server, verify SHA256
 against the local build, then rename them into `downloads/linux` or
 `downloads/windows`. Replace bootstrap files from staging with same-filesystem
 renames. Replace each signed manifest **last**, after every referenced package is

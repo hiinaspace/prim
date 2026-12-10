@@ -286,11 +286,18 @@ pub struct StatusJson {
     pub records: usize,
     pub durable_bytes_room: usize,
     pub durable_bytes_mine: usize,
+    /// The node's state is as of a peer's snapshot (see room-core `Status::synced`).
+    #[serde(default)]
+    pub synced: bool,
     /// One entry per live peer connection.
     pub routes: Vec<RouteJson>,
     /// The realtime voice lane, when the daemon runs one.
     #[serde(default)]
     pub rt: Option<Box<crate::rt::RtJson>>,
+    /// A closed (solo) room that has been invited from: its state moved to the normal rooms
+    /// directory and the endpoint is open. False for every other room.
+    #[serde(default)]
+    pub promoted: bool,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -624,6 +631,7 @@ pub fn event_json(msg: &ClientMsg) -> Option<Event> {
                             records: s.records,
                             durable_bytes_room: s.durable_bytes_room,
                             durable_bytes_mine: s.durable_bytes_mine,
+                            synced: s.synced,
                             routes: msg
                                 .routes
                                 .as_deref()
@@ -632,6 +640,7 @@ pub fn event_json(msg: &ClientMsg) -> Option<Event> {
                                 .map(route_json)
                                 .collect(),
                             rt: msg.rt.clone(),
+                            promoted: msg.promoted,
                         },
                     }
                 }
@@ -758,11 +767,17 @@ pub async fn bind(path: &Path) -> std::io::Result<Listener> {
 }
 
 /// Accept clients until the task is aborted.
+/// Opens a closed room to the network (idempotent). Called before an invite is minted.
+pub type NetSwitch = std::sync::Arc<
+    dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send>> + Send + Sync,
+>;
+
 pub async fn serve(
     listener: Listener,
     handle: DriverHandle,
     rt: Option<RtShared>,
     quit: std::sync::Arc<tokio::sync::Notify>,
+    net: Option<NetSwitch>,
 ) {
     loop {
         match listener.accept().await {
@@ -770,8 +785,9 @@ pub async fn serve(
                 let handle = handle.clone();
                 let rt = rt.clone();
                 let quit = quit.clone();
+                let net = net.clone();
                 tokio::spawn(async move {
-                    if let Err(e) = client_task(stream, handle, rt, quit).await {
+                    if let Err(e) = client_task(stream, handle, rt, quit, net).await {
                         tracing::debug!("local client ended: {e}");
                     }
                 });
@@ -789,6 +805,7 @@ async fn client_task(
     handle: DriverHandle,
     rt: Option<RtShared>,
     quit: std::sync::Arc<tokio::sync::Notify>,
+    net: Option<NetSwitch>,
 ) -> std::io::Result<()> {
     let (mut rd, mut wr) = stream.into_split();
     let (client, mut events) = handle.attach();
@@ -803,7 +820,7 @@ async fn client_task(
             }
         }
     });
-    let result = client_loop(&mut wr, &handle, &rt, client, &mut events, &mut req_rx, &quit).await;
+    let result = client_loop(&mut wr, &handle, &rt, client, &mut events, &mut req_rx, &quit, &net).await;
     reader.abort();
     handle.detach(client);
     result
@@ -822,6 +839,7 @@ async fn client_loop(
     events: &mut tokio::sync::mpsc::Receiver<ClientMsg>,
     reqs: &mut tokio::sync::mpsc::Receiver<std::io::Result<Option<Vec<u8>>>>,
     quit: &std::sync::Arc<tokio::sync::Notify>,
+    net: &Option<NetSwitch>,
 ) -> std::io::Result<()> {
     use tokio::sync::mpsc::error::TryRecvError;
     // Subscriptions the core said are ready and that we haven't drained yet.
@@ -871,7 +889,7 @@ async fn client_loop(
             Input::Request(None) | Input::Request(Some(Ok(None))) => return Ok(()),
             Input::Request(Some(Err(e))) => return Err(e),
             Input::Request(Some(Ok(Some(body)))) => {
-                handle_request(&body, handle, rt, client, wr, quit).await?
+                handle_request(&body, handle, rt, client, wr, quit, net).await?
             }
         }
     }
@@ -891,6 +909,7 @@ async fn handle_request(
     client: u64,
     wr: &mut OwnedWriteHalf,
     quit: &std::sync::Arc<tokio::sync::Notify>,
+    net: &Option<NetSwitch>,
 ) -> std::io::Result<()> {
     let req: Request = match serde_json::from_slice(body) {
         Ok(r) => r,
@@ -912,7 +931,48 @@ async fn handle_request(
         let reply = voice_reply(&req, rt).await;
         return write_msg(wr, &Event::Reply { req: *id, reply }).await;
     }
-    match req.to_command(unix_ms()) {
+    // Minting an invite is the moment a closed room (one that listens on loopback only, see
+    // `prim room found --closed`) stops being disposable. In this order: the core's own check of
+    // the request, with no effect (so a request it would refuse changes nothing); the room's state
+    // moves to the normal rooms directory (if that fails the invite fails and the room stays
+    // closed); the endpoint opens (if that fails the move is undone and the room stays closed);
+    // the promotion is committed (status `promoted`); only then the token is minted.
+    let parsed = req.to_command(unix_ms());
+    let promoting = matches!(&parsed, Ok(Some(_)));
+    if let (Request::CreateInvite { req: id, relays, .. }, Some(sw), true) = (&req, net, promoting) {
+        let fail = |code: &str| ReplyJson::Error { code: code.into() };
+        // One Invite at a time through the whole sequence: a second one waits for the first to
+        // finish (and sees its promotion) or to undo it.
+        let lock = handle.invite_lock();
+        let _one = lock.lock().await;
+        if let Err(code) = handle.check_invite(relays.clone()).await {
+            let reply = fail(error_code(&code));
+            return write_msg(wr, &Event::Reply { req: *id, reply }).await;
+        }
+        if let Err(e) = handle.promote().await {
+            tracing::warn!("could not keep the room before inviting: {e}");
+            return write_msg(wr, &Event::Reply { req: *id, reply: fail("persist") }).await;
+        }
+        if let Err(e) = sw().await {
+            tracing::warn!("could not open the room to the network: {e}");
+            handle.unpromote().await;
+            return write_msg(wr, &Event::Reply { req: *id, reply: fail("network") }).await;
+        }
+        if let Err(e) = handle.commit_promotion().await {
+            tracing::warn!("could not commit the room before inviting: {e}");
+            return write_msg(wr, &Event::Reply { req: *id, reply: fail("persist") }).await;
+        }
+        // Mint while still holding the lock, so a token never exists for a room whose promotion a
+        // later Invite could undo.
+        return match parsed {
+            Ok(Some(cmd)) => {
+                handle.local(client, cmd);
+                Ok(())
+            }
+            _ => Ok(()),
+        };
+    }
+    match parsed {
         Ok(Some(cmd)) => handle.local(client, cmd),
         Ok(None) => {
             if let Request::Shutdown { req } = req {
@@ -958,8 +1018,14 @@ async fn voice_reply(req: &Request, rt: &Option<RtShared>) -> ReplyJson {
             tray_live,
             ..
         } => {
+            // The tray state is the session's to set, on its own channel (a file the voice client
+            // reads, `--tray-file`): a caller of this socket cannot make voice believe a control
+            // surface exists.
+            if tray_live.is_some() {
+                return err("tray_live_is_set_by_the_session");
+            }
             // Nothing to change is a question: the client answers with its report.
-            match rt.voice_control(*mic, *deaf, *tray_live).await {
+            match rt.voice_control(*mic, *deaf, None).await {
                 Ok(voice) => ReplyJson::Voice { voice },
                 Err(code) => err(code),
             }

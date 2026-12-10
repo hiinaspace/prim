@@ -30,6 +30,7 @@ stale-forever (A never expires a snapshot), no-flag (B ignores the flag and send
 Outputs: OUT/result.json, OUT/a/recv.jsonl, OUT/b/sent.jsonl, OUT/a/probe.jsonl, stills, logs.
 """
 import argparse, bisect, glob, json, math, os, re, shutil, signal, subprocess, sys, time
+import os as _os; _os.environ.setdefault("PRIM_DEV_ENSURE_SESSION", "1")  # dev harness: the engine may start the session it attaches to
 from pathlib import Path
 import numpy as np
 

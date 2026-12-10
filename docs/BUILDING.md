@@ -27,8 +27,12 @@ The prototype expects the paired Godot build with the three interop/lifetime
 patches in `dependencies/godot-libmpv-zero/patches/godot` plus
 `build-support/godot/0004-restartable-openxr.patch`,
 `build-support/godot/0005-restore-stereo-on-xr-reentry.patch`,
-`build-support/godot/0006-companion-overlay.patch`, and
-`build-support/godot/0007-steamvr-vulkan-interop.patch`; stock Godot is not a
+`build-support/godot/0006-companion-overlay.patch`,
+`build-support/godot/0007-steamvr-vulkan-interop.patch`, and
+`build-support/godot/0008-camera-override-projection.patch` (the Fit mirror's
+`Camera3D.override_projection`; dropped when Prim moves to Godot 4.8), and
+`build-support/godot/0009-frame-views-located.patch` (`RenderingServer.frame_views_located`, the point
+after the XR views are located; the Fit mirror builds its cameras there); stock Godot is not a
 supported runtime for this build.
 
 ## Local build and launch helper
@@ -142,8 +146,10 @@ These are the tested recipe stages; compiler paths are supplied locally:
 2. Copy the pinned Godot 4.7.2 source from nixpkgs; apply the three media Godot patches,
    then `build-support/godot/0004-restartable-openxr.patch`,
    `build-support/godot/0005-restore-stereo-on-xr-reentry.patch`,
-   `build-support/godot/0006-companion-overlay.patch`, and
-   `build-support/godot/0007-steamvr-vulkan-interop.patch`. The overlay hook is optional
+   `build-support/godot/0006-companion-overlay.patch`,
+   `build-support/godot/0007-steamvr-vulkan-interop.patch`, and
+   `build-support/godot/0008-camera-override-projection.patch`, and
+   `build-support/godot/0009-frame-views-located.patch`. The overlay hook is optional
    at runtime; SteamVR continues to use an ordinary scene session.
    Build with `scons platform=windows arch=x86_64 target=template_debug
    use_mingw=yes use_static_cpp=yes d3d12=no opengl3=yes debug_symbols=no
@@ -187,7 +193,7 @@ The Windows launchers set the working directory and helper-tool PATH explicitly.
 
 ### Windows engine as a flake output (W3)
 
-`nix build .#godot-windows` cross-builds the patched engine (the same seven patches) with
+`nix build .#godot-windows` cross-builds the patched engine (the same nine patches) with
 nixpkgs' mingw-w64: `bin/prim-client.exe` (`template_debug`, about 82 MB) and
 `prim-client.console.exe` (a wrapper that waits for the real exe; use the plain exe for
 scripted runs). Cold build: about 16 minutes on the CI mirror (7 CPUs), 5.5 minutes with 12
@@ -209,6 +215,30 @@ build-support dependencies` is empty first, since engine and extension sources
 come from the base. Under Wine, `PRIM_TEST_WINDOWS_EXE=<exported test package>
 tools/test-friend-join.py` runs the `guest` (or `PRIM_TEST_WINDOWS_ROLE=host`)
 as the Windows build.
+
+## Portable Linux package: the glibc floor and the host libraries
+
+The portable package (`nix build .#package-portable`, not yet the shipped one) uses the host's glibc. Its
+Rust binaries (`prim`, `engine/libprim_native.so`) are linked with zig against glibc 2.34, and the engine is
+built with Godot's glibc 2.34 SDK (`nix/sdk.nix`, `nix/engine-portable.nix`). `tools/check-glibc-floor.py` reads
+each file the way the loader does and fails on a glibc version above 2.34, a library outside the lists below, or
+a file it cannot read; the package derivation runs it on the finished tree
+(`tools/check-portable-package.py`), so a package cannot exist without having passed. The video runtime in the
+same tree still asks for glibc 2.38 or newer and is held to its own floor in a later round. The SDK targets
+x86-64-v2 (every CPU of the last fifteen years), which the checker does not test.
+
+What the package assumes the host supplies, and what happens when it does not. The lists live in
+`nix/dist.nix` (`glibcLibs`, `hostLibs`, `engineLibs`); the Rust files and the engine differ only in ALSA.
+
+| library | needed by | checked at build | when it is missing |
+|---|---|---|---|
+| glibc family (`libc.so.6`, `libm`, `libdl`, `libpthread`, `librt`, `ld-linux-x86-64.so.2`) | everything | linked (DT_NEEDED) and version-checked | not a case: the host has glibc 2.34 or newer or the loader refuses the file |
+| `libasound.so.2` | `prim`, `libprim_native.so` (voice) | linked (DT_NEEDED); allowed for the Rust files only | the loader fails before `main` with "cannot open shared object file"; the engine does not link it, so a link to it on the engine is a finding |
+| libstdc++, libgcc | none of the files above (the SDK links them statically); the prebuilt Steam Audio library loads the host's `libstdc++.so.6` | not allowed as a dependency; the engine must export no libstdc++ symbol | spatial audio would fail to load; prim itself starts |
+| GL and Vulkan loaders (`libGL`, `libEGL`, `libvulkan.so.1`), X11 client libraries, `libudev`, `libdbus-1`, `libpulse`, `libpipewire` | the engine, at run time (`dlopen`; the file does not name them) | not covered by the checker (it cannot see `dlopen`) | the feature behind the library does not start (no window, no audio device, no input hotplug); the loader does not refuse the engine |
+
+The Rust files may link ALSA and the engine may not, because ALSA is a link-time dependency of the voice crate
+only; one list per file class keeps a new link on either side a finding.
 
 ## aarch64 cross-build (Steam Frame)
 
