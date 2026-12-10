@@ -17,7 +17,8 @@ They retain the sample geometry, HTK filters, raw-dB normalization
 contract, 48-tap resampling filter and streaming cache layout. The resampler
 uses an exact rational sample clock to eliminate chunk-dependent phase drift.
 The worker uses bounded audio queues and owns all inference outside Godot's
-mix/render threads. ORT owns intermediate output allocations on that worker.
+mix/render threads. Inference runs in Prim's own `crates/prim-viseme` evaluator,
+which reads this directory's `model.onnx` weights; ONNX Runtime is not shipped.
 
 The CATS Blender plugin's viseme generation was consulted as a technique:
 https://github.com/absolute-quantum/cats-blender-plugin/blob/master/tools/viseme.py

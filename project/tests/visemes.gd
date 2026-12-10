@@ -93,11 +93,6 @@ func worker_check() -> void:
 	root.add_child(analyzer)
 	var deadline := Time.get_ticks_msec() + 10000
 	while analyzer.get_status() == "loading" and Time.get_ticks_msec() < deadline: await process_frame
-	if OS.get_environment("PRIM_TEST_NO_ORT") == "1":
-		check(analyzer.get_status().begins_with("unavailable"), "missing runtime fails safely")
-		check(analyzer.get_weights("local").count(0.0) == 15, "missing runtime is neutral")
-		analyzer.queue_free()
-		return
 	check(analyzer.get_status() == "ready", "model initialized")
 	if analyzer.get_status() != "ready": analyzer.queue_free(); return
 	var sender = ClassDB.instantiate("NetworkAudioSender")
