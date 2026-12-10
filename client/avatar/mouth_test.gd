@@ -82,6 +82,7 @@ func _run() -> void:
 	node.setup(local, tmp.path_join("room.sock"))
 	node.use_file(vfile)
 	await process_frame
+	await process_frame
 	var ex = node.expr
 	_check("Alicia's mouth shapes are bound (A/I/U/E/O on the face mesh)", ex.owned.size() > 0, {"owned": ex.owned.size()})
 	var rest := _spread(ex)
