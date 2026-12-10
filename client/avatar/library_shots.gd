@@ -79,6 +79,8 @@ func _go() -> void:
 	await _shot("lib_b_worlds_page")
 	await _click("worlds.open_folder")
 	_check("Open folder on the Worlds page asked for the worlds folder", rec == [Paths.avatars_dir(), Paths.worlds_dir()], {"rec": rec})
+	Paths.opener = Callable() # a static must not hold a lambda (it captures this scenario) past its scene: freed at exit
+	Paths.opened.clear()
 	_finish()
 
 
