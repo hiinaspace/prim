@@ -65,7 +65,6 @@ reloadable = false
 linux.x86_64 = "./linux/libprim_native.so"
 windows.x86_64 = "./windows/prim_native.dll"
 EXT
-python3 tools/fetch-viseme-runtime.py --platform linux
 python3 tools/fetch-media-tools.py
 mkdir -p .local/dev-tools
 ln -sfn ../media-tools/yt-dlp_linux .local/dev-tools/yt-dlp
