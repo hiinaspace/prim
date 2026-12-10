@@ -9,7 +9,9 @@
 //! Layout differs from the ONNX file in one way: caches are time-major (`[2*dilation][256]`,
 //! oldest row first) so the depthwise convolution and the shift are contiguous over channels.
 //! [`State::cache_ncl`] converts one back to the ONNX `[256][2*dilation]` layout.
+pub mod frontend;
 pub mod onnx;
+pub mod stream;
 
 pub const CHANNELS: usize = 256;
 pub const HIDDEN: usize = 512;

@@ -59,9 +59,9 @@ func _process(dt: float) -> void:
 		var ad: Dictionary = video.player.get_audio_diagnostics()
 		_file.store_line(JSON.stringify({"t": Time.get_unix_time_from_system(), "pos": video.position_s(), "paused": video.is_paused(),
 			"state": r.get("state", ""), "view": v, "src": video.current_source, "token": video.token, "notice": video.notice_text,
-			"frames": Engine.get_process_frames(), "pn": video.last_now, "pn_max_us": video.pn_dur_max_us, "cmds": video.cmd_counts, "age": video.last_age, "movie": video.movie.stats(),
+			"frames": Engine.get_process_frames(), "pn": video.last_now, "pn_max_us": video.pn_dur_max_us, "cmds": video.cmd_counts, "gated": video._start_gated, "vw": video.player.get_video_width(), "age": video.last_age, "movie": video.movie.stats(),
 			"audio": {"underruns": ad.get("underrun_count", -1), "queued": ad.get("max_queued_frames", -1),
-				"pulls": ad.get("pull_calls_per_channel", []), "gen": ad.get("generation", -1)}}))
+				"pulls": ad.get("pull_calls_per_channel", []), "consumed": ad.get("consumed_frames_per_channel", []), "gen": ad.get("generation", -1)}}))
 		_file.flush()
 	if _cap_ms > 0 and not _cap_busy and Time.get_ticks_msec() >= _next_cap:
 		_capture()
