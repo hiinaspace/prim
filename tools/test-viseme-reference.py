@@ -11,10 +11,9 @@ ROOT = Path(__file__).resolve().parents[1]
 p = argparse.ArgumentParser(description=__doc__)
 p.add_argument('pcm', type=Path)
 p.add_argument('--rate', type=int, required=True)
-p.add_argument('--runtime', type=Path, required=True)
 p.add_argument('--out', type=Path, required=True)
 a = p.parse_args(); a.out.mkdir(parents=True, exist_ok=True)
-subprocess.run([str(ROOT/'target/debug/examples/viseme_probe'), str(a.runtime), str(a.pcm), str(a.rate), '1', str(a.out/'rust.csv'), str(a.out/'mel.f32')], check=True)
+subprocess.run([str(ROOT/'target/debug/examples/viseme_probe'), str(a.pcm), str(a.rate), '1', str(a.out/'rust.csv'), str(a.out/'mel.f32')], check=True)
 x = np.fromfile(a.pcm, dtype='<f4')
 if a.rate != 16000:
     # The mathematical FIR contract, evaluated independently in vectorized form.
