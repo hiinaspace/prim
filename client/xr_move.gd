@@ -23,8 +23,16 @@ var turns := 0 # snap turns made (tests)
 var _armed := true
 
 
+const TestHook := preload("res://avatar/test_hook.gd")
+const FitScale := preload("res://avatar/fit_scale.gd")
+
+var debug_gate: bool = TestHook.native_debug() # tests: say the build is not a debug one (avatar/test_hook.gd)
+var _fault := "" # PRIM_FAULT, debug builds only: loco-unscaled
+
+
 func setup(r) -> void:
 	rig = r
+	_fault = TestHook.get_hook("PRIM_FAULT", debug_gate)
 	name = "XrMove"
 
 
@@ -62,7 +70,18 @@ func _walk(dt: float) -> void:
 		fwd.y = 0.0
 	fwd = fwd.normalized()
 	var right := fwd.cross(Vector3.UP)
-	rig.xr_origin.global_position += (fwd * s.y + right * s.x) * SPEED * dt
+	# The tracked space is scaled by k (avatar space per real metre): the same real walking pace is k world metres a second
+	rig.xr_origin.global_position += (fwd * s.y + right * s.x) * SPEED * world_k() * dt
+
+
+## The origin's world scale (1 where there is none: a test's stand-in).
+func world_k() -> float:
+	var o: Node3D = rig.xr_origin
+	if _fault == "loco-unscaled":
+		return 1.0
+	if not o is XROrigin3D:
+		return 1.0
+	return maxf((o as XROrigin3D).world_scale, 0.05) if _fault == "k-floor-old" else FitScale.scene_k((o as XROrigin3D).world_scale) # one limit, fit_scale.gd's
 
 
 func _turn() -> void:

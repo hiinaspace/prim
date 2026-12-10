@@ -27,10 +27,11 @@ declare -A WANT=(
   [phase-field]="rule_phase_is_the_sessions_word_not_the_text_of_an_error"
   [clip]="rule_clip_a_long_name_is_cut_and_the_full_name_stays_in_the_options"
   [finite]="rule_finite_a_non_number_from_a_slider_emits_nothing"
+  [fit-height-live]="rule_fit_height_waits_for_apply"
   [adopt-hold]="rule_adopt_hold_an_old_report_does_not_drag_a_slider_back"
 )
 bad=0
-for rule in inflight latest stale-reply optimistic withdraw stale-snapshot reason slots paging mute-unavailable monitor unwired phase-field clip adopt-hold opaque room-pages hud-hysteresis hud-attack hud-muted-only hud-fade finite; do
+for rule in inflight latest stale-reply optimistic withdraw stale-snapshot reason slots paging mute-unavailable monitor unwired phase-field clip adopt-hold opaque room-pages hud-hysteresis hud-attack hud-muted-only hud-fade finite fit-height-live; do
   out=$(cargo test $PKG --features "mutant-$rule" --test rules --test props --test panel --test hud --test audio --no-fail-fast 2>&1)
   for t in ${WANT[$rule]}; do
     if echo "$out" | grep -q "^test $t \.\.\. FAILED"; then

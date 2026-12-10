@@ -225,7 +225,7 @@ fn vol_tab() -> UiState {
 fn rule_finite_a_non_number_from_a_slider_emits_nothing() {
     let mut r = ready();
     r.fit = Some(FitInfo { bound: true, ..Default::default() });
-    let ui = UiState { tab: Tab::Fit, page: 1, ..Default::default() };
+    let ui = UiState { tab: Tab::Fit, page: 2, ..Default::default() };
     for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
         for id in ["fit.roll", "fit.nudge.along", "fit.nudge.across", "fit.nudge.out"] {
             let (_ui, out) = update(ui.clone(), &r, Event::SetValue { id: id.into(), value: bad });

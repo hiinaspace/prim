@@ -52,7 +52,7 @@ const PLANE_OFFSET := 0.004
 ## An eye closer than this to the glass plane (or behind it) does not render the mirror: it sees the glass edge-on or not at all.
 const CLEARANCE := 0.02
 
-var size := Vector2(1.2, 2.0) # metres, the glass
+var size := Vector2(1.2, 2.0): set = set_size # metres, the glass (resized in place while active)
 ## What the reflection draws: avatars and the room. Never the first-person body, the menus, keyboard, lasers, dots, HUD
 ## and status text (Body.NO_MIRROR); the owner also leaves out the mirror's own layer.
 var cull_mask := 0xFFFFF & ~(Body.LOCAL_FIRST | Body.NO_MIRROR)
@@ -89,6 +89,12 @@ const LOCATED := &"frame_views_located"
 var _quiet := 0 # frames without the signal while a headset is in use
 var _signal_mode := false
 var thread_refused := false # a headset with a render thread of its own: this mirror draws nothing, one warning
+
+
+func set_size(s: Vector2) -> void:
+	size = s
+	if quad != null:
+		(quad.mesh as QuadMesh).size = s
 
 
 func is_active() -> bool:

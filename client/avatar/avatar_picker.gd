@@ -396,9 +396,7 @@ func _wear(id: String) -> bool:
 		if not nb.setup(true, float(local_body.body.eye_height), req["path"], req["opts"]):
 			nb.free()
 			return _refuse(Loader.last_error)
-	var h: float = local_body.fitted_height if local_body._fitted else float(nb.get_meta("picker_height", 1.6))
-	if absf(nb.eye_height - h) > 0.0005:
-		nb.refit(h)
+	# no refit to the person's height: the avatar keeps its own size and the person's tracked space is scaled to it (LocalBody.set_body)
 	if TestHook.get_hook("PRIM_FAULT") == "avatar-swap-leak": # oracle fault: the old body is kept alive, out of the tree
 		var keep = local_body.body.duplicate(Node.DUPLICATE_SCRIPTS)
 		add_child(keep)

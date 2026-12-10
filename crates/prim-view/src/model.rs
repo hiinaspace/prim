@@ -209,11 +209,41 @@ pub struct FitInfo {
     pub along_cm: f64,
     pub across_cm: f64,
     pub out_cm: f64,
+    /// The person's standing eye height in centimetres (what the avatar is scaled to: the tracked space is scaled by the
+    /// avatar's eye height over this), and whether they set it (else the default, 160).
+    pub height_cm: f64,
+    pub height_set: bool,
+    /// The arm fit (up to 10 percent longer or shorter arms so the hands reach the controllers) is on.
+    pub arm_fit: bool,
+    /// "Measure now" is running; `measure_note` is the line it (or its last result) has for the person.
+    pub measuring: bool,
+    pub measure_note: String,
+    /// "Measure now" is available: a headset is on and tracking the head. False on the desktop (nothing to measure there).
+    pub can_measure: bool,
+    /// The world scale now applied (avatar eye height over the standing height; 1 on the desktop) and the arm scale (1 = none).
+    pub world_scale: f64,
+    pub arm_scale: f64,
 }
 
 /// The range the Fit page's offset controls offer.
 pub const FIT_ROLL_MAX: f64 = 45.0;
 pub const FIT_NUDGE_MAX: f64 = 5.0;
+/// The standing eye height the page offers, in centimetres (the same limits as client/avatar/fit_scale.gd), and an untouched install's.
+pub const FIT_HEIGHT_MIN: f64 = 100.0;
+pub const FIT_HEIGHT_MAX: f64 = 220.0;
+pub const FIT_HEIGHT_DEFAULT: f64 = 160.0;
+/// The world scale limits (client/avatar/fit_scale.gd: an avatar eye height of 0.05 m to 10 m over the page's 2.2 m to 1.0 m).
+pub const FIT_K_MIN: f64 = 0.05 / 2.2;
+pub const FIT_K_MAX: f64 = 10.0;
+
+/// An eye height set on the slider and not yet applied. It belongs to the height that was committed when it was
+/// started (`base_cm`): once that changes (an Apply that landed, a measurement, another hand on the settings) it is stale
+/// and not shown, so nothing here can hold a newer committed height back.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Default)]
+pub struct FitPending {
+    pub cm: f64,
+    pub base_cm: f64,
+}
 
 /// One world the client can show (local to this client).
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
@@ -418,6 +448,8 @@ pub struct UiState {
     /// The gains voice last reported, as already taken over (`adopt`).
     pub gains_seen: Option<(i32, BTreeMap<String, i32>)>,
     pub hud: HudState,
+    /// The Fit page's eye height as set on the slider and not yet applied (the world scale changes only on Apply).
+    pub fit_pending: Option<FitPending>,
 }
 
 /// What the on-screen hint remembers between ticks (see `rules.rs` for the numbers).
@@ -520,6 +552,12 @@ pub enum Intent {
     FitNudge { axis: String, cm: f64 },
     /// Back to the profile's default offsets (the edited hand; both when linked).
     FitReset,
+    /// The person's standing eye height, centimetres (whole, within the page's range).
+    FitHeight { cm: f64 },
+    /// Measure the standing eye height from the headset now (a one second average while the head is steady).
+    FitMeasure,
+    /// The arm fit, on or off.
+    FitArmFit { on: bool },
     /// Show this world (local to this client).
     WorldChoose { id: String },
     /// Show this avatar on the pedestal beside the menu (not worn yet).

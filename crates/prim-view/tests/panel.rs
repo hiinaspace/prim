@@ -406,17 +406,17 @@ fn the_fit_page_shows_the_tools_and_each_control_asks_for_its_change() {
     let mut r = in_room(1);
     // no fit tools on this client: no tab, and a stale "fit" tab falls back to the room page
     assert!(tree(&r, &UiState::default()).find("tab.fit").is_none());
-    assert_eq!(tree(&r, &at_tab(Tab::Fit, 0)).tab, "room");
+    assert_eq!(tree(&r, &at_tab(Tab::Fit, 1)).tab, "room");
     let mut bound = fit_info();
     bound.bound = true;
     r.fit = Some(bound);
-    let t = tree(&r, &at_tab(Tab::Fit, 0));
+    let t = tree(&r, &at_tab(Tab::Fit, 1));
     assert_eq!(t.tab, "fit");
     assert!(t.find("tab.fit").is_some());
     // the numbers the person judges by, in words
     assert_eq!(t.find("fit.left").unwrap().text, "Left hand: 2.0 cm off, 12 deg");
     assert_eq!(t.find("fit.right").unwrap().text, "Right hand: no controller pose");
-    assert_eq!(t.find("fit.eye").unwrap().text, "Eye height: you 1.62 m, avatar 1.60 m (-2.0 cm)");
+    assert_eq!(t.find("fit.eye").unwrap().text, "Eye height now: you 1.62 m, avatar 1.60 m (world scale 1.00)");
     // a toggle is shown as "label: state": the state alone, not the label twice (seen in a rendered picture)
     assert_eq!(prim_view::dump::text_of(t.find("fit.mirror").unwrap()), "Mirror: off");
     assert_eq!(prim_view::dump::text_of(t.find("fit.probe").unwrap()), "Hand probe (next start): off");
@@ -427,7 +427,7 @@ fn the_fit_page_shows_the_tools_and_each_control_asks_for_its_change() {
     assert_eq!(t.find("fit.source.default").unwrap().role, Role::Tab);
     assert_eq!(t.find("fit.source.default").unwrap().value, Value::Bool(true));
     assert_eq!(t.find("fit.source.aim").unwrap().value, Value::Bool(false));
-    let ask = |id: &str, r: &Reports| update(at_tab(Tab::Fit, 0), r, Event::Activate { id: id.into() }).1;
+    let ask = |id: &str, r: &Reports| update(at_tab(Tab::Fit, 1), r, Event::Activate { id: id.into() }).1;
     assert_eq!(ask("fit.mirror", &r), vec![Intent::FitMirror { on: true }]);
     assert_eq!(ask("fit.overlay", &r), vec![Intent::FitOverlay { on: true }]);
     assert_eq!(ask("fit.probe", &r), vec![Intent::FitProbe { on: true }]);
@@ -445,7 +445,7 @@ fn the_fit_page_shows_the_tools_and_each_control_asks_for_its_change() {
     assert_eq!(ask("fit.mirror", &r), vec![Intent::FitMirror { on: false }]);
     assert_eq!(ask("fit.overlay", &r), vec![Intent::FitOverlay { on: false }]);
     assert_eq!(ask("fit.probe", &r), vec![Intent::FitProbe { on: false }]);
-    let t = tree(&r, &at_tab(Tab::Fit, 0));
+    let t = tree(&r, &at_tab(Tab::Fit, 1));
     assert_eq!(t.find("fit.source.palm").unwrap().value, Value::Bool(true));
     assert_eq!(t.find("fit.source.default").unwrap().value, Value::Bool(false));
     // the tab is reachable from another tab
@@ -466,10 +466,10 @@ fn the_fit_offset_controls_show_the_edited_hand_and_ask_for_each_change() {
     f.across_cm = -0.5;
     f.out_cm = 0.0;
     r.fit = Some(f);
-    let p2 = || at_tab(Tab::Fit, 1);
+    let p2 = || at_tab(Tab::Fit, 2);
     let t = tree(&r, &p2());
-    assert_eq!(t.pages, 2, "the tools on the first page, the offsets on the second");
-    assert!(tree(&r, &at_tab(Tab::Fit, 0)).find("fit.roll").is_none(), "no offset control on the first page");
+    assert_eq!(t.pages, 3, "the height on the first page, the tools on the second, the offsets on the third");
+    assert!(tree(&r, &at_tab(Tab::Fit, 1)).find("fit.roll").is_none(), "no offset control on the tools page");
     assert_eq!(t.find("fit.edit.right").unwrap().value, Value::Bool(true));
     assert_eq!(t.find("fit.edit.left").unwrap().value, Value::Bool(false));
     assert_eq!(prim_view::dump::text_of(t.find("fit.link").unwrap()), "Mirror to other hand: on");
@@ -533,18 +533,18 @@ fn the_fit_offset_controls_show_the_edited_hand_and_ask_for_each_change() {
 fn the_fit_offset_controls_are_off_until_the_controller_is_bound() {
     let mut r = in_room(1);
     r.fit = Some(fit_info()); // bound: false
-    let t = tree(&r, &at_tab(Tab::Fit, 1));
+    let t = tree(&r, &at_tab(Tab::Fit, 2));
     for id in ["fit.roll", "fit.nudge.along", "fit.nudge.across", "fit.nudge.out", "fit.reset"] {
         let n = t.find(id).unwrap();
         assert!(!n.enabled, "{id} is off");
         assert_eq!(n.disabled_reason.as_deref(), Some("Pick up the controller to adjust."));
     }
     assert_eq!(t.find("fit.profile").unwrap().text, "Pick up the controller to adjust");
-    // the source buttons (page 1) and the mirror switch are off too: a choice made now would have no controller to be saved under
+    // the source buttons (page 2) and the mirror switch are off too: a choice made now would have no controller to be saved under
     let link = t.find("fit.link").unwrap();
     assert!(!link.enabled, "mirror is off");
     assert_eq!(link.disabled_reason.as_deref(), Some("Pick up the controller to adjust."));
-    let t0 = tree(&r, &at_tab(Tab::Fit, 0));
+    let t0 = tree(&r, &at_tab(Tab::Fit, 1));
     for id in ["fit.source.default", "fit.source.grip", "fit.source.aim", "fit.source.palm"] {
         let n = t0.find(id).unwrap();
         assert!(!n.enabled, "{id} is off");
@@ -553,34 +553,34 @@ fn the_fit_offset_controls_are_off_until_the_controller_is_bound() {
     // the tools that need no controller stay on
     assert!(t0.find("fit.mirror").unwrap().enabled && t0.find("fit.overlay").unwrap().enabled);
     // and a value sent anyway (a stale caller) emits no intent
-    let (_, out) = update(at_tab(Tab::Fit, 1), &r, Event::SetValue { id: "fit.roll".into(), value: 10.0 });
+    let (_, out) = update(at_tab(Tab::Fit, 2), &r, Event::SetValue { id: "fit.roll".into(), value: 10.0 });
     assert_eq!(out, vec![]);
     let mut f = fit_info();
     f.bound = true;
     r.fit = Some(f);
-    let t1 = tree(&r, &at_tab(Tab::Fit, 1));
+    let t1 = tree(&r, &at_tab(Tab::Fit, 2));
     assert!(t1.find("fit.roll").unwrap().enabled && t1.find("fit.link").unwrap().enabled);
-    assert!(tree(&r, &at_tab(Tab::Fit, 0)).find("fit.source.grip").unwrap().enabled);
+    assert!(tree(&r, &at_tab(Tab::Fit, 1)).find("fit.source.grip").unwrap().enabled);
 }
 
 #[test]
 fn the_fit_page_has_two_pages_in_fixed_slots_and_reads_the_probe() {
     let mut r = in_room(1);
     r.fit = Some(fit_info());
-    let a = tree(&r, &at_tab(Tab::Fit, 0));
-    assert_eq!(a.pages, 2);
+    let a = tree(&r, &at_tab(Tab::Fit, 1));
+    assert_eq!(a.pages, 3);
     assert_eq!(node(&a, "voice.page").children.len(), ROWS);
     assert_eq!(a.find("fit.probe.state").unwrap().text, "Hand-data probe off");
     let mut f = fit_info();
     f.probe_next = true;
     r.fit = Some(f.clone());
-    assert_eq!(tree(&r, &at_tab(Tab::Fit, 0)).find("fit.probe.state").unwrap().text, "Hand-data probe starts at the next launch");
+    assert_eq!(tree(&r, &at_tab(Tab::Fit, 1)).find("fit.probe.state").unwrap().text, "Hand-data probe starts at the next launch");
     f.probe_now = true;
     f.left.probe = "controller, 26 joints".into();
     f.right.probe = "no tracker".into();
     f.status = "Triads: long aim, medium grip, short palm, thick avatar bone.".into();
     r.fit = Some(f);
-    let b = tree(&r, &at_tab(Tab::Fit, 0));
+    let b = tree(&r, &at_tab(Tab::Fit, 1));
     assert_eq!(b.find("fit.probe.state").unwrap().text, "Probe L: controller, 26 joints   R: no tracker");
     assert!(b.find("notice.action").unwrap().text.starts_with("Triads:"));
     // nothing moved between the two states
@@ -803,6 +803,75 @@ fn a_row_is_about_basis_sized_at_a_76_percent_panel() {
     assert!(ROWS >= 9, "about nine rows per page");
 }
 
+
+#[test]
+fn the_fit_height_page_sets_the_height_measures_and_toggles_the_arm_fit() {
+    let mut r = in_room(1);
+    let mut f = fit_info();
+    f.height_cm = 172.0;
+    f.height_set = true;
+    f.arm_fit = true;
+    f.can_measure = true;
+    f.world_scale = 0.8;
+    f.arm_scale = 1.07;
+    r.fit = Some(f);
+    let p1 = || at_tab(Tab::Fit, 0);
+    let t = tree(&r, &p1());
+    assert_eq!((t.page, t.pages), (0, 3), "the height is the first page of Fit");
+    let h = t.find("fit.height").unwrap();
+    assert_eq!(h.text, "172 cm");
+    let g = h.range.clone().unwrap();
+    assert_eq!((g.min, g.max, g.step), (100.0, 220.0, 1.0));
+    assert!(t.find("fit.mirror").is_none() && t.find("fit.roll").is_none(), "tools and offsets are on the other pages");
+    assert_eq!(t.find("fit.scale").unwrap().text, "World scale 0.80: a shorter avatar than you, so the room looks bigger.");
+    assert_eq!(t.find("fit.arms").unwrap().text, "Arms x1.07 (0.90 to 1.10): the hands reach the controllers.");
+    assert_eq!(prim_view::dump::text_of(t.find("fit.armfit").unwrap()), "Arm fit: on");
+    // the slider only proposes a height (snapped to whole centimetres, clamped): nothing is sent until Apply
+    let set = |ui: UiState, v: f64| update(ui, &r, Event::SetValue { id: "fit.height".into(), value: v });
+    let (ui1, out) = set(p1(), 171.4);
+    assert_eq!(out, vec![], "a drag changes nothing in the world");
+    assert_eq!(ui1.fit_pending.map(|p| p.cm), Some(171.0));
+    assert_eq!(set(p1(), 300.0).0.fit_pending.map(|p| p.cm), Some(220.0));
+    assert_eq!(set(p1(), 3.0).0.fit_pending.map(|p| p.cm), Some(100.0));
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let (u, out) = set(p1(), bad);
+        assert_eq!((out, u.fit_pending), (vec![], None), "{bad}");
+    }
+    let ask = |id: &str, r: &Reports| update(p1(), r, Event::Activate { id: id.into() }).1;
+    assert_eq!(ask("fit.measure", &r), vec![Intent::FitMeasure]);
+    assert_eq!(ask("fit.armfit", &r), vec![Intent::FitArmFit { on: false }]);
+    // an install that never set a height says so, and offers the default
+    let mut u = fit_info();
+    u.height_cm = 160.0;
+    u.world_scale = 1.0;
+    r.fit = Some(u);
+    let t = tree(&r, &p1());
+    assert_eq!(t.find("fit.scale").unwrap().text, "Height not set: using 160 cm. Set it above.", "no headset: no \"press Measure now\"");
+    assert_eq!(ask("fit.armfit", &r), vec![Intent::FitArmFit { on: true }]);
+    // no headset on and tracking (the desktop): the button is off and a press asks for nothing
+    let t = tree(&r, &p1());
+    assert!(!t.find("fit.measure").unwrap().enabled, "Measure now is off without a tracked headset");
+    assert_eq!(ask("fit.measure", &r), vec![], "a press on the disabled button asks for nothing");
+    assert!(t.find("fit.measure.note").unwrap().text.contains("headset"));
+    // while it measures the button says so and refuses a second press
+    let mut m = fit_info();
+    m.height_cm = 160.0;
+    m.measuring = true;
+    m.can_measure = true;
+    r.fit = Some(m);
+    let t = tree(&r, &p1());
+    assert!(!t.find("fit.measure").unwrap().enabled);
+    // every control keeps a rectangle of its own
+    let ids = ["fit.height", "fit.apply", "fit.revert", "fit.measure", "fit.armfit", "fit.scale", "fit.measure.note", "fit.arms"];
+    for (i, x) in ids.iter().enumerate() {
+        for y in &ids[i + 1..] {
+            let (p, q) = (t.find(x).unwrap().rect, t.find(y).unwrap().rect);
+            let apart = p.x + p.w <= q.x || q.x + q.w <= p.x || p.y + p.h <= q.y || q.y + q.h <= p.y;
+            assert!(apart, "{x} overlaps {y}");
+        }
+    }
+}
+
 #[test]
 fn alone_in_a_room_the_page_offers_invite_and_join_not_leave() {
     // The room you start in has nobody else: there is nothing to leave, but another room to join.
@@ -833,4 +902,71 @@ fn an_ordinary_room_of_one_keeps_leave_and_offers_no_join() {
     let t = tree(&r, &at_tab(Tab::Room, 0));
     assert!(t.find("room.leave").is_some() && t.find("room.join").is_none() && t.find("room.token").is_none());
     assert!(t.find("room.invite").is_some());
+}
+
+/// The owner's property: dragging the eye height slider never moves the world or the menu; one press of Apply rescales once.
+#[test]
+fn rule_fit_height_waits_for_apply() {
+    let mut r = in_room(1);
+    let mut f = fit_info();
+    f.height_cm = 172.0;
+    f.height_set = true;
+    f.world_scale = 0.8; // avatar 1.376 m eye height over 1.72 m
+    f.eye_avatar_m = Some(1.376);
+    f.can_measure = true;
+    r.fit = Some(f.clone());
+    let p0 = || at_tab(Tab::Fit, 0);
+    let drag = |r: &Reports, ui: UiState, v: f64| {
+        let (u, out) = update(ui, r, Event::SetValue { id: "fit.height".into(), value: v });
+        assert!(out.iter().all(|i| !matches!(i, Intent::FitHeight { .. })), "a drag to {v} must not ask for a new height: {out:?}");
+        u
+    };
+    // nothing pending: Apply and Revert are off, with a reason, and a press asks for nothing
+    let t = tree(&r, &p0());
+    for id in ["fit.apply", "fit.revert"] {
+        let n = t.find(id).unwrap();
+        assert!(!n.enabled && n.disabled_reason.is_some(), "{id} is off with nothing pending");
+    }
+    assert_eq!(update(p0(), &r, Event::Activate { id: "fit.apply".into() }).1, vec![]);
+    // a drag through many values: no height intent at any step, the row follows the finger, the world scale shown is the pending one
+    let mut ui = p0();
+    for v in [173.0, 176.0, 181.0, 190.0, 186.0] {
+        ui = drag(&r, ui, v);
+    }
+    let t = tree(&r, &ui);
+    assert_eq!(t.find("fit.height").unwrap().text, "186 cm, not applied");
+    assert!(t.find("fit.scale").unwrap().text.starts_with("186 cm would give world scale 0.74 (now 0.80)"), "{}", t.find("fit.scale").unwrap().text);
+    assert!(t.find("fit.apply").unwrap().enabled && t.find("fit.revert").unwrap().enabled);
+    // the layout does not move while it is pending (the menu stays under the laser)
+    let before = tree(&r, &p0());
+    for id in ["fit.height", "fit.apply", "fit.revert", "fit.measure", "fit.armfit", "fit.scale", "fit.measure.note", "fit.arms"] {
+        assert_eq!(before.find(id).unwrap().rect, t.find(id).unwrap().rect, "{id} moved");
+    }
+    // one press of Apply: exactly one height intent, with the pending value
+    let (ui2, out) = update(ui.clone(), &r, Event::Activate { id: "fit.apply".into() });
+    assert_eq!(out, vec![Intent::FitHeight { cm: 186.0 }]);
+    // until the report shows the new height the row keeps showing it (no jump back), and once it does, nothing is pending
+    assert_eq!(tree(&r, &ui2).find("fit.height").unwrap().text, "186 cm, not applied");
+    let mut done = f.clone();
+    done.height_cm = 186.0;
+    done.world_scale = 0.74;
+    r.fit = Some(done);
+    let t = tree(&r, &ui2);
+    assert_eq!(t.find("fit.height").unwrap().text, "186 cm");
+    assert!(!t.find("fit.apply").unwrap().enabled, "nothing left to apply");
+    assert_eq!(update(ui2, &r, Event::Activate { id: "fit.apply".into() }).1, vec![], "a second press asks for nothing");
+    // Revert drops it without a word to the world
+    r.fit = Some(f.clone());
+    let (ui3, out) = update(drag(&r, p0(), 150.0), &r, Event::Activate { id: "fit.revert".into() });
+    assert_eq!((out, tree(&r, &ui3).find("fit.height").unwrap().text.clone()), (vec![], "172 cm".to_string()));
+    // a measurement that lands while a value is pending wins: the stale pending value is not shown
+    let ui4 = drag(&r, p0(), 150.0);
+    let mut measured = f.clone();
+    measured.height_cm = 168.0;
+    r.fit = Some(measured);
+    assert_eq!(tree(&r, &ui4).find("fit.height").unwrap().text, "168 cm");
+    // Measure now stays a direct, single action (and drops what was pending)
+    let (ui5, out) = update(drag(&r, p0(), 150.0), &r, Event::Activate { id: "fit.measure".into() });
+    assert_eq!(out, vec![Intent::FitMeasure]);
+    assert!(ui5.fit_pending.is_none());
 }

@@ -176,6 +176,10 @@ func _run() -> void:
 	if args.has("gate-off-faults"):
 		fit.debug_gate = false # as a shipped build: PRIM_FAULT must be ignored by Fit
 	fit.setup(rig, lb)
+	# this probe runs at world scale 1: the person is the avatar's height (the scale test, scale_test.gd, covers the others)
+	fit.wrist.height_cm = lb.avatar_eye_height() * 100.0
+	fit.wrist.height_set = true
+	cam.position.y = lb.avatar_eye_height()
 	_check("lazy: an untouched session has exactly two extra tracking nodes (the shipped source's, one per hand) and none of the overlay or mirror", fit._pose_nodes.size() == 2 and fit._pose_nodes["left"].size() == 1 and fit._pose_nodes["left"].has("grip") and fit.overlay_root == null and fit.mirror_root == null and origin.get_child_count() == 1 + 2 + 2, {"n": origin.get_child_count()})
 	await _frames(60)
 	_check("the local body is wearing the avatar and posed", lb.body != null and lb.body.ready_pose, {})
@@ -661,6 +665,26 @@ func _persistence_checks() -> void:
 	bound_pair.link = false
 	bound_pair.set_field("left", "roll", 9.0)
 	_check("unbound: with both hands bound the mirror is accepted and copies", bound_pair.set_link(true, "left") and bound_pair.link and bound_pair.user_of("right")["roll"] == 9.0, {})
+	# is_bound guard (round 3): with the hands linked, an edit, a reset or a mirror from the UNBOUND hand must not touch the bound hand's calibration
+	var ug = _mkw(dir.path_join("ug.json"), {"left": PROFILES["index"], "right": ""})
+	ug.link = false
+	ug.set_field("left", "roll", 9.0)
+	ug.set_field("left", "along", 3.0)
+	ug.link = true
+	ug.set_field("right", "roll", 25.0)
+	var ug1: bool = ug.user_of("left")["roll"] == 9.0 and ug.user_of("left")["along"] == 3.0
+	ug.set_field("right", "out", -4.0)
+	var ug2: bool = ug.user_of("left")["out"] == 0.0
+	ug.reset("right")
+	var ug3: bool = ug.user_of("left")["roll"] == 9.0 and ug.user_of("left")["along"] == 3.0
+	var ug4: bool = not ug.set_link(true, "right") and ug.user_of("left")["roll"] == 9.0
+	ug.flush()
+	var ug5: bool = _mkw(dir.path_join("ug.json"), {"left": PROFILES["index"], "right": ""}).user_of("left")["roll"] == 9.0
+	_check("is_bound guard: with the hands linked, set_field from the unbound hand does not change the bound one", ug1 and ug2, {"roll": ug.user_of("left")["roll"], "out": ug.user_of("left")["out"]})
+	_check("is_bound guard: reset and set_link from the unbound hand leave the bound hand's saved calibration alone, in memory and on disk", ug3 and ug4 and ug5, {"ug3": ug3, "ug4": ug4, "ug5": ug5})
+	ug.reset("left")
+	_check("is_bound guard: the bound hand can still reset itself", ug.is_default("left"), {})
+	DirAccess.remove_absolute(dir.path_join("g.json"))
 	DirAccess.remove_absolute(dir.path_join("h.json"))
 	u.profile_override = P
 	u.flush()
@@ -775,10 +799,12 @@ func _mirror_checks() -> void:
 		(FitDebug.FIT_MIRROR & (Body.LOCAL_FIRST | Body.LOCAL_THIRD | Body.REMOTE | 1)) == 0, {})
 	_check("mirror: the camera draws the whole third-person body and the room, not the first-person variant",
 		(c.cull_mask & Body.LOCAL_THIRD) != 0 and (c.cull_mask & Body.LOCAL_FIRST) == 0 and (c.cull_mask & 1) != 0, {"mask": c.cull_mask})
-	var want_pos := stand + fwd * FitDebug.MIRROR_DIST + Vector3(0, FitDebug.MIRROR_CENTER_Y, 0)
-	_check("mirror: the glass is 1.5 m ahead of where the player stood", m.global_position.distance_to(want_pos) < 0.001, {"pos": m.global_position, "want": want_pos})
-	_check("mirror: the glass is 1.2 x 2.0 m, standing on the floor, upright and facing the player",
-		(q.mesh as QuadMesh).size.is_equal_approx(Vector2(1.2, 2.0)) and absf(m.global_position.y - 1.0) < 0.001 and m.global_transform.basis.z.dot(-fwd) > 0.999 and m.global_transform.basis.y.dot(Vector3.UP) > 0.999, {"size": (q.mesh as QuadMesh).size})
+	var ms: float = fit.mirror_avatar_scale() # the mirror follows the avatar's size (round 3): the same picture for a short avatar as for a tall one
+	_check("mirror: it is the avatar's eye height over 1.6 m big (%.3f)" % (lb.avatar_eye_height() / 1.6), absf(ms - clampf(lb.avatar_eye_height() / 1.6, 0.25, 4.0)) < 0.001, {"ms": ms})
+	var want_pos := stand + fwd * FitDebug.MIRROR_DIST * ms + Vector3(0, FitDebug.MIRROR_CENTER_Y * ms, 0)
+	_check("mirror: the glass is 1.5 m (x its scale) ahead of where the player stood", m.global_position.distance_to(want_pos) < 0.001, {"pos": m.global_position, "want": want_pos})
+	_check("mirror: the glass is 1.2 x 2.0 m (x its scale), standing on the floor, upright and facing the player",
+		(q.mesh as QuadMesh).size.is_equal_approx(Vector2(1.2, 2.0) * ms) and m.size.is_equal_approx(Vector2(1.2, 2.0) * ms) and absf(m.global_position.y - ms) < 0.001 and m.global_transform.basis.z.dot(-fwd) > 0.999 and m.global_transform.basis.y.dot(Vector3.UP) > 0.999, {"size": (q.mesh as QuadMesh).size})
 	_check("mirror: one view on the desktop, the size of the window, MSAA, linear HDR, no 3D scaling",
 		m.views.size() == 1 and vp.size == Vector2i(get_root().get_visible_rect().size) and vp.msaa_3d != Viewport.MSAA_DISABLED and vp.use_hdr_2d and vp.scaling_3d_scale == 1.0 and not vp.use_xr, {"size": vp.size, "msaa": vp.msaa_3d})
 	_check("mirror: the views render while the glass can be seen", vp.render_target_update_mode == SubViewport.UPDATE_ALWAYS and m.visible_now, {"visible": m.visible_now})
@@ -787,6 +813,7 @@ func _mirror_checks() -> void:
 		sh.contains("1.0 - SCREEN_UV.x") and sh.contains("VIEW_INDEX") and sh.contains("tex_left") and sh.contains("tex_right") and not sh.contains("source_color") and not sh.contains("pow("), {})
 	_check("mirror: Camera3D.override_projection exists (engine patch 0008) and is set", "override_projection" in c and not _proj_same(c.get("override_projection") as Projection, Projection(Vector4(), Vector4(), Vector4(), Vector4())), {})
 	_mirror_math(m)
+	_mirror_world_scale(m)
 	# the player looks away: the glass is behind them, nothing renders
 	var away := Transform3D(Basis(Vector3.UP, PI) * head.basis, head.origin)
 	m.apply_eyes([{"transform": away, "projection": rig.camera.get_camera_projection(), "size": vp.size}])
@@ -876,7 +903,7 @@ func _mirror_checks() -> void:
 	fwd = fwd.normalized()
 	fit.set_mirror(true)
 	await _frames(2)
-	_check("mirror: on again, it is placed in front of the player where they now stand", fit.mirror_root.global_position.distance_to(Vector3(head.origin.x, 0, head.origin.z) + fwd * 1.5 + Vector3(0, 1.0, 0)) < 0.001, {})
+	_check("mirror: on again, it is placed in front of the player where they now stand", fit.mirror_root.global_position.distance_to(Vector3(head.origin.x, 0, head.origin.z) + fwd * 1.5 * ms + Vector3(0, 1.0 * ms, 0)) < 0.001, {})
 	fit.set_mirror(false)
 	origin.transform = origin_tf
 	await _frames(5)
@@ -917,6 +944,30 @@ func _mirror_math(m) -> void:
 	var zc := _ndc_z(ov, inv, p - dir * 0.03)
 	_check("mirror maths: oblique near plane: a point 3 cm in front of the glass is kept, one 3 cm behind it is clipped",
 		zk > -1.0 and zk < 1.0 and zc < -1.0, {"kept": zk, "behind": zc})
+
+
+## World scale k != 1 (an avatar bigger or smaller than 1.6 m): the runtime hands the mirror eye poses already scaled by k, so the eye
+## separation is in world units and the reflected pair keeps it exactly (a rigid reflection); the glass is a plain node, not under the
+## XROrigin3D's tracked space, so k never scales its size; the 2 cm clearance and the 4 mm plane offset are world metres, as the glass is.
+func _mirror_world_scale(m) -> void:
+	var MP := preload("res://avatar/mirror_planar.gd")
+	var k0: float = origin.world_scale
+	var pr := Projection.create_frustum(-0.052, 0.041, -0.047, 0.058, 0.05, 200.0)
+	var p := Vector3(0.0, 1.0, -1.5)
+	var n := Vector3(0, 0, 1)
+	var worst := 0.0
+	var scale_dev := 0.0
+	for k in [0.5, 1.0, 2.5]:
+		origin.world_scale = k
+		var base := Vector3(0.0, 1.6 * k, 0.0)
+		var eye0 := Transform3D(Basis.IDENTITY, base + Vector3(-0.032 * k, 0, 0))
+		var eye1 := Transform3D(Basis.IDENTITY, base + Vector3(0.032 * k, 0, 0))
+		var r0: Dictionary = MP.reflected_view(eye0, pr, p, n, 1.0)
+		var r1: Dictionary = MP.reflected_view(eye1, pr, p, n, 1.0)
+		worst = maxf(worst, absf(((r0["transform"] as Transform3D).origin - (r1["transform"] as Transform3D).origin).length() - 0.064 * k))
+		scale_dev = maxf(scale_dev, (m.global_transform.basis.get_scale() - Vector3.ONE).length())
+	origin.world_scale = k0
+	_check("mirror: at world scale 0.5, 1 and 2.5 the reflected eye pair keeps the eye separation (error %.1e m) and the glass node keeps scale 1 (deviation %.1e)" % [worst, scale_dev], worst < 1e-5 and scale_dev < 1e-5, {"worst": worst, "scale": scale_dev})
 
 
 func _ndc_z(ov: Projection, inv: Transform3D, pt: Vector3) -> float:
