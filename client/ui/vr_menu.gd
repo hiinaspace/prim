@@ -41,6 +41,10 @@ const PX_PER_UNIT := 2.0 # texture pixels per logical unit of the panel (about 2
 const PRESS := 0.5
 const RELEASE := 0.4
 const MAX_RAY := 120.0
+const TestHook := preload("res://avatar/test_hook.gd")
+const FitScale := preload("res://avatar/fit_scale.gd")
+var _fault_cut: bool = TestHook.get_hook("PRIM_FAULT", TestHook.native_debug()) == "pointer-cutoff-unscaled" # test fault (debug builds only)
+var _fault_floor: bool = TestHook.get_hook("PRIM_FAULT", TestHook.native_debug()) == "k-floor-old" # test fault: the old second floor at 0.05
 const STUB := 0.6 # the laser's length when it points at nothing
 const OUTSIDE := Vector2(-4096, -4096) # a pointer position off the panel
 const KB_GAP := 0.02 # metres between the menu's lower edge and the keyboard's upper edge
@@ -92,6 +96,7 @@ var kb_surf := Surf.new()
 var _hovering := false
 var _hover_surf: Surf
 var summons := 0 # how many times it has been placed (tests)
+var _k := 1.0 # the world scale of the tracked space now (the origin's): the menu, keyboard and laser are drawn k times as big and as far, so they look the same to the person whatever the avatar's size
 ## The Avatars page's turntable: a second quad beside the menu quad (a child of it, so it goes where the menu goes). Plain
 ## geometry in the room like the menu, not a composition layer; it takes no pointer.
 var preview_quad: MeshInstance3D
@@ -202,6 +207,33 @@ func set_open(on: bool) -> void:
 		active = ""
 
 
+## The origin's world scale. A short avatar has k < 1: the person is shrunk into the world, so the menu is shrunk with them.
+func world_k() -> float:
+	var o = rig.get("xr_origin") if rig != null else null
+	if not o is XROrigin3D:
+		return 1.0
+	return maxf((o as XROrigin3D).world_scale, 0.05) if _fault_floor else FitScale.scene_k((o as XROrigin3D).world_scale) # one limit, fit_scale.gd's
+
+
+## Follow a change of world scale: sizes that are fixed metres on the person's own scale.
+func _follow_scale() -> void:
+	var k := world_k()
+	if k == _k:
+		return
+	_k = k
+	if panel != null and panel.get("hud") != null:
+		panel.hud.head_k = k
+	quad.scale = Vector3.ONE * k
+	kb.quad.scale = Vector3.ONE * k
+	for side in hands:
+		var h: Hand = hands[side]
+		(h.laser.mesh as BoxMesh).size = Vector3(0.004 * k, 0.004 * k, 1.0)
+		(h.dot.mesh as SphereMesh).radius = 0.007 * k
+		(h.dot.mesh as SphereMesh).height = 0.014 * k
+	if open:
+		summon()
+
+
 func toggle() -> void:
 	menu_owner.set_open(not open)
 
@@ -222,16 +254,16 @@ func summon() -> void:
 	flat = flat.normalized() if flat.length() > 0.001 else Vector3.FORWARD
 	var pitch := clampf(asin(clampf(f.normalized().y, -1.0, 1.0)), -MAX_PITCH, MAX_PITCH)
 	var dir := flat * cos(pitch) + Vector3.UP * sin(pitch)
-	var pos := head + dir * DIST
+	var pos := head + dir * DIST * _k
 	var z := (head - pos).normalized()
 	var x := Vector3.UP.cross(z).normalized()
 	var y := z.cross(x)
-	quad.transform = Transform3D(Basis(x, y, z), pos)
+	quad.transform = Transform3D(Basis(x, y, z).scaled(Vector3.ONE * _k), pos)
 	# Crouched or looking down, the keyboard under the menu would hang below the floor: the menu
 	# and the keyboard go up together (the keyboard's place is kept for it even while closed).
 	var low := _kb_low(_kb_transform(quad.transform, head))
-	if low < FLOOR_CLEAR:
-		quad.position.y += FLOOR_CLEAR - low
+	if low < FLOOR_CLEAR * _k:
+		quad.position.y += FLOOR_CLEAR * _k - low
 	summons += 1
 	if kb.open:
 		_place_keyboard()
@@ -240,19 +272,19 @@ func summon() -> void:
 ## Where the keyboard sits for a menu at `mq`: right under its lower edge, centred, turned to
 ## face the head (so it is tilted toward you from the menu's plane).
 func _kb_transform(mq: Transform3D, head: Vector3) -> Transform3D:
-	var mh: float = (quad.mesh as QuadMesh).size.y
-	var kh: float = (kb.quad.mesh as QuadMesh).size.y
-	var pos: Vector3 = mq.origin - mq.basis.y * (mh / 2.0 + KB_GAP + kh / 2.0)
+	var mh: float = (quad.mesh as QuadMesh).size.y * _k
+	var kh: float = (kb.quad.mesh as QuadMesh).size.y * _k
+	var pos: Vector3 = mq.origin - mq.basis.y.normalized() * (mh / 2.0 + KB_GAP * _k + kh / 2.0)
 	var z := (head - pos).normalized()
 	var x := Vector3.UP.cross(z)
-	x = x.normalized() if x.length() > 0.001 else mq.basis.x
+	x = x.normalized() if x.length() > 0.001 else mq.basis.x.normalized()
 	var y := z.cross(x)
 	return Transform3D(Basis(x, y, z), pos)
 
 
 ## The lowest height (in the play space, whose floor is 0) of the keyboard's bottom corners.
 func _kb_low(kt: Transform3D) -> float:
-	var ks: Vector2 = (kb.quad.mesh as QuadMesh).size
+	var ks: Vector2 = (kb.quad.mesh as QuadMesh).size * _k
 	return minf((kt * Vector3(-ks.x / 2.0, -ks.y / 2.0, 0.0)).y, (kt * Vector3(ks.x / 2.0, -ks.y / 2.0, 0.0)).y)
 
 
@@ -260,6 +292,7 @@ func _place_keyboard() -> void:
 	var origin: Node3D = get_parent()
 	var head: Vector3 = origin.global_transform.affine_inverse() * rig.xr_camera.global_position
 	kb.quad.transform = _kb_transform(quad.transform, head)
+	kb.quad.scale = Vector3.ONE * _k
 
 
 func _field_requested(id: String, label: String, text: String) -> void:
@@ -285,7 +318,7 @@ func ray_hit(origin: Vector3, dir: Vector3, surf: Surf = null) -> Dictionary:
 	if d.z >= -0.000001:
 		return {}
 	var t := -o.z / d.z
-	if t < 0.0 or t > MAX_RAY:
+	if t < 0.0 or t > MAX_RAY * (1.0 if _fault_cut else world_k()): # the cutoff is on the person's own scale, like the visible stub
 		return {}
 	var p := o + d * t
 	var size: Vector2 = (sf.quad.mesh as QuadMesh).size
@@ -304,10 +337,11 @@ func _process(_dt: float) -> void:
 	_sync_preview()
 	if rig == null or rig.xr_camera == null:
 		return
+	_follow_scale()
 	if open:
 		var origin: Node3D = get_parent()
 		var head: Vector3 = origin.global_transform.affine_inverse() * rig.xr_camera.global_position
-		if head.distance_to(quad.position) > RESUMMON:
+		if head.distance_to(quad.position) > RESUMMON * _k:
 			summon()
 		if kb.open and not _field_present(kb.field_id):
 			kb.close() # the page changed under it
@@ -382,7 +416,7 @@ func _pointers() -> void:
 		var dir := -tf.basis.z
 		h.res = {}
 		h.surf = null
-		var length := STUB
+		var length := STUB * _k
 		var best := INF
 		var nearest := INF
 		for sf in _live():
@@ -404,7 +438,7 @@ func _pointers() -> void:
 		if h.hit:
 			length = best
 		elif h.valid:
-			length = minf(nearest, STUB)
+			length = minf(nearest, STUB * _k)
 		_place_laser(h, tf.origin, dir, length)
 	if not open:
 		return

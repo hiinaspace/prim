@@ -25,7 +25,10 @@ extends SceneTree
 ##   budget     no loading frame longer than LOAD_FRAME_MS, the install frame at most INSTALL_FRAME_MS, the swap frame at most
 ##              SWAP_FRAME_MS (headless frames do not draw: these are the main thread's own work, not the GPU's)
 ##   xr         the headset's turntable is a plain quad beside the menu quad, which takes no pointer
-## Faults (PRIM_FAULT, native debug builds only; each turns one check red): avatar-list-loads, avatar-preview-keep,
+##   fit        wearing a taller avatar through the picker (real path) in a headset-shaped rig: the world scale is its native eye / the saved
+##              eye, the feet are on the floor, the arm fit is re-estimated, fit_changed is emitted once, the pedestal is not scaled; wearing the
+##              default again restores all of it
+## Faults (PRIM_FAULT, native debug builds only; each turns one check red): wear-bypass (the old wear path), avatar-list-loads, avatar-preview-keep,
 ## avatar-swap-leak, avatar-double-load, avatar-fail-drops, avatar-forget-choice, avatar-wrong-height, avatar-off-centre,
 ## avatar-main-load, avatar-arms-out, avatar-name-invisible, avatar-enumerate-first, avatar-fixed-tmp, avatar-frame-origin (the arms stay in the T-pose), avatar-id-only (results matched by avatar id), avatar-log-names (the pick is logged by name).
 
@@ -48,6 +51,7 @@ class Rig extends Node3D:
 	var camera: Camera3D
 	var xr_camera: Camera3D
 	var xr_active := false
+	var xr_origin: XROrigin3D
 	var hand_nodes := {}
 
 class StubPanel extends Control: # what vr_menu.gd needs of the menu panel
@@ -226,6 +230,7 @@ func _run() -> void:
 	await _job_checks()
 	await _listing_checks()
 	await _privacy_checks()
+	await _fit_checks()
 	_xr_checks()
 	_finish()
 
@@ -386,8 +391,8 @@ func _wear_checks() -> void:
 	_check("wear: the file was not loaded again", Loader.loads == loads_before, {"loads": Loader.loads - loads_before})
 	var b = lb.body
 	var eye: float = b.head_bone_position().y + b.view_offset.y * b.model_scale
-	report["eye"] = {"eye": eye, "fitted": lb.fitted_height, "scale": b.model_scale, "fit_ref": b.fit_ref}
-	_check("wear: at the right eye height (the same fit as before)", absf(b.eye_height - lb.fitted_height) < 0.001 and absf(b.model_scale * b.fit_ref - lb.fitted_height) < 0.001 and absf(eye - 1.7) < 0.06, report["eye"])
+	report["eye"] = {"eye": eye, "native": b.native_eye_height(), "scale": b.model_scale, "fit_ref": b.fit_ref}
+	_check("wear: at the right eye height (the avatar's own: native size, never refitted to the person)", absf(b.model_scale - 1.0) < 1e-6 and absf(b.eye_height - b.fit_ref) < 0.001 and absf(b.native_eye_height() - b.fit_ref) < 1e-6, report["eye"])
 	var snap: Dictionary = b.read_snapshot(7)
 	var got := Wire.decode(Wire.encode(snap))
 	var want_scale: float = b.eye_height / Body.alicia_ref()
@@ -413,6 +418,116 @@ func _wear_checks() -> void:
 		Loader.max_bytes = Loader.MAX_BYTES
 	_check("failure: nothing was saved for a refused avatar", Catalog.load_choice() == "Alicia One.vrm", {"saved": Catalog.load_choice()})
 	picker.page_open(false)
+	await _frames(3)
+
+
+# ---- wearing through the Fit's single entry --------------------------------------------------------------
+
+## The sample .vrm with every node's translation times `f` (a taller or shorter skeleton; the skin is left as it was, which a bone-pose
+## check does not see). Returns the bytes.
+func _scaled_vrm(f: float) -> PackedByteArray:
+	var src := FileAccess.get_file_as_bytes(Loader.ALICIA)
+	var jl := src.decode_u32(12)
+	var doc: Dictionary = JSON.parse_string(src.slice(20, 20 + jl).get_string_from_utf8())
+	for n in doc["nodes"]:
+		if n.has("translation"):
+			var t: Array = n["translation"]
+			n["translation"] = [float(t[0]) * f, float(t[1]) * f, float(t[2]) * f]
+	var js := JSON.stringify(doc).to_utf8_buffer()
+	while js.size() % 4 != 0:
+		js.append(0x20)
+	var out := PackedByteArray()
+	out.resize(20)
+	out.encode_u32(0, 0x46546c67)
+	out.encode_u32(4, 2)
+	out.encode_u32(12, js.size())
+	out.encode_u32(16, 0x4e4f534a)
+	out.append_array(js)
+	out.append_array(src.slice(20 + jl))
+	out.encode_u32(8, out.size())
+	return out
+
+
+## Frames with the headset's head where a 1.6 m person's eyes are (the saved default), in the origin's scaled space.
+func _hframes(n: int) -> void:
+	for _i in n:
+		rig.camera.position = Vector3(0, 1.6 * rig.xr_origin.world_scale, 0)
+		await process_frame
+
+
+func _fit_checks() -> void:
+	var fd := str(args.get("scratch", "")).trim_suffix("/") + "/fitdir"
+	DirAccess.make_dir_recursive_absolute(fd)
+	var f := FileAccess.open(fd + "/Tall.vrm", FileAccess.WRITE)
+	f.store_buffer(_scaled_vrm(1.3))
+	f.close()
+	var origin := XROrigin3D.new()
+	rig.add_child(origin)
+	rig.xr_origin = origin
+	rig.xr_active = true
+	var asked0: String = picker.asked
+	picker.asked = fd
+	picker.page_open(false)
+	picker.page_open(true)
+	var count := [0]
+	var cb := func(): count[0] += 1
+	lb.fit_changed.connect(cb)
+	var def_id := ""
+	for e in picker.entries:
+		if bool(e.get("default", false)) or str(e.name).begins_with("Sample avatar"):
+			def_id = str(e.id)
+	var tall_id := _id_of("Tall")
+	_check("fit: the fixture folder lists the default and the taller avatar", def_id != "" and tall_id != "", {"entries": picker.entries.size()})
+	if def_id == "" or tall_id == "":
+		lb.fit_changed.disconnect(cb)
+		return
+	# a baseline: the default, in the headset rig
+	await _select(def_id)
+	if picker.worn_id != def_id:
+		await _wear(def_id)
+	await _hframes(40)
+	var e0: float = lb.avatar_eye_height()
+	var k0: float = origin.world_scale
+	_check("fit: baseline: the default avatar at k = its eye / 1.6 (%.3f)" % (e0 / 1.6), absf(k0 - e0 / 1.6) < 0.002, {"k": k0, "eye": e0})
+	count[0] = 0
+	await _select(tall_id)
+	var pv = picker.preview
+	var under_origin := false
+	var anc: Node = pv.model if pv != null and pv.model != null else null
+	while anc != null:
+		under_origin = under_origin or anc is XROrigin3D
+		anc = anc.get_parent()
+	_check("fit: the pedestal's avatar is in its own world, not under the tracked space, so k never touches it", pv != null and pv.has_model() and not under_origin and pv.viewport.own_world_3d, {})
+	var w := await _wear(tall_id)
+	await _hframes(40)
+	var b = lb.body
+	var e1: float = lb.avatar_eye_height()
+	var k1: float = origin.world_scale
+	report["fit_wear"] = {"e0": e0, "e1": e1, "k0": k0, "k1": k1, "emits": count[0]}
+	_check("fit: the taller avatar was worn through the picker (eye %.2f m, was %.2f m)" % [e1, e0], w["ok"] and e1 > e0 + 0.25, report["fit_wear"])
+	_check("fit: it keeps its own size (native, model scale 1)", absf(b.model_scale - 1.0) < 1e-6, {"scale": b.model_scale})
+	_check("fit: k = its native eye / the saved eye (%.3f)" % (e1 / 1.6), absf(k1 - e1 / 1.6) < 0.002 and absf(lb.scale_k - k1) < 1e-6 and absf(b.hand_k - k1) < 1e-6, {"k": k1, "want": e1 / 1.6, "hand_k": b.hand_k})
+	var rest_y: float = b.skeleton.get_bone_global_rest(b.skeleton.find_bone("LeftFoot")).origin.y
+	_check("fit: the feet are on the floor (ankles within 6 cm of where they rest)", absf(b.bone_global("LeftFoot").origin.y - rest_y) < 0.06 and absf(b.bone_global("RightFoot").origin.y - rest_y) < 0.06, {"l": b.bone_global("LeftFoot").origin.y, "rest": rest_y})
+	_check("fit: the arm fit is re-estimated for the new rig (%.3f) and on its arms" % b.arm_fit_scale(), absf(b.arm_fit_scale() - 1.0) > 0.02 and absf(b.arm_scale - b.arm_fit_scale()) < 1e-6 and absf(b.limbs[0].length_scale - b.arm_scale) < 1e-6, {"arm": b.arm_scale, "fit": b.arm_fit_scale(), "limb": b.limbs[0].length_scale})
+	_check("fit: fit_changed is emitted once for the wear", count[0] == 1, {"emits": count[0]})
+	# the default again restores
+	count[0] = 0
+	await _select(def_id)
+	var w2 := await _wear(def_id)
+	await _hframes(40)
+	var b2 = lb.body
+	_check("fit: wearing the default again restores its size, k and arm fit (eye %.2f m, k %.3f), emitting once" % [e0, k0], w2["ok"] and absf(lb.avatar_eye_height() - e0) < 0.03 and absf(origin.world_scale - lb.avatar_eye_height() / 1.6) < 0.002 and absf(origin.world_scale - k0) < 0.02 and absf(b2.arm_scale - b2.arm_fit_scale()) < 1e-6 and count[0] == 1, {"eye": lb.avatar_eye_height(), "k": origin.world_scale, "emits": count[0]})
+	lb.fit_changed.disconnect(cb)
+	picker.page_open(false)
+	await _frames(3)
+	picker.asked = asked0
+	rig.xr_active = false
+	rig.xr_origin = null
+	origin.world_scale = 1.0
+	rig.remove_child(origin)
+	origin.free()
+	rig.camera.position = Vector3(0, 1.7, 0)
 	await _frames(3)
 
 

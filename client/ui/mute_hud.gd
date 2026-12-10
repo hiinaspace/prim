@@ -55,6 +55,7 @@ var _drift_phase := 0.0
 var _drift_start_ms := 0
 var _icon: TextureRect
 var _head: MeshInstance3D
+var head_k := 1.0 # the world scale of the tracked space (set by the VR menu): the head icon is drawn that much nearer and smaller, so it is where it was to the person
 var _head_mat: StandardMaterial3D
 var _opacity := 0.0
 var _slashed := true
@@ -207,7 +208,8 @@ func _drift_frame() -> void:
 	if _head == null or not is_instance_valid(_head):
 		return
 	var t := drift_t if drift_t >= 0.0 else _drift_phase + float(int(ticks_msec.call()) - _drift_start_ms) / 1000.0
-	_head.position = Drift.shift(HEAD_OFFSET, t)
+	_head.position = Drift.shift(HEAD_OFFSET, t) * head_k
+	_head.scale = Vector3.ONE * head_k
 
 
 func _process(_dt: float) -> void:

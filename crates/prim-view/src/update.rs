@@ -166,6 +166,18 @@ fn activate(ui: &mut UiState, r: &Reports, id: &str, out: &mut Vec<Intent>) {
         "fit.probe" => out.push(Intent::FitProbe { on: !r.fit.as_ref().is_some_and(|f| f.probe_next) }),
         "fit.link" => out.push(Intent::FitLink { on: !r.fit.as_ref().is_some_and(|f| f.link) }),
         "fit.reset" => out.push(Intent::FitReset),
+        // Measure now is one deliberate press, not a drag: it applies at once, and drops a pending slider value it replaces.
+        "fit.measure" => {
+            ui.fit_pending = None;
+            out.push(Intent::FitMeasure)
+        }
+        "fit.apply" => {
+            if let Some(cm) = crate::view::fit_pending_cm(ui, &r.fit.clone().unwrap_or_default()) {
+                out.push(Intent::FitHeight { cm }); // the pending value stays until the report shows the new height (no flicker back)
+            }
+        }
+        "fit.revert" => ui.fit_pending = None,
+        "fit.armfit" => out.push(Intent::FitArmFit { on: !r.fit.as_ref().is_some_and(|f| f.arm_fit) }),
         "fit.edit.left" => out.push(Intent::FitEditSide { side: "left".into() }),
         "fit.edit.right" => out.push(Intent::FitEditSide { side: "right".into() }),
         _ if id.starts_with("fit.source.") => out.push(Intent::FitSource { source: id["fit.source.".len()..].to_string() }),
@@ -240,6 +252,12 @@ fn set_value(ui: &mut UiState, r: &Reports, id: &str, value: f64, out: &mut Vec<
         let v = (value.clamp(g.min, g.max) / g.step).round() * g.step;
         match id {
             "fit.roll" => out.push(Intent::FitRoll { deg: v }),
+            // The height is only proposed here: the world scale changes once, on Apply (a live change moves the menu under the laser).
+            "fit.height" if rule!(fit_height_waits) => {
+                let f = r.fit.clone().unwrap_or_default();
+                ui.fit_pending = Some(FitPending { cm: v, base_cm: f.height_cm });
+            }
+            "fit.height" => out.push(Intent::FitHeight { cm: v }),
             _ => {
                 if let Some(axis) = id.strip_prefix("fit.nudge.") {
                     out.push(Intent::FitNudge { axis: axis.to_string(), cm: v });

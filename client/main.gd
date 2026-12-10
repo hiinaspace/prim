@@ -164,6 +164,8 @@ func _ready() -> void:
 	local_body = preload("res://avatar/local_body.gd").new()
 	add_child(local_body)
 	local_body.setup(self, client, avatars, func(): return session.lifecycle == "open" and session.me != "")
+	if not args.has("drive"): # a driven stand-in keeps the spawn it was sized at (local_body.start_drive)
+		_place_at_spawn() # again: the desktop camera goes to the avatar's eye height, which is known only now
 	avatar_picker = preload("res://avatar/avatar_picker.gd").new()
 	add_child(avatar_picker)
 	avatar_picker.setup(local_body)
@@ -303,7 +305,7 @@ func _place_at_spawn() -> void:
 	if xr_active:
 		xr_origin.transform = sp
 	else:
-		camera.global_transform = sp * Transform3D(Basis.IDENTITY, Vector3(desk_dx, 1.7, 0.0)) # facing the spawn's -Z
+		camera.global_transform = sp * Transform3D(Basis.IDENTITY, Vector3(desk_dx, local_body.avatar_eye_height() if local_body != null else 1.7, 0.0)) # facing the spawn's -Z, eyes at the avatar's eyes
 		mover.setup(camera) # re-read the look angles
 
 

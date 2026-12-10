@@ -22,6 +22,10 @@ extends Node
 ##              `override.cfg` beside the project for the next start. While the extension is on, once a second
 ##              it logs `hand_tracking_source` and the valid joint count per hand. No finger driving.
 ##
+##   height     the person's saved standing eye height (cm; WristFit holds and saves it) and "Measure now" (LocalBody samples); the
+##              world scale k = avatar eye height / that height is applied by LocalBody (avatar/fit_scale.gd). The mirror and the
+##              triads here are drawn in avatar space, so they follow the avatar's size (the mirror) or k (the triads).
+##
 ## `report()` is the numbers, `info()` the same in the shape prim-view's `FitInfo` reads.
 
 const Body := preload("res://avatar/body.gd")
@@ -97,8 +101,17 @@ func setup(r, lb) -> void:
 	wrist.source_changed.connect(_on_wrist_source)
 	wrist.watch() # profiles bound later, controllers coming and going
 	local_body.wrist_fit = wrist
+	local_body.fit_changed.connect(_on_fit_changed)
 	_on_wrist_source()
 	_wake()
+
+
+## The body, the world scale or the arm scale changed (an avatar swap, a new height): an open mirror is sized and placed for the avatar it shows.
+func _on_fit_changed() -> void:
+	if _fault("mirror-no-refit"):
+		return
+	if mirror_on and mirror_root != null:
+		_place_mirror()
 
 
 # ---- the pose nodes: only while something needs them ------------------------------------------
@@ -189,6 +202,20 @@ func set_roll(deg: float) -> void:
 
 func set_nudge(axis: String, cm: float) -> void:
 	wrist.set_field(wrist.edit_side, axis, cm)
+
+
+## ---- standing height, Measure now and the arm fit (the page's controls) ----
+
+func set_height_cm(cm: float) -> void:
+	wrist.set_height_cm(cm)
+
+
+func measure_now() -> void:
+	local_body.measure_now()
+
+
+func set_arm_fit(on: bool) -> void:
+	wrist.set_arm_fit(on)
 
 
 ## An edit is complete (slider released, step pressed): write it.
@@ -337,7 +364,8 @@ func report() -> Dictionary:
 	if body != null and body.skeleton != null and body.ready_pose and rig.camera != null:
 		var head: Transform3D = rig.camera.global_transform
 		var e := eye_point(body)
-		eye = {"tracked_m": head.origin.y, "avatar_m": e.y, "error_cm": (e - head.origin).length() * 100.0, "dy_cm": (e.y - head.origin.y) * 100.0}
+		# "tracked" is the person's own height (real metres); the error is between the drawn eye and the camera, both in avatar space
+		eye = {"tracked_m": local_body.real_head().y, "avatar_m": body.native_eye_height(), "world_m": head.origin.y, "error_cm": (e - head.origin).length() * 100.0, "dy_cm": (e.y - head.origin.y) * 100.0}
 	out["eye"] = eye
 	return out
 
@@ -369,7 +397,9 @@ func info() -> Dictionary:
 	return {"mirror": mirror_on, "overlay": overlay_on, "source": source, "probe_next": r["probe_next"], "probe_now": r["probe_now"],
 		"left": hands["left"], "right": hands["right"], "eye_tracked_m": eye["tracked_m"], "eye_avatar_m": eye["avatar_m"], "status": st,
 		"edit_side": wrist.edit_side, "link": wrist.link, "profile": wrist.profile_name(wrist.edit_side), "bound": wrist.is_bound(wrist.edit_side),
-		"roll_deg": u["roll"], "along_cm": u["along"], "across_cm": u["across"], "out_cm": u["out"]}
+		"roll_deg": u["roll"], "along_cm": u["along"], "across_cm": u["across"], "out_cm": u["out"],
+		"height_cm": wrist.height_cm, "height_set": wrist.height_set, "arm_fit": wrist.arm_fit, "measuring": local_body.measure.running, "can_measure": local_body.can_measure(),
+		"measure_note": local_body.measure.note, "world_scale": local_body.scale_k, "arm_scale": local_body.body.arm_scale if local_body.body != null else 1.0}
 
 
 # ---- frame loop: triads and the probe ------------------------------------------------------
@@ -467,13 +497,14 @@ func _triad(key: String, kind: String) -> void:
 
 
 func _update_overlay() -> void:
+	var k: float = local_body.scale_k if local_body != null else 1.0 # the triads are drawn at the size they have on the person's real hand
 	for side in _pose_nodes:
 		for p in POSES:
 			var node: XRController3D = _pose_nodes[side][p]
 			var t: Node3D = _triads["%s_%s" % [side, p]]
 			t.visible = node.get_has_tracking_data()
 			if t.visible:
-				t.global_transform = Transform3D(node.global_transform.basis.orthonormalized(), node.global_transform.origin)
+				t.global_transform = Transform3D(node.global_transform.basis.orthonormalized().scaled(Vector3.ONE * k), node.global_transform.origin)
 	var body = local_body.body if local_body != null else null
 	var ok: bool = body != null and body.skeleton != null and body.ready_pose
 	for pair in [["head", "Head"], ["left_hand", "LeftHand"], ["right_hand", "RightHand"]]:
@@ -481,7 +512,7 @@ func _update_overlay() -> void:
 		t.visible = ok
 		if ok:
 			var tf: Transform3D = body.bone_global(pair[1])
-			t.global_transform = Transform3D(tf.basis.orthonormalized(), tf.origin)
+			t.global_transform = Transform3D(tf.basis.orthonormalized().scaled(Vector3.ONE * k), tf.origin)
 
 
 # ---- mirror --------------------------------------------------------------------------------
@@ -500,11 +531,20 @@ func _build_mirror() -> void:
 	add_child(mirror_root)
 
 
-## Put the mirror where the player stands now: the glass MIRROR_DIST ahead, upright, facing them.
+## The mirror is drawn in avatar space, sized for the avatar: its own eye height over the 1.6 m the sizes below were made for.
+## (Not `mirror_scale`, which is the resolution scale.)
+func mirror_avatar_scale() -> float:
+	return clampf(local_body.avatar_eye_height() / 1.6, 0.25, 4.0) if local_body != null and local_body.body != null else 1.0
+
+
+## Put the mirror where the player stands now: the glass MIRROR_DIST ahead, upright, facing them; its size and
+## distance follow the avatar (mirror_avatar_scale).
 func _place_mirror() -> void:
+	var m := mirror_avatar_scale()
+	mirror_root.size = MIRROR_SIZE * m
 	var head: Transform3D = rig.camera.global_transform
 	var fwd := -head.basis.z
 	fwd.y = 0.0
 	fwd = fwd.normalized() if fwd.length_squared() > 0.01 else Vector3.FORWARD
 	var stand := Vector3(head.origin.x, 0.0, head.origin.z)
-	mirror_root.place(stand + fwd * MIRROR_DIST + Vector3(0, MIRROR_CENTER_Y, 0), -fwd)
+	mirror_root.place(stand + fwd * MIRROR_DIST * m + Vector3(0, MIRROR_CENTER_Y * m, 0), -fwd)

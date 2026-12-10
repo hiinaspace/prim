@@ -24,6 +24,7 @@ const Loader := preload("res://avatar/alicia_loader.gd")
 const Spine := preload("res://addons/renik/renik_spine.gd")
 const Limb := preload("res://addons/renik/renik_limb.gd")
 const Placement := preload("res://addons/renik/renik_placement.gd")
+const FitScale := preload("res://avatar/fit_scale.gd")
 
 const LOCAL_FIRST := 1 << 17
 const LOCAL_THIRD := 1 << 18
@@ -96,6 +97,10 @@ var fault_head_visible := OS.get_environment("PRIM_FAULT") == "head-visible" # o
 var mirror_lr := false # oracle fault (PRIM_FAULT=mirror-lr): apply left bones to right ones
 var _cache_l: Array[Transform3D] = [] # bone poses as the modifiers left them (see _cache_poses)
 var _cache_g: Array[Transform3D] = []
+var hand_k := 1.0 # world scale of the tracked space (avatar space per real metre): the wrist's offset from the grip is centimetres on a real hand
+var arm_len_ref := 0.0 # upper arm plus forearm length of this rig, scale 1 (the arm fit's divisor)
+var shoulder_w_ref := 0.0 # distance between its two upper arm bones, scale 1
+var arm_scale := 1.0 # the arm fit now applied (1 = off)
 var rest_curls := PackedFloat32Array([0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
 
 
@@ -152,6 +157,7 @@ func adopt_model(m: Node3D, local: bool, height: float, is_alicia: bool) -> bool
 		return false
 	model_scale = height / fit_ref
 	model.scale = Vector3.ONE * model_scale
+	_measure_arms()
 	_prepare_meshes(model)
 	add_child(model)
 	bone_idx.resize(Wire.N)
@@ -287,10 +293,11 @@ func set_mode(m: int) -> void:
 
 
 ## The controller grip transform (the convention `member/<id>/pose` carries) -> the humanoid wrist.
-static func wrist_of(grip: Transform3D, left_hand: bool) -> Transform3D:
+## `k` is the world scale of the tracked space: the 6 cm is on the person's real hand, so it is 6 k cm in avatar space.
+static func wrist_of(grip: Transform3D, left_hand: bool, k: float = 1.0) -> Transform3D:
 	var side := 1.0 if left_hand else -1.0
 	var t := grip
-	t.origin += t.basis.y * 0.06
+	t.origin += t.basis.y * 0.06 * k
 	t.basis = t.basis * Basis(Vector3.BACK * side, Vector3.DOWN, Vector3.RIGHT * side)
 	return t
 
@@ -315,7 +322,7 @@ func drive(head: Transform3D, left_grip: Transform3D, right_grip: Transform3D, t
 	for i in 2:
 		var target: Transform3D
 		if tracked & (1 << i) != 0:
-			target = wrist_of(grips[i], i == 0)
+			target = wrist_of(grips[i], i == 0, hand_k)
 			if fault_hand_roll:
 				target.basis = target.basis * Basis(Vector3.RIGHT, PI)
 		else:
@@ -507,3 +514,45 @@ func refit(height: float) -> void:
 	model_scale = height / ref
 	model.scale = Vector3.ONE * model_scale
 	reset_pending = true
+
+
+## The avatar's own size, for the local body: scale 1, eye height what the rig's head bone and eye offset make it. The person's tracked space is
+## scaled to the avatar (fit_scale.gd), never the avatar to the person.
+func use_native_size() -> void:
+	eye_height = fit_ref
+	model_scale = 1.0
+	model.scale = Vector3.ONE
+	reset_pending = true
+
+
+## Standing eye height of this rig at its current scale (metres).
+func native_eye_height() -> float:
+	return fit_ref * model_scale
+
+
+func _measure_arms() -> void:
+	var ul := _bone("LeftUpperArm")
+	var ur := _bone("RightUpperArm")
+	var ll := _bone("LeftLowerArm")
+	var hl := _bone("LeftHand")
+	if ul < 0 or ur < 0 or ll < 0 or hl < 0:
+		return
+	var g := func(b: int) -> Vector3: return skeleton.get_bone_global_rest(b).origin
+	arm_len_ref = (g.call(ll) as Vector3).distance_to(g.call(ul)) + (g.call(hl) as Vector3).distance_to(g.call(ll))
+	shoulder_w_ref = (g.call(ul) as Vector3).distance_to(g.call(ur))
+
+
+## The arm fit this rig would use at its native size for a person (fit_scale.gd): 1.0 when it cannot be worked out.
+func arm_fit_scale() -> float:
+	return FitScale.arm_scale(native_eye_height(), shoulder_w_ref * model_scale, arm_len_ref * model_scale)
+
+
+## Apply an arm scale (1 = none): the upper arm and forearm segments of both arms are that much longer, the hands as they were.
+func set_arm_scale(s: float) -> void:
+	if not is_finite(s):
+		return
+	s = clampf(s, 1.0 - FitScale.ARM_FIT_MAX, 1.0 + FitScale.ARM_FIT_MAX)
+	arm_scale = s
+	for i in limbs.size():
+		if i % 2 == 0: # limbs are added arm, leg, arm, leg
+			limbs[i].length_scale = s

@@ -26,6 +26,7 @@ from fit_runner import fresh_out, die_with, scratch_env  # noqa: E402
 import avatar_fixtures  # noqa: E402
 
 FAULTS = {  # fault -> a substring of a check that must go red
+    "wear-bypass": "fit: it keeps its own size",
     "avatar-list-loads": "listing loads nothing",
     "avatar-preview-keep": "closing the page frees the preview",
     "avatar-swap-leak": "counts are flat after 20 swaps",
