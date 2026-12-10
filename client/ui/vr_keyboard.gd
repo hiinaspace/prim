@@ -3,32 +3,39 @@ extends Node3D
 ## tilted to face the head, drawn into its own SubViewport and driven by the same laser and trigger
 ## code as the menu (ui/vr_menu.gd owns the pointer; this node owns the keys and the text).
 ##
-## It edits a copy of the field's text and shows it on a line at the top, large, with a caret at the
-## end. Nothing reaches the field until Enter; Cancel, closing the menu, or the page changing under
+## It edits a copy of the field's text and shows it on a line at the top, large, with a caret.
+## Nothing reaches the field until Enter; Cancel, closing the menu, or the page changing under
 ## it drops the edit, so the field never holds half-typed text. Enter emits `committed`; the menu
 ## hands the text to the panel, which sends it down the same path the desktop field's own text
 ## signal takes (voice_panel.gd `_field_changed`), so validation and the view-model have one source.
 ##
-## Keys (one layer: the symbols a link or a name needs are all on it, so there is no symbols page):
-##   1 2 3 4 5 6 7 8 9 0 - _  [Backspace]
-##   q w e r t y u i o p / :  [Clear]
-##   a s d f g h j k l . ? =  [Paste]
-##   [Shift] z x c v b n m & % @ #
-##   [Cancel] [Sym] [Space] [Copy] [Enter]
-## Sym swaps the second row for the rest of the characters a link can hold (RFC 3986's reserved
-## and unreserved set, with the ones above): ~ ! $ ' ( ) * + , ; [ ]  and goes back by itself
-## after one is typed. Shift is one-shot (the next letter is a capital, then it lets go; symbols
-## are typed as they are).
+## Layout: the main block of an ordinary ANSI (US) PC keyboard, key for key and in the usual
+## sizes and stagger, so it can be typed by position:
+##   ` 1 2 3 4 5 6 7 8 9 0 - =  [Backspace 2]
+##   [Tab 1.5] q w e r t y u i o p [ ] [\ 1.5]
+##   [Caps 1.75] a s d f g h j k l ; ' [Enter 2.25]
+##   [Shift 2.25] z x c v b n m , . / [Shift 2.75]                    [Up]
+##   (Ctrl Super Alt: blank)  [Space 6.25]  (AltGr Super Menu Ctrl: blank)   [Left][Down][Right]
+## The number and punctuation keys show the shifted character above the plain one; Shift (either
+## key) is one-shot: the next character is the shifted one, then it lets go. Caps is a lock for
+## letters. Every character a link or a name needs is on this one layer (the symbols are the
+## shifted ones), so there is no symbols page. Beside the main block, where a full keyboard has
+## its Insert/Home/PgUp cluster, sit the keys of this panel that a keyboard does not have: Copy,
+## Paste, Clear, Cancel. Left and Right move the caret, Up and Down jump to the start and the end
+## of the line (a single-line field has no other use for them). Tab does nothing in a single line;
+## it is drawn dim so the rows keep their places.
 ## Backspace on an empty line does nothing; held for half a second it repeats ten times a second,
 ## and stops the moment the laser leaves the key. It removes a whole character with its accents
 ## and joined emoji (not every grapheme cluster: the common marks, joiners, selectors and skin
-## tones). Paste appends the first non-empty line of the system clipboard (and says so when it
-## left others out); Copy puts the whole line on it. The text has no length limit: opening a value
-## and pressing Enter never changes it.
+## tones) before the caret. Paste inserts the first non-empty line of the system clipboard (and says
+## so when it left others out); Copy puts the whole line on it. The text has no length limit:
+## opening a value and pressing Enter never changes it.
 ##
-## Size: the panel is as wide as the menu (0.75 m) and a key is 52 units of its 830, 4.7 cm, with
-## 0.4 cm between keys (the smallest key target is above 4 cm).
+## Size: the panel is 0.86 m wide and a key is 54 of its 1105 units, 4.2 cm, with 0.3 cm between
+## keys (the smallest key target is above 4 cm).
 ##
+## The arrangement follows the main block of a standard PC keyboard (the one the headset overlay
+## WayVR draws, which S types on), as data in this file's own format; no code or file is copied.
 ## The idea of a laser-driven key grid with shift, backspace, copy and paste follows godot-xr-tools'
 ## virtual keyboard (MIT) and Basis's keyboard panel in behaviour only; the code is ours.
 
@@ -36,36 +43,46 @@ signal committed(field_id: String, text: String)
 signal cancelled(field_id: String)
 
 const Body := preload("res://avatar/body.gd")
-const LOGICAL := Vector2(830, 364) # the panel in layout units (the menu's own width)
-const WIDTH_M := 0.75
-const PX_PER_UNIT := 2.0
-const UNIT := 56.0 # one key's pitch
+const UNIT := 58.0 # one key's pitch, layout units
 const GAP := 4.0 # between keys
-const LEFT := 23.0 # (830 - 14 * 56) / 2
+const LEFT := 16.0 # margin at the sides
+const COLS := 18.5 # 15 for the main block, 0.5 gap, 3 for the arrow cluster
 const ROWS_TOP := 70.0
+const LOGICAL := Vector2(COLS * UNIT + 2.0 * LEFT, ROWS_TOP + 5.0 * UNIT + 14.0) # the panel in layout units
+const WIDTH_M := 0.86
+const PX_PER_UNIT := 2.0
 const LINE_FONT := 26 # the text line, layout units
 const KEY_FONT := 22
+const KEY_FONT_SMALL := 17 # two-line captions (shifted over plain)
 const HINT_FONT := 13
 const REPEAT_DELAY := 0.5 # held backspace
 const REPEAT_EVERY := 0.1
 const CARET := "|"
 
-# [id, label, width in units]. A one-character id types itself.
+# A key is [id] (one unit wide, its own caption), [id, caption] or [id, caption, width in units].
+# An id of one character types itself (and is that key's plain character); a gap has the id "".
+const GAPK := ""
 const ROWS := [
-	[["1"], ["2"], ["3"], ["4"], ["5"], ["6"], ["7"], ["8"], ["9"], ["0"], ["-"], ["_"], ["back", "Del", 2.0]],
-	[["q"], ["w"], ["e"], ["r"], ["t"], ["y"], ["u"], ["i"], ["o"], ["p"], ["/"], [":"], ["clear", "Clear", 2.0]],
-	[["a"], ["s"], ["d"], ["f"], ["g"], ["h"], ["j"], ["k"], ["l"], ["."], ["?"], ["="], ["paste", "Paste", 2.0]],
-	[["shift", "Shift", 3.0], ["z"], ["x"], ["c"], ["v"], ["b"], ["n"], ["m"], ["&"], ["%"], ["@"], ["#"]],
-	[["cancel", "Cancel", 3.0], ["sym", "Sym", 2.0], ["space", "Space", 3.0], ["copy", "Copy", 3.0], ["enter", "Enter", 3.0]],
+	[["`"], ["1"], ["2"], ["3"], ["4"], ["5"], ["6"], ["7"], ["8"], ["9"], ["0"], ["-"], ["="], ["back", "<<", 2.0],
+		["", "", 0.5], ["copy", "Copy", 1.5], ["paste", "Paste", 1.5]],
+	[["tab", "Tab", 1.5], ["q"], ["w"], ["e"], ["r"], ["t"], ["y"], ["u"], ["i"], ["o"], ["p"], ["["], ["]"], ["\\", "\\", 1.5],
+		["", "", 0.5], ["clear", "Clear", 3.0]],
+	[["caps", "Caps", 1.75], ["a"], ["s"], ["d"], ["f"], ["g"], ["h"], ["j"], ["k"], ["l"], [";"], ["'"], ["enter", "Enter", 2.25],
+		["", "", 0.5], ["cancel", "Cancel", 3.0]],
+	[["shift", "Shift", 2.25], ["z"], ["x"], ["c"], ["v"], ["b"], ["n"], ["m"], [","], ["."], ["/"], ["shift_r", "Shift", 2.75],
+		["", "", 1.5], ["up", "^"]],
+	[["", "", 3.75], ["space", "Space", 6.25], ["", "", 5.0], ["", "", 0.5], ["left", "<"], ["down", "v"], ["right", ">"]],
 ]
-const SYM_ROW := ["~", "!", "$", "'", "(", ")", "*", "+", ",", ";", "[", "]"] # replaces row 2's twelve
-const SYM_AT_ROW := 1
+# the character a key types with Shift
+const SHIFTED := {"`": "~", "1": "!", "2": "@", "3": "#", "4": "$", "5": "%", "6": "^", "7": "&", "8": "*", "9": "(", "0": ")",
+	"-": "_", "=": "+", "[": "{", "]": "}", "\\": "|", ";": ":", "'": "\"", ",": "<", ".": ">", "/": "?"}
 
 var open := false
 var field_id := ""
 var buffer := ""
+var caret := 0 # index into `buffer` the next character goes to
 var shift := false
-var sym := false
+var caps := false
 var viewport: SubViewport
 var quad: MeshInstance3D
 ## The system clipboard (tests replace these where the display server has none).
@@ -79,7 +96,6 @@ var _panel: Control
 var _line: Label
 var _hint: Label
 var _keys := {} # id -> Button
-var _sym_keys := {} # the symbols page's buttons, over row 2's
 var _notice_text := ""
 var _hint_base := ""
 var _held := false # backspace is down
@@ -139,10 +155,11 @@ func _build() -> void:
 	_panel.add_theme_stylebox_override("panel", _flat(Color(0.075, 0.085, 0.11)))
 	viewport.add_child(_panel)
 	# the line being edited: a hint (the field's name) at the left, the text and caret to its right
+	var line_w := COLS * UNIT - GAP
 	var box := Panel.new()
 	box.name = "LineBox"
 	box.position = Vector2(_k(LEFT), _k(8))
-	box.size = Vector2(_k(14.0 * UNIT - GAP), _k(54))
+	box.size = Vector2(_k(line_w), _k(54))
 	box.add_theme_stylebox_override("panel", _flat(Color(0.03, 0.035, 0.05), Color(0.35, 0.5, 0.75)))
 	_panel.add_child(box)
 	_hint = Label.new()
@@ -159,7 +176,7 @@ func _build() -> void:
 	_line = Label.new()
 	_line.name = "Line"
 	_line.position = Vector2(_k(170), 0)
-	_line.size = Vector2(_k(14.0 * UNIT - GAP - 180), _k(54))
+	_line.size = Vector2(_k(line_w - 180), _k(54))
 	_line.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
 	_line.clip_text = true
 	_line.add_theme_font_size_override("font_size", roundi(_k(LINE_FONT)))
@@ -170,57 +187,43 @@ func _build() -> void:
 		for spec in ROWS[r]:
 			var id: String = spec[0]
 			var w: float = spec[2] if spec.size() > 2 else 1.0
-			var b := Button.new()
-			b.name = "Key_" + _key_name(id)
-			b.focus_mode = Control.FOCUS_NONE
-			b.position = Vector2(_k(x), _k(ROWS_TOP + r * UNIT))
-			b.size = Vector2(_k(w * UNIT - GAP), _k(UNIT - GAP))
-			b.add_theme_font_size_override("font_size", roundi(_k(KEY_FONT)))
-			b.add_theme_stylebox_override("normal", _flat(Color(0.17, 0.19, 0.25)))
-			b.add_theme_stylebox_override("hover", _flat(Color(0.26, 0.31, 0.42)))
-			b.add_theme_stylebox_override("pressed", _flat(Color(0.35, 0.5, 0.8)))
-			b.add_theme_stylebox_override("focus", StyleBoxEmpty.new())
-			b.text = spec[1] if spec.size() > 1 else id
-			if id == "enter":
-				b.add_theme_stylebox_override("normal", _flat(Color(0.14, 0.4, 0.28)))
-				b.add_theme_stylebox_override("hover", _flat(Color(0.2, 0.55, 0.38)))
-			elif id == "cancel":
-				b.add_theme_stylebox_override("normal", _flat(Color(0.4, 0.17, 0.17)))
-				b.add_theme_stylebox_override("hover", _flat(Color(0.55, 0.24, 0.24)))
-			b.pressed.connect(_pressed.bind(id))
-			if id == "back":
-				b.button_down.connect(func():
-					_held = true
-					_held_for = 0.0
-					_next_repeat = REPEAT_DELAY
-					_repeated = false)
-				b.button_up.connect(func(): _held = false)
-			_panel.add_child(b)
-			_keys[id] = b
+			if id != GAPK:
+				_panel.add_child(_make_key(id, spec, x, r, w))
 			x += w * UNIT
-		if r == SYM_AT_ROW:
-			for i in SYM_ROW.size():
-				var sid: String = SYM_ROW[i]
-				var sb := _make_key(sid, sid, LEFT + i * UNIT, r, 1.0)
-				sb.visible = false
-				sb.pressed.connect(_pressed.bind(sid))
-				_panel.add_child(sb)
-				_sym_keys[sid] = sb
 	_refresh()
 
 
-func _make_key(id: String, text: String, x: float, r: int, w: float) -> Button:
+func _make_key(id: String, spec: Array, x: float, r: int, w: float) -> Button:
 	var b := Button.new()
 	b.name = "Key_" + _key_name(id)
 	b.focus_mode = Control.FOCUS_NONE
 	b.position = Vector2(_k(x), _k(ROWS_TOP + r * UNIT))
 	b.size = Vector2(_k(w * UNIT - GAP), _k(UNIT - GAP))
-	b.add_theme_font_size_override("font_size", roundi(_k(KEY_FONT)))
+	b.add_theme_font_size_override("font_size", roundi(_k(KEY_FONT_SMALL if SHIFTED.has(id) else KEY_FONT)))
 	b.add_theme_stylebox_override("normal", _flat(Color(0.17, 0.19, 0.25)))
 	b.add_theme_stylebox_override("hover", _flat(Color(0.26, 0.31, 0.42)))
 	b.add_theme_stylebox_override("pressed", _flat(Color(0.35, 0.5, 0.8)))
 	b.add_theme_stylebox_override("focus", StyleBoxEmpty.new())
-	b.text = text
+	b.text = spec[1] if spec.size() > 1 else id
+	match id:
+		"enter":
+			b.add_theme_stylebox_override("normal", _flat(Color(0.14, 0.4, 0.28)))
+			b.add_theme_stylebox_override("hover", _flat(Color(0.2, 0.55, 0.38)))
+		"cancel":
+			b.add_theme_stylebox_override("normal", _flat(Color(0.4, 0.17, 0.17)))
+			b.add_theme_stylebox_override("hover", _flat(Color(0.55, 0.24, 0.24)))
+		"tab":
+			b.add_theme_stylebox_override("normal", _flat(Color(0.12, 0.13, 0.17)))
+			b.add_theme_color_override("font_color", Color(0.5, 0.53, 0.6))
+	b.pressed.connect(_pressed.bind(id))
+	if id == "back":
+		b.button_down.connect(func():
+			_held = true
+			_held_for = 0.0
+			_next_repeat = REPEAT_DELAY
+			_repeated = false)
+		b.button_up.connect(func(): _held = false)
+	_keys[id] = b
 	return b
 
 
@@ -229,12 +232,13 @@ static func _key_name(id: String) -> String:
 	return id if id.length() > 1 else "c%d" % id.unicode_at(0)
 
 
-## Open on `id`, editing a copy of `text`; `hint` is the field's name.
+## Open on `id`, editing a copy of `text`; `hint` is the field's name. The caret starts at the end.
 func open_for(id: String, hint: String, text: String) -> void:
 	field_id = id
 	buffer = text
+	caret = buffer.length()
 	shift = false
-	_set_sym(false)
+	caps = false
 	_held = false
 	_hint_base = hint
 	_notice_text = ""
@@ -255,8 +259,9 @@ func close() -> void:
 	var was := field_id
 	field_id = ""
 	buffer = ""
+	caret = 0
 	shift = false
-	_set_sym(false)
+	caps = false
 	cancelled.emit(was)
 
 
@@ -276,7 +281,9 @@ func commit() -> void:
 	viewport.render_target_update_mode = SubViewport.UPDATE_DISABLED
 	field_id = ""
 	buffer = ""
+	caret = 0
 	shift = false
+	caps = false
 	committed.emit(id, text)
 
 
@@ -292,6 +299,7 @@ func _pressed(id: String) -> void:
 				_delete()
 		"clear":
 			buffer = ""
+			caret = 0
 		"paste":
 			var lines := str(clip_get.call()).replace("\r\n", "\n").replace("\r", "\n").split("\n")
 			var kept := 0
@@ -302,17 +310,27 @@ func _pressed(id: String) -> void:
 					kept += 1
 					if first == "":
 						first = t
-			buffer += first
+			_insert(first)
 			if kept > 1:
 				_notice_text = "Pasted the first line only"
 		"copy":
 			clip_set.call(buffer)
-		"shift":
+		"shift", "shift_r":
 			shift = not shift
-		"sym":
-			_set_sym(not sym)
+		"caps":
+			caps = not caps
+		"tab":
+			pass # no use in a single line
+		"left":
+			_step(-1)
+		"right":
+			_step(1)
+		"up":
+			caret = 0
+		"down":
+			caret = buffer.length()
 		"space":
-			buffer += " "
+			_insert(" ")
 		"cancel":
 			cancel()
 			return
@@ -320,34 +338,52 @@ func _pressed(id: String) -> void:
 			commit()
 			return
 		_:
-			buffer += id.to_upper() if shift and id.to_upper() != id else id
+			_insert(typed(id))
 			shift = false
-			if sym:
-				_set_sym(false)
 	_refresh()
 
 
-func _set_sym(on: bool) -> void:
-	sym = on
-	if _keys.is_empty():
-		return
-	# row 2's twelve letters and symbols swap; Clear stays
-	for id in ["q", "w", "e", "r", "t", "y", "u", "i", "o", "p", "/", ":"]:
-		_keys[id].visible = not on
-	for id in _sym_keys:
-		_sym_keys[id].visible = on
-	_refresh()
+## What the one-character key `id` types now (Shift gives the shifted character; Caps and Shift
+## together give a lower-case letter).
+func typed(id: String) -> String:
+	if SHIFTED.has(id):
+		return SHIFTED[id] if shift else id
+	var up := id.to_upper()
+	if up == id: # not a letter
+		return id
+	return up if shift != caps else id
+
+
+func _insert(s: String) -> void:
+	buffer = buffer.left(caret) + s + buffer.substr(caret)
+	caret += s.length()
+
+
+## The caret one character left (-1) or right (1), over a mark or joiner with what it is attached to.
+func _step(dir: int) -> void:
+	if dir < 0:
+		caret = maxi(0, caret - 1)
+		while caret > 0 and (_is_mark(buffer.unicode_at(caret)) or buffer.unicode_at(caret - 1) == 0x200D):
+			caret -= 1
+	else:
+		caret = mini(buffer.length(), caret + 1)
+		while caret < buffer.length() and (_is_mark(buffer.unicode_at(caret)) or buffer.unicode_at(caret - 1) == 0x200D):
+			caret += 1
 
 
 func _delete() -> void:
-	if buffer.length() == 0:
+	if caret == 0:
 		return
-	var cp := buffer.unicode_at(buffer.length() - 1)
-	buffer = buffer.left(-1)
+	var head := buffer.left(caret)
+	var tail := buffer.substr(caret)
+	var cp := head.unicode_at(head.length() - 1)
+	head = head.left(-1)
 	# a mark or a joiner goes with what it is attached to, and so does what a joiner joined
-	while buffer.length() > 0 and (_is_mark(cp) or buffer.unicode_at(buffer.length() - 1) == 0x200D):
-		cp = buffer.unicode_at(buffer.length() - 1)
-		buffer = buffer.left(-1)
+	while head.length() > 0 and (_is_mark(cp) or head.unicode_at(head.length() - 1) == 0x200D):
+		cp = head.unicode_at(head.length() - 1)
+		head = head.left(-1)
+	buffer = head + tail
+	caret = head.length()
 	_refresh()
 
 
@@ -379,20 +415,30 @@ func _refresh() -> void:
 	_hint.text = _notice_text if _notice_text != "" else _hint_base
 	for id in _keys:
 		if id.length() == 1:
-			_keys[id].text = key_label(id)
-	var sb := _flat(Color(0.35, 0.5, 0.8) if shift else Color(0.17, 0.19, 0.25))
-	_keys["shift"].add_theme_stylebox_override("normal", sb)
-	_keys["sym"].add_theme_stylebox_override("normal", _flat(Color(0.35, 0.5, 0.8) if sym else Color(0.17, 0.19, 0.25)))
+			_keys[id].text = _caption(id)
+	var lit := _flat(Color(0.35, 0.5, 0.8))
+	var plain := _flat(Color(0.17, 0.19, 0.25))
+	for s in ["shift", "shift_r"]:
+		_keys[s].add_theme_stylebox_override("normal", lit if shift else plain)
+	_keys["caps"].add_theme_stylebox_override("normal", lit if caps else plain)
 
 
-## The caption on a key now (capitals while Shift is on).
+## The caption drawn on a one-character key: a letter in the case it will type, any other key
+## with its shifted character above its plain one.
+func _caption(id: String) -> String:
+	if SHIFTED.has(id):
+		return "%s\n%s" % [SHIFTED[id], id]
+	return typed(id)
+
+
+## The caption on a key now (capitals while Shift or Caps is on; a symbol key shows what it will type).
 func key_label(id: String) -> String:
-	return id.to_upper() if shift and id.length() == 1 else id
+	return typed(id) if id.length() == 1 else str(_keys[id].text)
 
 
 ## The text and its caret, as typed (before it is cut to the line's width).
 func line_text() -> String:
-	return buffer + CARET
+	return buffer.left(caret) + CARET + buffer.substr(caret)
 
 
 func hint_text() -> String:
@@ -404,17 +450,19 @@ func line_font_px() -> int:
 	return roundi(_k(LINE_FONT))
 
 
-## When the text is longer than the line, its end (where the caret is) stays in view. A binary
-## search over the tail: a handful of measurements however long the text is.
+## When the text up to the caret is longer than the line, its end (where the caret is) stays in
+## view. A binary search over the tail: a handful of measurements however long the text is.
 func _fit(s: String) -> String:
+	var after := s.substr(mini(caret + 1, s.length())) # what follows the caret: the label clips it
+	s = s.left(mini(caret + 1, s.length()))
 	var font := _line.get_theme_default_font()
 	var size := _line.get_theme_font_size("font_size")
 	var room := _line.size.x
 	if font == null:
-		return s.right(200)
+		return s.right(200) + after
 	var lo := maxi(0, s.length() - 400) # (no line shows more than that)
 	if lo == 0 and font.get_string_size(s, HORIZONTAL_ALIGNMENT_LEFT, -1, size).x <= room:
-		return s
+		return s + after
 	var hi := s.length() - 1 # the caret always stays
 	while lo < hi:
 		var mid := (lo + hi) / 2
@@ -422,7 +470,7 @@ func _fit(s: String) -> String:
 			hi = mid
 		else:
 			lo = mid + 1
-	return "..." + s.substr(lo)
+	return "..." + s.substr(lo) + after
 
 
 ## What the line label really holds now, and whether it fits its box (so is not clipped).
@@ -451,18 +499,28 @@ func hold_check(px: Vector2) -> void:
 		_held = false
 
 
-func needs_sym(ch: String) -> bool:
-	return SYM_ROW.has(ch) and not _keys.has(ch)
-
-
 # ---- for the pointer and the tests -----------------------------------------------------------
 
 func key_ids() -> Array:
-	return _keys.keys() + _sym_keys.keys()
+	return _keys.keys()
 
 
 func key_control(id: String) -> Control:
-	return _keys.get(id) if _keys.has(id) else _sym_keys.get(id)
+	return _keys.get(id)
+
+
+## The key ids to press, in order, to type the character `ch` ([] when this layout cannot).
+func keys_for(ch: String) -> Array:
+	if ch == " ":
+		return ["space"]
+	if _keys.has(ch) and ch.length() == 1 and ch.to_lower() == ch:
+		return [ch]
+	if ch.length() == 1 and ch.to_lower() != ch and _keys.has(ch.to_lower()):
+		return ["shift", ch.to_lower()]
+	for base in SHIFTED:
+		if SHIFTED[base] == ch:
+			return ["shift", base]
+	return []
 
 
 ## A key's size in metres in the room.
