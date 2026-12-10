@@ -52,3 +52,10 @@ screen light of energy 14 (R3 used 1.0 with a 5 % albedo and a teal baked emissi
 
 Built glbs (23 and 25 MB) are not in git; they sit in `out-r1/` (CACHEDIR.TAG). Known artefacts: vertical texel streaks on a few steep block undersides (UV stretch
 in the bake), and black speckle at the light terminator where bake normals are noisy and there is no ambient.
+
+### Pass 2 (2026-12): one fractured shell
+
+`build_theater_r1.py` now builds the rock as the host wall displaced per block (height and tilt) and cut by narrow joints per tier (shallow, deep in places), so nothing floats and
+no matrix shows in the gaps. Bake: crisp terraced fine relief, baked normals that stray from the mesh normal blend toward it, a bake-diagnostics block in the stats json, neutral
+cool grey albedo, `--res`/`--h` options (a 3584 px bake at 2.5 cm took more than 110 min on 8 cluster cores and did not finish; it needs a split bake or a faster field evaluator).
+Unverified on a full bake: the speckle/streak fix and the micro look; the unbaked macro preview (`--preview`) is the only checked output.
