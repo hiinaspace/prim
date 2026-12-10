@@ -26,6 +26,7 @@ import avatar_fixtures  # noqa: E402
 ROOT = Path(__file__).resolve().parents[1]
 ap = argparse.ArgumentParser()
 ap.add_argument("--library", choices=["files", "empty"], help="the Avatars and Worlds pages with nothing configured: files dropped in the default folders (scratch XDG_DATA_HOME), or none")
+ap.add_argument("--deep", action="store_true", help="with --library: put the data directory under a long path, to see the folder text clip")
 ap.add_argument("--fault", choices=["avatar-off-centre", "client-hang-on-quit"])
 ap.add_argument("--godot")
 ap.add_argument("--bundle", default=str(ROOT))
@@ -38,6 +39,7 @@ a = ap.parse_args()
 BUNDLE = Path(a.bundle).resolve()
 OUT = fresh_out(a.out, "prim-avatars-shots-")  # fresh mkdtemp, or an empty directory of yours; this script never removes it
 RT = Path(tempfile.mkdtemp(prefix="avatshots-"))  # the run's private scratch (sockets, HOME, XDG): made here, so removed here
+DATA = RT / ("a-rather-long-directory-name/another-fairly-long-folder-name/data" if a.deep else "data")
 prim = BUNDLE / "target/debug/prim"
 procs = []
 ME = os.getpid()
@@ -77,7 +79,7 @@ def private_env():
     # name the caller's real profile (icon themes, portals, desktop entries); sway and Mesa need neither, so both point at scratch.
     # Mesa itself is found through VK_DRIVER_FILES below, not through any search path.
     e = {k: os.environ[k] for k in ("PATH", "LANG", "LC_ALL", "TZ", "SSL_CERT_FILE", "FONTCONFIG_FILE", "FONTCONFIG_PATH") if k in os.environ}
-    e.update(HOME=str(h), XDG_CONFIG_HOME=str(RT / "cfg"), XDG_DATA_HOME=str(RT / "data"), XDG_STATE_HOME=str(RT / "state"), XDG_CACHE_HOME=str(RT / "cache"), XDG_CONFIG_DIRS=str(RT / "cfg"), XDG_DATA_DIRS=str(RT / "data"),
+    e.update(HOME=str(h), XDG_CONFIG_HOME=str(RT / "cfg"), XDG_DATA_HOME=str(DATA), XDG_STATE_HOME=str(RT / "state"), XDG_CACHE_HOME=str(RT / "cache"), XDG_CONFIG_DIRS=str(RT / "cfg"), XDG_DATA_DIRS=str(RT / "data"),
              DBUS_SESSION_BUS_ADDRESS=f"unix:path={RT}/no-bus", PULSE_CLIENTCONFIG=str(RT / "cfg/pulse/client.conf"), PULSE_SERVER="unix:/nonexistent-prim-avatars",
              ALSA_CONFIG_PATH=str(RT / "asound.conf"), XDG_RUNTIME_DIR=str(RT / "run"))
     (RT / "run").mkdir(exist_ok=True)
@@ -188,16 +190,16 @@ def main():
         genv["WAYLAND_DISPLAY"] = wl
         genv["PRIM_FAULT"] = a.fault or ""
         if a.library:  # nothing configured: the default folders under the scratch XDG_DATA_HOME
-            genv["PRIM_DATA_GUARD"] = str(RT / "data")
+            genv["PRIM_DATA_GUARD"] = f"{DATA}:{RT / 'cache'}"
             genv["LIBRARY_SHOTS_FILES"] = "1" if a.library == "files" else "0"
             if a.library == "files":
                 src = BUNDLE / "client/avatar/models/alicia.vrm"
-                av = RT / "data/prim/avatars"
+                av = DATA / "prim/avatars"
                 (av / "Folder Avatar").mkdir(parents=True)
                 shutil.copyfile(src, av / "Dropped Avatar.vrm")
                 shutil.copyfile(src, av / "Folder Avatar/Folder Avatar.vrm")
-                (RT / "data/prim/worlds").mkdir(parents=True)
-                shutil.copyfile(BUNDLE / "client/room/greybox.glb", RT / "data/prim/worlds/my_room.glb")
+                (DATA / "prim/worlds").mkdir(parents=True)
+                shutil.copyfile(BUNDLE / "client/room/greybox.glb", DATA / "prim/worlds/my_room.glb")
         else:
             genv["PRIM_AVATAR"] = str(avatar_fixtures.make(BUNDLE, RT / "avatars"))
         p = spawn("godot", [godot_bin(), "--display-driver", "wayland", "--audio-driver", "Dummy", "--path", BUNDLE / "client", "--xr-mode", "off",

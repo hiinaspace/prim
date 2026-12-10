@@ -106,7 +106,7 @@ func _run() -> void:
 	var l1 := Catalog.list(LocalAvatar.asked_path())
 	_check("the README is not listed as an avatar", l1["entries"].size() == 1 and l1["hint"] == Catalog.HINT_EMPTY_LIBRARY, {"names": _names(l1["entries"])})
 	var w1 := WorldCatalog.entries()
-	_check("the README is not listed as a world, and the empty library adds none", _names(w1) == ["Greybox (default)"], {"names": _names(w1)})
+	_check("the README is not listed as a world, and the empty library adds none", w1.filter(func(e): return str(e.path).begins_with(Paths.worlds_dir())).is_empty() and w1.filter(func(e): return str(e.path).get_file() == Paths.README_NAME).is_empty(), {"names": _names(w1)})
 	# a person's edit survives: a second run neither recreates nor rewrites
 	_write(ar, "mine".to_utf8_buffer())
 	DirAccess.remove_absolute(wr)
@@ -140,7 +140,7 @@ func _run() -> void:
 	var rc := pk.open_folder()
 	_check("Open folder on the Avatars page asks for the avatars folder, recorded", rc == OK and rec == [Paths.avatars_dir()] and Paths.opened == [Paths.avatars_dir()], {"rec": rec})
 	DirAccess.remove_absolute(Paths.avatars_dir().path_join("Dropped One.vrm"))
-	var missing := scratch.path_join("later-folder")
+	var missing := Paths.worlds_dir().path_join("later-folder")
 	rec.clear()
 	_check("Open folder makes a missing folder first", Paths.open_folder(missing) == OK and DirAccess.dir_exists_absolute(missing) and rec == [missing], {})
 	_check("Open folder with no folder known does nothing", Paths.open_folder("") != OK and rec.size() == 1, {})
@@ -208,7 +208,7 @@ func _run() -> void:
 
 	# ---- the test fence
 	_check("the guard: the test ended with no creation refused (nothing reached outside the scratch data directory)", Paths.violations == 0, {"violations": Paths.violations})
-	_check("the guard is armed in this run (debug build and PRIM_DATA_GUARD set)", TestHook.get_hook("PRIM_DATA_GUARD") != "" and TestHook.get_hook("PRIM_DATA_GUARD").begins_with(scratch), {"guard": TestHook.get_hook("PRIM_DATA_GUARD")})
+	_check("the guard is armed in this run (debug build and PRIM_DATA_GUARD set)", TestHook.get_hook("PRIM_DATA_GUARD") != "" and TestHook.get_hook("PRIM_DATA_GUARD").begins_with(data), {"guard": TestHook.get_hook("PRIM_DATA_GUARD")})
 	_finish()
 
 

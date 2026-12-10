@@ -60,7 +60,7 @@ out = fresh_out(a.out, "prim-library-paths-")
 d = out / (a.fault or "control")
 d.mkdir()
 env = scratch_env(os.environ, d)
-env["PRIM_DATA_GUARD"] = str(d / "data")
+env["PRIM_DATA_GUARD"] = f"{d / 'data'}:{d / 'cache'}"
 env["PRIM_FAULT"] = a.fault
 report = d / "report.json"
 fixture = ROOT / "crates/prim-sys/tests/fixtures/library_paths.json"

@@ -133,7 +133,7 @@ static func display(p: String) -> String:
 
 ## Creates the avatars and worlds folders (empty, with a README.txt each) when they are not there; a folder that exists is
 ## left alone, README included. True when both folders exist afterwards.
-## In a debug build, PRIM_DATA_GUARD names the only directory tree a test may write under: a creation outside it is refused
+## In a debug build, PRIM_DATA_GUARD names the only directory trees (":" separated) a test may write under: a creation outside it is refused
 ## and counted in `violations`, so a test that reaches the real data directory fails instead of writing there.
 static func ensure_library() -> bool:
 	var ok := true
@@ -160,8 +160,13 @@ static func ensure_library() -> bool:
 
 
 static func _allowed(d: String) -> bool:
-	var guard := TestHook.get_hook("PRIM_DATA_GUARD")
-	return guard == "" or _clean(d).begins_with(_clean(guard) + "/")
+	var guard := TestHook.get_hook("PRIM_DATA_GUARD") # one or more roots, separated by ":"
+	if guard == "":
+		return true
+	for root in guard.split(":", false):
+		if _clean(d).begins_with(_clean(root) + "/"):
+			return true
+	return false
 
 
 ## Creates the downloaded-avatar cache directory and, the first time, the cache root's CACHEDIR.TAG. No downloader uses it

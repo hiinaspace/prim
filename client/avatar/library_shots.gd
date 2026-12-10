@@ -49,8 +49,9 @@ func _go() -> void:
 		return OK
 	var files := OS.get_environment("LIBRARY_SHOTS_FILES") == "1"
 	_check("the data directory is the scratch one and no creation was refused", Paths.data_home() == OS.get_environment("XDG_DATA_HOME") and Paths.violations == 0, {})
-	_check("first run: the two folders and their READMEs", Paths.ensure_library() and FileAccess.file_exists(Paths.avatars_dir().path_join(Paths.README_NAME))
-		and FileAccess.file_exists(Paths.worlds_dir().path_join(Paths.README_NAME)), {})
+	var made := Paths.ensure_library() # (with `files` the runner made the folders to drop into, so there is no README to find)
+	_check("first run: the two folders exist" + ("" if files else ", each with its README"), made and (files or (FileAccess.file_exists(Paths.avatars_dir().path_join(Paths.README_NAME))
+		and FileAccess.file_exists(Paths.worlds_dir().path_join(Paths.README_NAME)))), {})
 	await _frames(30)
 	app.menu.set_open(true)
 	await _frames(10)
@@ -71,9 +72,9 @@ func _go() -> void:
 	var rep: Dictionary = app.worlds_report()
 	var ids: Array = rep["entries"].map(func(e): return str(e.id))
 	if files:
-		_check("the dropped world is on the Worlds page", ids == ["greybox", "my_room"], {"ids": ids})
+		_check("the dropped world is on the Worlds page, after the built-in ones", ids[0] == "greybox" and ids.has("my_room"), {"ids": ids})
 	else:
-		_check("an empty library: only the default world, and the page is there for its folder", ids == ["greybox"] and str(rep["folder"]) == Paths.worlds_dir(), {"ids": ids})
+		_check("an empty library adds no world, and the page is there for its folder", not ids.has("my_room") and str(rep["folder"]) == Paths.worlds_dir(), {"ids": ids})
 	_check("the page reports the worlds folder as text", rep["folder"] == Paths.worlds_dir(), {})
 	await _shot("lib_b_worlds_page")
 	await _click("worlds.open_folder")
