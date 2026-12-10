@@ -52,9 +52,22 @@ var pn_dur_max_us := 0
 ## "offset:S" also seeks S seconds past every target (so this screen runs S early, uncorrected),
 ## "ignore_pause" drops pause requests from this client before they reach the machine,
 ## "truncate_off" treats every end of stream as a clean finish, "stale_sample" reports the
-## position from mpv's frame-drained property queue instead of reading it at report time.
-var fault := OS.get_environment("PRIM_VIDEO_FAULT")
+## position from mpv's frame-drained property queue instead of reading it at report time,
+## "no_start_gate" lets the film start the moment the room says play, before its first picture.
+## Read through the debug gate (TestHook): a shipped client never takes a fault from the environment.
+var fault: String = preload("res://avatar/test_hook.gd").get_hook("PRIM_VIDEO_FAULT")
 var fault_offset := 0.0
+
+## A start waits for the first picture. After a load the player stays paused until mpv has its first frame
+## (the video texture exists and the position is readable); only then does Play reach it, so the sound never
+## runs ahead of a picture that is still coming over the network. `START_WAIT_MS` bounds the wait: a stream that
+## never shows a picture (sound only, or broken video) starts anyway.
+const START_WAIT_MS := 15000
+const SOUND_ONLY_GRACE_MS := 2500
+var _want_play := false # the machine's last set_paused(false)
+var _start_gated := false # a load has not reached its first picture yet
+var _gate_wait_ms := 0 # when play was first wanted while gated (0 = not yet)
+var _gate_pos_ms := 0 # when the position first became readable
 
 
 func setup(s) -> void:
@@ -254,6 +267,39 @@ func _on_cmd(kind: String, a: Dictionary) -> void:
 	changed.emit()
 
 
+## True once mpv has its first picture: the video texture is out and the position is readable, or (a film with
+## no picture) the position has been readable for a moment and no texture came.
+func _first_picture_ready() -> bool:
+	if not player.has_method("get_position_now"):
+		return true # a runtime that cannot say: start as before
+	var n: Dictionary = player.get_position_now()
+	var t := float(n.get("time_pos", NAN))
+	if is_nan(t):
+		t = float(n.get("audio_pts", NAN))
+	if is_nan(t):
+		return false
+	var now := Time.get_ticks_msec()
+	if _gate_pos_ms == 0:
+		_gate_pos_ms = now
+	if player.get_video_width() > 0:
+		return true
+	return now - _gate_pos_ms > SOUND_ONLY_GRACE_MS
+
+
+## While gated and the room wants play: start the player when its first picture is there (or the wait ran out).
+func _try_open_start_gate() -> void:
+	if not _start_gated or _load_pending:
+		return
+	if not _want_play:
+		return
+	var waited := Time.get_ticks_msec() - _gate_wait_ms
+	if _first_picture_ready() or waited > START_WAIT_MS:
+		_start_gated = false
+		if waited > START_WAIT_MS:
+			print("room-video: no first picture after %d ms, starting anyway" % waited)
+		player.set_paused(false)
+
+
 func _on_file_loaded() -> void:
 	_load_pending = false
 	player.set_paused(true) # the machine unpauses when the room is playing
@@ -329,9 +375,17 @@ func _process(dt: float) -> void:
 		state = "seeking"
 	elif st.get("buffering", false):
 		state = "buffering"
+	var paused_now: bool = bool(st.get("paused", true))
+	if _start_gated and _want_play and not _load_pending:
+		_try_open_start_gate()
+		if _start_gated:
+			# Waiting for the first picture: the room is playing, this player is not yet. Say "buffering"
+			# (the machine holds its corrections and seeks to the room's moment when the picture is there).
+			state = "buffering"
+			paused_now = false
 	var dur: float = 0.0 if state == "loading" else float(st.get("duration", 0.0))
-	last_report = {"token": token, "state": state, "position": pos, "duration": dur, "paused": bool(st.get("paused", true))}
-	cowatch.report(token, state, pos, dur, bool(st.get("paused", true)), sample_us)
+	last_report = {"token": token, "state": state, "position": pos, "duration": dur, "paused": paused_now}
+	cowatch.report(token, state, pos, dur, paused_now, sample_us)
 	_status_timer -= dt
 	if _status_timer <= 0.0:
 		_status_timer = 0.25

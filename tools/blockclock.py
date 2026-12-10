@@ -102,6 +102,8 @@ def main():
     ap.add_argument("--seconds", type=int, default=120)
     ap.add_argument("--cell", type=int, default=160)
     ap.add_argument("--tone", action="store_true", help="add a steady 600 Hz tone under the ticks")
+    ap.add_argument("--heavy-first", action="store_true", help="frame 0 is full-frame noise: a keyframe of about a megabyte, so over a slow link the first picture "
+                    "arrives seconds after the first audio (the start oracle's fixture; the block clock reads from frame 1 on)")
     a = ap.parse_args()
     sr = 48000
     wav = a.out + ".tmp.wav"
@@ -115,7 +117,10 @@ def main():
            "-shortest", a.out]
     p = subprocess.Popen(cmd, stdin=subprocess.PIPE)
     for f in range(a.seconds * a.fps):
-        p.stdin.write(render(f, a.cell).tobytes())
+        img = render(f, a.cell)
+        if a.heavy_first and f == 0:
+            img = np.random.default_rng(7).integers(0, 256, img.shape, dtype=np.uint8)
+        p.stdin.write(img.tobytes())
     p.stdin.close(); p.wait()
     import os; os.remove(wav)
 

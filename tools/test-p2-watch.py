@@ -18,12 +18,15 @@ SCENARIO
              screen (a flat colour fails). --world WORLD.glb picks the room; none means the greybox.
   end        one client alone plays the clip to its end and sits 20 s after it: median frame time after the
              end must be within 20% of the median before playback (frames.jsonl, from `ft on`).
+  start      one client alone, over a slow link, on a clip whose first keyframe is about a megabyte: the first audio the mixer
+             pulls must not come before the first picture on the screen (captured every 100 ms from before Play).
   av         drift, plus the audio tick recorded at each client's private null sink (reported only).
 FAULT (red-before-green: the matching scenario must exit non-zero)
   offset     drift/late: B plays 0.5 s (late: 1.0 s) ahead with the correction off
   droppause  propagate: both clients drop the pause request before it is sent
   truncate   eof: early-EOF handling off (every end of stream counts as finished)
   endstall   end: the client sleeps 40 ms a frame once the film has ended (the shape of the reported stall)
+  nogate     start: the client starts the film the moment the room says play, before its first picture
 
 The tree it runs in (a checkout or an unpacked prim-try bundle) needs target/debug/prim and
 libprim_native.so, client/bin/linux with libmpv-zero staged (tools/stage-video.py) and an engine
@@ -52,8 +55,8 @@ class Server:
     fraction of the file (at once for a range that starts beyond it) with a TCP reset, like
     crates/prim/tests/watch.rs's flaky server; mpv's own reconnects absorb the first few."""
 
-    def __init__(self, path: Path, reset_frac=None, resets=1):
-        self.path, self.size = path, path.stat().st_size
+    def __init__(self, path: Path, reset_frac=None, resets=1, bps=None):
+        self.path, self.size, self.bps = path, path.stat().st_size, bps
         self.cut = int(self.size * reset_frac) if reset_frac else None
         self.resets_total, self.reset_count, self.requests, self.n = resets, 0, [], 0
         srv = self
@@ -111,6 +114,9 @@ class Server:
                                 self.connection.close()
                                 return
                             n = min(65536, hi - pos + 1, (srv.cut - pos) if (dying and pos < srv.cut) else 1 << 30)
+                            if srv.bps:
+                                n = min(n, 8192)  # a slow link: bytes arrive at bps, so a big keyframe takes seconds
+                                time.sleep(n / srv.bps)
                             self.wfile.write(f.read(n))
                             pos += n
                     except (BrokenPipeError, ConnectionResetError):
@@ -591,6 +597,35 @@ def sc_screen(rig, srv, a):
     return res
 
 
+def sc_start(rig, srv, a):
+    """Picture and sound start together. The clip's first frame is a ~1 MB keyframe and the link is slow, so its first picture
+    is seconds later than its first audio. The screen is captured every 100 ms from before Play; the audio side is the
+    player's own count of frames the mixer has pulled (state.jsonl). Sound before the first picture fails."""
+    url = srv.url()
+    rig.cmd("a", "menu off")
+    rig.cmd("a", "cap 100")
+    time.sleep(1.0)
+    # Load and Play together, as a room does: the room is already playing when the file opens, so Play reaches the
+    # player the moment the file is loaded, long before the megabyte keyframe has crossed the slow link.
+    rig.cmd("a", f"load {url}")
+    t_play = rig.cmd("a", "play")
+    ok = rig.wait_for("playing", lambda: rig.last("a").get("src") == url and not rig.last("a").get("paused", True) and rig.last("a").get("pos", 0) > 4, 90)
+    time.sleep(1.0)
+    rig.cmd("a", "cap off")
+    time.sleep(1.5)
+    rows = decode_caps(rig, "a")
+    pic_t = next((r["t_unix"] for r in rows if r["ok"] and r["t_unix"] >= t_play), None)
+    st = rig.rows("a")
+    aud_t = next((r["t"] for r in st if r["t"] >= t_play and any(c > 0 for c in (r.get("audio") or {}).get("consumed", []))), None)
+    res = {"playing": ok, "t_play": t_play, "first_picture_s": pic_t and round(pic_t - t_play, 2), "first_audio_s": aud_t and round(aud_t - t_play, 2),
+           "audio_minus_picture_s": (round(aud_t - pic_t, 2) if aud_t and pic_t else None), "caps": len(rows), "decoded": sum(1 for r in rows if r["ok"])}
+    # Sound starts after the picture, by at least 0.1 s: the capture and the state rows are each 100 ms apart, so a gate that
+    # waits for the picture and then plays lands a few hundred ms behind it, and an ungated start (measured: sound 0.1 s
+    # ahead, on a clip whose first keyframe takes seconds to arrive) lands before it.
+    res["pass"] = bool(ok and pic_t and aud_t and aud_t - pic_t >= 0.1 and pic_t - t_play < 60)
+    return res
+
+
 def _median(xs):
     xs = sorted(xs)
     return xs[len(xs) // 2] if xs else None
@@ -799,17 +834,18 @@ def main():
     for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
         signal.signal(sig, lambda *_: sys.exit(130))
     ap = argparse.ArgumentParser()
-    ap.add_argument("scenario", choices=["drift", "propagate", "late", "eof", "av", "unfocus", "covered", "screen", "end"])
+    ap.add_argument("scenario", choices=["drift", "propagate", "late", "eof", "av", "unfocus", "covered", "screen", "end", "start"])
     ap.add_argument("--throttle", default="hidden", help="unfocus: hidden (window on an off-screen workspace) or fpsN (engine frame cap N)")
     ap.add_argument("--peer", choices=["none", "seek", "pause"], default="none", help="unfocus, stall-a: B (the authority) seeks or pauses while A is stalled")
     ap.add_argument("--window", type=int, default=60, help="unfocus: seconds throttled")
-    ap.add_argument("--fault", choices=["offset", "droppause", "truncate", "nocorrect", "stale", "endstall"])
+    ap.add_argument("--fault", choices=["offset", "droppause", "truncate", "nocorrect", "stale", "endstall", "nogate"])
     ap.add_argument("--world", help="screen/end: a PRIM_world .glb to load instead of the greybox")
     ap.add_argument("--bundle", default=str(ROOT))
     ap.add_argument("--out", default=None)
     ap.add_argument("--display", choices=["sway", "current"], default="sway")
     ap.add_argument("--video", help="block-clock mp4 (default: generated into OUT/../bc30.mp4)")
     ap.add_argument("--seconds", type=int, default=60)
+    ap.add_argument("--bps", type=int, default=250000, help="start: link speed in bytes per second")
     ap.add_argument("--resets", type=int, default=40, help="eof: how many responses crossing the cut are reset (mpv's own reconnect absorbs the first few)")
     a = ap.parse_args()
     if a.scenario == "covered":  # the window is covered: the old name was `unfocus`
@@ -818,17 +854,17 @@ def main():
     rig = Rig(a)
     if a.scenario == "unfocus":
         a.seconds = max(a.seconds, a.window + 40)
-    video = Path(a.video) if a.video else Path(f"/tmp/p2-video-cache/bc30-{a.seconds}{'-tone' if a.scenario == 'unfocus' else ''}.mp4")
+    video = Path(a.video) if a.video else Path(f"/tmp/p2-video-cache/bc30-{a.seconds}{'-tone' if a.scenario == 'unfocus' else ''}{'-heavy' if a.scenario == 'start' else ''}.mp4")
     if not video.exists():
         video.parent.mkdir(parents=True, exist_ok=True)
         (video.parent / "CACHEDIR.TAG").write_text("Signature: 8a477f597d28d172789f06886806bc55\n")
-        subprocess.run([sys.executable, str(TOOLS / "blockclock.py"), str(video), "--seconds", str(a.seconds)] + (["--tone"] if a.scenario == "unfocus" else []), check=True)
-    srv = Server(video, reset_frac=0.5 if a.scenario == "eof" else None, resets=a.resets)
+        subprocess.run([sys.executable, str(TOOLS / "blockclock.py"), str(video), "--seconds", str(a.seconds)] + (["--tone"] if a.scenario == "unfocus" else []) + (["--heavy-first", "--tone"] if a.scenario == "start" else []), check=True)
+    srv = Server(video, reset_frac=0.5 if a.scenario == "eof" else None, resets=a.resets, bps=a.bps if a.scenario == "start" else None)
     rc = 1
     rec = []
     try:
         rig.daemon_a()
-        if a.scenario not in ("late", "screen", "end"):
+        if a.scenario not in ("late", "screen", "end", "start"):
             rig.daemon_b()
         fault_a = ""
         fault_b = ""
@@ -838,6 +874,8 @@ def main():
             fault_a = "no_correction"
         if a.fault == "stale" and a.scenario == "unfocus":
             fault_a = "stale_sample"
+        if a.fault == "nogate":
+            fault_a = "no_start_gate"
         if a.fault == "droppause":
             fault_a = fault_b = "ignore_pause"
         if a.fault == "endstall":
@@ -846,9 +884,9 @@ def main():
             fault_a = fault_b = "truncate_off"
         audio = a.scenario in ("av", "unfocus")
         rig.client("a", fault=fault_a, audio=audio)
-        if a.scenario not in ("late", "screen", "end"):
+        if a.scenario not in ("late", "screen", "end", "start"):
             rig.client("b", fault=fault_b, audio=audio)
-        want = ("a",) if a.scenario in ("late", "screen", "end") else ("a", "b")
+        want = ("a",) if a.scenario in ("late", "screen", "end", "start") else ("a", "b")
         if not rig.wait_for("clients up", lambda: all(rig.last(w).get("view", {}).get("clock_ready") is not None for w in want), 90):
             sys.exit("clients did not come up; see " + str(rig.out))
         if audio:
@@ -858,7 +896,7 @@ def main():
                                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
             time.sleep(2)
         res = {"drift": sc_drift, "av": lambda r, s, x: sc_drift(r, s, x, audio=True), "propagate": sc_propagate,
-               "late": sc_late, "screen": sc_screen, "end": sc_end, "eof": sc_eof, "unfocus": sc_unfocus}[a.scenario](rig, srv, a)
+               "late": sc_late, "screen": sc_screen, "start": sc_start, "end": sc_end, "eof": sc_eof, "unfocus": sc_unfocus}[a.scenario](rig, srv, a)
         for r in rec:
             r.send_signal(signal.SIGTERM)
         for r in rec:
