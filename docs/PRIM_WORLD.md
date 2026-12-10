@@ -84,6 +84,11 @@ are relative to the loaded root. The loader adds the nodes to groups `prim_scree
 shadows on for directional lights (glTF has no shadow flag). It does not validate sizes,
 triangle counts or textures yet.
 
+The screen's mesh needs texture coordinates (`TEXCOORD_0`): without them every pixel samples the film at one
+point and the screen shows a single flat colour. The loader copes: a screen mesh with no UVs is mapped over its
+local XY extent (left to right, bottom to top, the film upright) and a warning says so. Authoring the UVs is
+still better.
+
 Albedo textures get mipmaps and anisotropic filtering on load, so thin lines fade with distance
 instead of shimmering.
 
@@ -123,6 +128,7 @@ other world would use. There is no world list, picker, download or `user://` pat
 ## Tests
 
     godot --headless --path client --script res://world/tests/run_golden.gd      # markup in, placement out
+    godot --headless --path client --script res://world/tests/run_screen_uv.gd   # a screen quad with no UVs gets them
     godot --headless --path client --script res://world/tests/run_greybox.gd     # the default room holds only what it should
     godot --path client --script res://world/tests/render_probe.gd -- --world res://room/greybox.glb --out frame.png
     tools/make-greybox-world.py                                                  # re-make greybox.glb
