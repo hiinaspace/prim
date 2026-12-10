@@ -307,12 +307,21 @@ func _place_at_spawn() -> void:
 		mover.setup(camera) # re-read the look angles
 
 
+## One line on stderr per OpenXR session change (visible = headset off the head or the overlay up, focussed = in use), so a log
+## that shows a slow frame rate also shows whether the runtime had parked the session.
+func _log_xr_session(xr: XRInterface) -> void:
+	for sig in ["session_begun", "session_synchronized", "session_visible", "session_focussed", "session_stopping", "session_loss_pending"]:
+		if xr.has_signal(sig):
+			xr.connect(sig, func(): print("prim: xr %s at %.1f s" % [sig, Time.get_ticks_msec() / 1000.0]))
+
+
 func _setup_camera() -> void:
 	if want_xr:
 		var xr := XRServer.find_interface("OpenXR")
 		if xr != null and xr.is_initialized():
 			get_viewport().use_xr = true
 			xr_active = true
+			_log_xr_session(xr)
 		elif args.has("require-xr"):
 			# Asked for VR (prim-try --xr, tools/run-client --xr): say so and stop, rather than
 			# quietly becoming a desktop window the person in the headset cannot see.

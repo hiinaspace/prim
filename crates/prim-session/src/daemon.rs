@@ -318,9 +318,8 @@ fn watch_promotion(sock: std::path::PathBuf, pid: u32, stop: Arc<AtomicBool>, ou
     let _ = std::thread::Builder::new().name("promote-watch".into()).spawn(move || {
         while !stop.load(Ordering::SeqCst) {
             std::thread::sleep(Duration::from_millis(500));
-            if !alive(&sock) {
-                continue;
-            }
+            // No separate `alive` probe first: a bare connect-and-leave is one more client the
+            // daemon attaches and detaches each beat, and `ask_promoted` finds out by itself.
             if ask_promoted(&sock, pid) == Some(true) {
                 if !stop.load(Ordering::SeqCst) {
                     out.store(true, Ordering::SeqCst);
@@ -340,9 +339,6 @@ fn watch_refusal(sock: std::path::PathBuf, pid: u32, stop: Arc<AtomicBool>, out:
         let pause = || std::thread::sleep(Duration::from_millis(300));
         while !stop.load(Ordering::SeqCst) {
             pause();
-            if !alive(&sock) {
-                continue;
-            }
             let c = Client::start(LocalTransport::new(&sock).expecting(pid));
             let until = Instant::now() + Duration::from_secs(1);
             while !c.is_connected() && Instant::now() < until {

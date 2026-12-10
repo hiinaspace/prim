@@ -7,6 +7,7 @@ extends Node
 ##   turn DEG (head turned DEG counter-clockwise from facing the screen) | audio spatial|direct
 ##   DIR/cap-<unix_ms>.png   crop of the rendered screen at that wall-clock moment
 ##   DIR/state.jsonl         position / paused / state / view every 100 ms
+##   ft on|off               DIR/frames.jsonl: one line per rendered frame, [unix time, frame time in microseconds]
 ## Decoding the crops (tools/blockclock_decode.py) is the oracle; nothing here judges.
 
 var main
@@ -20,6 +21,9 @@ var _cap_busy := false
 var _next_cap := 0.0
 var _state_t := 0.0
 var _file: FileAccess
+var _ft_file: FileAccess
+var _ft_last_us := 0
+var _ft_n := 0
 var _vr_log: FileAccess
 var crop # addons/xrprobe/eye_crop.gd, attached when the session is OpenXR
 var xrprobe: XRProbe
@@ -37,6 +41,14 @@ func run(m, v, d: String) -> void:
 
 
 func _process(dt: float) -> void:
+	if _ft_file != null:
+		var us := Time.get_ticks_usec()
+		if _ft_last_us > 0:
+			_ft_file.store_line("[%.3f,%d]" % [Time.get_unix_time_from_system(), us - _ft_last_us])
+			_ft_n += 1
+			if _ft_n % 60 == 0:
+				_ft_file.flush()
+		_ft_last_us = us
 	_poll_cmds()
 	_aim()
 	_state_t -= dt
@@ -79,6 +91,13 @@ func _run(line: String) -> void:
 		"seekto": video.seek_to(float(arg))
 		"seekby": video.seek_by(float(arg))
 		"fps": Engine.max_fps = int(arg)
+		"ft":
+			if arg != "off" and _ft_file == null:
+				_ft_file = FileAccess.open(dir.path_join("frames.jsonl"), FileAccess.WRITE)
+				_ft_last_us = 0
+			elif arg == "off" and _ft_file != null:
+				_ft_file.flush()
+				_ft_file = null
 		"stall": OS.delay_msec(int(arg)) # block the main thread, as a compositor that withholds frame callbacks does
 		"turn": _turn_deg = float(arg)
 		"aim": _aim_on = arg != "off"
@@ -131,7 +150,7 @@ func _clean(show: bool) -> void:
 	main.menu.visible = show
 	main.avatars.visible = show
 	if main.view != null and main.view.get("board") != null:
-		main.view.board.visible = show
+		main.view.board.visible = show and main.view.board_wanted()
 	if main.view != null and main.view.get("hud") != null:
 		main.view.hud.visible = show
 
