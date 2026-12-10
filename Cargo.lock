@@ -4843,6 +4843,7 @@ dependencies = [
  "blake3",
  "getrandom 0.4.3",
  "libc",
+ "serde_json",
  "tokio",
  "windows-sys 0.61.2",
 ]

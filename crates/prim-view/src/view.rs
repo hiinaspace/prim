@@ -314,7 +314,7 @@ pub fn pages_of(tab: Tab, r: &Reports) -> usize {
         Tab::Volumes => volume_pages(r.people.len()),
         Tab::Theater => 1,
         Tab::Fit => 2, // page 1: the tools and readouts; page 2: the wrist offsets
-        Tab::Worlds => r.worlds.as_ref().map_or(1, |w| w.entries.len().div_ceil(ROWS).max(1)),
+        Tab::Worlds => r.worlds.as_ref().map_or(1, |w| w.entries.len().div_ceil(WORLDS_PER_PAGE).max(1)),
         Tab::Avatars => r.avatars.as_ref().map_or(1, |a| a.entries.len().div_ceil(AVATARS_PER_PAGE).max(1)),
         Tab::Room => {
             if r.room.phase == "in_room" && !r.room.members.is_empty() && rule!(room_pages) {
@@ -544,12 +544,26 @@ fn fit_rows(r: &Reports, page: usize) -> Vec<Node> {
     rows
 }
 
+/// World entries on a page: the last row is the folder row (its path and the Open folder button), on every page.
+pub const WORLDS_PER_PAGE: usize = ROWS - 1;
+
+/// The folder row both list pages end with: the Open folder button and, beside it, the folder's path as text (which is
+/// what a headset wearer reads: the file manager is on the desktop).
+fn folder_row(slot: usize, button_id: &str, label_id: &str, folder: &str) -> Node {
+    let mut open = button(button_id, "Open folder");
+    if folder.is_empty() {
+        open.enabled = false;
+        open.disabled_reason = Some("This computer has no place for it.".into());
+    }
+    row(slot, vec![(open, 3), (label_node(label_id, folder, Tone::Normal), 5)])
+}
+
 /// The worlds page: one row per world on this page, its name to press and, beside it, where it stands
 /// ("Here now", "Loading...") or what distinguishes it. What a load is doing is in the action notice.
 fn worlds_rows(r: &Reports, page: usize) -> Vec<Node> {
     let w = r.worlds.clone().unwrap_or_default();
     let mut rows = vec![];
-    for (i, e) in w.entries.iter().skip(page * ROWS).take(ROWS).enumerate() {
+    for (i, e) in w.entries.iter().skip(page * WORLDS_PER_PAGE).take(WORLDS_PER_PAGE).enumerate() {
         let here = e.id == w.current;
         let loading = e.id == w.loading;
         let mut b = button(&format!("world.pick.{}", e.id), &e.name);
@@ -571,11 +585,15 @@ fn worlds_rows(r: &Reports, page: usize) -> Vec<Node> {
         };
         rows.push(row(i, vec![(b, 4), (label_node(&format!("world.state.{}", e.id), &text, tone), 3)]));
     }
+    while rows.len() < WORLDS_PER_PAGE {
+        rows.push(empty_row(rows.len()));
+    }
+    rows.push(folder_row(WORLDS_PER_PAGE, "worlds.open_folder", "worlds.folder", &w.folder));
     rows
 }
 
-/// Avatar entries on a page: the last two rows are the hint line and the Wear row, on every page.
-pub const AVATARS_PER_PAGE: usize = ROWS - 2;
+/// Avatar entries on a page: the last three rows are the hint line, the folder row and the Wear row, on every page.
+pub const AVATARS_PER_PAGE: usize = ROWS - 3;
 
 /// The avatars page: one row per avatar (its name to select, and beside it where it stands), then a line
 /// of hint and the Wear row for the selected one. Selecting only shows it on the pedestal; Wear is the press that changes the body.
@@ -610,6 +628,7 @@ fn avatars_rows(r: &Reports, page: usize) -> Vec<Node> {
         rows.push(empty_row(rows.len()));
     }
     rows.push(row(AVATARS_PER_PAGE, vec![(label_node("avatar.hint", &a.hint, Tone::Normal), 1)]));
+    rows.push(folder_row(AVATARS_PER_PAGE + 1, "avatars.open_folder", "avatars.folder", &a.folder));
     let sel = a.entries.iter().find(|e| e.id == a.selected);
     let mut wear = button("avatar.wear", "Wear this avatar");
     let why = match sel {
@@ -627,7 +646,7 @@ fn avatars_rows(r: &Reports, page: usize) -> Vec<Node> {
         wear.tone = Tone::Live;
     }
     let who = sel.map(|e| e.name.clone()).unwrap_or_default();
-    rows.push(row(AVATARS_PER_PAGE + 1, vec![(wear, 4), (label_node("avatar.wear.state", &who, Tone::Normal), 3)]));
+    rows.push(row(AVATARS_PER_PAGE + 2, vec![(wear, 4), (label_node("avatar.wear.state", &who, Tone::Normal), 3)]));
     rows
 }
 
@@ -721,7 +740,7 @@ pub fn view(r: &Reports, ui: &UiState) -> UiTree {
     if r.fit.is_some() {
         tab_nodes.push(tab_node("tab.fit", "Fit", Tab::Fit));
     }
-    if r.worlds.as_ref().is_some_and(|w| w.entries.len() > 1) {
+    if r.worlds.as_ref().is_some_and(|w| w.entries.len() > 1 || !w.folder.is_empty()) {
         tab_nodes.push(tab_node("tab.worlds", "Worlds", Tab::Worlds));
     }
     if r.avatars.is_some() {

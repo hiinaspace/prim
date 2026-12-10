@@ -169,6 +169,8 @@ fn activate(ui: &mut UiState, r: &Reports, id: &str, out: &mut Vec<Intent>) {
         "fit.edit.left" => out.push(Intent::FitEditSide { side: "left".into() }),
         "fit.edit.right" => out.push(Intent::FitEditSide { side: "right".into() }),
         _ if id.starts_with("fit.source.") => out.push(Intent::FitSource { source: id["fit.source.".len()..].to_string() }),
+        "worlds.open_folder" => out.push(Intent::WorldsOpenFolder),
+        "avatars.open_folder" => out.push(Intent::AvatarsOpenFolder),
         "avatar.wear" => out.push(Intent::AvatarWear { id: r.avatars.as_ref().map(|a| a.selected.clone()).unwrap_or_default() }),
         _ if id.starts_with("avatar.pick.") => out.push(Intent::AvatarSelect { id: id["avatar.pick.".len()..].to_string() }),
         _ if id.starts_with("world.pick.") => out.push(Intent::WorldChoose { id: id["world.pick.".len()..].to_string() }),

@@ -236,6 +236,8 @@ pub struct WorldsInfo {
     pub loading: String,
     /// "Loading X... 12 s", or why the last load failed, or "".
     pub status: String,
+    /// The folder where the person's own worlds go, as text to show ("" when this client has none).
+    pub folder: String,
 }
 
 /// One avatar this client can wear (local to this client; nothing here travels to peers).
@@ -266,6 +268,8 @@ pub struct AvatarsInfo {
     pub status: String,
     /// One line about where avatars go, when the list is only the default.
     pub hint: String,
+    /// The folder the avatars are read from, as text to show ("" when none).
+    pub folder: String,
 }
 
 /// Everything the owners last said, with when. `now_ms` is the host's monotonic clock.
@@ -522,6 +526,10 @@ pub enum Intent {
     FitReset,
     /// Show this world (local to this client).
     WorldChoose { id: String },
+    /// Show the worlds folder in the file manager (desktop; the page also shows its path).
+    WorldsOpenFolder,
+    /// Show the avatars folder in the file manager (desktop; the page also shows its path).
+    AvatarsOpenFolder,
     /// Show this avatar on the pedestal beside the menu (not worn yet).
     AvatarSelect { id: String },
     /// Wear this avatar (the selected one, once its preview is ready).
