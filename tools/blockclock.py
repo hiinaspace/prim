@@ -102,6 +102,7 @@ def main():
     ap.add_argument("--seconds", type=int, default=120)
     ap.add_argument("--cell", type=int, default=160)
     ap.add_argument("--tone", action="store_true", help="add a steady 600 Hz tone under the ticks")
+    ap.add_argument("--video-late", type=float, default=0.0, help="the picture starts this many seconds after the sound (stream timestamps)")
     ap.add_argument("--heavy-first", action="store_true", help="frame 0 is full-frame noise: a keyframe of about a megabyte, so over a slow link the first picture "
                     "arrives seconds after the first audio (the start oracle's fixture; the block clock reads from frame 1 on)")
     a = ap.parse_args()
@@ -111,7 +112,7 @@ def main():
     import wave
     with wave.open(wav, "wb") as w:
         w.setnchannels(1); w.setsampwidth(2); w.setframerate(sr); w.writeframes(pcm.tobytes())
-    cmd = ["ffmpeg", "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "gray", "-s", f"{W}x{H}",
+    cmd = ["ffmpeg", "-y", "-loglevel", "error"] + (["-itsoffset", str(a.video_late)] if a.video_late else []) + ["-f", "rawvideo", "-pix_fmt", "gray", "-s", f"{W}x{H}",
            "-r", str(a.fps), "-i", "-", "-i", wav, "-c:v", "libx264", "-preset", "veryfast", "-crf", "14",
            "-pix_fmt", "yuv420p", "-g", str(a.fps), "-c:a", "aac", "-b:a", "128k", "-ac", "2",
            "-shortest", a.out]

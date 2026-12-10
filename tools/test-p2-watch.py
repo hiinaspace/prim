@@ -27,6 +27,8 @@ FAULT (red-before-green: the matching scenario must exit non-zero)
   truncate   eof: early-EOF handling off (every end of stream counts as finished)
   endstall   end: the client sleeps 40 ms a frame once the film has ended (the shape of the reported stall)
   nogate     start: the client starts the film the moment the room says play, before its first picture
+  slowpic    start: the screen shows the video only 3 s after the load (a slow picture path); with the start gate this must pass
+  slowpic-nogate  start: the same without the gate; sound runs ahead of the picture, so this must exit non-zero
 
 The tree it runs in (a checkout or an unpacked prim-try bundle) needs target/debug/prim and
 libprim_native.so, client/bin/linux with libmpv-zero staged (tools/stage-video.py) and an engine
@@ -838,13 +840,14 @@ def main():
     ap.add_argument("--throttle", default="hidden", help="unfocus: hidden (window on an off-screen workspace) or fpsN (engine frame cap N)")
     ap.add_argument("--peer", choices=["none", "seek", "pause"], default="none", help="unfocus, stall-a: B (the authority) seeks or pauses while A is stalled")
     ap.add_argument("--window", type=int, default=60, help="unfocus: seconds throttled")
-    ap.add_argument("--fault", choices=["offset", "droppause", "truncate", "nocorrect", "stale", "endstall", "nogate"])
+    ap.add_argument("--fault", choices=["offset", "droppause", "truncate", "nocorrect", "stale", "endstall", "nogate", "slowpic", "slowpic-nogate"])
     ap.add_argument("--world", help="screen/end: a PRIM_world .glb to load instead of the greybox")
     ap.add_argument("--bundle", default=str(ROOT))
     ap.add_argument("--out", default=None)
     ap.add_argument("--display", choices=["sway", "current"], default="sway")
     ap.add_argument("--video", help="block-clock mp4 (default: generated into OUT/../bc30.mp4)")
     ap.add_argument("--seconds", type=int, default=60)
+    ap.add_argument("--video-late", type=float, default=0.0, help="start: the clip's picture starts this many seconds after its sound")
     ap.add_argument("--bps", type=int, default=250000, help="start: link speed in bytes per second")
     ap.add_argument("--resets", type=int, default=40, help="eof: how many responses crossing the cut are reset (mpv's own reconnect absorbs the first few)")
     a = ap.parse_args()
@@ -854,11 +857,11 @@ def main():
     rig = Rig(a)
     if a.scenario == "unfocus":
         a.seconds = max(a.seconds, a.window + 40)
-    video = Path(a.video) if a.video else Path(f"/tmp/p2-video-cache/bc30-{a.seconds}{'-tone' if a.scenario == 'unfocus' else ''}{'-heavy' if a.scenario == 'start' else ''}.mp4")
+    video = Path(a.video) if a.video else Path(f"/tmp/p2-video-cache/bc30-{a.seconds}{'-tone' if a.scenario == 'unfocus' else ''}{'-heavy' if a.scenario == 'start' else ''}{('-late%g' % a.video_late) if a.video_late else ''}.mp4")
     if not video.exists():
         video.parent.mkdir(parents=True, exist_ok=True)
         (video.parent / "CACHEDIR.TAG").write_text("Signature: 8a477f597d28d172789f06886806bc55\n")
-        subprocess.run([sys.executable, str(TOOLS / "blockclock.py"), str(video), "--seconds", str(a.seconds)] + (["--tone"] if a.scenario == "unfocus" else []) + (["--heavy-first", "--tone"] if a.scenario == "start" else []), check=True)
+        subprocess.run([sys.executable, str(TOOLS / "blockclock.py"), str(video), "--seconds", str(a.seconds)] + (["--tone"] if a.scenario == "unfocus" else []) + (["--heavy-first", "--tone"] + (["--video-late", str(a.video_late)] if a.video_late else []) if a.scenario == "start" else []), check=True)
     srv = Server(video, reset_frac=0.5 if a.scenario == "eof" else None, resets=a.resets, bps=a.bps if a.scenario == "start" else None)
     rc = 1
     rec = []
@@ -876,6 +879,8 @@ def main():
             fault_a = "stale_sample"
         if a.fault == "nogate":
             fault_a = "no_start_gate"
+        if a.fault in ("slowpic", "slowpic-nogate"):
+            fault_a = "late_picture:3" + (",no_start_gate" if a.fault == "slowpic-nogate" else "")
         if a.fault == "droppause":
             fault_a = fault_b = "ignore_pause"
         if a.fault == "endstall":
