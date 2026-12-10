@@ -365,6 +365,12 @@ func _exec(i: Dictionary) -> void:
 		"avatar_wear":
 			if avatars != null:
 				avatars.wear_avatar(str(i["id"]))
+		"avatars_open_folder":
+			if avatars != null:
+				avatars.open_folder()
+		"worlds_open_folder":
+			if worlds != null and worlds.has_method("open_worlds_folder"):
+				worlds.open_worlds_folder()
 		"world_choose":
 			if worlds != null:
 				worlds.choose_world(str(i["id"]))

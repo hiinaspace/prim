@@ -23,6 +23,7 @@ extends RefCounted
 
 const VoicePanel := preload("res://ui/voice_panel.gd")
 const Guard := preload("res://avatar/avatar_guard.gd")
+const Paths := preload("res://ui/paths.gd")
 const TestHook := preload("res://avatar/test_hook.gd")
 
 const DEFAULT_ID := "default"
@@ -37,6 +38,7 @@ const HINT_MORE := "There are more avatars in the folder than are listed here. M
 const NOTICE_BAD_CHOICE := "Your saved avatar choice could not be read. Ignoring it."
 const NOTICE_GONE := "The avatar you wore last time is no longer in the avatar folder. Showing the sample avatar."
 const HINT_NONE := "No avatar folder is set. Put avatars in a folder (one .vrm each, loose or in its own sub-folder) and point PRIM_AVATAR at it."
+const HINT_EMPTY_LIBRARY := "Drop .vrm avatars into the folder below (one each, loose or in its own sub-folder); they show up here."
 const HINT_MISSING := "The avatar folder was not found. Check the folder PRIM_AVATAR (or the saved avatar setting) names."
 const HINT_EMPTY := "No .vrm avatars found one level down in the avatar folder. Put one .vrm per avatar there, loose or in its own sub-folder."
 
@@ -169,9 +171,7 @@ static func _entry(name: String, vrm: String, rel: String, files: Array, loose: 
 
 
 static func _expand(asked: String) -> String:
-	if asked.begins_with("~/"):
-		return OS.get_environment("HOME").path_join(asked.substr(2))
-	return asked
+	return Paths.expand(asked)
 
 
 static func _is_vrm(f: String) -> bool:
@@ -225,7 +225,7 @@ static func list(asked: String) -> Dictionary:
 				if not e.is_empty():
 					found.append(e)
 		if found.is_empty():
-			hint = HINT_EMPTY
+			hint = HINT_EMPTY_LIBRARY if asked == Paths.avatars_dir() else HINT_EMPTY
 		elif capped:
 			hint = HINT_MORE
 	elif FileAccess.file_exists(asked):
@@ -236,7 +236,7 @@ static func list(asked: String) -> Dictionary:
 		else:
 			hint = "The avatar path is not a .vrm file or a folder."
 	else:
-		hint = HINT_MISSING
+		hint = HINT_EMPTY_LIBRARY if asked == Paths.avatars_dir() else HINT_MISSING
 	if capped:
 		skipped += 1
 	found.sort_custom(func(a, b): return (a.name as String).naturalnocasecmp_to(b.name) < 0 or ((a.name as String).naturalnocasecmp_to(b.name) == 0 and (a.rel as String) < (b.rel as String)))

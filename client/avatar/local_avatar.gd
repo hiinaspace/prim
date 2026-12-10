@@ -3,6 +3,8 @@ extends RefCounted
 ## never ships in a bundle). Where it comes from, first match wins:
 ##   1. the environment variable PRIM_AVATAR
 ##   2. `local_avatar.json` in this profile's user data dir: {"path": "..."}
+##   3. the default avatars folder (ui/paths.gd: $XDG_DATA_HOME/prim/avatars, %LOCALAPPDATA%\prim\avatars): a single avatar
+##      in it is worn; with several, the sample is worn until one is picked on the Avatars page
 ## The path is either a `.vrm` file or a folder holding one. Beside the VRM, optionally:
 ##   <name>.prim.json (or prim.json)  the lilToon material sidecar written by the avatar exporter; with it the
 ##                                    avatar gets liltoon-godot toon materials and its exact eye point
@@ -20,6 +22,7 @@ const BodyScript := preload("res://avatar/body.gd")
 const Guard := preload("res://avatar/avatar_guard.gd")
 const TestHook := preload("res://avatar/test_hook.gd")
 const Catalog := preload("res://avatar/avatar_catalog.gd")
+const Paths := preload("res://ui/paths.gd")
 
 static var _choice: Dictionary = {}
 static var _resolved := false
@@ -38,7 +41,11 @@ static func choice() -> Dictionary:
 			_choice = {"ok": false, "path": "", "sidecar": "", "name": "", "remote": TestHook.get_hook("PRIM_AVATAR_REMOTE") == "same"}
 			notice = ""
 		else:
-			_choice = resolve(OS.get_environment("PRIM_AVATAR"), _settings_path())
+			var env := OS.get_environment("PRIM_AVATAR")
+			var setting := _settings_path()
+			_choice = resolve(env, setting)
+			if env == "" and setting == "" and asked != "" and Catalog.list(asked)["entries"].size() > 1:
+				_choice = resolve("", asked) # nothing configured: the default library, when something is in it
 			scans += 1
 		var r := Catalog.apply_remembered(_choice, asked)
 		_choice = r["choice"]
@@ -48,10 +55,14 @@ static func choice() -> Dictionary:
 	return _choice
 
 
-## The avatar path as configured ($PRIM_AVATAR, else the profile's local_avatar.json), "" when there is none.
+## The avatar folder or file in effect: $PRIM_AVATAR, else the profile's local_avatar.json, else the default library
+## (Paths.avatars_dir()); "" only when there is no home to put a library in.
 static func asked_path() -> String:
 	var env := OS.get_environment("PRIM_AVATAR")
-	return env if env != "" else _settings_path()
+	if env != "":
+		return env
+	var s := _settings_path()
+	return s if s != "" else Paths.avatars_dir()
 
 
 ## The avatar now worn, for what asks `choice()` later (the Avatars page changes it without a restart).
@@ -82,8 +93,7 @@ static func resolve(env_path: String, setting_path: String) -> Dictionary:
 	notice = ""
 	if asked == "":
 		return out
-	if asked.begins_with("~/"):
-		asked = OS.get_environment("HOME").path_join(asked.substr(2))
+	asked = Paths.expand(asked)
 	var vrm := asked
 	if DirAccess.dir_exists_absolute(asked):
 		var found := PackedStringArray()

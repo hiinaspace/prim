@@ -25,6 +25,7 @@ import avatar_fixtures  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 ap = argparse.ArgumentParser()
+ap.add_argument("--library", choices=["files", "empty"], help="the Avatars and Worlds pages with nothing configured: files dropped in the default folders (scratch XDG_DATA_HOME), or none")
 ap.add_argument("--fault", choices=["avatar-off-centre", "client-hang-on-quit"])
 ap.add_argument("--godot")
 ap.add_argument("--bundle", default=str(ROOT))
@@ -186,9 +187,21 @@ def main():
         genv = dict(penv)
         genv["WAYLAND_DISPLAY"] = wl
         genv["PRIM_FAULT"] = a.fault or ""
-        genv["PRIM_AVATAR"] = str(avatar_fixtures.make(BUNDLE, RT / "avatars"))
+        if a.library:  # nothing configured: the default folders under the scratch XDG_DATA_HOME
+            genv["PRIM_DATA_GUARD"] = str(RT / "data")
+            genv["LIBRARY_SHOTS_FILES"] = "1" if a.library == "files" else "0"
+            if a.library == "files":
+                src = BUNDLE / "client/avatar/models/alicia.vrm"
+                av = RT / "data/prim/avatars"
+                (av / "Folder Avatar").mkdir(parents=True)
+                shutil.copyfile(src, av / "Dropped Avatar.vrm")
+                shutil.copyfile(src, av / "Folder Avatar/Folder Avatar.vrm")
+                (RT / "data/prim/worlds").mkdir(parents=True)
+                shutil.copyfile(BUNDLE / "client/room/greybox.glb", RT / "data/prim/worlds/my_room.glb")
+        else:
+            genv["PRIM_AVATAR"] = str(avatar_fixtures.make(BUNDLE, RT / "avatars"))
         p = spawn("godot", [godot_bin(), "--display-driver", "wayland", "--audio-driver", "Dummy", "--path", BUNDLE / "client", "--xr-mode", "off",
-                            "--max-fps", "30", "--resolution", "1280x720", "--", "--desktop", "--name", "avatshots", "--no-publish", "--avatar-test", "avatars",
+                            "--max-fps", "30", "--resolution", "1280x720", "--", "--desktop", "--name", "avatshots", "--no-publish", "--avatar-test", "library" if a.library else "avatars",
                             "--test-dir", OUT], genv)
         end = time.time() + 600
         quit_bad = ""  # a client that hangs or crashes on the way out fails the run, whatever the report says

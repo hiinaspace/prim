@@ -53,6 +53,10 @@ func run(main, m: String, d: String) -> void:
 		var avs = preload("res://avatar/avatar_shots.gd").new() # the Avatars page's pictures (tools/test-avatars-shots.py)
 		add_child(avs)
 		avs.run(app, d)
+	elif mode == "library" and TestHook.native_debug():
+		var ls = preload("res://avatar/library_shots.gd").new() # the Avatars and Worlds pages with nothing configured (tools/test-avatars-shots.py --library)
+		add_child(ls)
+		ls.run(app, d)
 
 
 func _check(n: String, ok: bool, detail := {}) -> bool:

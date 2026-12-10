@@ -2,7 +2,8 @@ extends RefCounted
 ## The list of worlds this client can show. The list is local; what a room shares is a world's id (world_state.gd).
 ##
 ## Sources, in order: the built-in default (room/greybox.glb), then each directory given (by default the pack's
-## `res://room/worlds`, `$PRIM_WORLDS_DIR`, and `<config>/prim/worlds`). A directory may hold a `worlds.json`:
+## `res://room/worlds`, `$PRIM_WORLDS_DIR`, the worlds library (ui/paths.gd: `$XDG_DATA_HOME/prim/worlds`), and the legacy
+## `<config>/prim/worlds`). A directory may hold a `worlds.json`:
 ##   [{"id": "r3", "name": "Rock R3", "file": "r3.glb", "detail": "125k tris", "hide": ["Node"], "shader_params": {"k": 0.0}}, ...]
 ## `hide` and `shader_params` make a variant of one file (PrimWorld.apply_options). Without a manifest every .glb or
 ## .gltf in the directory is listed by its file name. An entry that is skipped (its file is missing, it resolves outside
@@ -14,6 +15,7 @@ extends RefCounted
 const DEFAULT := {"id": "greybox", "name": "Greybox (default)", "path": "res://room/greybox.glb", "detail": "plain room, the shipped default"}
 const VoicePanel := preload("res://ui/voice_panel.gd")
 const WorldState := preload("res://world/world_state.gd")
+const Paths := preload("res://ui/paths.gd")
 
 ## What the last `entries()` call skipped, one plain sentence each.
 static var last_warnings: Array = []
@@ -76,6 +78,9 @@ static func default_dirs() -> Array:
 	var env := OS.get_environment("PRIM_WORLDS_DIR")
 	if env != "":
 		dirs.append(env)
+	var lib := Paths.worlds_dir()
+	if lib != "":
+		dirs.append(lib) # the default library, ahead of the legacy folder (a duplicate id is skipped, the first wins)
 	var cfg := VoicePanel.default_settings_path().get_base_dir()
 	if cfg != "" and cfg != "user:":
 		dirs.append(cfg.path_join("worlds"))
