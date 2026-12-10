@@ -1,0 +1,86 @@
+[
+  {
+    "name": "linux, no XDG variables: the home defaults",
+    "os": "linux",
+    "env": {"HOME": "/h/u"},
+    "want": {
+      "data_home": "/h/u/.local/share",
+      "avatars_dir": "/h/u/.local/share/prim/avatars",
+      "worlds_dir": "/h/u/.local/share/prim/worlds",
+      "cache_home": "/h/u/.cache/prim",
+      "avatar_cache_dir": "/h/u/.cache/prim/avatars/blobs"
+    }
+  },
+  {
+    "name": "linux, XDG variables win",
+    "os": "linux",
+    "env": {"HOME": "/h/u", "XDG_DATA_HOME": "/x/data", "XDG_CACHE_HOME": "/x/cache"},
+    "want": {
+      "data_home": "/x/data",
+      "avatars_dir": "/x/data/prim/avatars",
+      "worlds_dir": "/x/data/prim/worlds",
+      "cache_home": "/x/cache/prim",
+      "avatar_cache_dir": "/x/cache/prim/avatars/blobs"
+    }
+  },
+  {
+    "name": "linux, an empty XDG variable counts as unset",
+    "os": "linux",
+    "env": {"HOME": "/h/u", "XDG_DATA_HOME": "", "XDG_CACHE_HOME": ""},
+    "want": {
+      "data_home": "/h/u/.local/share",
+      "avatars_dir": "/h/u/.local/share/prim/avatars",
+      "worlds_dir": "/h/u/.local/share/prim/worlds",
+      "cache_home": "/h/u/.cache/prim",
+      "avatar_cache_dir": "/h/u/.cache/prim/avatars/blobs"
+    }
+  },
+  {
+    "name": "linux, no home at all: nothing is invented",
+    "os": "linux",
+    "env": {},
+    "want": {"data_home": "", "avatars_dir": "", "worlds_dir": "", "cache_home": "", "avatar_cache_dir": ""}
+  },
+  {
+    "name": "windows, LOCALAPPDATA",
+    "os": "windows",
+    "env": {"LOCALAPPDATA": "C:\\Users\\u\\AppData\\Local", "USERPROFILE": "C:\\Users\\u"},
+    "want": {
+      "data_home": "C:/Users/u/AppData/Local",
+      "avatars_dir": "C:/Users/u/AppData/Local/prim/avatars",
+      "worlds_dir": "C:/Users/u/AppData/Local/prim/worlds",
+      "cache_home": "C:/Users/u/AppData/Local/prim/cache",
+      "avatar_cache_dir": "C:/Users/u/AppData/Local/prim/cache/avatars/blobs"
+    }
+  },
+  {
+    "name": "windows, no LOCALAPPDATA: USERPROFILE is the home",
+    "os": "windows",
+    "env": {"USERPROFILE": "C:\\Users\\u"},
+    "want": {
+      "data_home": "C:/Users/u/AppData/Local",
+      "avatars_dir": "C:/Users/u/AppData/Local/prim/avatars",
+      "worlds_dir": "C:/Users/u/AppData/Local/prim/worlds",
+      "cache_home": "C:/Users/u/AppData/Local/prim/cache",
+      "avatar_cache_dir": "C:/Users/u/AppData/Local/prim/cache/avatars/blobs"
+    }
+  },
+  {
+    "name": "windows, XDG variables still win (tests and overrides)",
+    "os": "windows",
+    "env": {"LOCALAPPDATA": "C:\\Users\\u\\AppData\\Local", "XDG_DATA_HOME": "D:\\scratch\\data", "XDG_CACHE_HOME": "D:\\scratch\\cache"},
+    "want": {
+      "data_home": "D:/scratch/data",
+      "avatars_dir": "D:/scratch/data/prim/avatars",
+      "worlds_dir": "D:/scratch/data/prim/worlds",
+      "cache_home": "D:/scratch/cache/prim",
+      "avatar_cache_dir": "D:/scratch/cache/prim/avatars/blobs"
+    }
+  },
+  {
+    "name": "windows, nothing set",
+    "os": "windows",
+    "env": {},
+    "want": {"data_home": "", "avatars_dir": "", "worlds_dir": "", "cache_home": "", "avatar_cache_dir": ""}
+  }
+]

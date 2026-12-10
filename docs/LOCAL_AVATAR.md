@@ -6,6 +6,14 @@ or private avatars stay on your machine, never in the tree, a bundle or a packag
     PRIM_AVATAR=/path/to/avatar-folder-or-file.vrm  prim ...        # or {"path": "..."} in local_avatar.json
     PRIM_AVATAR_REMOTE=same                                          # builds with a debug native library only: draw the other windows' members with it
 
+With nothing set, Prim uses its default avatars folder, created empty (with a README.txt) the first time it starts:
+`$XDG_DATA_HOME/prim/avatars` (default `~/.local/share/prim/avatars`) on Linux, `%LOCALAPPDATA%\prim\avatars` on Windows.
+Drop a VRM there (one folder per avatar when it has sidecar files) and it shows up on the Avatars page; "Open folder" on
+that page opens it in the file manager, and the page shows its path. The order is `$PRIM_AVATAR`, then `local_avatar.json`,
+then this folder. Worlds work the same way in `.../prim/worlds` (also listed: `$PRIM_WORLDS_DIR` and the older
+`<config>/prim/worlds`). Downloaded avatars will be cached under `$XDG_CACHE_HOME/prim/avatars/blobs`
+(`%LOCALAPPDATA%\prim\cache\avatars\blobs` on Windows), tagged with a `CACHEDIR.TAG`.
+
 The path is a `.vrm` file, a folder holding one, or (for the menu's Avatars page) a folder of avatars. Optional files beside the VRM:
 
 - `<name>.prim.json` (or `prim.json`): the lilToon material sidecar from the avatar exporter. With it the avatar gets

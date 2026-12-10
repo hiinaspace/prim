@@ -108,6 +108,7 @@ func _start_fps_log() -> void:
 
 func _ready() -> void:
 	_parse_args()
+	_first_run_library()
 	PrimEvents.emit("spawn", JSON.stringify({"what": "godot", "xr": want_xr}))
 	_start_fps_log()
 	_setup_camera()
@@ -280,6 +281,15 @@ func _uid() -> String:
 	return "0"
 
 
+## First run: the avatars and worlds library folders exist (empty, with a README.txt each) so there is somewhere to drop files.
+## Not in a test run (any of the test flags): a test never creates anything under the real data directory.
+func _first_run_library() -> void:
+	for k in ["avatar-test", "world-test", "menu-test", "solo-test", "pose-test", "voice-test", "video-test", "drive", "test-dir", "report", "screenshot", "rt-socket"]:
+		if args.has(k):
+			return
+	preload("res://ui/paths.gd").ensure_library()
+
+
 func _parse_args() -> void:
 	var a := OS.get_cmdline_user_args()
 	var i := 0
@@ -402,6 +412,11 @@ func _on_world_changed() -> void:
 ## The menu's Worlds page asks these (ui/voice_panel.gd); the room view may be reloaded under it, so ask it fresh each time.
 func worlds_report() -> Dictionary:
 	return view.worlds_report() if view != null else {}
+
+
+## The Worlds page's "Open folder": the worlds library, made first when it is not there.
+func open_worlds_folder() -> int:
+	return preload("res://ui/paths.gd").open_folder(preload("res://ui/paths.gd").worlds_dir())
 
 
 ## In a room the choice is room state: it is sent, and this client switches (like everyone's) when the room says so. With no

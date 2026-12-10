@@ -31,6 +31,7 @@ const LocalAvatar := preload("res://avatar/local_avatar.gd")
 const Preview := preload("res://avatar/avatar_preview.gd")
 const BodyScript := preload("res://avatar/body.gd")
 const TestHook := preload("res://avatar/test_hook.gd")
+const Paths := preload("res://ui/paths.gd")
 
 signal changed
 signal worn(id: String)
@@ -158,6 +159,20 @@ func refresh() -> void:
 	changed.emit()
 
 
+## The folder the list is read from: the configured folder (the file's folder when a single .vrm is configured), else the default
+## library. What the page shows as text and what "Open folder" opens.
+func folder_path() -> String:
+	var p := Paths.expand(asked)
+	if p == "":
+		return Paths.avatars_dir()
+	return p.get_base_dir() if p.get_extension().to_lower() == "vrm" else p
+
+
+## "Open folder": the file manager shows the avatars folder (made first when it is not there).
+func open_folder() -> int:
+	return Paths.open_folder(folder_path())
+
+
 ## The Avatars page's data, in the shape prim-view's AvatarsInfo reads.
 func avatars_report() -> Dictionary:
 	var out := []
@@ -167,7 +182,7 @@ func avatars_report() -> Dictionary:
 	var s := status
 	if s == "" and selected != "" and states.get(selected, "") == "failed":
 		s = "Could not load: %s." % str(reasons.get(selected, "the loader refused it")).trim_suffix(".")
-	return {"entries": out, "selected": selected, "worn": worn_id, "status": s, "hint": hint}
+	return {"entries": out, "selected": selected, "worn": worn_id, "status": s, "hint": hint, "folder": Paths.display(folder_path())}
 
 
 # ---- the page opening and closing ------------------------------------------------------------

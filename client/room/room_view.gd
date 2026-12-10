@@ -12,6 +12,7 @@ const ScaleMarks := preload("res://world/scale_marks.gd")
 const Body := preload("res://avatar/body.gd")
 const Switcher := preload("res://world/world_switcher.gd")
 const Catalog := preload("res://world/world_catalog.gd")
+const Paths := preload("res://ui/paths.gd")
 const MOVED_NOTICE_MS := 10000
 const WORLD_FILE := "res://room/greybox.glb"
 
@@ -108,7 +109,7 @@ func worlds_report() -> Dictionary:
 	if status == "":
 		status = room_notice()
 	return {"current": switcher.current_id, "loading": switcher.loading_id if loading else "",
-		"status": status, "entries": list}
+		"status": status, "entries": list, "folder": Paths.display(Paths.worlds_dir())}
 
 
 ## The one place that owns the room's notes on the Worlds page. Each is worked out from the condition that makes it true,

@@ -398,6 +398,7 @@ fn worlds_info(current: &str, loading: &str, status: &str) -> WorldsInfo {
         current: current.into(),
         loading: loading.into(),
         status: status.into(),
+        folder: "/data/prim/worlds".into(),
     }
 }
 
@@ -644,10 +645,54 @@ fn more_worlds_than_rows_page() {
     }
     r.worlds = Some(w);
     let t0 = tree(&r, &at_tab(Tab::Worlds, 0));
-    assert_eq!(t0.pages, 2);
-    assert!(t0.find("world.pick.w5").is_some() && t0.find("world.pick.w6").is_none());
+    assert_eq!(t0.pages, 2); // 10 entries, 8 a page (the last row is the folder row)
+    assert!(t0.find("world.pick.w4").is_some() && t0.find("world.pick.w5").is_none());
     let t1 = tree(&r, &at_tab(Tab::Worlds, 1));
-    assert!(t1.find("world.pick.w6").is_some() && t1.find("world.pick.greybox").is_none());
+    assert!(t1.find("world.pick.w5").is_some() && t1.find("world.pick.greybox").is_none());
+    assert!(t0.find("worlds.open_folder").is_some() && t1.find("worlds.open_folder").is_some());
+    assert_eq!(t0.find("worlds.open_folder").unwrap().rect, t1.find("worlds.open_folder").unwrap().rect);
+}
+
+#[test]
+fn the_worlds_page_shows_its_folder_and_open_folder_asks_for_it() {
+    let mut r = in_room(1);
+    r.worlds = Some(worlds_info("greybox", "", ""));
+    let t = tree(&r, &at_tab(Tab::Worlds, 0));
+    assert_eq!(t.find("worlds.folder").unwrap().text, "/data/prim/worlds");
+    assert!(t.find("worlds.open_folder").unwrap().enabled);
+    assert_eq!(node(&t, "voice.page").children.len(), ROWS);
+    let (_, out) = update(at_tab(Tab::Worlds, 0), &r, Event::Activate { id: "worlds.open_folder".into() });
+    assert_eq!(out, vec![Intent::WorldsOpenFolder]);
+    // the intent's wire name is the one the client reads
+    assert_eq!(serde_json::to_value(&Intent::WorldsOpenFolder).unwrap()["t"], "worlds_open_folder");
+    // a fresh install has only the default world: the page is still there to reach the folder
+    let mut only = worlds_info("greybox", "", "");
+    only.entries.truncate(1);
+    r.worlds = Some(only);
+    assert!(tree(&r, &UiState::default()).find("tab.worlds").is_some());
+    // a client with no folder to show keeps the tab hidden when there is nothing else to pick
+    let mut none = worlds_info("greybox", "", "");
+    none.entries.truncate(1);
+    none.folder = String::new();
+    r.worlds = Some(none);
+    assert!(tree(&r, &UiState::default()).find("tab.worlds").is_none());
+}
+
+#[test]
+fn the_avatars_page_shows_its_folder_and_open_folder_asks_for_it() {
+    let mut r = in_room(1);
+    r.avatars = Some(avatars_info("", "default", "", ""));
+    let t = tree(&r, &at_tab(Tab::Avatars, 0));
+    assert_eq!(t.find("avatars.folder").unwrap().text, "/data/prim/avatars");
+    assert!(t.find("avatars.open_folder").unwrap().enabled);
+    let (_, out) = update(at_tab(Tab::Avatars, 0), &r, Event::Activate { id: "avatars.open_folder".into() });
+    assert_eq!(out, vec![Intent::AvatarsOpenFolder]);
+    assert_eq!(serde_json::to_value(&Intent::AvatarsOpenFolder).unwrap()["t"], "avatars_open_folder");
+    let mut none = avatars_info("", "default", "", "");
+    none.folder = String::new();
+    r.avatars = Some(none);
+    let t = tree(&r, &at_tab(Tab::Avatars, 0));
+    assert!(!t.find("avatars.open_folder").unwrap().enabled);
 }
 
 fn avatars_info(selected: &str, worn: &str, state: &str, status: &str) -> AvatarsInfo {
@@ -662,6 +707,7 @@ fn avatars_info(selected: &str, worn: &str, state: &str, status: &str) -> Avatar
         worn: worn.into(),
         status: status.into(),
         hint: String::new(),
+        folder: "/data/prim/avatars".into(),
     }
 }
 
@@ -739,13 +785,13 @@ fn the_avatars_page_shows_the_hint_and_keeps_every_rectangle_in_place() {
     let t = tree(&r, &at_tab(Tab::Avatars, 0));
     assert_eq!(t.find("avatar.hint").unwrap().text, "No avatars found. Put one folder per avatar (or a .vrm file) in the folder PRIM_AVATAR names.");
     assert_eq!(node(&t, "voice.page").children.len(), ROWS);
-    // the hint row and the wear row sit in the last two slots whatever the list holds
+    // the hint row, the folder row and the wear row sit in the last slots whatever the list holds
     let full = {
         let mut r2 = in_room(1);
         r2.avatars = Some(avatars_info("mine", "default", "ready", ""));
         tree(&r2, &at_tab(Tab::Avatars, 0))
     };
-    for id in ["avatar.hint", "avatar.wear", "notice.action", "tab.avatars", "avatar.pick.default"] {
+    for id in ["avatar.hint", "avatars.open_folder", "avatars.folder", "avatar.wear", "notice.action", "tab.avatars", "avatar.pick.default"] {
         assert_eq!(t.find(id).unwrap().rect, full.find(id).unwrap().rect, "{id} moved");
     }
 }
@@ -759,10 +805,11 @@ fn more_avatars_than_rows_page_and_wear_stays_on_every_page() {
     }
     r.avatars = Some(a);
     let t0 = tree(&r, &at_tab(Tab::Avatars, 0));
-    assert_eq!(t0.pages, 2); // 12 entries, 7 a page
-    assert!(t0.find("avatar.pick.a3").is_some() && t0.find("avatar.pick.a4").is_none());
+    assert_eq!(t0.pages, 2); // 12 entries, 6 a page (the last three rows are the hint, the folder and Wear)
+    assert!(t0.find("avatar.pick.a2").is_some() && t0.find("avatar.pick.a3").is_none());
     let t1 = tree(&r, &at_tab(Tab::Avatars, 1));
-    assert!(t1.find("avatar.pick.a4").is_some() && t1.find("avatar.pick.default").is_none());
+    assert!(t1.find("avatar.pick.a3").is_some() && t1.find("avatar.pick.default").is_none());
+    assert_eq!(t0.find("avatars.open_folder").unwrap().rect, t1.find("avatars.open_folder").unwrap().rect);
     assert!(t1.find("avatar.wear").is_some());
     assert_eq!(node(&t1, "voice.page").children.len(), ROWS);
     assert_eq!(t0.find("avatar.wear").unwrap().rect, t1.find("avatar.wear").unwrap().rect);
