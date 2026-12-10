@@ -23,7 +23,7 @@ from fit_runner import fresh_out, die_with  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 ap = argparse.ArgumentParser()
-ap.add_argument("--fault", choices=["fit-no-flip", "no-wrist-path"])
+ap.add_argument("--fault", choices=["fit-no-flip", "no-wrist-path", "mirror-msaa-off", "mirror-no-oblique", "mirror-no-flip", "mirror-srgb-twice", "mirror-upside-down", "mirror-override-noop", "mirror-env-frozen", "mirror-symmetric-projection", "mirror-light-scale", "mirror-ui-visible", "mirror-swap-eyes", "mirror-scale-3d", "mirror-early-eyes", "mirror-stale-eye", "mirror-fallback-env"])
 ap.add_argument("--godot")
 ap.add_argument("--bundle", default=str(ROOT))
 ap.add_argument("--out", default=None)
@@ -70,7 +70,7 @@ def private_env():
     # text need a font setup, which on nix is a store path, not the profile). XDG_DATA_DIRS and XDG_CONFIG_DIRS are NOT kept: they
     # name the caller's real profile (icon themes, portals, desktop entries); sway and Mesa need neither, so both point at scratch.
     # Mesa itself is found through VK_DRIVER_FILES below, not through any search path.
-    e = {k: os.environ[k] for k in ("PATH", "LANG", "LC_ALL", "TZ", "SSL_CERT_FILE", "FONTCONFIG_FILE", "FONTCONFIG_PATH") if k in os.environ}
+    e = {k: os.environ[k] for k in ("PATH", "LANG", "LC_ALL", "TZ", "SSL_CERT_FILE", "FONTCONFIG_FILE", "FONTCONFIG_PATH", "LD_LIBRARY_PATH") if k in os.environ}
     e.update(HOME=str(h), XDG_CONFIG_HOME=str(RT / "cfg"), XDG_DATA_HOME=str(RT / "data"), XDG_STATE_HOME=str(RT / "state"), XDG_CACHE_HOME=str(RT / "cache"), XDG_CONFIG_DIRS=str(RT / "cfg"), XDG_DATA_DIRS=str(RT / "data"),
              DBUS_SESSION_BUS_ADDRESS=f"unix:path={RT}/no-bus", PULSE_CLIENTCONFIG=str(RT / "cfg/pulse/client.conf"), PULSE_SERVER="unix:/nonexistent-prim-fit",
              ALSA_CONFIG_PATH=str(RT / "asound.conf"), XDG_RUNTIME_DIR=str(RT / "run"))
@@ -144,13 +144,14 @@ def main():
         wl = display(env)
         genv = dict(penv)
         genv["WAYLAND_DISPLAY"] = wl
-        genv["PRIM_FAULT"] = a.fault if a.fault == "fit-no-flip" else ""
+        genv["XR_RUNTIME_JSON"] = "/nonexistent"
+        genv["PRIM_FAULT"] = a.fault if a.fault and a.fault != "no-wrist-path" else ""
         if a.fault != "no-wrist-path":
             genv["PRIM_FIT_WRIST_PATH"] = str(RT / "fit-wrist.json")  # the scenario edits and resets offsets: only ever a scratch file
         p = spawn("godot", [godot_bin(), "--display-driver", "wayland", "--audio-driver", "Dummy", "--path", BUNDLE / "client", "--xr-mode", "off",
                             "--max-fps", "30", "--resolution", "1280x720", "--", "--desktop", "--name", "fitshots", "--no-publish", "--avatar-test", "fit",
                             "--test-dir", OUT], genv)
-        end = time.time() + 600
+        end = time.time() + 1800
         while p.poll() is None and time.time() < end:
             if (OUT / "fit.report.json").exists():  # written last: the client is only quitting
                 try:
@@ -167,9 +168,17 @@ def main():
                     p.kill()
                 print("FAIL the scenario refused to run without a scratch wrist-settings path (as it must); see godot.log")
                 return 2
+            if glog.exists() and "Failed to load script" in glog.read_text(errors="replace"):
+                p.terminate()  # a script of the scenario does not parse: nothing will run, do not wait it out
+                try:
+                    p.wait(10)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+                print("FAIL a script did not parse; see godot.log")
+                return 2
             time.sleep(0.5)
         if p.poll() is None:
-            print("FAIL godot did not finish in 600 s; see godot.log")
+            print("FAIL godot did not finish in 1800 s; see godot.log")
             return 2
         rep = OUT / "fit.report.json"
         if not rep.exists():

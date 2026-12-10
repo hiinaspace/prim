@@ -30,6 +30,7 @@ const RED := Color(0.95, 0.25, 0.22)
 const WHITE := Color(1, 1, 1)
 const TEX_PX := 128
 const Drift := preload("res://ui/hud_drift.gd")
+const Body := preload("res://avatar/body.gd")
 
 static var _tex := {}
 ## The clocks the drift reads (seams for tests): the wall clock once, when the icon is put on the
@@ -148,6 +149,7 @@ func setup_head(camera: Node3D) -> void:
 	_head.position = HEAD_OFFSET
 	_head.visible = false
 	_head.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	_head.layers = Body.NO_MIRROR # a hint for the player, not in a mirror
 	camera.add_child(_head)
 	_icon.visible = false
 	# In the headset this node is not in the tree (only the icon is), so the drift rides the frame signal.

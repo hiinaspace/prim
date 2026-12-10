@@ -20,9 +20,12 @@ extends SceneTree
 ##              to defaults; peers' datagram follows the offset and is still 248 bytes on 0xA701
 ##   errors     finite; with a reachable pose the hand bone is within 5 cm of its target
 ##   untracked  a hand with no pose reports untracked and zeros, never NaN
-##   mirror     off until asked; then a quad on its own layer facing the player, 1.5 m ahead and upright; a camera behind
-##              it that draws the third-person body and not the first-person one nor the quad; a flipped U;
-##              the avatar's right hand lands on the right of the mirror; the whole body is in frame; off again
+##   mirror     off until asked, and then nothing exists; then a 1.2 x 2.0 m glass on its own layer facing the player, 1.5 m
+##              ahead, upright and standing on the floor; per-eye views that draw the third-person body and not the first-
+##              person one nor the glass, MSAA, linear HDR; the reflection maths (the reflected camera, the override
+##              projection: the picture of the reflected scene flipped in x; the oblique near plane at the glass keeps what
+##              is in front of it and clips what is behind); views run only while the glass can be seen; off again frees them
+##              (the pictures themselves are tools/test-fit-shots.py --suite mirror)
 ##   overlay    off until asked; nine triads on the local layers at the pose nodes and the avatar bones
 ##   probe      off by default (no log); the flag file is written and removed; with trackers scripted the log says
 ##              what the tracker says
@@ -177,7 +180,7 @@ func _run() -> void:
 	fit.wrist.height_cm = lb.avatar_eye_height() * 100.0
 	fit.wrist.height_set = true
 	cam.position.y = lb.avatar_eye_height()
-	_check("lazy: an untouched session has exactly two extra tracking nodes (the shipped source's, one per hand) and none of the overlay or mirror", fit._pose_nodes.size() == 2 and fit._pose_nodes["left"].size() == 1 and fit._pose_nodes["left"].has("grip") and fit.overlay_root == null and fit.mirror_viewport == null and origin.get_child_count() == 1 + 2 + 2, {"n": origin.get_child_count()})
+	_check("lazy: an untouched session has exactly two extra tracking nodes (the shipped source's, one per hand) and none of the overlay or mirror", fit._pose_nodes.size() == 2 and fit._pose_nodes["left"].size() == 1 and fit._pose_nodes["left"].has("grip") and fit.overlay_root == null and fit.mirror_root == null and origin.get_child_count() == 1 + 2 + 2, {"n": origin.get_child_count()})
 	await _frames(60)
 	_check("the local body is wearing the avatar and posed", lb.body != null and lb.body.ready_pose, {})
 	if lb.body == null:
@@ -784,39 +787,113 @@ func _mirror_checks() -> void:
 	var stand := Vector3(head.origin.x, 0.0, head.origin.z)
 	fit.set_mirror(true)
 	await _frames(3)
-	_check("mirror: on", fit.mirror_on and fit.mirror_root != null and fit.mirror_root.visible and fit.info()["mirror"], {})
-	var q: MeshInstance3D = fit.mirror_quad
-	var c: Camera3D = fit.mirror_camera
-	var vp: SubViewport = fit.mirror_viewport
-	_check("mirror: the quad is on its own layer, which the player's camera draws and the mirror camera does not",
+	var m = fit.mirror_root
+	_check("mirror: on", fit.mirror_on and m != null and m.visible and m.is_active() and fit.info()["mirror"], {})
+	m.update_views()
+	var q: MeshInstance3D = m.quad
+	var c: Camera3D = m.views[0]["cam"]
+	var vp: SubViewport = m.views[0]["vp"]
+	_check("mirror: the glass is on its own layer, which the player's camera draws and the mirror camera does not",
 		q.layers == FitDebug.FIT_MIRROR and (rig.camera.cull_mask & FitDebug.FIT_MIRROR) != 0 and (c.cull_mask & FitDebug.FIT_MIRROR) == 0, {"layers": q.layers, "cam": c.cull_mask})
 	_check("mirror: that layer is none of the body's, the room's or other people's",
 		(FitDebug.FIT_MIRROR & (Body.LOCAL_FIRST | Body.LOCAL_THIRD | Body.REMOTE | 1)) == 0, {})
 	_check("mirror: the camera draws the whole third-person body and the room, not the first-person variant",
 		(c.cull_mask & Body.LOCAL_THIRD) != 0 and (c.cull_mask & Body.LOCAL_FIRST) == 0 and (c.cull_mask & 1) != 0, {"mask": c.cull_mask})
-	var ms: float = fit.mirror_scale() # the mirror follows the avatar's size (round 3): the same picture for a short avatar as for a tall one
+	var ms: float = fit.mirror_avatar_scale() # the mirror follows the avatar's size (round 3): the same picture for a short avatar as for a tall one
 	_check("mirror: it is the avatar's eye height over 1.6 m big (%.3f)" % (lb.avatar_eye_height() / 1.6), absf(ms - clampf(lb.avatar_eye_height() / 1.6, 0.25, 4.0)) < 0.001, {"ms": ms})
 	var want_pos := stand + fwd * FitDebug.MIRROR_DIST * ms + Vector3(0, FitDebug.MIRROR_CENTER_Y * ms, 0)
-	_check("mirror: the quad is 1.5 m (x its scale) ahead of where the player stood, at a sensible height", q.global_position.distance_to(want_pos) < 0.001, {"pos": q.global_position, "want": want_pos})
-	_check("mirror: the quad is upright and faces the player", q.global_transform.basis.z.dot(-fwd) > 0.999 and q.global_transform.basis.y.dot(Vector3.UP) > 0.999, {})
-	_check("mirror: the camera is behind the glass looking back at the player", (-c.global_transform.basis.z).dot(-fwd) > 0.999 and (c.global_position - want_pos).dot(fwd) > 1.0 * ms, {})
-	_check("mirror: a fixed, modest viewport that renders while on", vp.size == FitDebug.MIRROR_RES and vp.render_target_update_mode == SubViewport.UPDATE_ALWAYS and vp.size.x * vp.size.y <= 600 * 800, {"size": vp.size})
+	_check("mirror: the glass is 1.5 m (x its scale) ahead of where the player stood", m.global_position.distance_to(want_pos) < 0.001, {"pos": m.global_position, "want": want_pos})
+	_check("mirror: the glass is 1.2 x 2.0 m (x its scale), standing on the floor, upright and facing the player",
+		(q.mesh as QuadMesh).size.is_equal_approx(Vector2(1.2, 2.0) * ms) and m.size.is_equal_approx(Vector2(1.2, 2.0) * ms) and absf(m.global_position.y - ms) < 0.001 and m.global_transform.basis.z.dot(-fwd) > 0.999 and m.global_transform.basis.y.dot(Vector3.UP) > 0.999, {"size": (q.mesh as QuadMesh).size})
+	_check("mirror: one view on the desktop, the size of the window, MSAA, linear HDR, no 3D scaling",
+		m.views.size() == 1 and vp.size == Vector2i(get_root().get_visible_rect().size) and vp.msaa_3d != Viewport.MSAA_DISABLED and vp.use_hdr_2d and vp.scaling_3d_scale == 1.0 and not vp.use_xr, {"size": vp.size, "msaa": vp.msaa_3d})
+	_check("mirror: the views render while the glass can be seen", vp.render_target_update_mode == SubViewport.UPDATE_ALWAYS and m.visible_now, {"visible": m.visible_now})
 	var sh: String = (q.material_override as ShaderMaterial).shader.code
-	_check("mirror: the picture is flipped left to right", sh.contains("1.0 - UV.x"), {})
-	# the avatar's right hand is on the player's right: in the camera's image it is left of the head, and the flip puts that on the quad's right
-	var rh: Vector3 = lb.body.bone_global("RightHand").origin
-	var hd: Vector3 = lb.body.bone_global("Head").origin
-	var feet: Vector3 = stand
-	var p_rh := c.unproject_position(rh)
-	var p_hd := c.unproject_position(hd)
-	var p_ft := c.unproject_position(feet)
-	var w: float = vp.size.x
-	var u_rh := 1.0 - p_rh.x / w
-	var u_hd := 1.0 - p_hd.x / w
-	_check("mirror: my right hand shows on the right of the mirror (as a mirror would)", u_rh > u_hd, {"u_rh": u_rh, "u_head": u_hd})
-	_check("mirror: head, hand and feet are all inside the picture", _in(p_rh, vp.size) and _in(p_hd, vp.size) and _in(p_ft, vp.size), {"hand": p_rh, "head": p_hd, "feet": p_ft})
+	_check("mirror: the glass samples the eye's own pixel by SCREEN_UV, per eye by VIEW_INDEX, flipped back in x",
+		sh.contains("1.0 - SCREEN_UV.x") and sh.contains("VIEW_INDEX") and sh.contains("tex_left") and sh.contains("tex_right") and not sh.contains("source_color") and not sh.contains("pow("), {})
+	_check("mirror: Camera3D.override_projection exists (engine patch 0008) and is set", "override_projection" in c and not _proj_same(c.get("override_projection") as Projection, Projection(Vector4(), Vector4(), Vector4(), Vector4())), {})
+	_mirror_math(m)
+	_mirror_world_scale(m)
+	# the player looks away: the glass is behind them, nothing renders
+	var away := Transform3D(Basis(Vector3.UP, PI) * head.basis, head.origin)
+	m.apply_eyes([{"transform": away, "projection": rig.camera.get_camera_projection(), "size": vp.size}])
+	_check("mirror: with the glass out of sight the views stop rendering", vp.render_target_update_mode == SubViewport.UPDATE_DISABLED and not m.visible_now, {})
+	m.update_views()
+	# two eyes (as a headset gives): two views, each at its eye's size
+	var e0 := Transform3D(head.basis, head.origin + head.basis.x * -0.032)
+	var e1 := Transform3D(head.basis, head.origin + head.basis.x * 0.032)
+	var pr := Projection.create_frustum(-0.052, 0.041, -0.047, 0.058, 0.05, 200.0)
+	m.apply_eyes([{"transform": e0, "projection": pr, "size": Vector2i(640, 720)}, {"transform": e1, "projection": pr, "size": Vector2i(640, 720)}])
+	_check("mirror: two eyes make two views at the eye's size, each with its own reflected camera",
+		m.views.size() == 2 and (m.views[1]["vp"] as SubViewport).size == Vector2i(640, 720) and m.last.size() == 2 and not (m.last[0]["transform"] as Transform3D).origin.is_equal_approx((m.last[1]["transform"] as Transform3D).origin), {"views": m.views.size()})
+	var tl = (m.get_node("MirrorGlass").material_override as ShaderMaterial)
+	_check("mirror: each eye's texture is bound to its own sampler (eye 0 to the left sampler, eye 1 to the right)",
+		tl.get_shader_parameter("tex_left") == (m.views[0]["vp"] as SubViewport).get_texture() and tl.get_shader_parameter("tex_right") == (m.views[1]["vp"] as SubViewport).get_texture(), {})
+	fit.set_mirror_scale(0.3)
+	var lo: Vector2i = (m.views[0]["vp"] as SubViewport).size
+	var lo_tex: Vector2i = Vector2i((m.views[0]["vp"] as SubViewport).get_texture().get_size())
+	fit.set_mirror_scale(0.75)
+	var mid: Vector2i = (m.views[1]["vp"] as SubViewport).size
+	var mid_s3: float = (m.views[1]["vp"] as SubViewport).scaling_3d_scale
+	fit.set_mirror_scale(7.0)
+	_check("mirror: the resolution scale is 0.5 to 1.0 (clamped) and sets the viewport's own size, texture included (no 3D scaling)",
+		lo == Vector2i(320, 360) and lo_tex == lo and mid == Vector2i(480, 540) and mid_s3 == 1.0 and m.resolution_scale == 1.0 and (m.views[0]["vp"] as SubViewport).size == Vector2i(640, 720), {"lo": lo, "lo_tex": lo_tex, "mid": mid})
+	# each eye on its own: the first looks away from the glass, the second at it
+	m.apply_eyes([{"transform": away, "projection": pr, "size": Vector2i(640, 720)}, {"transform": e1, "projection": pr, "size": Vector2i(640, 720)}])
+	var cam0: Camera3D = m.views[0]["cam"]
+	var ov0 := cam0.get("override_projection") as Projection
+	_check("mirror: an eye that does not see the glass gets no render and no matrix while the other eye renders",
+		(m.views[0]["vp"] as SubViewport).render_target_update_mode == SubViewport.UPDATE_DISABLED and (m.views[1]["vp"] as SubViewport).render_target_update_mode == SubViewport.UPDATE_ALWAYS
+		and not m.last[0]["visible"] and m.last[1]["visible"] and _proj_same(ov0, Projection(Vector4(), Vector4(), Vector4(), Vector4())) and m.visible_now, {"last0": m.last[0].has("override")})
+	# the glass shows a neutral fill for the eye that does not render, never its stale texture
+	_check("mirror: a dead eye's live uniform is 0 (the glass shows the dark fill, not its stale texture), the live eye's is 1",
+		tl.get_shader_parameter("live_left") == 0.0 and tl.get_shader_parameter("live_right") == 1.0, {"left": tl.get_shader_parameter("live_left"), "right": tl.get_shader_parameter("live_right")})
+	# where the mirror updates: the located-views signal where the renderer has none of its own thread, else frame_pre_draw
+	var MP = m.get_script()
+	_check("mirror: update point: signal when the engine has it and no render thread; frame_pre_draw without the signal, with a render thread (desktop keeps drawing)",
+		MP.update_point(true, false, m.fault) == &"frame_views_located" and MP.update_point(false, false, m.fault) == &"frame_pre_draw" and MP.update_point(true, true, m.fault) == &"frame_pre_draw" and MP.update_point(false, true, m.fault) == &"frame_pre_draw", {})
+	# the eye on the glass plane, almost on it, and a normal distance
+	var gp: Vector3 = m.global_position
+	var gn: Vector3 = m.plane_normal()
+	var seen := []
+	var sane := true
+	for d in [0.0, 0.01, 0.5]:
+		var ex := Transform3D(Basis.looking_at(-gn, Vector3.UP), gp + gn * d)
+		m.apply_eyes([{"transform": ex, "projection": pr, "size": Vector2i(640, 720)}])
+		var ov := cam0.get("override_projection") as Projection
+		var zero := _proj_same(ov, Projection(Vector4(), Vector4(), Vector4(), Vector4()))
+		sane = sane and (zero or (is_finite(ov.determinant()) and absf(ov.determinant()) > 1e-12))
+		seen.append(m.last[0]["visible"])
+	_check("mirror: an eye on the glass plane or within 2 cm of it renders nothing; at 0.5 m it renders; no singular projection reaches the engine",
+		seen == [false, false, true] and sane, {"seen": seen, "sane": sane})
+	# the clip plane is the glass, 4 mm into the room: a point 2 mm out is clipped, 1 cm out is kept, 1 cm behind is clipped
+	var ex2 := Transform3D(Basis.looking_at(-gn, Vector3.UP), gp + gn * 1.5)
+	m.apply_eyes([{"transform": ex2, "projection": pr, "size": Vector2i(640, 720)}])
+	var inv2: Transform3D = (m.last[0]["transform"] as Transform3D).affine_inverse()
+	var ov2: Projection = m.last[0]["override"]
+	var zs := []
+	for d in [0.002, 0.01, -0.01]:
+		zs.append(_ndc_z(ov2, inv2, gp + gn * d))
+	_check("mirror: the clip plane sits 4 mm into the room: 2 mm out is clipped, 1 cm out is kept, 1 cm behind is clipped",
+		zs[0] < -1.0 and zs[1] > -1.0 and zs[2] < -1.0, {"z": zs})
+	# a hidden mirror renders nothing
+	m.visible = false
+	m.apply_eyes([{"transform": ex2, "projection": pr, "size": Vector2i(640, 720)}])
+	var hidden_ok: bool = (m.views[0]["vp"] as SubViewport).render_target_update_mode == SubViewport.UPDATE_DISABLED and not m.visible_now
+	m.visible = true
+	m.apply_eyes([{"transform": ex2, "projection": pr, "size": Vector2i(640, 720)}])
+	_check("mirror: a hidden mirror (or one in a hidden branch) renders nothing, and renders again when shown", hidden_ok and (m.views[0]["vp"] as SubViewport).render_target_update_mode == SubViewport.UPDATE_ALWAYS, {})
+	# the layer policy: avatars and the room; never the first-person body, the menu, keyboard, lasers, dots, HUD or status text
+	var ui_files_ok := true
+	for f in ["res://ui/vr_menu.gd", "res://ui/vr_keyboard.gd", "res://ui/mute_hud.gd", "res://room/room_view.gd"]:
+		ui_files_ok = ui_files_ok and FileAccess.get_file_as_string(f).contains("Body.NO_MIRROR")
+	_check("mirror: the layer policy: the mirror draws neither the first-person body nor the overlay layer (menu, keyboard, lasers, dots, HUD, status text), the player's camera draws the overlay layer, and those nodes are on it",
+		(cam0.cull_mask & (Body.LOCAL_FIRST | Body.NO_MIRROR)) == 0 and (rig.camera.cull_mask & Body.NO_MIRROR) != 0 and (Body.NO_MIRROR & (Body.LOCAL_FIRST | Body.LOCAL_THIRD | Body.REMOTE | FitDebug.FIT_MIRROR | 1)) == 0 and ui_files_ok, {"mask": cam0.cull_mask})
 	fit.set_mirror(false)
-	_check("mirror: off again: hidden and not rendering", not fit.mirror_root.visible and vp.render_target_update_mode == SubViewport.UPDATE_DISABLED and not fit.info()["mirror"], {})
+	await _frames(2)
+	_check("mirror: off again: no views, no cameras, no viewports, nothing hooked to the frame",
+		m.views.is_empty() and not m.is_active() and m.find_children("*", "Camera3D", true, false).is_empty() and m.find_children("*", "SubViewport", true, false).is_empty() and m.quad == null
+		and not m.updates_connected() and not fit.info()["mirror"], {})
 	# the player walked away and turned: switching it on again puts it in front of them where they are now
 	origin.transform = Transform3D(Basis(Vector3.UP, deg_to_rad(-70.0)), Vector3(2.0, 0.0, 1.0))
 	await _frames(5)
@@ -826,10 +903,77 @@ func _mirror_checks() -> void:
 	fwd = fwd.normalized()
 	fit.set_mirror(true)
 	await _frames(2)
-	_check("mirror: on again, it is placed in front of the player where they now stand", q.global_position.distance_to(Vector3(head.origin.x, 0, head.origin.z) + fwd * 1.5 * ms + Vector3(0, 1.0 * ms, 0)) < 0.001, {})
+	_check("mirror: on again, it is placed in front of the player where they now stand", fit.mirror_root.global_position.distance_to(Vector3(head.origin.x, 0, head.origin.z) + fwd * 1.5 * ms + Vector3(0, 1.0 * ms, 0)) < 0.001, {})
 	fit.set_mirror(false)
 	origin.transform = origin_tf
 	await _frames(5)
+
+
+## The reflection maths, with no renderer: for an eye (asymmetric frustum, off-axis) and a tilted glass, the override
+## projection through the reflected camera lands every point where the eye's own projection of the reflected point
+## lands, flipped in x; the near plane is the glass.
+func _proj_same(a: Projection, b: Projection) -> bool:
+	return a.x.is_equal_approx(b.x) and a.y.is_equal_approx(b.y) and a.z.is_equal_approx(b.z) and a.w.is_equal_approx(b.w)
+
+
+func _mirror_math(m) -> void:
+	var MP := preload("res://avatar/mirror_planar.gd")
+	var oblique: bool = m.fault != "mirror-no-oblique"
+	var p := Vector3(0.3, 1.0, -1.5)
+	var n := (Basis(Vector3.UP, deg_to_rad(25.0)) * Basis(Vector3.RIGHT, deg_to_rad(-8.0)) * Vector3(0, 0, 1)).normalized()
+	var eye_pos := p + n * 1.6 + Vector3(0.25, 0.4, 0.1)
+	var eye := Transform3D(Basis.looking_at((p - eye_pos).normalized(), Vector3.UP) * Basis(Vector3.FORWARD, deg_to_rad(20.0)), eye_pos) # rolled 20 degrees
+	var proj := Projection.create_frustum(-0.052, 0.041, -0.047, 0.058, 0.05, 200.0)
+	var rv: Dictionary = MP.reflected_view(eye, proj, p, n, 1.0, oblique)
+	var xf: Transform3D = rv["transform"]
+	var ov: Projection = rv["override"]
+	_check("mirror maths: the reflected camera is a proper rotation, as far behind the glass as the eye is in front",
+		absf(xf.basis.determinant() - 1.0) < 1e-4 and xf.basis.is_conformal() and absf((xf.origin - p).dot(n) + (eye.origin - p).dot(n)) < 1e-4, {"det": xf.basis.determinant()})
+	var worst := 0.0
+	var inv := xf.affine_inverse()
+	var einv := eye.affine_inverse()
+	for pt in [Vector3(0.1, 1.2, -1.0), Vector3(0.6, 0.7, -0.3), Vector3(-0.2, 1.9, -0.6), Vector3(0.9, 0.3, 0.2), Vector3(0.0, 1.0, 1.0)]:
+		var a: Vector4 = ov * Vector4((inv * pt).x, (inv * pt).y, (inv * pt).z, 1.0)
+		var r: Vector3 = MP.reflect_point(pt, p, n)
+		var er: Vector3 = einv * r
+		var b: Vector4 = proj * Vector4(er.x, er.y, er.z, 1.0)
+		worst = maxf(worst, maxf(absf(a.x / a.w + b.x / b.w), absf(a.y / a.w - b.y / b.w)))
+	_check("mirror maths: every point lands at the eye's own projection of its reflection, flipped in x (error < 1e-4 of the screen)", worst < 1e-4, {"worst": worst})
+	var dir := (p - xf.origin).normalized()
+	var zk := _ndc_z(ov, inv, p + dir * 0.03)
+	var zc := _ndc_z(ov, inv, p - dir * 0.03)
+	_check("mirror maths: oblique near plane: a point 3 cm in front of the glass is kept, one 3 cm behind it is clipped",
+		zk > -1.0 and zk < 1.0 and zc < -1.0, {"kept": zk, "behind": zc})
+
+
+## World scale k != 1 (an avatar bigger or smaller than 1.6 m): the runtime hands the mirror eye poses already scaled by k, so the eye
+## separation is in world units and the reflected pair keeps it exactly (a rigid reflection); the glass is a plain node, not under the
+## XROrigin3D's tracked space, so k never scales its size; the 2 cm clearance and the 4 mm plane offset are world metres, as the glass is.
+func _mirror_world_scale(m) -> void:
+	var MP := preload("res://avatar/mirror_planar.gd")
+	var k0: float = origin.world_scale
+	var pr := Projection.create_frustum(-0.052, 0.041, -0.047, 0.058, 0.05, 200.0)
+	var p := Vector3(0.0, 1.0, -1.5)
+	var n := Vector3(0, 0, 1)
+	var worst := 0.0
+	var scale_dev := 0.0
+	for k in [0.5, 1.0, 2.5]:
+		origin.world_scale = k
+		var base := Vector3(0.0, 1.6 * k, 0.0)
+		var eye0 := Transform3D(Basis.IDENTITY, base + Vector3(-0.032 * k, 0, 0))
+		var eye1 := Transform3D(Basis.IDENTITY, base + Vector3(0.032 * k, 0, 0))
+		var r0: Dictionary = MP.reflected_view(eye0, pr, p, n, 1.0)
+		var r1: Dictionary = MP.reflected_view(eye1, pr, p, n, 1.0)
+		worst = maxf(worst, absf(((r0["transform"] as Transform3D).origin - (r1["transform"] as Transform3D).origin).length() - 0.064 * k))
+		scale_dev = maxf(scale_dev, (m.global_transform.basis.get_scale() - Vector3.ONE).length())
+	origin.world_scale = k0
+	_check("mirror: at world scale 0.5, 1 and 2.5 the reflected eye pair keeps the eye separation (error %.1e m) and the glass node keeps scale 1 (deviation %.1e)" % [worst, scale_dev], worst < 1e-5 and scale_dev < 1e-5, {"worst": worst, "scale": scale_dev})
+
+
+func _ndc_z(ov: Projection, inv: Transform3D, pt: Vector3) -> float:
+	var v: Vector3 = inv * pt
+	var a: Vector4 = ov * Vector4(v.x, v.y, v.z, 1.0)
+	return a.z / a.w
 
 
 func _in(p: Vector2, size: Vector2i) -> bool:

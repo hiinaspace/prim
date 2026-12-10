@@ -691,24 +691,25 @@ func _mirror(report: Dictionary) -> void:
 	await _frames(30)
 	fit.set_mirror(true)
 	await _frames(3)
-	var tall: Vector2 = (fit.mirror_quad.mesh as QuadMesh).size
-	var tall_cam: Vector3 = fit.mirror_camera.global_position
+	var tall: Vector2 = fit.mirror_root.size
+	var tall_glass: Vector3 = fit.mirror_root.global_position
 	_wear(1.2 / 1.37) # swapped while the mirror is open
 	await _frames(3)
-	var short: Vector2 = (fit.mirror_quad.mesh as QuadMesh).size
-	var m: float = fit.mirror_scale()
-	var glass: Vector3 = fit.mirror_quad.global_position
+	var short: Vector2 = fit.mirror_root.size
+	var m: float = fit.mirror_avatar_scale()
+	var glass: Vector3 = fit.mirror_root.global_position
+	var quad_size: Vector2 = (fit.mirror_root.quad.mesh as QuadMesh).size
 	var head: Vector3 = rig.camera.global_position
 	var flat := Vector3(glass.x - head.x, 0, glass.z - head.z).length()
-	_check("mirror: swapping the avatar while it is open resizes the quad to the new one (%.2f x %.2f, was %.2f x %.2f)" % [short.x, short.y, tall.x, tall.y], short.distance_to(fit.MIRROR_SIZE * m) < 0.001 and short.y < tall.y - 0.2, {"short": short, "tall": tall, "m": m})
-	_check("mirror: and puts the glass the new avatar's distance in front (%.2f m) and its camera behind it" % (fit.MIRROR_DIST * m), absf(flat - fit.MIRROR_DIST * m) < 0.02 and fit.mirror_camera.global_position.distance_to(tall_cam) > 0.1, {"flat": flat, "want": fit.MIRROR_DIST * m})
+	_check("mirror: swapping the avatar while it is open resizes the glass to the new one (%.2f x %.2f, was %.2f x %.2f)" % [short.x, short.y, tall.x, tall.y], short.distance_to(fit.MIRROR_SIZE * m) < 0.001 and quad_size.distance_to(short) < 0.001 and short.y < tall.y - 0.2, {"short": short, "tall": tall, "m": m})
+	_check("mirror: and puts the glass the new avatar's distance in front (%.2f m) and its height" % (fit.MIRROR_DIST * m), absf(flat - fit.MIRROR_DIST * m) < 0.02 and absf(glass.y - fit.MIRROR_CENTER_Y * m) < 0.01 and glass.distance_to(tall_glass) > 0.1, {"flat": flat, "want": fit.MIRROR_DIST * m})
 	# a new height (k changes) while it is open: re-placed too (the player's spot), and not left behind
-	var before: Vector3 = fit.mirror_quad.global_position
+	var before: Vector3 = fit.mirror_root.global_position
 	head_real = Vector3(0, 1.7, 0)
 	origin.position += Vector3(1.0, 0, 0) # the player walked; the next change re-places it where they stand
 	fit.wrist.set_height_cm(185.0)
 	await _frames(4)
-	_check("mirror: a change of height (k) while it is open re-places the glass where the player stands", fit.mirror_quad.global_position.distance_to(before) > 0.3, {"before": before, "after": fit.mirror_quad.global_position})
+	_check("mirror: a change of height (k) while it is open re-places the glass where the player stands", fit.mirror_root.global_position.distance_to(before) > 0.3, {"before": before, "after": fit.mirror_root.global_position})
 	origin.position -= Vector3(1.0, 0, 0)
 	fit.set_mirror(false)
 	fit.wrist.set_height_cm(170.0)

@@ -9,6 +9,7 @@ extends Node3D
 
 const PrimWorld := preload("res://world/prim_world.gd")
 const ScaleMarks := preload("res://world/scale_marks.gd")
+const Body := preload("res://avatar/body.gd")
 const Switcher := preload("res://world/world_switcher.gd")
 const Catalog := preload("res://world/world_catalog.gd")
 const MOVED_NOTICE_MS := 10000
@@ -48,6 +49,7 @@ func setup(m, desktop: bool, in_room := false) -> void:
 	board.font_size = 56
 	board.outline_size = 12
 	board.no_depth_test = true
+	board.layers = Body.NO_MIRROR # the status text is for the player, not for a mirror
 	add_child(board)
 	switcher.install_initial(Catalog.DEFAULT, loaded)
 	if switcher.world != null:
@@ -213,6 +215,7 @@ func _update_badge() -> void:
 		_badge.outline_size = 14
 		_badge.no_depth_test = true
 		_badge.render_priority = 20
+		_badge.layers = Body.NO_MIRROR
 		_badge.modulate = Color(1, 0.92, 0.7)
 		_badge.position = Vector3(0, -0.3, -1.2)
 	if _badge.get_parent() != cam:
