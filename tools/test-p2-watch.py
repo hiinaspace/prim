@@ -14,11 +14,16 @@ SCENARIO
   late       B joins the room mid-play and lands on A's moment.
   eof        a range server resets the connection mid-stream: the clients reload at position and
              never show Finished early.
+  screen     one client alone, in the world named by --world: the block clock must be readable on the rendered
+             screen (a flat colour fails). --world WORLD.glb picks the room; none means the greybox.
+  end        one client alone plays the clip to its end and sits 20 s after it: median frame time after the
+             end must be within 20% of the median before playback (frames.jsonl, from `ft on`).
   av         drift, plus the audio tick recorded at each client's private null sink (reported only).
 FAULT (red-before-green: the matching scenario must exit non-zero)
   offset     drift/late: B plays 0.5 s (late: 1.0 s) ahead with the correction off
   droppause  propagate: both clients drop the pause request before it is sent
   truncate   eof: early-EOF handling off (every end of stream counts as finished)
+  endstall   end: the client sleeps 40 ms a frame once the film has ended (the shape of the reported stall)
 
 The tree it runs in (a checkout or an unpacked prim-try bundle) needs target/debug/prim and
 libprim_native.so, client/bin/linux with libmpv-zero staged (tools/stage-video.py) and an engine
@@ -254,6 +259,8 @@ class Rig:
                    XDG_STATE_HOME=str(self.rt / f"{who}-state"))
         env.pop("PRIM_SOCKET", None)
         env.pop("PRIM_EVENT_LOG", None)
+        if getattr(self.a, "world", None):
+            env["PRIM_WORLD"] = str(Path(self.a.world).resolve())
         if audio:
             env["PULSE_SINK"] = self.sink(who)
             env.setdefault("PULSE_SERVER", f"unix:/run/user/{os.getuid()}/pulse/native")
@@ -562,6 +569,66 @@ def sc_eof(rig, srv, a):
     return res
 
 
+def sc_screen(rig, srv, a):
+    """The screen shows the picture: decode the block clock from crops of the rendered screen."""
+    url = srv.url()
+    rig.cmd("a", f"load {url}")
+    ok = rig.wait_for("loaded", lambda: rig.last("a").get("state") == "ready" and rig.last("a").get("src") == url, 60)
+    rig.cmd("a", "play")
+    ok = ok and rig.wait_for("playing", lambda: not rig.last("a").get("paused", True) and rig.last("a").get("pos", 0) > 2, 40)
+    rig.cmd("a", "menu off")
+    time.sleep(1.0)
+    rig.cmd("a", "cap 150")
+    time.sleep(6)
+    rig.cmd("a", "cap off")
+    time.sleep(1.5)
+    rows = decode_caps(rig, "a")
+    good = [r for r in rows if r["ok"]]
+    frames = sorted({r["frame"] for r in good})
+    res = {"world": a.world or "greybox", "playing": ok, "crops": len(rows), "decoded": len(good), "distinct_frames": len(frames),
+           "first_frame": frames[0] if frames else None, "last_frame": frames[-1] if frames else None}
+    res["pass"] = bool(ok and len(rows) >= 10 and len(good) >= 0.8 * len(rows) and len(frames) >= 30)
+    return res
+
+
+def _median(xs):
+    xs = sorted(xs)
+    return xs[len(xs) // 2] if xs else None
+
+
+def sc_end(rig, srv, a):
+    """Frame times before playback, during it, and for 20 s after the film ends."""
+    url = srv.url()
+    rig.cmd("a", f"load {url}")
+    ok = rig.wait_for("loaded", lambda: rig.last("a").get("state") == "ready" and rig.last("a").get("src") == url, 60)
+    rig.cmd("a", "menu off")
+    time.sleep(1.0)
+    rig.cmd("a", "ft on")
+    time.sleep(8)
+    t_play = rig.cmd("a", "play")
+    ended = rig.wait_for("ended", lambda: rig.last("a").get("state") == "ended" or (rig.last("a").get("view") or {}).get("finished"), a.seconds + 40)
+    t_end = time.time()
+    time.sleep(22)
+    rig.cmd("a", "ft off")
+    time.sleep(1)
+    fr = []
+    for line in open(rig.out / "a" / "frames.jsonl"):
+        try:
+            fr.append(json.loads(line))
+        except json.JSONDecodeError:
+            pass
+    before = [us for t, us in fr if t < t_play]
+    during = [us for t, us in fr if t_play + 1 <= t < t_end - 1]
+    after = [us for t, us in fr if t_end + 2 <= t < t_end + 22]
+    mb, md, ma = _median(before), _median(during), _median(after)
+    res = {"loaded": ok, "ended": ended, "frames": {"before": len(before), "during": len(during), "after": len(after)},
+           "median_ms": {"before": mb and mb / 1000, "during": md and md / 1000, "after": ma and ma / 1000},
+           "p95_after_ms": sorted(after)[int(len(after) * 0.95)] / 1000 if after else None,
+           "after_over_before": (ma / mb) if mb and ma else None}
+    res["pass"] = bool(ok and ended and mb and ma and len(before) > 100 and len(after) > 100 and ma <= 1.2 * mb)
+    return res
+
+
 def tone_dropouts(rig, who, t0, t1):
     """Dropouts in the steady 600 Hz tone of the block-clock video (made with --tone) at WHO's sink
     between unix t0 and t1: runs where the tone's 2 ms envelope falls below 40% of its median."""
@@ -732,11 +799,12 @@ def main():
     for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
         signal.signal(sig, lambda *_: sys.exit(130))
     ap = argparse.ArgumentParser()
-    ap.add_argument("scenario", choices=["drift", "propagate", "late", "eof", "av", "unfocus", "covered"])
+    ap.add_argument("scenario", choices=["drift", "propagate", "late", "eof", "av", "unfocus", "covered", "screen", "end"])
     ap.add_argument("--throttle", default="hidden", help="unfocus: hidden (window on an off-screen workspace) or fpsN (engine frame cap N)")
     ap.add_argument("--peer", choices=["none", "seek", "pause"], default="none", help="unfocus, stall-a: B (the authority) seeks or pauses while A is stalled")
     ap.add_argument("--window", type=int, default=60, help="unfocus: seconds throttled")
-    ap.add_argument("--fault", choices=["offset", "droppause", "truncate", "nocorrect", "stale"])
+    ap.add_argument("--fault", choices=["offset", "droppause", "truncate", "nocorrect", "stale", "endstall"])
+    ap.add_argument("--world", help="screen/end: a PRIM_world .glb to load instead of the greybox")
     ap.add_argument("--bundle", default=str(ROOT))
     ap.add_argument("--out", default=None)
     ap.add_argument("--display", choices=["sway", "current"], default="sway")
@@ -760,7 +828,7 @@ def main():
     rec = []
     try:
         rig.daemon_a()
-        if a.scenario != "late":
+        if a.scenario not in ("late", "screen", "end"):
             rig.daemon_b()
         fault_a = ""
         fault_b = ""
@@ -772,13 +840,15 @@ def main():
             fault_a = "stale_sample"
         if a.fault == "droppause":
             fault_a = fault_b = "ignore_pause"
+        if a.fault == "endstall":
+            fault_a = "end_stall"
         if a.fault == "truncate":
             fault_a = fault_b = "truncate_off"
         audio = a.scenario in ("av", "unfocus")
         rig.client("a", fault=fault_a, audio=audio)
-        if a.scenario != "late":
+        if a.scenario not in ("late", "screen", "end"):
             rig.client("b", fault=fault_b, audio=audio)
-        want = ("a",) if a.scenario == "late" else ("a", "b")
+        want = ("a",) if a.scenario in ("late", "screen", "end") else ("a", "b")
         if not rig.wait_for("clients up", lambda: all(rig.last(w).get("view", {}).get("clock_ready") is not None for w in want), 90):
             sys.exit("clients did not come up; see " + str(rig.out))
         if audio:
@@ -788,7 +858,7 @@ def main():
                                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
             time.sleep(2)
         res = {"drift": sc_drift, "av": lambda r, s, x: sc_drift(r, s, x, audio=True), "propagate": sc_propagate,
-               "late": sc_late, "eof": sc_eof, "unfocus": sc_unfocus}[a.scenario](rig, srv, a)
+               "late": sc_late, "screen": sc_screen, "end": sc_end, "eof": sc_eof, "unfocus": sc_unfocus}[a.scenario](rig, srv, a)
         for r in rec:
             r.send_signal(signal.SIGTERM)
         for r in rec:
