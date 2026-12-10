@@ -19,3 +19,18 @@ Stills (room ~4 m, close 0.5 m, mid) through the real Godot client on the GPU ho
 - v3_turing: Gray-Scott reaction-diffusion run in an xatlas atlas of an offset wall overlay; alpha-cut
   albedo + normal + emissive maps (3 x 2048^2); magenta glow.
 - v4_fronds: L-system pinnate fronds with a fiddlehead crozier, three orders of pinnae/pinnules; blue glow.
+
+## Pass 2 (2026-12-10)
+
+Substrate: the whole R3 cave is rendered (grey rock, floor, screen), ornament is built only on the part of the left wall and ceiling that the
+seat in `common.py` (SEAT/LOOK) sees. Film frame on the screen is a cool grey-blue now, not orange.
+
+- v4b_fronds: 36 fronds in 9 clusters of mixed age (fiddlehead, half-unfurled, open; bi- and tripinnate), curved tapered ribbons, glow only on
+  midribs and tips, baked halo on the rock.
+- v3b_lichen: reaction-diffusion colonies on the rock faces (xatlas charts bound the growth), normal-mapped crust relief, pale grey-green,
+  thin teal growing edge and sparse cells only.
+- v5_combined: v3b with v4b clusters seeded in the lichen.
+
+    uv run worlds/grown-theater/vines_r1/build_vines.py --rock theater_r3_cave.glb --variety v4b|v3b|v5 --out OUT [--peak 0.14 for v3b, 0.3 and --gain 1.2 for v5, --gain 1.3 for v4b]
+
+`substrate_preview.py` builds the bare room for choosing the views. v1 and v2 are kept as pass-1 code only.

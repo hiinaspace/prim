@@ -65,3 +65,52 @@ def pick_close(surf, cands, rng, dist=0.5, tries=400):
             if clear_view(surf, cam, p):
                 return p, cam, n
     return None
+
+
+SEAT = np.array([-0.6, 1.1, 0.8])
+LOOK = np.array([-3.2, 2.5, -2.4])  # a seat in the room (eye height sitting), looking up and sideways at the left wall
+
+
+def seat_focus(surf, r, rng):
+    """Pass-2 views: "room" from the seat toward the ornament's centre, "close" 0.5 m from a dense spot, "mid" 1.6 m."""
+    pts = r["pts"]
+    c = np.median(pts, axis=0)
+    look = c + np.array([0.0, 0.2, 0.0])
+    foc = {"room": {"pos": SEAT.tolist(), "look": LOOK.tolist(), "fov": 72}, "center": c.tolist()}
+    cc = r.get("centres")
+    cands = (np.asarray(cc) if cc is not None and len(cc) else pts)
+    # prefer the cluster nearest the middle of the ornament that has a clear 0.5 m line of sight
+    order = np.argsort(np.linalg.norm(cands - c, axis=1))
+    got = None
+    for i in order:
+        got = pick_close(surf, cands[i][None] + rng.normal(0, 0.03, (6, 3)), rng, tries=6)
+        if got is not None:
+            break
+    if got is None:
+        got = pick_close(surf, pts, rng)
+    p, cam, _n = got
+    foc["close"] = {"pos": cam.tolist(), "look": (p + np.array([0, 0.04, 0])).tolist(), "fov": 70}
+    foc["mid"] = {"pos": (p + norm(cam - p) * 1.6).tolist(), "look": p.tolist(), "fov": 70}
+    return foc
+
+
+def seat_visible(surf, cone_deg=30.0, dmin=2.4, dmax=6.5):
+    """Mask over surf.pos of surface samples the seat sees near the middle of the room view: inside a cone around SEAT->LOOK, 2.4-6.5 m away,
+    facing the seat, with a clear line of sight."""
+    ax = norm(LOOK - SEAT)
+    v = surf.pos - SEAT
+    dist = np.linalg.norm(v, axis=1)
+    cosang = (v @ ax) / np.maximum(dist, 1e-9)
+    m = (cosang > np.cos(np.deg2rad(cone_deg))) & (dist > dmin) & (dist < dmax) & (np.sum(surf.nrm * -v, axis=1) / np.maximum(dist, 1e-9) > 0.15)
+    ids = np.nonzero(m)[0]
+    ok = np.zeros(len(m), bool)
+    for i in ids[:: max(1, len(ids) // 4000)]:
+        ok[i] = clear_view(surf, SEAT, surf.pos[i], n=20, margin=0.01)
+    # grow the verified samples to their neighbours
+    from scipy.spatial import cKDTree
+    vi = np.nonzero(ok)[0]
+    if len(vi):
+        t = cKDTree(surf.pos[vi])
+        d, _ = t.query(surf.pos[ids])
+        ok[ids[d < 0.08]] = True
+    return ok

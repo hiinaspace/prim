@@ -25,8 +25,8 @@ func _frame() -> ImageTexture:
 	var img := Image.create(1280, 720, false, Image.FORMAT_RGB8)
 	for y in 720:
 		var t := float(y) / 719.0
-		img.fill_rect(Rect2i(0, y, 1280, 1), Color(1.0, 0.55 + 0.3 * (1.0 - t), 0.18 + 0.25 * (1.0 - t)))
-	img.fill_rect(Rect2i(440, 170, 400, 380), Color(1.0, 0.95, 0.8))
+		img.fill_rect(Rect2i(0, y, 1280, 1), Color(0.50 + 0.12 * (1.0 - t), 0.58 + 0.12 * (1.0 - t), 0.70 + 0.10 * (1.0 - t)))
+	img.fill_rect(Rect2i(440, 170, 400, 380), Color(0.92, 0.95, 1.0))
 	return ImageTexture.create_from_image(img)
 
 
@@ -67,7 +67,7 @@ func _go() -> void:
 	env.ssao_intensity = 1.5
 	env.background_mode = Environment.BG_COLOR
 	env.background_color = Color(0.02, 0.02, 0.025)
-	env.ambient_light_energy = 0.08
+	env.ambient_light_energy = 0.12
 	env.tonemap_mode = Environment.TONE_MAPPER_FILMIC
 	for l in view.world.find_children("*", "DirectionalLight3D", true, false):
 		(l as DirectionalLight3D).light_energy = 0.0
@@ -76,7 +76,7 @@ func _go() -> void:
 	sm.albedo_color = Color(0.6, 0.6, 0.6)  # a dim film frame
 	var base_energy := al.light_energy if al else 0.0
 	if al:
-		al.light_energy = base_energy * 3.0
+		al.light_energy = base_energy * 6.0
 		al.area_texture = tex
 	var cam := Camera3D.new()
 	cam.cull_mask = 0xFFFFF & ~Body.LOCAL_FIRST
