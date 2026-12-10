@@ -170,7 +170,7 @@ def sample_path_emitters(P, N, glow, rgb, step=0.025, weight=1.0):
 
 
 # ---------------------------------------------------------------- baked light
-def bake_light(sec, emit, res=2048, R=0.55, lift=0.02, soft=0.05, gain=1.0):
+def bake_light(sec, emit, tex=None, res=2048, R=0.24, lift=0.010, soft=0.02, gain=1.0):
     """Static bounce of the vines' glow onto the rock's UV1 texels (the rock material's emissive texture).
     emit: (pos (m,3), nrm (m,3), rgb (m,3) linear). Cosine on both ends, 1/(d^2+soft^2), smooth window to R. Emitters are lifted
     `lift` along their normal (a vine is a small area source, not a point on the surface). No occlusion test (see report)."""
@@ -181,6 +181,13 @@ def bake_light(sec, emit, res=2048, R=0.55, lift=0.02, soft=0.05, gain=1.0):
     mask = rast["mask"]
     ys, xs = np.nonzero(mask)
     TP, TN = rast["pos"][ys, xs].astype(np.float64), rast["nrm"][ys, xs].astype(np.float64)
+    refl = np.ones(len(TP))
+    if tex is not None:  # receiver: the rock's high-res object-space normal, its albedo and its baked AO
+        nh = tex["nrm"][ys, xs].astype(np.float64) / 255.0 * 2 - 1
+        TN = norm(nh)
+        alb = (tex["alb"][ys, xs].astype(np.float64) / 255.0) ** 2.2
+        lum = alb @ np.array([0.3, 0.55, 0.15])
+        refl = np.clip((lum / max(lum.mean(), 1e-6)) ** 0.7, 0.35, 2.0) * (0.35 + 0.65 * tex["orm"][ys, xs, 0] / 255.0)
     EP, EN, EC = (np.asarray(a, np.float64) for a in emit)
     EPl = EP + EN * lift
     et = cKDTree(EPl)
@@ -200,14 +207,16 @@ def bake_light(sec, emit, res=2048, R=0.55, lift=0.02, soft=0.05, gain=1.0):
         w = ct * ce * win / (d ** 2 + soft ** 2)
         for c in range(3):
             out[s:s + CH, c] = np.bincount(i, weights=w * EC[j, c], minlength=len(tp))
-    out *= gain
+    out *= refl[:, None] * gain
     e = np.zeros((res, res, 3), np.float32)
     e[ys, xs] = out
     e = rb.dilate_uv_image(e, mask, radius_px=12)
     return e, mask
 
 
-def tonemap_bake(e, peak=0.6, knee=0.35):
-    """Linear emissive -> 0..1 with a soft shoulder so bright cores don't clip; `peak` is the maximum output."""
-    x = e / max(knee, 1e-6)
+def tonemap_bake(e, mask, peak=0.55, knee=0.5, gain=1.0):
+    """Linear emissive -> 0..1: normalise so the 99.7th percentile of lit texels is 1 (times gain), then a soft shoulder (`peak` = max output)."""
+    lum = e.max(-1)[mask]
+    ref = np.percentile(lum[lum > 0], 99.9) if (lum > 0).any() else 1.0
+    x = e / max(ref, 1e-9) * gain / max(knee, 1e-6) * 0.5
     return peak * (1 - np.exp(-x))

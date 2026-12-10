@@ -44,8 +44,8 @@ def main():
     if a.no_bake:
         emis = np.zeros((a.res, a.res, 3), np.float32)
     else:
-        e, mask = vl.bake_light(sec, r["emit"], res=a.res, gain=a.gain)
-        emis = vl.tonemap_bake(e, peak=a.peak)
+        e, mask = vl.bake_light(sec, r["emit"], tex={k: vl.img(rock["tex"][k]) for k in ("alb", "nrm", "orm")}, res=a.res)
+        emis = vl.tonemap_bake(e, mask, peak=a.peak, gain=a.gain)
         print(f"bake: {len(r['emit'][0])} emitters, max {e.max():.3f}, mean(masked) {e[mask].mean():.4f} ({time.time()-t0:.1f}s)")
     info = write_world(out / f"{a.variety}.glb", rock, sec, emis, parts, r["focus"], name=a.variety)
     info.update(r["stats"]); info["seconds"] = round(time.time() - t0, 1); info["emitters"] = int(len(r["emit"][0]))

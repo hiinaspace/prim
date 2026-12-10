@@ -6,14 +6,14 @@ tips end in 1 mm capillaries, tips carry small leaf buds and glow (growth fronts
 import numpy as np
 from scipy.spatial import cKDTree
 from vinelib import MeshBuf, norm, palette, sample_path_emitters
-from common import smooth_noise, pick_seeds, make_focus
+from common import smooth_noise, pick_seeds, make_focus, pick_close
 
-PAL = palette([(0, (0.02, 0.025, 0.02)), (0.5, (0.05, 0.07, 0.045)), (1, (0.12, 0.2, 0.14))],
-              [(0, (0, 0, 0)), (0.08, (0.01, 0.03, 0.02)), (0.5, (0.08, 0.5, 0.35)), (1, (0.35, 1.0, 0.75))])
+PAL = palette([(0, (0.035, 0.04, 0.03)), (0.45, (0.06, 0.08, 0.05)), (0.5, (0.07, 0.13, 0.08)), (1, (0.10, 0.22, 0.12))],
+              [(0, (0, 0, 0)), (0.2, (0.004, 0.02, 0.012)), (0.45, (0.03, 0.2, 0.12)), (0.5, (0.01, 0.06, 0.04)), (1, (0.3, 1.0, 0.7))])
 RGB = (0.25, 0.9, 0.65)
 
 
-def grow(surf, rng, seeds, dom_r, spacing, step=0.014, di=0.09, dk_mul=2.3, noise=None, max_it=400):
+def grow(surf, rng, seeds, dom_r, spacing, step=0.013, di=0.085, dk_mul=2.3, noise=None, max_it=400):
     A = []
     for s in seeds:
         r = dom_r * rng.uniform(0.8, 1.15)
@@ -81,7 +81,7 @@ def grow(surf, rng, seeds, dom_r, spacing, step=0.014, di=0.09, dk_mul=2.3, nois
     return np.array(N), np.array(Nn), np.array(par), len(A), int(alive.sum())
 
 
-def build(surf, seed=11, n_seeds=5, dom_r=0.6, spacing=0.04, leaf_prob=0.5):
+def build(surf, seed=11, n_seeds=6, dom_r=0.7, spacing=0.046, leaf_prob=0.5):
     rng = np.random.default_rng(seed)
     noise = smooth_noise(seed)
     # seeds: low-AO crevices on the wall / vault between 0.3 and 3.4 m, away from the cut edges
@@ -96,7 +96,7 @@ def build(surf, seed=11, n_seeds=5, dom_r=0.6, spacing=0.04, leaf_prob=0.5):
             ch[p].append(i)
     # radii: pipe model, bottom-up (children have larger indices than parents)
     r3 = np.zeros(n)
-    tip_r = 0.0009
+    tip_r = 0.0018
     dist_tip = np.full(n, 1e9)
     for i in range(n - 1, -1, -1):
         if not ch[i]:
@@ -106,8 +106,8 @@ def build(surf, seed=11, n_seeds=5, dom_r=0.6, spacing=0.04, leaf_prob=0.5):
             dist_tip[i] = min(dist_tip[c_] + np.linalg.norm(P[c_] - P[i]) for c_ in ch[i])
         if par[i] >= 0:
             r3[par[i]] += r3[i]
-    R = np.minimum(np.cbrt(r3), 0.0055)
-    glow = np.clip(0.06 + 0.94 * np.exp(-dist_tip / 0.07), 0, 1) * np.clip(1.4 - R / 0.003, 0.15, 1)
+    R = np.minimum(np.cbrt(r3), 0.010)
+    glow = np.clip(0.20 + 0.30 * np.exp(-dist_tip / 0.04), 0, 0.5)
     # paths: a branch continues through its thickest child; others start at the parent
     paths = []
     stack = [i for i in range(n) if par[i] < 0]
@@ -134,20 +134,20 @@ def build(surf, seed=11, n_seeds=5, dom_r=0.6, spacing=0.04, leaf_prob=0.5):
         if len(idx) > 6 and R[idx].max() < 0.0022:
             keep = np.arange(len(idx)); keep = keep[(keep % 2 == 0) | (keep == len(idx) - 1)]
             idx = idx[keep]
-        mb.path(P[idx], Nn[idx], R[idx], glow[idx], sink=0.35)
+        mb.path(P[idx], Nn[idx], R[idx], glow[idx], k=(1 if R[idx].max() < 0.0026 else (2 if R[idx].max() < 0.006 else 3)), sink=0.35)
         emit += sample_path_emitters(P[idx], Nn[idx], glow[idx], RGB, step=0.03)
         tip = idx[-1]
-        if not ch[tip] and len(p) > 5 and rng.random() < leaf_prob:
+        if not ch[tip] and len(p) > 5 and rng.random() < 0.9:
             d = norm(P[tip] - P[idx[-2]])
-            leaf_base.append(P[tip]); leaf_dir.append(d); leaf_n.append(Nn[tip]); leaf_u.append(1.0); leaf_len.append(rng.uniform(0.007, 0.013))
+            leaf_base.append(P[tip]); leaf_dir.append(d); leaf_n.append(Nn[tip]); leaf_u.append(1.0); leaf_len.append(rng.uniform(0.014, 0.022))
         # a few side leaves along thicker runs (alternate sides, phyllotaxis-ish spacing)
         if len(idx) > 8 and R[idx].mean() < 0.003:
-            for q in range(3, len(idx) - 2, 4):
-                if rng.random() < 0.55:
+            for q in range(3, len(idx) - 2, 3):
+                if rng.random() < 0.75:
                     t = norm(P[idx[q + 1]] - P[idx[q - 1]])
-                    side = norm(np.cross(Nn[idx[q]], t)) * (1 if (q // 4) % 2 else -1)
+                    side = norm(np.cross(Nn[idx[q]], t)) * (1 if (q // 3) % 2 else -1)
                     leaf_base.append(P[idx[q]]); leaf_dir.append(norm(t * 0.6 + side * 0.8)); leaf_n.append(Nn[idx[q]])
-                    leaf_u.append(0.75); leaf_len.append(rng.uniform(0.005, 0.009))
+                    leaf_u.append(0.85); leaf_len.append(rng.uniform(0.010, 0.016))
     if leaf_base:
         L = np.array(leaf_len)
         mb.leaf(np.array(leaf_base), np.array(leaf_dir), np.array(leaf_n), L, L * 0.45, np.array(leaf_u))
@@ -157,14 +157,13 @@ def build(surf, seed=11, n_seeds=5, dom_r=0.6, spacing=0.04, leaf_prob=0.5):
     ep = np.array([e[0] for e in emit]); en = np.array([e[1] for e in emit]); ec = np.array([e[2] for e in emit])
     thick = P[R > 0.002]
     focus = make_focus(P, Nn)
-    # close view on a dense, tippy spot
-    tips = P[dist_tip < 0.02]
-    if len(tips):
-        cc = tips.mean(0); i = int(np.argmin(np.linalg.norm(tips - cc, axis=1)))
-        q, qn = surf.project(tips[i][None])
-        focus["close"] = {"pos": (q[0] + qn[0] * 0.5).tolist(), "look": q[0].tolist(), "fov": 70}
-        focus["mid"] = {"pos": (q[0] + qn[0] * 1.6).tolist(), "look": q[0].tolist(), "fov": 70}
-    part = dict(name="Vines_venation", pos=pos, nrm=nrm, uv=uv, idx=idx, pal=PAL, emis_factor=(0.9, 0.9, 0.9), rough=0.55)
+    tips = P[dist_tip < 0.03]
+    pc = pick_close(surf, tips, rng) if len(tips) else None
+    if pc is not None:
+        p, cam, _pn = pc
+        focus["close"] = {"pos": cam.tolist(), "look": p.tolist(), "fov": 70}
+        focus["mid"] = {"pos": (p + norm(cam - p) * 1.6).tolist(), "look": p.tolist(), "fov": 70}
+    part = dict(name="Vines_venation", pos=pos, nrm=nrm, uv=uv, idx=idx, pal=PAL, emis_factor=(1.6, 1.6, 1.6), rough=0.55)
     stats = dict(nodes=int(n), attractors=int(na), left=int(left), paths=len(paths), tris=len(idx), leaves=len(leaf_base),
                  total_len_m=float(np.sum(np.linalg.norm(P[par[par >= 0]] - P[par >= 0], axis=1))) if (par >= 0).any() else 0.0)
     return dict(part=part, emit=(ep, en, ec), focus=focus, stats=stats, seeds=surf.pos[seeds])

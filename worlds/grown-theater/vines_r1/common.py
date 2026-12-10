@@ -40,3 +40,28 @@ def make_focus(points, normals):
     room_pos[0] = -0.4
     return {"room": {"pos": room_pos.tolist(), "look": [float(c[0]), float(min(max(c[1], 1.4), 3.2)), float(c[2])], "fov": 70},
             "close": {"pos": (fp + fn * 0.5).tolist(), "look": fp.tolist(), "fov": 70}, "mid": {"pos": (fp + fn * 1.6).tolist(), "look": fp.tolist(), "fov": 70}, "center": c.tolist()}
+
+
+def clear_view(surf, cam, target, n=24, margin=0.02):
+    """True when the straight line cam -> target stays outside the rock (signed distance to the nearest surface samples > margin)."""
+    ts = np.linspace(0.0, 0.92, n)[:, None]
+    pts = cam[None] + (target - cam)[None] * ts
+    q, nn = surf.project(pts, k=4)
+    return bool(np.all(np.sum((pts - q) * nn, axis=1) > margin))
+
+
+def pick_close(surf, cands, rng, dist=0.5, tries=400):
+    """A 0.5 m viewpoint on one of the candidate points (n,3) with an unobstructed line of sight; tilts off the normal if needed."""
+    best = None
+    ids = rng.permutation(len(cands))[:tries]
+    for i in ids:
+        p = cands[i]
+        q, nn = surf.project(p[None])
+        p, n = q[0], nn[0]
+        t = norm(np.cross(n, [0.0, 1.0, 0.0]))
+        for tilt in (0.0, 0.5, -0.5, 0.9, -0.9):
+            d = norm(n + t * tilt)
+            cam = p + d * dist
+            if clear_view(surf, cam, p):
+                return p, cam, n
+    return None

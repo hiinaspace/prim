@@ -39,10 +39,11 @@ func _snap(n: String) -> void:
 
 
 func _go() -> void:
-	var end := Time.get_ticks_msec() + 90000
-	while Time.get_ticks_msec() < end and not (app.view != null and app.view.placement.get("screen") != null):
+	# the default room is placed first; the --world file is swapped in once its thread finishes: wait for the swap (a node named TheaterRock)
+	var end := Time.get_ticks_msec() + 120000
+	while Time.get_ticks_msec() < end and not (app.view != null and app.view.placement.get("screen") != null and app.view.world != null and app.view.world.find_child("TheaterRock", true, false) != null):
 		await get_tree().process_frame
-	if app.view == null or app.view.placement.get("screen") == null:
+	if app.view == null or app.view.world == null or app.view.world.find_child("TheaterRock", true, false) == null:
 		print("vinestills: FAIL world not placed")
 		_done(1)
 		return
