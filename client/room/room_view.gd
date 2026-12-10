@@ -50,6 +50,7 @@ func setup(m, desktop: bool, in_room := false) -> void:
 	board.outline_size = 12
 	board.no_depth_test = true
 	board.layers = Body.NO_MIRROR # the status text is for the player, not for a mirror
+	board.visible = board_wanted() # a developer's board: off in the room unless PRIM_DEBUG_BOARD=1
 	add_child(board)
 	switcher.install_initial(Catalog.DEFAULT, loaded)
 	if switcher.world != null:
@@ -76,6 +77,12 @@ func setup(m, desktop: bool, in_room := false) -> void:
 		hud.add_theme_constant_override("outline_size", 6)
 		layer.add_child(hud)
 		add_child(layer)
+
+
+## The roster board over the screen is debug text (daemon state, member keys): shown only with PRIM_DEBUG_BOARD=1.
+## The same lines are on the desktop's top-left label and the menu's room page.
+static func board_wanted() -> bool:
+	return OS.get_environment("PRIM_DEBUG_BOARD") in ["1", "true"]
 
 
 func _adopt(p: Dictionary) -> void:

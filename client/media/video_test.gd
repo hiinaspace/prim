@@ -150,7 +150,7 @@ func _clean(show: bool) -> void:
 	main.menu.visible = show
 	main.avatars.visible = show
 	if main.view != null and main.view.get("board") != null:
-		main.view.board.visible = show
+		main.view.board.visible = show and main.view.board_wanted()
 	if main.view != null and main.view.get("hud") != null:
 		main.view.hud.visible = show
 

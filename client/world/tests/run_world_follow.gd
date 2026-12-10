@@ -67,6 +67,7 @@ func _run() -> void:
 	check("the saved choice survives installing the default world", Catalog.load_choice() == "x", Catalog.load_choice())
 	check("it applies when no room is open", await _until(func(): return v.switcher.current_id == "x"), v.switcher.current_id)
 	check("and is still saved", Catalog.load_choice() == "x")
+	check("the roster board over the screen is hidden by default", not (v.board as Label3D).visible)
 	v.queue_free()
 	await process_frame
 
