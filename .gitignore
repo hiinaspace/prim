@@ -19,3 +19,4 @@ launcher/**/obj/
 client/bin/windows/
 client/.godot/
 client/override.cfg
+worlds/grown-theater/workbench_out/
