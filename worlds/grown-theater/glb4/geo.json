@@ -1,0 +1,210 @@
+{
+ "shell": {
+  "rock_tris": 42353,
+  "rock_verts": 33649,
+  "floor_tris": 46,
+  "charts": 807,
+  "atlas": [
+   2048,
+   2048
+  ],
+  "utilization": 0.7379601001739502,
+  "texels_per_m": 61.9315185546875,
+  "area_m2": 577.7866643632734,
+  "facets": {
+   "tris": 42353,
+   "joint_tris": 38697,
+   "joint_tri_frac": 0.9136778976695866,
+   "area_m2": 577.7866643632734,
+   "joint_area_frac": 0.6612332302366033,
+   "per_set_tris": [
+    9669,
+    15847,
+    13181
+   ],
+   "other_tris": 3656,
+   "other_area_frac": 0.33876676976339665,
+   "horizontal_tris": 31
+  },
+  "planar_face_frac": 0.9136778976695866,
+  "shell_report": {
+   "mc": {
+    "tris": 1987468,
+    "joint_tris": 1135802,
+    "joint_tri_frac": 0.5714819056206188,
+    "area_m2": 678.4139196143976,
+    "joint_area_frac": 0.5363485291922849,
+    "per_set_tris": [
+     382015,
+     331783,
+     422004
+    ],
+    "other_tris": 851666,
+    "other_area_frac": 0.463651470807715,
+    "horizontal_tris": 248271
+   },
+   "snapped_mc": {
+    "tris": 1986818,
+    "joint_tris": 1161055,
+    "joint_tri_frac": 0.5843791429310586,
+    "area_m2": 680.8958836773795,
+    "joint_area_frac": 0.5470494195665837,
+    "per_set_tris": [
+     388178,
+     340991,
+     431886
+    ],
+    "other_tris": 825763,
+    "other_area_frac": 0.45295058043341635,
+    "horizontal_tris": 248394
+   },
+   "snap": {
+    "vertices": 993724,
+    "eligible": 618346,
+    "snapped1": 453654,
+    "snapped2": 127637,
+    "snapped3": 5492,
+    "rejected": 24221,
+    "flipped_after": 802
+   },
+   "final": {
+    "tris": 42399,
+    "joint_tris": 38697,
+    "joint_tri_frac": 0.912686619967452,
+    "area_m2": 683.2639438364017,
+    "joint_area_frac": 0.5591568908486653,
+    "per_set_tris": [
+     9669,
+     15847,
+     13181
+    ],
+    "other_tris": 3702,
+    "other_area_frac": 0.44084310915133473,
+    "horizontal_tris": 72
+   }
+  },
+  "rib_vertices_in_rock": 70,
+  "rib_vertices": 57571,
+  "rib_vertices_in_rock_gt3cm": 38
+ },
+ "ribs": {
+  "segments": 2952,
+  "tube_tris": 40520,
+  "blobs": 613,
+  "glow_blobs": 323,
+  "blob_tris": 15920,
+  "vmax": 66.47573855060149
+ },
+ "checks": {
+  "rib_nodes": 859,
+  "nodes_in_keepout_hull": 0,
+  "nodes_inside_rock(f>0)": 0,
+  "rib_vertices_inside_rock(f>0.02)": 41,
+  "node_clearance_to_rock_m(min,median,max)": [
+   0.12,
+   0.45,
+   1.09
+  ],
+  "radius_cm(min,max)": [
+   1.4,
+   7.3
+  ],
+  "roots": 12,
+  "rib_vertices_in_front_of_screen_outline(+0.15m)": {
+   "spawn": 0,
+   "left_seat": 0,
+   "right_seat": 0,
+   "back_centre": 0
+  }
+ },
+ "cameras": {
+  "corner": {
+   "pos": [
+    2.5,
+    1.7,
+    3.5
+   ],
+   "look": [
+    0.0,
+    1.5,
+    -4.0
+   ],
+   "fov": 75
+  },
+  "rock_close": {
+   "pos": [
+    -2.801,
+    1.389,
+    0.948
+   ],
+   "look": [
+    -3.272,
+    1.4,
+    0.781
+   ],
+   "fov": 70
+  },
+  "rib_close": {
+   "pos": [
+    -1.95,
+    3.126,
+    5.135
+   ],
+   "look": [
+    -1.622,
+    3.0,
+    5.491
+   ],
+   "fov": 70
+  }
+ },
+ "triangles": {
+  "floor": 46,
+  "rock": 42353,
+  "ribs": 56440,
+  "total": 98839
+ },
+ "joint_normals": [
+  [
+   -0.1523531098234248,
+   0.9876883405951378,
+   -0.035500306752965935
+  ],
+  [
+   0.5893331515822339,
+   0.6917942321176177,
+   0.4172615209373465
+  ],
+  [
+   -0.08608476869421527,
+   0.8458403160192688,
+   0.5264442728297907
+  ]
+ ],
+ "chamber": {
+  "seed": 202,
+  "w0": 4.0,
+  "wfan": 1.0,
+  "fan_pow": 1.4,
+  "curve": 0.9,
+  "H0": 3.6,
+  "Hback": 5.4,
+  "vault": 0.9,
+  "floor": "ramp",
+  "zr0": 2.0,
+  "ramp_rise": 0.0,
+  "amp": 0.85,
+  "warp": 0.5,
+  "ledge": 0.25,
+  "bias": 0.06,
+  "spacing": [
+   0.34,
+   0.6,
+   0.85
+  ],
+  "jitter": 0.4,
+  "chips": 26,
+  "tilt0": 9.0
+ },
+ "seconds": 66.8
+}

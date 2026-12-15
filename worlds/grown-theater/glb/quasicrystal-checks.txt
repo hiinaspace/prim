@@ -1,0 +1,13 @@
+  row_orthogonality_max_offdiag: 2.5851585790883854e-17
+  edge_len_min_max: (0.5, 0.5)
+  n_vertices: 6291
+  n_edges: 17520
+  degree_hist_interior: {4: 285, 5: 345, 6: 406, 7: 109, 8: 92, 9: 60, 10: 10, 12: 50}
+  distinct_vertex_stars_up_to_rotation: 9
+  top_star_fractions: [0.254, 0.219, 0.21, 0.08, 0.08, 0.068]
+  stars_closed_under_72deg_rotation: 0.995
+  stars_closed_under_generic_rotation_control: 0.0
+  max_translation_overlap_fraction(1.0=periodic): 0.875
+  bragg_kappa_rad_per_m: 25.0
+  S_at_peak_on_six_fivefold_axes: [0.1367, 0.1393, 0.1347, 0.14, 0.1392, 0.1356]
+  S_generic_directions_max: 0.0034

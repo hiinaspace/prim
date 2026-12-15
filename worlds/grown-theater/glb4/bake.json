@@ -1,0 +1,36 @@
+{
+ "rock_emissive_texel_frac": 0.05626524218410322,
+ "floor_strike": [
+  0.22693405026722327,
+  -0.9739101276962435
+ ],
+ "floor_rough_mean": 0.08553544290127583,
+ "floor_vein_frac": 0.025296688079833984,
+ "rib_emissive_frac": 0.15581798553466797,
+ "tiles": {
+  "rock08": {
+   "mean_albedo": 0.7135814045714145,
+   "max_tilt_deg": 46.68614334171695,
+   "cells": {
+    "crystal": 1000,
+    "druse": 234,
+    "grain": 17835,
+    "beds": 57
+   }
+  },
+  "rock05": {
+   "mean_albedo": 0.7132652614099042,
+   "max_tilt_deg": 46.68614334171695,
+   "cells": {
+    "crystal": 400,
+    "druse": 88,
+    "grain": 7007,
+    "beds": 36
+   }
+  },
+  "floor": {
+   "mean_albedo": 0.8457448963807934,
+   "max_tilt_deg": 48.94300695254329
+  }
+ }
+}

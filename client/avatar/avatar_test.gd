@@ -58,6 +58,11 @@ func run(main, m: String, d: String) -> void:
 		add_child(ls)
 		ls.run(app, d)
 
+	elif mode in ["worldstills", "worldstills3", "worldstills4", "worldstills5"]: # grown-theater stills harnesses (worlds/grown-theater)
+		var ws = load("res://world/tests/%s.gd" % mode.replace("worldstills", "world_stills")).new()
+		add_child(ws)
+		ws.run(main, d)
+
 
 func _check(n: String, ok: bool, detail := {}) -> bool:
 	checks.append({"name": n, "pass": ok, "detail": detail})
