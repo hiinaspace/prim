@@ -145,7 +145,7 @@ impl Cowatch {
     // ----- writing (authority) ------------------------------------------------------
 
     /// Write `q` as the next revision under this member's scope. Returns the revision.
-    fn write_queue(&mut self, mode: Mode, mut q: QueueRec, reply: Option<(Key, Control)>, retry: Option<QueueOp>, out: &mut Vec<Action>) -> u32 {
+    fn write_queue(&mut self, mode: Mode, mut q: QueueRec, reply: Option<(Key, Control)>, retry: Option<QueueOp>, out: &mut Vec<Action>) -> (u32, u64) {
         let rev = self.q_max_rev().saturating_add(1);
         q.rev = rev;
         self.q.last_written = rev;
@@ -162,7 +162,7 @@ impl Cowatch {
         let token = self.token();
         self.q.writes.insert(token, QWrite { scope, prev, rev, reply, retry });
         out.push(Action::Write { token, scope, name: NAME_QUEUE, value });
-        rev
+        (rev, token)
     }
 
     pub(super) fn on_queue_write_result(&mut self, now_us: u64, token: u64, ok: bool, out: &mut Vec<Action>) -> bool {
@@ -259,17 +259,12 @@ impl Cowatch {
                     // The playback record is written right after this one, at the next revision.
                     q.cur_rev = if q.cur != 0 { self.max_rev().saturating_add(1) } else { 0 };
                 }
-                let reply = (!local).then(|| (sender, answer(QueueStatus::Applied, 0, eff.created)));
                 let retry = local.then(|| op.clone());
-                let rev = self.write_queue(auth.mode, q, None, retry, out);
-                // The reply carries the revision the write took.
-                if let Some((to, mut c)) = reply {
-                    if let Control::QueueReply { rev: r, .. } = &mut c {
-                        *r = rev;
-                    }
-                    let token = *self.q.writes.keys().next_back().unwrap();
+                // The answer goes out once the daemon took the record: until then the edit may still be undone.
+                let (rev, token) = self.write_queue(auth.mode, q, None, retry, out);
+                if !local {
                     if let Some(w) = self.q.writes.get_mut(&token) {
-                        w.reply = Some((to, c));
+                        w.reply = Some((sender, answer(QueueStatus::Applied, rev, eff.created)));
                     }
                 }
                 if let Some((kind, source)) = eff.play {

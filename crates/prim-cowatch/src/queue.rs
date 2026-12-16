@@ -122,18 +122,12 @@ impl QueueRec {
         self.acks.iter().find(|a| a.0 == *sender).map(|a| a.1)
     }
 
-    fn ack(&mut self, sender: Key, req_id: u32) {
+    pub fn ack(&mut self, sender: Key, req_id: u32) {
         self.acks.retain(|a| a.0 != sender);
         self.acks.push((sender, req_id));
         while self.acks.len() > MAX_ACKS {
             self.acks.remove(0);
         }
-    }
-
-    /// Record that `req_id` of `sender` was seen and changed nothing (a refusal), so its retry is
-    /// answered the same way and nothing else runs twice.
-    pub fn note_seen(&mut self, sender: Key, req_id: u32) {
-        self.ack(sender, req_id);
     }
 
     /// The entry that follows the playing one when it ends or is skipped, or None when the queue

@@ -16,6 +16,11 @@ use crate::clock::Estimator;
 use crate::correct::{correct, target_position, Inputs, Params};
 use crate::wire::*;
 
+mod qmachine;
+pub use qmachine::{QueueView, NAME_QCAP};
+use qmachine::QState;
+use crate::queue::{QueueOp, QueueRec, Refusal, NAME_QUEUE};
+
 // ---------------------------------------------------------------------------
 // Inputs
 // ---------------------------------------------------------------------------
@@ -99,6 +104,8 @@ pub enum UserCommand {
     Toggle,
     SeekTo(f64),
     SeekBy(f64),
+    /// An edit of the shared queue (`crate::queue`).
+    Queue(QueueOp),
 }
 
 #[derive(Clone, Debug)]
@@ -126,6 +133,28 @@ pub enum Event {
     CapRemoved {
         writer: Key,
     },
+    /// A value of `room/queue` (`room: true`) or `member/<writer>/queue`.
+    Queue {
+        room: bool,
+        writer: Key,
+        value: Vec<u8>,
+    },
+    QueueRemoved {
+        room: bool,
+        writer: Option<Key>,
+    },
+    QueueReset {
+        room: bool,
+    },
+    /// `member/<writer>/cowqueue`: that member's player understands the shared queue.
+    QueueCap {
+        writer: Key,
+        value: Vec<u8>,
+    },
+    QueueCapRemoved {
+        writer: Key,
+    },
+    QueueCapsReset,
     /// A playback subscription restarted (`room/playback` if `room`, else
     /// `member/*/playback`); a full snapshot of values follows.
     PlaybackReset {
@@ -206,6 +235,10 @@ pub enum Notice {
     NoAuthority,
     /// An authority exists again.
     AuthorityFound,
+    /// The queue refused an edit of this member's (the record is untouched).
+    QueueRefused(Refusal),
+    /// An edit of the queue needs an authority that understands it; this room's does not (or there is none).
+    QueueUnavailable,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -318,6 +351,8 @@ pub struct View {
     pub reload_attempts: u32,
     pub failed: bool,
     pub request_pending: bool,
+    /// The authority understands queue requests (this member is it, or it published `cowqueue`).
+    pub queue_capable: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -371,6 +406,8 @@ pub struct Cowatch {
     in_flight: BTreeMap<u64, u32>,
     writes: BTreeMap<u64, WriteMeta>,
     last_from: BTreeMap<Key, (u32, ReplyStatus, u32)>,
+    /// The shared queue (`qmachine.rs`).
+    q: QState,
 
     next_probe_us: u64,
     burst_left: u8,
@@ -459,6 +496,7 @@ impl Cowatch {
             in_flight: BTreeMap::new(),
             writes: BTreeMap::new(),
             last_from: BTreeMap::new(),
+            q: QState { next_req: ((cfg.since_ms / 10) as u32 & 0x7fff_ffff).max(1), ..Default::default() },
             next_probe_us: now_us,
             burst_left: 0,
             player: None,
@@ -507,6 +545,8 @@ impl Cowatch {
             }
             .encode(),
         });
+        let tok = m.token();
+        out.push(Action::Write { token: tok, scope: WriteScope::Member, name: NAME_QCAP, value: vec![1] });
         m.reevaluate(now_us, &mut out);
         (m, out)
     }
@@ -514,6 +554,7 @@ impl Cowatch {
     /// Retract this player's capability (clean exit).
     pub fn stop(&mut self) -> Vec<Action> {
         let token = self.token();
+        let qtoken = self.token();
         vec![
             Action::Write {
                 token,
@@ -521,6 +562,7 @@ impl Cowatch {
                 name: NAME_CAP,
                 value: Vec::new(),
             },
+            Action::Write { token: qtoken, scope: WriteScope::Member, name: NAME_QCAP, value: Vec::new() },
             Action::Player(PlayerCmd::Stop),
         ]
     }
@@ -544,6 +586,7 @@ impl Cowatch {
             reload_attempts: self.reload_attempts,
             failed: self.failed,
             request_pending: self.pending.is_some(),
+            queue_capable: self.queue_capable(),
         }
     }
 
@@ -654,12 +697,43 @@ impl Cowatch {
                 }
                 self.reevaluate(now_us, &mut out);
             }
+            Event::Queue { room, writer, value } => {
+                if let Ok(q) = QueueRec::decode(&value) {
+                    self.store_queue(room, writer, q);
+                }
+            }
+            Event::QueueRemoved { room, writer } => self.drop_queue(room, writer),
+            Event::QueueReset { room } => {
+                if room {
+                    self.q.room = None;
+                } else {
+                    self.q.acting.clear();
+                }
+            }
+            Event::QueueCap { writer, value } => {
+                if value.first() == Some(&1) {
+                    self.q.caps.insert(writer);
+                }
+            }
+            Event::QueueCapRemoved { writer } => {
+                if writer != self.cfg.me {
+                    self.q.caps.remove(&writer);
+                }
+            }
+            Event::QueueCapsReset => {
+                let me = self.cfg.me;
+                self.q.caps.retain(|k| *k == me);
+            }
             Event::Message { from, payload } => self.on_message(now_us, from, &payload, &mut out),
             Event::Datagram { from, payload } => self.on_datagram(now_us, from, &payload, &mut out),
             Event::SendResult { token, outcome } => {
                 self.on_send_result(now_us, token, outcome, &mut out)
             }
-            Event::WriteResult { token, ok } => self.on_write_result(now_us, token, ok, &mut out),
+            Event::WriteResult { token, ok } => {
+                if !self.on_queue_write_result(now_us, token, ok, &mut out) {
+                    self.on_write_result(now_us, token, ok, &mut out)
+                }
+            }
             Event::Player(r) => self.on_player(now_us, r, &mut out),
             Event::Command(c) => {
                 if self.synced {
@@ -1009,8 +1083,16 @@ impl Cowatch {
         rev
     }
 
-    /// Apply a body as the authority.
+    /// Apply a body as the authority. A new source that is not the queue's playing entry takes the
+    /// queue off the screen: nothing of it plays now.
     fn apply_body(&mut self, now_us: u64, body: Body, out: &mut Vec<Action>) -> Option<u32> {
+        if let Some((kind, src)) = &body.source {
+            self.queue_detach_for(*kind, src, out);
+        }
+        self.apply_body_inner(now_us, body, out)
+    }
+
+    fn apply_body_inner(&mut self, now_us: u64, body: Body, out: &mut Vec<Action>) -> Option<u32> {
         let mode = self.auth?.mode;
         let cur = self.target(now_us).map(|(p, pa, _)| (p, pa));
         let base = self.effective().map(|(_, i)| i.clone());
@@ -1099,6 +1181,10 @@ impl Cowatch {
         let view = self.target(now_us).map(|(p, pa, _)| (p, pa));
         let dur = self.duration_s();
         let body = match c {
+            UserCommand::Queue(op) => {
+                self.queue_command(now_us, op, out);
+                return;
+            }
             UserCommand::Load { kind, source } => {
                 if source.is_empty() || source.len() > MAX_SOURCE || kind == SourceKind::None {
                     return;
@@ -1244,6 +1330,9 @@ impl Cowatch {
         outcome: SendOutcome,
         out: &mut Vec<Action>,
     ) {
+        if self.queue_on_send_result(now_us, token, outcome) {
+            return;
+        }
         let Some(req_id) = self.in_flight.remove(&token) else {
             return;
         };
@@ -1339,6 +1428,8 @@ impl Cowatch {
                 self.last_from.insert(from, (req_id, status, rev));
                 self.send_reply(from, req_id, status, rev, out);
             }
+            Control::QueueRequest { req_id, key, op } => self.on_queue_request(now_us, from, req_id, key, op, out),
+            Control::QueueReply { req_id, status, rev, .. } => self.on_queue_reply(now_us, from, req_id, status, rev, out),
             Control::Reply {
                 req_id,
                 status,
@@ -1544,6 +1635,7 @@ impl Cowatch {
         if clean {
             self.finished = true;
             out.push(Action::Notice(Notice::Finished));
+            self.queue_on_finished(now_us, out);
         } else {
             self.schedule_reload(now_us, r.position_s, out);
         }
@@ -1598,6 +1690,11 @@ impl Cowatch {
     fn run(&mut self, now_us: u64, out: &mut Vec<Action>) {
         // Blocks expire silently; re-derive the authority every pass.
         self.reevaluate(now_us, out);
+        if self.synced {
+            // Before `adopt`: an advance the last authority began is finished from its own queue
+            // record, not restated as a new revision of the film that just ended.
+            self.queue_maintain(now_us, out);
+        }
         self.adopt(now_us, out);
         self.sync_clock(now_us);
         // Retest blocked members now and then; a pong unblocks them.
@@ -1664,6 +1761,7 @@ impl Cowatch {
             }
         }
         self.pump_request(now_us, out);
+        self.queue_pump(now_us, out);
         if let Some((at, pos)) = self.reload_at {
             if now_us >= at {
                 let start = self.target(now_us).map_or(pos, |t| t.0);
