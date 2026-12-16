@@ -53,7 +53,7 @@ var last_now := {}
 var pn_dur_max_us := 0
 ## Faults for the oracles (PRIM_VIDEO_FAULT): "no_correction" turns the drift correction off,
 ## "offset:S" also seeks S seconds past every target (so this screen runs S early, uncorrected),
-## "ignore_pause" drops pause requests from this client before they reach the machine,
+## "ignore_load", "ignore_volume" and "no_ended" drop a load, a volume change and the `ended` signal (the video panel tests); "ignore_pause" drops pause requests from this client before they reach the machine,
 ## "truncate_off" treats every end of stream as a clean finish, "stale_sample" reports the
 ## position from mpv's frame-drained property queue instead of reading it at report time.
 var fault := OS.get_environment("PRIM_VIDEO_FAULT")
@@ -125,12 +125,14 @@ func _session_changed() -> void:
 # ---- person commands (the menu and the test driver call these) ----------------------
 
 func load_source(src: String) -> void:
-	if _blocked("Load"):
+	if _blocked("Load") or fault == "ignore_load":
 		return
 	cowatch.load_source(src)
 
 
 func toggle() -> void:
+	if fault == "ignore_pause" and not is_paused():
+		return # the fault drops a pause, from the toggle as well
 	if not _blocked("Play/Pause"):
 		cowatch.user_toggle()
 
@@ -192,7 +194,7 @@ func _media_bus() -> String:
 ## Media volume in percent (100 = as recorded), from the voice and audio menu.
 func set_media_volume(percent: float) -> void:
 	var i := AudioServer.get_bus_index("Media")
-	if i >= 0:
+	if i >= 0 and fault != "ignore_volume":
 		AudioServer.set_bus_volume_db(i, linear_to_db(maxf(percent, 0.0) / 100.0))
 
 
@@ -334,7 +336,7 @@ func _process(dt: float) -> void:
 		state = "buffering"
 	var dur: float = 0.0 if state == "loading" else float(st.get("duration", 0.0))
 	last_report = {"token": token, "state": state, "position": pos, "duration": dur, "paused": bool(st.get("paused", true))}
-	if state == "ended" and token != _ended_token and current_source != "":
+	if state == "ended" and token != _ended_token and current_source != "" and fault != "no_ended":
 		_ended_token = token
 		ended.emit(token, current_source)
 	cowatch.report(token, state, pos, dur, bool(st.get("paused", true)), sample_us)

@@ -62,6 +62,8 @@ var _vol
 var _last_ended_token := -1
 var _loaded_url := "" # the address this panel last asked the room to play
 var _loaded_at := 0
+var _token_before := -1 # the film's load counter when we asked
+var _loaded_token := -1 # the load counter our request became; -1 until the room has loaded it
 var _msg := ""
 var _msg_until := 0
 var _vol_pct := 100.0
@@ -111,12 +113,12 @@ class Icon:
 		var c := tone
 		if disabled:
 			c = Color(tone.r, tone.g, tone.b, 0.28)
-		var s := minf(size.x, size.y) * 0.5
+		var s := minf(size.x, size.y) * 0.42
 		var m := size / 2.0
 		_glyph(m, s, c)
 
 	func _glyph(m: Vector2, s: float, c: Color) -> void:
-		var w := maxf(s * 0.16, 3.0)
+		var w := maxf(s * 0.12, 3.0)
 		match kind:
 			"play":
 				draw_colored_polygon(PackedVector2Array([m + Vector2(-0.5, -0.8) * s, m + Vector2(0.85, 0) * s, m + Vector2(-0.5, 0.8) * s]), c)
@@ -139,12 +141,12 @@ class Icon:
 					draw_line(m + Vector2(0.4, -0.4) * s, m + Vector2(1.0, 0.4) * s, c, w)
 					draw_line(m + Vector2(1.0, -0.4) * s, m + Vector2(0.4, 0.4) * s, c, w)
 			"close":
-				draw_line(m + Vector2(-0.6, -0.6) * s, m + Vector2(0.6, 0.6) * s, c, w * 1.3)
-				draw_line(m + Vector2(0.6, -0.6) * s, m + Vector2(-0.6, 0.6) * s, c, w * 1.3)
+				draw_line(m + Vector2(-0.6, -0.6) * s, m + Vector2(0.6, 0.6) * s, c, w * 1.2)
+				draw_line(m + Vector2(0.6, -0.6) * s, m + Vector2(-0.6, 0.6) * s, c, w * 1.2)
 			"up":
-				draw_polyline(PackedVector2Array([m + Vector2(-0.7, 0.35) * s, m + Vector2(0, -0.35) * s, m + Vector2(0.7, 0.35) * s]), c, w * 1.3)
+				draw_polyline(PackedVector2Array([m + Vector2(-0.7, 0.35) * s, m + Vector2(0, -0.35) * s, m + Vector2(0.7, 0.35) * s]), c, w * 1.2)
 			"down":
-				draw_polyline(PackedVector2Array([m + Vector2(-0.7, -0.35) * s, m + Vector2(0, 0.35) * s, m + Vector2(0.7, -0.35) * s]), c, w * 1.3)
+				draw_polyline(PackedVector2Array([m + Vector2(-0.7, -0.35) * s, m + Vector2(0, 0.35) * s, m + Vector2(0.7, -0.35) * s]), c, w * 1.2)
 			"enqueue":
 				for i in 3:
 					draw_line(m + Vector2(-0.9, -0.6 + i * 0.6) * s, m + Vector2(0.3 if i < 2 else 0.9, -0.6 + i * 0.6) * s, c, w)
@@ -612,9 +614,22 @@ func _play_index(i: int) -> void:
 func _start(url: String) -> void:
 	_loaded_url = url
 	_loaded_at = Time.get_ticks_msec()
+	_loaded_token = -1
+	_token_before = video.token if video != null else -1
 	if video != null:
 		video.load_source(url)
+	_adopt_token()
 	_dirty = true
+
+
+## Our request has become a load once the room's film shows our address under a new load number. That number is what
+## makes this client "the one that started the film": a peer that loads the same address afterwards gets a new number
+## here too (a second queue then does not also advance at the end; see _on_ended).
+func _adopt_token() -> void:
+	if video == null or _loaded_token >= 0 or _loaded_url == "":
+		return
+	if video.current_source == _loaded_url and video.token != _token_before:
+		_loaded_token = video.token
 
 
 func _on_play_pause() -> void:
@@ -782,7 +797,7 @@ func _on_ended(token: int, source: String) -> void:
 	_last_ended_token = token
 	if playlist.current < 0 or playlist.current >= playlist.size():
 		return
-	if playlist.entries[playlist.current].url != source or _loaded_url != source:
+	if playlist.entries[playlist.current].url != source or _loaded_url != source or (token != _loaded_token and str(video.get("fault")) != "advance_any"):
 		return
 	var e: Dictionary = playlist.advance()
 	if not e.is_empty():
@@ -790,6 +805,7 @@ func _on_ended(token: int, source: String) -> void:
 
 
 func _process(_dt: float) -> void:
+	_adopt_token()
 	_detach_if_taken_over()
 	refresh()
 

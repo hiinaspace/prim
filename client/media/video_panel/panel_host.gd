@@ -133,6 +133,13 @@ func ray_px(origin: Vector3, dir: Vector3) -> Dictionary:
 		"px": Vector2(u * viewport.size.x, v * viewport.size.y)}
 
 
+## Where panel pixel `px` appears in `cam`'s window (the inverse of the mouse mapping; tests and the film driver use it).
+func screen_of_px(cam: Camera3D, px: Vector2) -> Vector2:
+	var sz: Vector2 = (quad.mesh as QuadMesh).size
+	var local := Vector3((px.x / viewport.size.x - 0.5) * sz.x, (0.5 - px.y / viewport.size.y) * sz.y, 0.0)
+	return cam.unproject_position(quad.global_transform * local)
+
+
 func _menu_open() -> bool:
 	for n in get_tree().get_nodes_in_group("menu_open"):
 		if n != self:

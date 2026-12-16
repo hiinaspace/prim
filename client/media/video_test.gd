@@ -59,12 +59,116 @@ func _process(dt: float) -> void:
 		var ad: Dictionary = video.player.get_audio_diagnostics()
 		_file.store_line(JSON.stringify({"t": Time.get_unix_time_from_system(), "pos": video.position_s(), "paused": video.is_paused(),
 			"state": r.get("state", ""), "view": v, "src": video.current_source, "token": video.token, "notice": video.notice_text,
-			"frames": Engine.get_process_frames(), "pn": video.last_now, "pn_max_us": video.pn_dur_max_us, "cmds": video.cmd_counts, "age": video.last_age, "movie": video.movie.stats(),
+			"panel": _panel_state(), "dur": video.duration_s(), "frames": Engine.get_process_frames(), "pn": video.last_now, "pn_max_us": video.pn_dur_max_us, "cmds": video.cmd_counts, "age": video.last_age, "movie": video.movie.stats(),
 			"audio": {"underruns": ad.get("underrun_count", -1), "queued": ad.get("max_queued_frames", -1),
 				"pulls": ad.get("pull_calls_per_channel", []), "gen": ad.get("generation", -1)}}))
 		_file.flush()
 	if _cap_ms > 0 and not _cap_busy and Time.get_ticks_msec() >= _next_cap:
 		_capture()
+
+
+## The panel's real input path: events go into the window as the mouse would send them, through the camera onto the
+## quad (panel_host.gd). `pcam seat|close|screen|X Y Z LX LY LZ` puts the camera (the panel is a board in the world).
+func _pcam(arg: String) -> void:
+	_aim_on = false
+	var host = main.video_panel
+	var c: Vector3 = host.global_position
+	var n: Vector3 = host.global_transform.basis.z
+	var cam: Vector3
+	var look: Vector3 = c
+	match arg:
+		"seat":
+			cam = c + n * 2.4 + Vector3(0, -0.15, 0)
+		"close":
+			cam = c + n * 0.9 + Vector3(0.1, 0.0, 0)
+		"screen":
+			_aim_on = true
+			return
+		_:
+			var f := arg.split(" ", false)
+			cam = Vector3(float(f[0]), float(f[1]), float(f[2]))
+			look = Vector3(float(f[3]), float(f[4]), float(f[5]))
+	if main.menu != null and main.menu.has_method("set_open"):
+		main.menu.set_open(false)
+	main.camera.global_position = cam
+	main.camera.look_at(look)
+	if main.mover != null:
+		main.mover.yaw = main.camera.rotation.y
+		main.mover.pitch = main.camera.rotation.x
+
+
+func _pt(px: Vector2) -> Vector2:
+	return main.video_panel.screen_of_px(main.camera, px)
+
+
+func _mouse(pos: Vector2, down = null) -> void:
+	var ev: InputEvent
+	if down == null:
+		var m := InputEventMouseMotion.new()
+		m.position = pos
+		m.global_position = pos
+		m.button_mask = MOUSE_BUTTON_MASK_LEFT if _held else 0
+		ev = m
+	else:
+		var b := InputEventMouseButton.new()
+		b.position = pos
+		b.global_position = pos
+		b.button_index = MOUSE_BUTTON_LEFT
+		b.pressed = down
+		b.button_mask = MOUSE_BUTTON_MASK_LEFT if down else 0
+		_held = down
+		ev = b
+	Input.parse_input_event(ev)
+
+
+var _held := false
+
+
+func _pclick(id: String) -> void:
+	var c: Control = main.video_panel.panel.ctl(id)
+	if c == null:
+		print("video-test: no panel control %s" % id)
+		return
+	var p := _pt(c.get_global_rect().get_center())
+	_mouse(p)
+	await get_tree().process_frame
+	_mouse(p, true)
+	await get_tree().process_frame
+	_mouse(p, false)
+
+
+## A click (f0 == f1) or a drag along a bar of the panel (`seek` or `volume`), by fraction of its width.
+func _pbar(id: String, f0: float, f1: float) -> void:
+	var c: Control = main.video_panel.panel.ctl(id)
+	var r := c.get_global_rect()
+	var y := r.get_center().y
+	var a := _pt(Vector2(r.position.x + r.size.x * f0, y))
+	var b := _pt(Vector2(r.position.x + r.size.x * f1, y))
+	_mouse(a)
+	await get_tree().process_frame
+	_mouse(a, true)
+	for i in range(1, 9):
+		if f0 != f1:
+			await get_tree().create_timer(0.1).timeout
+			_mouse(a.lerp(b, i / 8.0))
+	await get_tree().process_frame
+	_mouse(b, false)
+
+
+func _pdrag(arg: String) -> void:
+	var f := arg.split(" ", false)
+	await _pbar(f[0], float(f[1]), float(f[2]))
+
+
+func _panel_state() -> Dictionary:
+	var host = main.video_panel
+	if host == null:
+		return {}
+	var p = host.panel
+	return {"status": p._status.text if p._status.visible else "", "title": p._title.text if p._title.visible else "",
+		"time": p._time.text if p._time.visible else "", "seek": p._seek.value, "seek_on": p._seek.enabled, "popup": p._popup.visible,
+		"url": p.url_text(), "queue": p.playlist.size(), "current": p.playlist.current, "vol": p._vol_pct, "visible": host.visible,
+		"play_kind": p.ctl("play").kind, "loaded_token": p._loaded_token}
 
 
 func _poll_cmds() -> void:
@@ -109,6 +213,12 @@ func _run(line: String) -> void:
 		"vrrun":
 			var a := arg.split(" ", false)
 			_vr_run.call_deferred(int(a[0]), int(a[1]))
+		"pcam": _pcam(arg)
+		"ptext": main.video_panel.panel.set_url_text(arg)
+		"pclick": _pclick.call_deferred(arg)
+		"pseek": _pbar.call_deferred("seek", float(arg), float(arg))
+		"pdrag": _pdrag.call_deferred(arg)
+		"pvol": _pbar.call_deferred("volume", float(arg), float(arg))
 		"quit":
 			if xrprobe:
 				xrprobe.event("end", {"failures": xrprobe.failures})
