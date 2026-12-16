@@ -160,6 +160,7 @@ def main():
     ap.add_argument("--load", type=int, default=6, help="busy processes in the load scenario")
     ap.add_argument("--level", type=float, default=conditions.BASE_LEVEL, help="speech RMS in dBFS fed to the source")
     ap.add_argument("--out", default="")
+    ap.add_argument("--dump", default="", help="directory for per-clip recordings (npz of the 90 Hz VIS1 readings, wav of the audio fed)")
     a = ap.parse_args()
     d = Path(tempfile.mkdtemp(prefix="vlive-"))
     (d / "CACHEDIR.TAG").write_text("Signature: 8a477f597d28d172789f06886806bc55\n")
@@ -231,6 +232,12 @@ def main():
             t_end = time.perf_counter()
             # Offline twin: the same chain on the same samples (the evaluator alone), for comparison and latency.
             results.append(analyse(cid, rows, t_start, t_end, mask, y, a))
+            if a.dump:  # what lipsync_video.py renders from: reader frames (time from feed start) and the audio as fed
+                Path(a.dump).mkdir(parents=True, exist_ok=True)
+                np.savez(Path(a.dump) / f"{cid}.npz", t=np.array([r[0] for r in rows]) - t_start, live=np.array([r[2] for r in rows]),
+                         age=np.array([r[3] for r in rows]), w=np.stack([r[5] for r in rows]), delay_ms=results[-1].get("delay_ms", -1.0),
+                         lead_s=0.5, clip_s=len(y) / 48000)
+                sf.write(Path(a.dump) / f"{cid}.fed.wav", np.concatenate([np.zeros(24000, dtype=np.float32), y, np.zeros(48000, dtype=np.float32)]), 48000, subtype="PCM_16")
             results[-1]["startup"] = startup
             print(json.dumps(results[-1]), flush=True)
             time.sleep(1.0)
