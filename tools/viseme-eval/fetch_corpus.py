@@ -78,6 +78,86 @@ def to_48k(pcm, rate):
     return np.round(np.clip(y, -32768, 32767)).astype("<i2")
 
 
+class HttpFile(io.RawIOBase):
+    """Seekable read-only view of a URL (HTTP Range), so one member of a big zip is read on its own."""
+
+    def __init__(self, url):
+        self.url, self.pos = url, 0
+        req = urllib.request.Request(url, headers={"Range": "bytes=0-0"})
+        for k in range(8):
+            try:
+                with urllib.request.urlopen(req, timeout=90) as r:
+                    self.size = int(r.headers["Content-Range"].split("/")[1])
+                break
+            except urllib.error.HTTPError as e:
+                if e.code < 500:
+                    raise
+                time.sleep(4 * (k + 1))
+        else:
+            raise RuntimeError(f"giving up on {url}")
+
+    def seekable(self):
+        return True
+
+    def readable(self):
+        return True
+
+    def tell(self):
+        return self.pos
+
+    def seek(self, off, whence=0):
+        self.pos = off if whence == 0 else self.pos + off if whence == 1 else self.size + off
+        return self.pos
+
+    def readinto(self, b):
+        data = self.read(len(b))
+        b[: len(data)] = data
+        return len(data)
+
+    def read(self, n=-1):
+        n = self.size - self.pos if n < 0 else min(n, self.size - self.pos)
+        if n <= 0:
+            return b""
+        for k in range(8):
+            try:
+                req = urllib.request.Request(self.url, headers={"Range": f"bytes={self.pos}-{self.pos + n - 1}"})
+                with urllib.request.urlopen(req, timeout=120) as r:
+                    data = r.read()
+                break
+            except urllib.error.HTTPError as e:
+                if e.code < 500:
+                    raise
+                time.sleep(4 * (k + 1))
+        else:
+            raise RuntimeError("range read failed")
+        self.pos += len(data)
+        return data
+
+
+def fetch_noise(spec, out, pin):
+    """Noise beds: the first `seconds` of one channel of a DEMAND recording, as mono s16 WAV at 48 kHz."""
+    import zipfile
+    changed = False
+    for n in spec.get("noise", []):
+        dest = out / f"{n['id']}.wav"
+        if dest.exists():
+            continue
+        with zipfile.ZipFile(io.BufferedReader(HttpFile(n["zip"]), 1 << 20)) as z:
+            data = z.read(n["member"])
+        x, rate = sf.read(io.BytesIO(data), dtype="float32", always_2d=True)
+        pcm = np.round(np.clip(x[: int(n["seconds"] * rate), 0], -1, 1) * 32767).astype("<i2")
+        digest = hashlib.sha256(pcm.tobytes()).hexdigest()
+        if n.get("sha256") and n["sha256"] != digest:
+            print(f"HASH MISMATCH noise {n['id']}: {digest}", file=sys.stderr)
+            sys.exit(1)
+        if not n.get("sha256") and pin:
+            n["sha256"] = digest
+            changed = True
+        sf.write(dest, to_48k(pcm, rate), TARGET, subtype="PCM_16")
+        print(f"noise {n['id']}  {len(pcm) / rate:.0f}s @ {rate} Hz  {digest[:12]}")
+    return changed
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", default=str(HERE.parents[1] / ".local/viseme-eval/corpus"))
@@ -89,6 +169,8 @@ def main():
     (out / "CACHEDIR.TAG").write_text("Signature: 8a477f597d28d172789f06886806bc55\n# regenerable corpus cache\n")
     spec = json.loads((HERE / "corpus.json").read_text())
     bad, changed = 0, False
+    if not a.only:
+        changed = fetch_noise(spec, out, a.pin)
     for clip in spec["clips"]:
         if a.only and a.only not in clip["id"]:
             continue
