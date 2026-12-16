@@ -127,10 +127,16 @@ def feed(fifo_w, pcm_s16, rate, channels, scenario, stop):
         chunk = pcm_s16[pos : pos + take]
         if channels == 2:
             chunk = np.repeat(chunk, 2)
-        try:
-            os.write(fifo_w, chunk.astype("<i2").tobytes())
-        except BrokenPipeError:
-            return
+        data = chunk.astype("<i2").tobytes()
+        deadline = time.perf_counter() + 2.0
+        while data and not stop.is_set() and time.perf_counter() < deadline:
+            try:
+                n = os.write(fifo_w, data)
+                data = data[n:]
+            except BlockingIOError:  # nobody is reading the pipe (no capture stream): the samples are lost, like a stalled source
+                time.sleep(0.005)
+            except BrokenPipeError:
+                return
         pos += take
 
 
@@ -142,6 +148,7 @@ def busy(stop_after):
 
 
 def main():
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))  # still run the cleanup below
     ap = argparse.ArgumentParser()
     ap.add_argument("--prim", required=True)
     ap.add_argument("--clips", required=True)
@@ -170,9 +177,9 @@ def main():
         cfg.mkdir(parents=True)
         (cfg / "audio.json").write_text(json.dumps({"agc": a.agc == "on"}))
         vis = d / "voice.visemes"
-        fd = os.open(fifo, os.O_RDWR)  # keeps the pipe open across clips
+        fd = os.open(fifo, os.O_RDWR | os.O_NONBLOCK)  # keeps the pipe open across clips
         voice = subprocess.Popen([a.prim, "voice", f"--rt-socket={d}/rt.sock", f"--room-socket={d}/room.sock", f"--visemes={vis}",
-                                  f"--levels={d}/voice.levels", "--capture=device", "--output=null", f"--stats={d}/stats.json",
+                                  f"--levels={d}/voice.levels", "--capture=device", "--input-device=pulseaudio:vmic", "--output=null", f"--stats={d}/stats.json",
                                   f"--audio-state={d}/audio-state.json"], env=env, stderr=open(d / "voice.log", "wb"), stdout=subprocess.DEVNULL)
         procs.append(voice)
         for _ in range(100):
