@@ -336,6 +336,7 @@ impl Cowatch {
             Mode::Acting => w == me && self.q.acting.contains_key(&me),
         };
         let mut acted = false;
+        let mut completed = false; // a half-done advance was finished just now: that is this film's end handled
         let mut q = q;
         if !in_scope {
             // Continue the same queue under our scope so everyone rekeys onto us.
@@ -367,11 +368,12 @@ impl Cowatch {
                 self.write_queue(auth.mode, nq, None, None, out);
                 self.apply_body_inner(now_us, Body { source: Some((cur.kind, cur.source)), ..Default::default() }, out);
                 acted = true;
+                completed = true;
             }
         }
         // The film ended while nobody who understood it held the authority (the last one went
         // around its end): the end is this member's to act on, once.
-        if std::mem::take(&mut self.q.takeover) && self.finished && !acted {
+        if std::mem::take(&mut self.q.takeover) && self.finished && !completed {
             self.queue_on_finished(now_us, out);
             acted = true;
         }
