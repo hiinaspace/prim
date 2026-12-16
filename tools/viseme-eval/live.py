@@ -81,7 +81,6 @@ class Reader(threading.Thread):
 
 def start_pulse(d, rate, channels, env):
     fifo = d / "mic.fifo"
-    os.mkfifo(fifo)
     cmd = ["pulseaudio", "-n", "--daemonize=no", "--exit-idle-time=-1", f"--log-target=file:{d}/pa.log",
            "-L", f"module-native-protocol-unix socket={d}/pulse.sock auth-anonymous=1",
            "-L", f"module-pipe-source source_name=vmic file={fifo} format=s16le rate={rate} channels={channels}",
@@ -93,6 +92,10 @@ def start_pulse(d, rate, channels, env):
         time.sleep(0.1)
     else:
         sys.exit("private pulseaudio did not start; see " + str(d / "pa.log"))
+    for _ in range(50):  # the pipe source makes its own fifo
+        if fifo.exists():
+            break
+        time.sleep(0.1)
     return p, fifo
 
 
