@@ -435,7 +435,7 @@ func _build() -> void:
 	# ---- the confirm popup: floats over the queue above the well (placed in _place_popup, not laid out)
 	_popup = PanelContainer.new()
 	_popup.name = "UrlPopup"
-	_popup.theme_type_variation = "PopupPanel"
+	_popup.theme_type_variation = "ChoicePanel"
 	_popup.visible = false
 	add_child(_popup)
 	_c["popup"] = _popup

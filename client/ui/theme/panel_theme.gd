@@ -1,7 +1,7 @@
 extends RefCounted
 ## Builds the one Theme the video panel uses from the tokens (tokens.gd). Roles are theme type variations, so a node says
 ## what it is (`theme_type_variation = "RowCurrent"`) and gets its look, margins and sizes from here:
-##   panel roles   QueuePanel, BarPanel, WellPanel, PopupPanel          (PanelContainer)
+##   panel roles   QueuePanel, BarPanel, WellPanel, ChoicePanel          (PanelContainer)
 ##   text roles    Heading, Caption, Status, TimeText, Count             (Label)
 ##   buttons       Row, RowCurrent, RowPlayed, Choice                    (Button); icon buttons draw themselves (video_panel.gd Icon)
 ##   field         Field                                                 (LineEdit)
@@ -42,7 +42,7 @@ static func build() -> Theme:
 	# ---- panels: one fill and radius per role, one inner padding (SP_5)
 	_variation(th, "QueuePanel", "PanelContainer")
 	th.set_stylebox("panel", "QueuePanel", box(T.C_BODY, T.R_MD, 0, Color.TRANSPARENT, T.SP_5, T.SP_5, T.SP_5, T.SP_5))
-	for n in ["BarPanel", "PopupPanel"]:
+	for n in ["BarPanel", "ChoicePanel"]:
 		_variation(th, n, "PanelContainer")
 		th.set_stylebox("panel", n, box(T.C_BODY, T.R_MD, 0, Color.TRANSPARENT, T.SP_4, T.SP_4, T.SP_4, T.SP_4))
 	_variation(th, "WellPanel", "PanelContainer") # the field and the texts inside carry their own inset (WellInset, Field)
