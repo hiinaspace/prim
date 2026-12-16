@@ -19,7 +19,7 @@ use crate::wire::*;
 mod qmachine;
 pub use qmachine::{QueueView, NAME_QCAP};
 use qmachine::QState;
-use crate::queue::{QueueOp, QueueRec, Refusal, NAME_QUEUE};
+use crate::queue::{QueueOp, QueueRec, Refusal};
 
 // ---------------------------------------------------------------------------
 // Inputs

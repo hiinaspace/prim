@@ -89,13 +89,13 @@ fn advance_once(faults: Faults) -> (bool, u32) {
     settle(&mut w);
     let first = ids_urls(&w, 0)[0].0;
     w.command(2, UserCommand::Queue(QueueOp::PlayAt { id: first }));
-    w.run_until(8_000, |w| w.all_playing(&[0, 1, 2]) && w.n(0).p.src.ends_with("film-1.mp4"));
+    w.run_until(8_000, |w| w.all_playing(&[0, 1, 2]) && w.n(0).p.src.ends_with(b"film-1.mp4"));
     // The film is 30 s: run past its end.
-    w.run_until(40_000, |w| (0..3).all(|i| w.n(i).p.src.ends_with("film-2.mp4")));
+    w.run_until(40_000, |w| (0..3).all(|i| w.n(i).p.src.ends_with(b"film-2.mp4")));
     settle(&mut w);
     let q = qv(&w, 0).unwrap();
     let want_cur = q.entries[1].id;
-    let srcs: Vec<bool> = (0..3).map(|i| w.n(i).p.src.ends_with("film-2.mp4")).collect();
+    let srcs: Vec<bool> = (0..3).map(|i| w.n(i).p.src.ends_with(b"film-2.mp4")).collect();
     let loads_of_2: u32 = (0..3).map(|i| w.n(i).p.loads).max().unwrap();
     (q.cur == want_cur && srcs.iter().all(|b| *b) && all_same(&w, &[0, 1, 2]), loads_of_2)
 }
@@ -123,7 +123,7 @@ fn race_advance(faults: Faults) -> bool {
     settle(&mut w);
     let ids: Vec<u32> = ids_urls(&w, 0).iter().map(|e| e.0).collect();
     w.command(2, UserCommand::Queue(QueueOp::PlayAt { id: ids[0] }));
-    w.run_until(8_000, |w| w.n(0).p.src.ends_with("film-1.mp4") && w.all_playing(&[0, 1, 2]));
+    w.run_until(8_000, |w| w.n(0).p.src.ends_with(b"film-1.mp4") && w.all_playing(&[0, 1, 2]));
     // Just before the end: one member removes the next entry, another moves the last to the front.
     w.run_until(40_000, |w| w.n(0).p.pos > 23.5);
     w.command(1, UserCommand::Queue(QueueOp::Remove { id: ids[1] }));
@@ -139,7 +139,7 @@ fn race_advance(faults: Faults) -> bool {
         && urls.iter().all(|(id, _)| *id != ids[1])
         && urls.len() == 3
         && match playing {
-            Some(src) => (0..3).all(|i| w.n(i).p.src.as_bytes() == &src[..]),
+            Some(src) => (0..3).all(|i| w.n(i).p.src == src),
             None => true,
         };
     consistent
@@ -192,7 +192,7 @@ fn late_joiner(faults: Faults) -> bool {
     let q = qv(&w, 2);
     a.len() == 3
         && q.as_ref().is_some_and(|q| q.cur == ids[1])
-        && w.n(2).p.src.ends_with("film-2.mp4")
+        && w.n(2).p.src.ends_with(b"film-2.mp4")
         && all_same(&w, &[0, 1, 2])
 }
 
@@ -217,7 +217,7 @@ fn handover(faults: Faults, lose_playback: bool) -> (bool, bool) {
     settle(&mut w);
     let ids: Vec<u32> = ids_urls(&w, 0).iter().map(|e| e.0).collect();
     w.command(1, UserCommand::Queue(QueueOp::PlayAt { id: ids[0] }));
-    w.run_until(8_000, |w| w.n(0).p.src.ends_with("film-1.mp4") && w.all_playing(&[0, 1, 2]));
+    w.run_until(8_000, |w| w.n(0).p.src.ends_with(b"film-1.mp4") && w.all_playing(&[0, 1, 2]));
     let old = authority(&mut w, 3);
     // The authority ends its film first (it is the one that advances), but the playback write of
     // that advance is lost with it.
@@ -234,12 +234,12 @@ fn handover(faults: Faults, lose_playback: bool) -> (bool, bool) {
         w.kill(old, true);
     }
     let rest: Vec<usize> = (0..3).filter(|&i| i != old).collect();
-    w.run_until(60_000, |w| rest.iter().all(|&i| w.n(i).p.src.ends_with("film-2.mp4")));
+    w.run_until(60_000, |w| rest.iter().all(|&i| w.n(i).p.src.ends_with(b"film-2.mp4")));
     w.run(6_000);
     let kept = rest.iter().all(|&i| ids_urls(&w, i).len() == 3) && all_same(&w, &rest);
     let q = qv(&w, rest[0]).unwrap();
     // On entry two, once: not skipped to three.
-    let on_two = q.cur == ids[1] && rest.iter().all(|&i| w.n(i).p.src.ends_with("film-2.mp4"));
+    let on_two = q.cur == ids[1] && rest.iter().all(|&i| w.n(i).p.src.ends_with(b"film-2.mp4"));
     (kept, on_two)
 }
 

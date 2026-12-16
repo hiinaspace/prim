@@ -359,6 +359,7 @@ impl QueueRec {
             1 => Repeat::All,
             _ => Repeat::One,
         };
+        let shuffle = flags & 4 != 0;
         let next_id = r.u32()?;
         let cur = r.u32()?;
         let cur_rev = r.u32()?;
