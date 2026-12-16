@@ -177,8 +177,9 @@ def main():
         cfg.mkdir(parents=True)
         (cfg / "audio.json").write_text(json.dumps({"agc": a.agc == "on"}))
         vis = d / "voice.visemes"
-        # The session daemon (no voice of its own) provides the realtime socket the voice client connects to.
-        session = subprocess.Popen([a.prim, "session", "--socket", str(d / "room.sock"), "--no-voice"], env=env,
+        # A closed, loopback-only room daemon provides the realtime socket the voice client connects to (nothing is published).
+        session = subprocess.Popen([a.prim, "room", "found", "--closed", "--relay", "none", "--state-dir", str(d / "room"), "--socket", str(d / "room.sock"),
+                                    "--rt-socket", str(d / "rt.sock")], env=env,
                                    stdout=open(d / "session.log", "wb"), stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
         procs.append(session)
         for _ in range(100):
