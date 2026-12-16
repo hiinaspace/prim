@@ -40,7 +40,7 @@ def check(name, ok, detail=""):
 
 
 class LiveServer:
-    """An endless MPEG-TS over HTTP (no length, no duration): ffmpeg re-reads the clip at real speed."""
+    """An endless Matroska stream over HTTP (no length, no duration): ffmpeg re-reads the clip at real speed."""
 
     def __init__(self, clip):
         class H(http.server.BaseHTTPRequestHandler):
@@ -51,9 +51,9 @@ class LiveServer:
 
             def do_GET(self):
                 self.send_response(200)
-                self.send_header("Content-Type", "video/mp2t")
+                self.send_header("Content-Type", "video/x-matroska")
                 self.end_headers()
-                p = subprocess.Popen(["ffmpeg", "-loglevel", "error", "-re", "-stream_loop", "-1", "-i", str(clip), "-c", "copy", "-f", "mpegts", "-"],
+                p = subprocess.Popen(["ffmpeg", "-loglevel", "error", "-re", "-stream_loop", "-1", "-i", str(clip), "-c", "copy", "-f", "matroska", "-"],
                                      stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
                 try:
                     while True:
@@ -74,7 +74,7 @@ class LiveServer:
         threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
 
     def url(self):
-        return f"http://127.0.0.1:{self.port}/live.ts"
+        return f"http://127.0.0.1:{self.port}/live.mkv"
 
 
 class Rig(p2w.Rig):
@@ -253,7 +253,7 @@ def solo(rig, a, srv, live, urls):
     time.sleep(1.0)
     check("a second link is queued, not played", rig.panel().get("queue") == 2 and rig.last("a").get("src") == U1, f"queue={rig.panel().get('queue')} src={rig.last('a').get('src')!r}")
     loads0 = (rig.last("a").get("cmds") or {}).get("load", 0)
-    rig.cmd("a", "pseek 0.93")
+    rig.cmd("a", "pseek 0.97")
     ok = wait(rig, "advanced", lambda: rig.last("a").get("src") == U2 and rig.last("a").get("state") == "ready", 30)
     time.sleep(4)
     loads1 = (rig.last("a").get("cmds") or {}).get("load", 0)
@@ -330,7 +330,7 @@ def pair(rig, a, srv, urls):
     la = (rig.last("a").get("cmds") or {}).get("load", 0)
     lb = (rig.last("b").get("cmds") or {}).get("load", 0)
     tokens0 = (rig.last("a").get("token"), rig.last("b").get("token"))
-    rig.cmd("b", "pseek 0.93")
+    rig.cmd("b", "pseek 0.97")
     wait(rig, "end", lambda: rig.last("a").get("src") == U2 or rig.last("b").get("src") == U2, 40)
     time.sleep(8)
     la1 = (rig.last("a").get("cmds") or {}).get("load", 0)
@@ -390,7 +390,7 @@ def main():
     ap.add_argument("--bundle", default=str(ROOT))
     ap.add_argument("--out", default=None)
     ap.add_argument("--display", default="sway")
-    ap.add_argument("--seconds", type=int, default=40)
+    ap.add_argument("--seconds", type=int, default=100)
     a = ap.parse_args()
     a.out = a.out or f"/tmp/vpfilm-{a.scenario}{'-' + a.fault.replace(':', '') if a.fault else ''}"
     rig = Rig(a)

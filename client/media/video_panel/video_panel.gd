@@ -878,7 +878,11 @@ func refresh() -> void:
 		"loading":
 			ptxt = "Loading…"
 		"error":
-			ptxt = str(video.status_text)
+			ptxt = "Could not play this link."
+			var st := str(video.status_text)
+			var o := st.find("(")
+			if o >= 0 and st.ends_with(")"):
+				ptxt += " " + st.substr(o + 1, st.length() - o - 2) # the player's own reason, e.g. "Connection dropped; reloading (1/6)"
 			tone = C_ERR
 		_:
 			pass

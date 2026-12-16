@@ -268,7 +268,7 @@ func _run() -> void:
 	video.status_text = "Could not open that link."
 	panel._sig = ""
 	await frames(3)
-	ok("an error is spelled out", panel._status.visible and panel._status.text == "Could not open that link.", panel._status.text)
+	ok("an error is spelled out", panel._status.visible and panel._status.text == "Could not play this link.", panel._status.text)
 	video.set_state("buffering", 20.0, 100.0)
 	await frames(3)
 	ok("buffering is shown in the time well", panel._time.text.begins_with("Buffering"), panel._time.text)
