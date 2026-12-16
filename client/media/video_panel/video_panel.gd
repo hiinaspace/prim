@@ -164,9 +164,8 @@ class Icon:
 				draw_colored_polygon(PackedVector2Array([m + Vector2(0.7, 0.2) * s, m + Vector2(1.0, 0.5) * s, m + Vector2(0.7, 0.8) * s]), c)
 				draw_colored_polygon(PackedVector2Array([m + Vector2(0.7, -0.8) * s, m + Vector2(1.0, -0.5) * s, m + Vector2(0.7, -0.2) * s]), c)
 			"copy":
-				draw_rect(Rect2(m + Vector2(-0.35, -0.8) * s, Vector2(1.15, 1.2) * s), c, false, w)
-				draw_rect(Rect2(m + Vector2(-0.8, -0.35) * s, Vector2(1.15, 1.2) * s), T.C_WELL_DEEP)
-				draw_rect(Rect2(m + Vector2(-0.8, -0.35) * s, Vector2(1.15, 1.2) * s), c, false, w)
+				draw_polyline(PackedVector2Array([m + Vector2(-0.35, -0.35) * s, m + Vector2(-0.35, -0.8) * s, m + Vector2(0.8, -0.8) * s, m + Vector2(0.8, 0.4) * s, m + Vector2(0.35, 0.4) * s]), c, w)
+				draw_rect(Rect2(m + Vector2(-0.8, -0.35) * s, Vector2(1.15, 1.15) * s), c, false, w)
 			"clear":
 				draw_rect(Rect2(m + Vector2(-0.6, -0.45) * s, Vector2(1.2, 1.3) * s), c, false, w)
 				draw_line(m + Vector2(-0.85, -0.6) * s, m + Vector2(0.85, -0.6) * s, c, w)
@@ -313,8 +312,10 @@ func _build() -> void:
 	lv.add_child(head)
 	var htitle := _text("Queue", "Heading")
 	htitle.custom_minimum_size.y = T.H_BUTTON
+	htitle.clip_text = false # a label that clips has no minimum width, and a box would squeeze it away
 	head.add_child(htitle)
 	_count = _text("", "Count")
+	_count.clip_text = false
 	head.add_child(_count)
 	head.add_child(_spacer())
 	var ic: Icon
@@ -331,7 +332,7 @@ func _build() -> void:
 	_scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	_scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
 	_scroll.vertical_scroll_mode = ScrollContainer.SCROLL_MODE_SHOW_ALWAYS
-	_scroll.get_v_scroll_bar().custom_minimum_size.x = T.SP_6 # the engine's bar node has no theme item for its width
+	_scroll.get_v_scroll_bar().custom_minimum_size.x = T.SCROLLBAR # the engine's bar node has no theme item for its width
 	lv.add_child(_scroll)
 	var inset := MarginContainer.new() # air between the rows and the scroll bar
 	inset.theme_type_variation = "ListInset"
@@ -366,6 +367,7 @@ func _build() -> void:
 	brow.add_child(nx)
 	var badge := _text("", "Badge", HORIZONTAL_ALIGNMENT_CENTER)
 	badge.name = "NextCount"
+	badge.clip_text = false
 	badge.visible = false
 	badge.set_anchors_preset(Control.PRESET_TOP_RIGHT) # a corner badge over the button: anchored, not laid out
 	badge.grow_horizontal = Control.GROW_DIRECTION_BEGIN
@@ -407,6 +409,7 @@ func _build() -> void:
 	_title.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	orow.add_child(_title)
 	_time = _text("", "TimeText", HORIZONTAL_ALIGNMENT_RIGHT)
+	_time.clip_text = false
 	orow.add_child(_time)
 	_c["status"] = _status
 	_c["title"] = _title

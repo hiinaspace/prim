@@ -66,7 +66,7 @@ func _run() -> void:
 			await process_frame
 	var th: Theme = panel.theme
 	var spacing: Array = T.SPACING
-	var insets: Array = spacing + [0, T.H_BUTTON]
+	var insets: Array = spacing + [0, T.H_BUTTON, T.LIST_INSET_RIGHT]
 	# ---- the Theme's own values
 	var bad_sb := []
 	for type in th.get_stylebox_type_list():
@@ -142,7 +142,7 @@ func _run() -> void:
 	ok("the queue panel and the bar share their left and right edges", is_equal_approx(qp.get_global_rect().position.x, bar.get_global_rect().position.x) and is_equal_approx(qp.size.x, bar.size.x), "%s %s" % [qp.get_global_rect(), bar.get_global_rect()])
 	ok("the gap between the queue panel and the bar is a token", int(bar.get_global_rect().position.y - qp.get_global_rect().end.y) in spacing, str(bar.get_global_rect().position.y - qp.get_global_rect().end.y))
 	var edge_bad := []
-	for pair in [[qp, T.SP_5], [bar, T.SP_4]]:
+	for pair in [[qp, T.SP_5], [bar, T.SP_5]]:
 		var pr: Rect2 = (pair[0] as Control).get_global_rect()
 		var inner := []
 		_walk(pair[0], inner)
@@ -217,7 +217,7 @@ func _run() -> void:
 		if l.vertical_alignment != VERTICAL_ALIGNMENT_CENTER or absf(l.get_global_rect().get_center().y - well.get_global_rect().get_center().y) > 0.6:
 			tb.append(l.name)
 	ok("the well's texts are vertically centred in it", tb.is_empty(), str(tb))
-	ok("the seek bar spans the bar's inner width", is_equal_approx(panel._seek.get_global_rect().position.x - bar.get_global_rect().position.x, T.SP_4))
+	ok("the seek bar spans the bar's inner width", is_equal_approx(panel._seek.get_global_rect().position.x - bar.get_global_rect().position.x, T.SP_5))
 	var tc := true
 	for r in rows:
 		var main: Button = r.get_node("RowMain")

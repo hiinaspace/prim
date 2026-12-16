@@ -40,11 +40,9 @@ static func build() -> Theme:
 	th.default_font_size = T.T_BODY
 
 	# ---- panels: one fill and radius per role, one inner padding (SP_5)
-	_variation(th, "QueuePanel", "PanelContainer")
-	th.set_stylebox("panel", "QueuePanel", box(T.C_BODY, T.R_MD, 0, Color.TRANSPARENT, T.SP_5, T.SP_5, T.SP_5, T.SP_5))
-	for n in ["BarPanel", "ChoicePanel"]:
+	for n in ["QueuePanel", "BarPanel", "ChoicePanel"]: # one padding for all three, so their inner edges line up
 		_variation(th, n, "PanelContainer")
-		th.set_stylebox("panel", n, box(T.C_BODY, T.R_MD, 0, Color.TRANSPARENT, T.SP_4, T.SP_4, T.SP_4, T.SP_4))
+		th.set_stylebox("panel", n, box(T.C_BODY, T.R_MD, 0, Color.TRANSPARENT, T.SP_5, T.SP_5, T.SP_5, T.SP_5))
 	_variation(th, "WellPanel", "PanelContainer") # the field and the texts inside carry their own inset (WellInset, Field)
 	th.set_stylebox("panel", "WellPanel", box(T.C_WELL, T.R_SM))
 	# ---- margins and tight stacks
@@ -52,7 +50,7 @@ static func build() -> Theme:
 	th.set_constant("margin_left", "WellInset", T.SP_5)
 	th.set_constant("margin_right", "WellInset", T.SP_5)
 	_variation(th, "ListInset", "MarginContainer")
-	th.set_constant("margin_right", "ListInset", T.SP_4)
+	th.set_constant("margin_right", "ListInset", T.LIST_INSET_RIGHT)
 	_variation(th, "TightVBox", "VBoxContainer")
 	th.set_constant("separation", "TightVBox", T.SP_2)
 	# ---- icon buttons draw themselves: empty boxes, so nothing paints behind the glyph

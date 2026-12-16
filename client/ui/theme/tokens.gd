@@ -17,6 +17,10 @@ const SP_5 := 24
 const SP_6 := 32
 const SPACING := [SP_1, SP_2, SP_3, SP_4, SP_5, SP_6]
 
+## The queue's scroll bar is drawn over the right edge of its content: rows keep a gap and the bar's own width clear.
+const SCROLLBAR := SP_6
+const LIST_INSET_RIGHT := SP_4 + SCROLLBAR
+
 ## One corner radius per level; "pill" is a fully round end (half the control's height, clamped by Godot).
 const R_SM := 16 # fields, wells, buttons
 const R_MD := 32 # panels
@@ -31,7 +35,7 @@ const BORDERS := [0, BORDER]
 const H_BUTTON := 88
 const H_ROW := 100 # the title pill (VizVid: 100 mm); the buttons beside it are H_BUTTON, centred in the row
 const H_FIELD := 88
-const H_SEEK := 48
+const H_SEEK := 40
 const SEEK_TRACK := 20
 
 ## Type sizes (the default font is Comfortaa).
