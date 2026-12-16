@@ -107,13 +107,21 @@ impl Agc {
     }
 
     /// Count frames into the log window from now on (the microphone is live) or stop.
+    /// Label the log window: the samples reaching this AGC were denoised.
+    pub fn set_denoised(&mut self, on: bool) {
+        self.win.denoised = on;
+    }
+
     pub fn set_counting(&mut self, on: bool) {
         self.counting = on;
     }
 
     /// The frames counted since the last call, for the level log.
     pub fn take_window(&mut self) -> crate::levellog::AgcWin {
-        std::mem::take(&mut self.win)
+        let denoised = self.win.denoised;
+        let mut fresh = crate::levellog::AgcWin::default();
+        fresh.denoised = denoised;
+        std::mem::replace(&mut self.win, fresh)
     }
 
     pub fn with_fault(rate: u32, fault: Fault) -> Agc {

@@ -28,11 +28,13 @@ pub struct AgcWin {
     pub floor_db: f32,
     pub gain_db: f32,
     pub applied: bool,
+    /// The samples were denoised before this analysis.
+    pub denoised: bool,
 }
 
 impl Default for AgcWin {
     fn default() -> Self {
-        AgcWin { frames: 0, speech: 0, hist: [0; BINS], floor_db: -100.0, gain_db: 0.0, applied: false }
+        AgcWin { frames: 0, speech: 0, hist: [0; BINS], floor_db: -100.0, gain_db: 0.0, applied: false, denoised: false }
     }
 }
 
@@ -102,6 +104,7 @@ pub fn summarize(secs: f32, a: &AgcWin, v: &VisWin) -> Option<String> {
     }
     let mut s = format!("levels {secs:.1}s:");
     if a.frames > 0 {
+        s += if a.denoised { " denoise on |" } else { " denoise off |" };
         s += &format!(" floor {:.1} dBFS |", a.floor_db);
         match (a.speech_quantile(0.5), a.speech_quantile(0.9)) {
             (Some(p50), Some(p90)) => s += &format!(" speech p50 {p50:.1} p90 {p90:.1} dBFS, {:.0}% of frames |", 100.0 * a.speech as f32 / a.frames as f32),

@@ -12,6 +12,7 @@ pub mod client;
 pub mod clock;
 pub mod config;
 pub mod control;
+pub mod denoise;
 pub mod device;
 pub mod devstate;
 pub mod gains;

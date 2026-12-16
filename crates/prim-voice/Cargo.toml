@@ -29,3 +29,4 @@ prim-hrtf = { git = "https://github.com/hiinaspace/prim-hrtf", rev = "e38fa7d" }
 room-core = { path = "../room-core" }
 serde_json = "1"
 voice-core = { path = "../../dependencies/godot-network-audio/voice-core" }
+nnnoiseless = { version = "0.5.2", default-features = false }
