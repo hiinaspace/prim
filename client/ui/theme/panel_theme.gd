@@ -74,7 +74,7 @@ static func build() -> Theme:
 	_variation(th, "Badge", "Label")
 	th.set_font_size("font_size", "Badge", T.T_CAPTION)
 	th.set_color("font_color", "Badge", T.C_WELL_DEEP)
-	th.set_stylebox("normal", "Badge", box(T.C_TEXT, T.R_SM / 2, 0, Color.TRANSPARENT, T.SP_2, T.SP_2, 0, 0))
+	th.set_stylebox("normal", "Badge", box(T.C_TEXT, T.R_SM, 0, Color.TRANSPARENT, T.SP_2, T.SP_2, 0, 0))
 
 	# ---- queue rows: a pill with the title inset SP_6; the current row has the accent border
 	for n in ["Row", "RowCurrent", "RowPlayed"]:
