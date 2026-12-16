@@ -294,7 +294,7 @@ pub struct Faults {
     pub queue_fresh_on_takeover: bool,
     /// The queue: an advance whose playback write never landed is not finished by the next authority.
     pub queue_no_complete: bool,
-    /// The queue: an end is advanced from even when the playing entry is already the next one.
+    /// The queue: no once-per-end protection (neither the playback-revision guard nor the finished-advance rule).
     pub queue_double_advance: bool,
 }
 

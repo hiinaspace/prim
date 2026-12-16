@@ -373,7 +373,7 @@ impl Cowatch {
         }
         // The film ended while nobody who understood it held the authority (the last one went
         // around its end): the end is this member's to act on, once.
-        if std::mem::take(&mut self.q.takeover) && self.finished && !completed {
+        if std::mem::take(&mut self.q.takeover) && self.finished && (!completed || self.cfg.faults.queue_double_advance) {
             self.queue_on_finished(now_us, out);
             acted = true;
         }

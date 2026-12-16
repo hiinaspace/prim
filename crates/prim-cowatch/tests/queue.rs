@@ -33,7 +33,8 @@ fn room(faults: Faults, n: usize, secs: f64) -> World {
     let mut w = World::new(21, n, net(0, 10));
     w.faults = faults;
     for i in 0..n {
-        w.start(i, secs, 0.0, 1_000_000 * (i as i64 + 1) * 3, 0.0);
+        // Media clocks a little apart: the players do not all reach the end in the same step.
+        w.start(i, secs, 0.0, 1_000_000 * (i as i64 + 1) * 3, (i as f64 - 1.0) * 4_000.0);
         w.run(100);
     }
     w.command(1, url("https://example.test/first.mp4"));
