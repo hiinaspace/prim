@@ -171,7 +171,7 @@ func _run() -> void:
 	menu.setup(s, video)
 	vr = menu.vr
 	for side in ["left", "right"]:
-		aim(side, Vector3(side == "left" and -0.2 or 0.2, 1.2, -0.3), Vector3(0, 1.2, -2))
+		aim(side, Vector3(side == "left" and -0.2 or 0.2, 1.2, -0.3), Vector3(side == "left" and -4 or 4, 3.0, 1)) # at the walls, not the panel
 	await frames(3)
 	host = Host.new()
 	root.add_child(host)

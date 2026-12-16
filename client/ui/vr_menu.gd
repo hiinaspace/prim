@@ -614,7 +614,8 @@ func _send_motion(sf: Surf, px: Vector2, held: bool) -> void:
 	ev.relative = px - sf.last_px if sf.last_px.x >= 0.0 else Vector2.ZERO
 	ev.button_mask = MOUSE_BUTTON_MASK_LEFT if held else 0
 	sf.last_px = px
-	sf.viewport.push_input(ev, true)
+	if sf.viewport.is_inside_tree():
+		sf.viewport.push_input(ev, true)
 
 
 func _send_button(sf: Surf, px: Vector2, pressed: bool) -> void:
@@ -624,7 +625,8 @@ func _send_button(sf: Surf, px: Vector2, pressed: bool) -> void:
 	ev.button_index = MOUSE_BUTTON_LEFT
 	ev.pressed = pressed
 	ev.button_mask = MOUSE_BUTTON_MASK_LEFT if pressed else 0
-	sf.viewport.push_input(ev, true)
+	if sf.viewport.is_inside_tree():
+		sf.viewport.push_input(ev, true)
 
 
 ## The left controller's two buttons.

@@ -243,6 +243,7 @@ func _init() -> void:
 func setup(v) -> void:
 	video = v
 	_build()
+	vr_mode = vr_mode # the field's editability follows (set before the field existed)
 	if video != null:
 		if video.has_signal("ended"):
 			video.ended.connect(_on_ended)
