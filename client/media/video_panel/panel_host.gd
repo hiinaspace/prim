@@ -245,7 +245,7 @@ func _process(_dt: float) -> void:
 			remove_from_group("menu_open")
 	# no point redrawing a panel nobody is near
 	var near := true
-	var cam := camera if camera != null else (vr_menu.rig.xr_camera if vr_menu != null and vr_menu.rig != null else null)
+	var cam: Camera3D = camera if camera != null else (vr_menu.rig.xr_camera if vr_menu != null and vr_menu.rig != null else null)
 	if cam != null and cam.is_inside_tree():
 		near = cam.global_position.distance_to(global_position) < 20.0
 	viewport.render_target_update_mode = SubViewport.UPDATE_ALWAYS if near and quad.is_visible_in_tree() else SubViewport.UPDATE_DISABLED
