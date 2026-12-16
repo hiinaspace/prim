@@ -676,7 +676,7 @@ func _on_clear() -> void:
 
 
 func _page(dir: int) -> void:
-	_scroll.scroll_vertical = maxi(0, _scroll.scroll_vertical + dir * int((ROW_H + 8.0) * 5))
+	_scroll.scroll_vertical = maxi(0, _scroll.scroll_vertical + dir * (T.H_ROW + T.SP_2) * 5)
 
 
 func _say(t: String) -> void:
