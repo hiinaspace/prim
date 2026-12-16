@@ -1,0 +1,326 @@
+#!/usr/bin/env python3
+"""prim-try (stub): the small command installed as ~/.local/bin/prim-try.
+
+It changes rarely. The launcher logic is tools/prim-try in the public repository's main branch,
+kept in ~/.cache/prim-try/launcher and refreshed when its last check is older than 10 minutes. This
+stub only finds that launcher, makes sure it is whole, says which revision it is, and execs it, so
+arguments, stdin and the terminal, signals and the exit code reach the launcher untouched.
+
+  prim-try --install                    (run through this stub) reinstall the current stub
+  prim-try --self-check                 stub version, launcher revision and age, whether it is main's
+  prim-try --refresh-launcher [ARGS]    check main for a newer launcher now, then run ARGS if any
+  prim-try --launcher PATH ARGS         run this launcher file instead (e.g. a bundle's own
+                                        tools/prim-try, or a checkout's); PRIM_TRY_LAUNCHER=PATH
+                                        does the same
+  PRIM_TRY_LAUNCHER_REF=BRANCH          take the launcher from another branch of the repository
+  PRIM_TRY_LAUNCHER_MAX_AGE=SECONDS     how old a check may be before main is asked again (600)
+
+Integrity: the launcher is fetched through `gh api` from hiinaspace/prim only, and accepted only if
+its git blob hash matches the entry in the tools/ tree of the commit it was fetched for (the tree's
+own hash is recomputed from its listing). A launcher that does not hash, does not compile or was
+cut short is dropped and the previous one stays. The cache is replaced atomically and the launcher
+is hashed again before every run, so a partly written file is never executed. Offline, the cached
+launcher runs and the line says how old it is.
+"""
+import contextlib
+import fcntl
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+STUB_VERSION = 1
+OWNER, REPO = "hiinaspace", "prim"
+DEFAULT_REF = "main"
+DEFAULT_MAX_AGE = 600
+HEX40 = re.compile(r"^[0-9a-f]{40}$")
+
+
+class FetchError(Exception):
+    pass
+
+
+def say(msg):
+    print(f"prim-try: {msg}", file=sys.stderr, flush=True)
+
+
+def die(msg, code=1):
+    say(msg)
+    sys.exit(code)
+
+
+def cache_root():
+    base = os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache")
+    return os.path.join(base, "prim-try")
+
+
+def launcher_dir():
+    return os.path.join(cache_root(), "launcher")
+
+
+# ---- git object hashes: what makes a fetched file the one the commit names ------------------
+
+def blob_sha(data):
+    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+
+
+def tree_sha(entries):
+    body = b"".join(e["mode"].lstrip("0").encode() + b" " + e["path"].encode() + b"\0" + bytes.fromhex(e["sha"])
+                    for e in entries)
+    return hashlib.sha1(b"tree %d\0" % len(body) + body).hexdigest()
+
+
+# ---- reaching the repository (the same access path the launcher uses: gh) ------------------
+
+def gh_api(path, accept=None, timeout=20):
+    cmd = ["gh", "api", path] + (["-H", f"Accept: {accept}"] if accept else [])
+    try:
+        p = subprocess.run(cmd, capture_output=True, timeout=timeout)
+    except FileNotFoundError:
+        raise FetchError("`gh` is not on PATH")
+    except subprocess.TimeoutExpired:
+        raise FetchError(f"gh api {path} timed out")
+    if p.returncode != 0:
+        why = p.stderr.decode("utf-8", "replace").strip().splitlines()
+        raise FetchError(f"gh api {path} failed: {why[0][:160] if why else 'exit ' + str(p.returncode)}")
+    return p.stdout
+
+
+def get_tree(sha):
+    """The entries of tree `sha`, accepted only if they hash to `sha`."""
+    try:
+        d = json.loads(gh_api(f"repos/{OWNER}/{REPO}/git/trees/{sha}"))
+        entries = [{"mode": e["mode"], "path": e["path"], "type": e["type"], "sha": e["sha"]} for e in d["tree"]]
+    except (ValueError, KeyError, TypeError):
+        raise FetchError(f"tree {sha[:12]} came back malformed")
+    if d.get("truncated"):
+        raise FetchError(f"tree {sha[:12]} came back truncated")
+    if tree_sha(entries) != sha:
+        raise FetchError(f"tree {sha[:12]} does not hash to itself (corrupted or truncated reply)")
+    return entries
+
+
+def get_blob(sha):
+    data = gh_api(f"repos/{OWNER}/{REPO}/git/blobs/{sha}", accept="application/vnd.github.raw")
+    if blob_sha(data) != sha:
+        raise FetchError(f"file {sha[:12]} does not hash to itself (corrupted or truncated reply)")
+    return data
+
+
+def entry(entries, name, kind):
+    for e in entries:
+        if e["path"] == name and e["type"] == kind:
+            return e
+    return None
+
+
+# ---- the cache ---------------------------------------------------------------------------
+
+def write_atomic(path, data):
+    tmp = f"{path}.tmp-{os.getpid()}"
+    with open(tmp, "wb") as f:
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def load_meta():
+    try:
+        with open(os.path.join(launcher_dir(), "current.json")) as f:
+            m = json.load(f)
+        if all(isinstance(m.get(k), str) for k in ("ref", "commit", "blob", "dir")) and isinstance(m.get("checked"), (int, float)):
+            return m
+    except (OSError, ValueError, AttributeError):
+        pass
+    return None
+
+
+def launcher_file(meta):
+    """Path of the cached launcher if it is whole (hashes to what current.json says), else None."""
+    path = os.path.join(launcher_dir(), meta["dir"], "prim-try")
+    try:
+        with open(path, "rb") as f:
+            return path if blob_sha(f.read()) == meta["blob"] else None
+    except OSError:
+        return None
+
+
+def publish_dir(blob, launcher, stub):
+    """Content-addressed directory holding the verified files; created whole or not at all."""
+    final = os.path.join(launcher_dir(), blob[:12])
+    if os.path.isdir(final):
+        have = os.path.join(final, "prim-try")
+        try:
+            with open(have, "rb") as f:
+                if blob_sha(f.read()) == blob and (stub is None or os.path.exists(os.path.join(final, "prim-try-stub"))):
+                    return blob[:12]
+        except OSError:
+            pass
+        shutil.rmtree(final, ignore_errors=True)
+    tmp = os.path.join(launcher_dir(), f".new-{os.getpid()}-{int(time.time() * 1000)}")
+    os.makedirs(tmp)
+    write_atomic(os.path.join(tmp, "prim-try"), launcher)
+    os.chmod(os.path.join(tmp, "prim-try"), 0o755)
+    if stub is not None:
+        write_atomic(os.path.join(tmp, "prim-try-stub"), stub)
+    try:
+        os.rename(tmp, final)
+    except OSError:
+        shutil.rmtree(tmp, ignore_errors=True)  # a concurrent run published the same content first
+        if not os.path.isdir(final):
+            raise
+    return blob[:12]
+
+
+def prune(keep_dir):
+    root = launcher_dir()
+    dirs = [d for d in os.listdir(root) if os.path.isdir(os.path.join(root, d)) and not d.startswith(".")]
+    dirs.sort(key=lambda d: os.stat(os.path.join(root, d)).st_mtime, reverse=True)
+    for d in dirs[4:]:
+        if d != keep_dir:
+            shutil.rmtree(os.path.join(root, d), ignore_errors=True)
+    for d in os.listdir(root):
+        p = os.path.join(root, d)
+        if d.startswith(".new-") and time.time() - os.stat(p).st_mtime > 3600:
+            shutil.rmtree(p, ignore_errors=True)
+
+
+def refresh(ref, cur):
+    """Ask the repository where `ref` is now; fetch and verify its launcher if that changed.
+    Returns new metadata (not yet stored). Raises FetchError and changes nothing on any problem."""
+    commit = gh_api(f"repos/{OWNER}/{REPO}/commits/{ref}", accept="application/vnd.github.sha").decode().strip()
+    if not HEX40.match(commit):
+        raise FetchError(f"{ref} did not resolve to a commit")
+    now = time.time()
+    if cur and cur["ref"] == ref and cur["commit"] == commit and launcher_file(cur):
+        return dict(cur, checked=now)
+    try:
+        tree = json.loads(gh_api(f"repos/{OWNER}/{REPO}/git/commits/{commit}"))["tree"]["sha"]
+    except (ValueError, KeyError, TypeError):
+        raise FetchError(f"commit {commit[:12]} came back malformed")
+    if not HEX40.match(tree):
+        raise FetchError(f"commit {commit[:12]} names no tree")
+    root = get_tree(tree)
+    tools = entry(root, "tools", "tree")
+    if not tools:
+        raise FetchError(f"{ref}@{commit[:7]} has no tools/ directory")
+    if cur and cur["ref"] == ref and cur.get("tools_tree") == tools["sha"] and launcher_file(cur):
+        return dict(cur, commit=commit, checked=now)  # tools/ did not change: same launcher
+    files = get_tree(tools["sha"])
+    pt = entry(files, "prim-try", "blob")
+    if not pt:
+        raise FetchError(f"{ref}@{commit[:7]} has no tools/prim-try")
+    launcher = get_blob(pt["sha"])
+    try:
+        compile(launcher, "prim-try", "exec")
+    except (SyntaxError, ValueError) as e:
+        raise FetchError(f"the launcher of {ref}@{commit[:7]} does not compile ({e})")
+    st = entry(files, "prim-try-stub", "blob")
+    stub = get_blob(st["sha"]) if st else None
+    d = publish_dir(pt["sha"], launcher, stub)
+    return {"ref": ref, "commit": commit, "tools_tree": tools["sha"], "blob": pt["sha"],
+            "stub_blob": st["sha"] if st else None, "dir": d, "checked": now}
+
+
+@contextlib.contextmanager
+def locked():
+    os.makedirs(launcher_dir(), exist_ok=True)
+    tag = os.path.join(cache_root(), "CACHEDIR.TAG")
+    if not os.path.exists(tag):
+        with contextlib.suppress(OSError):
+            with open(tag, "w") as f:
+                f.write("Signature: 8a477f597d28d172789f06886806bc55\n# prim-try: re-fetchable from CI and GitHub\n")
+    with open(os.path.join(launcher_dir(), ".lock"), "w") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        yield
+
+
+def ago(secs):
+    secs = max(0, int(secs))
+    if secs < 90:
+        return f"{secs} s ago"
+    if secs < 5400:
+        return f"{round(secs / 60)} min ago"
+    if secs < 172800:
+        return f"{round(secs / 3600)} h ago"
+    return f"{round(secs / 86400)} days ago"
+
+
+def choose_launcher(force):
+    """-> (path, env additions, one-line description)."""
+    ref = os.environ.get("PRIM_TRY_LAUNCHER_REF") or DEFAULT_REF
+    try:
+        max_age = float(os.environ.get("PRIM_TRY_LAUNCHER_MAX_AGE", DEFAULT_MAX_AGE))
+    except ValueError:
+        max_age = DEFAULT_MAX_AGE
+    cur = load_meta()
+    if cur and (cur["ref"] != ref or not launcher_file(cur)):
+        cur = None  # another branch's launcher, or a damaged cache: not usable, not a fallback
+    note = ""
+    if not cur or force or time.time() - cur["checked"] >= max_age:
+        try:
+            with locked():
+                again = load_meta()  # a concurrent run may have just done it
+                if again and again["ref"] == ref and launcher_file(again) and not force \
+                        and time.time() - again["checked"] < max_age:
+                    cur = again
+                else:
+                    new = refresh(ref, cur)
+                    write_atomic(os.path.join(launcher_dir(), "current.json"), json.dumps(new).encode())
+                    prune(new["dir"])
+                    cur = new
+        except (FetchError, OSError) as e:
+            note = str(e)
+            if not cur:
+                die(f"no launcher is cached yet and the repository could not be reached ({note}).\n"
+                    f"  The first run needs the network and `gh` logged in. To run a launcher file you already have: "
+                    f"prim-try --launcher PATH ...")
+    path = launcher_file(cur)
+    if not path:
+        die("the cached launcher is damaged; run `prim-try --refresh-launcher` with the network up")
+    age = ago(time.time() - cur["checked"])
+    if note:
+        line = f"launcher {cur['ref']}@{cur['commit'][:7]}, last checked {age}; could not refresh ({note})"
+    else:
+        line = f"launcher {cur['ref']}@{cur['commit'][:7]} (checked {age})"
+    env = {"PRIM_TRY_LAUNCHER_COMMIT": cur["commit"], "PRIM_TRY_LAUNCHER_REF": cur["ref"],
+           "PRIM_TRY_LAUNCHER_CHECKED": str(int(cur["checked"])), "PRIM_TRY_LAUNCHER_NOTE": note,
+           "PRIM_TRY_LAUNCHER_STUB_BLOB": cur.get("stub_blob") or ""}
+    return path, env, line
+
+
+def main():
+    args = sys.argv[1:]
+    override = os.environ.get("PRIM_TRY_LAUNCHER")
+    force = False
+    if args[:1] == ["--launcher"]:
+        if len(args) < 2:
+            die("--launcher needs the path of a prim-try launcher file")
+        override, args = args[1], args[2:]
+    elif args[:1] == ["--refresh-launcher"]:
+        force, args = True, args[1:]
+    if override:
+        if not os.path.isfile(override):
+            die(f"launcher {override} does not exist")
+        path, extra, line = override, {}, f"launcher {override} (chosen by you, not checked against the repository)"
+    else:
+        path, extra, line = choose_launcher(force)
+    say(line)
+    if force and not args:
+        return 0
+    env = dict(os.environ)
+    env.update(extra)
+    env["PRIM_TRY_STUB_VERSION"] = str(STUB_VERSION)
+    env["PRIM_TRY_STUB_PATH"] = os.path.abspath(sys.argv[0])
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os.execve(sys.executable, [sys.executable, path] + args, env)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
