@@ -312,10 +312,10 @@ func _build() -> void:
 	lv.add_child(head)
 	var htitle := _text("Queue", "Heading")
 	htitle.custom_minimum_size.y = T.H_BUTTON
-	htitle.clip_text = false # a label that clips has no minimum width, and a box would squeeze it away
+	htitle.text_overrun_behavior = TextServer.OVERRUN_NO_TRIMMING # a trimming label has no minimum width, and a box would squeeze it away
 	head.add_child(htitle)
 	_count = _text("", "Count")
-	_count.clip_text = false
+	_count.text_overrun_behavior = TextServer.OVERRUN_NO_TRIMMING
 	head.add_child(_count)
 	head.add_child(_spacer())
 	var ic: Icon
@@ -367,7 +367,7 @@ func _build() -> void:
 	brow.add_child(nx)
 	var badge := _text("", "Badge", HORIZONTAL_ALIGNMENT_CENTER)
 	badge.name = "NextCount"
-	badge.clip_text = false
+	badge.text_overrun_behavior = TextServer.OVERRUN_NO_TRIMMING
 	badge.visible = false
 	badge.set_anchors_preset(Control.PRESET_TOP_RIGHT) # a corner badge over the button: anchored, not laid out
 	badge.grow_horizontal = Control.GROW_DIRECTION_BEGIN
@@ -409,7 +409,7 @@ func _build() -> void:
 	_title.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	orow.add_child(_title)
 	_time = _text("", "TimeText", HORIZONTAL_ALIGNMENT_RIGHT)
-	_time.clip_text = false
+	_time.text_overrun_behavior = TextServer.OVERRUN_NO_TRIMMING
 	orow.add_child(_time)
 	_c["status"] = _status
 	_c["title"] = _title
