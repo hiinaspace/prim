@@ -483,6 +483,18 @@ func _place_popup() -> void:
 	_popup.position = Vector2(r.position.x - mine.position.x, r.position.y - mine.position.y - T.SP_4 - _popup.size.y)
 
 
+## Draws the spacing overlay (debug_grid.gd) over the panel: outlines, padding in magenta, gaps in cyan.
+func show_grid(on: bool) -> void:
+	var g := get_node_or_null("DebugGrid")
+	if g != null:
+		g.queue_free()
+	if on:
+		g = preload("res://media/video_panel/debug_grid.gd").new()
+		g.target = self
+		g.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+		add_child(g)
+
+
 func ctl(id: String) -> Control:
 	return _c.get(id)
 
