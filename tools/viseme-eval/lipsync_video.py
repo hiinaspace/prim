@@ -77,7 +77,7 @@ def cmd_render(a):
             e.update(VK_DRIVER_FILES=f"{a.mesa}/share/vulkan/icd.d/lvp_icd.x86_64.json", VK_LOADER_LAYERS_DISABLE="~implicit~", LIBGL_ALWAYS_SOFTWARE="1")
         subprocess.run([godot, "--headless", "--path", str(proj), "--import"], env=e, capture_output=True, timeout=600, stdin=subprocess.DEVNULL,
                        preexec_fn=die_with(parent))
-        (rt / "sway.cfg").write_text("output * resolution 1920x1080\ndefault_border none\nfocus_follows_mouse no\n")
+        (rt / "sway.cfg").write_text("output * mode 1920x1080@60Hz\ndefault_border none\nfocus_follows_mouse no\n")
         se = dict(e)
         se.update(WLR_BACKENDS="headless", WLR_LIBINPUT_NO_DEVICES="1", WLR_HEADLESS_OUTPUTS="1", WLR_NO_HARDWARE_CURSORS="1",
                   WLR_RENDERER="gles2" if a.gpu else "pixman")
