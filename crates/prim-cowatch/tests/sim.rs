@@ -603,3 +603,36 @@ fn a_restarted_acting_leader_plays_the_url_it_was_just_given() {
         restart_with(seed, 1, true);
     }
 }
+
+/// Loads the issuer's player ran for a new source asked for at the moment its film ended.
+fn loads_for_new_source_at_eof(issuer: usize, before_finished: bool) -> u32 {
+    let mut w = World::new(11, 2, net(0, 10));
+    start_all(&mut w, &[0, 1], 20.0);
+    w.command(1, url("https://example.test/a.mp4"));
+    w.run_until(5_000, |w| w.all_playing(&[0, 1]));
+    // Run to the player's end; ask for the next film either just before the machine has said
+    // "finished" (the panel does, on the player's own report) or just after.
+    let ended = w.run_until(30_000, |w| w.n(issuer).p.state == PlayerState::Ended);
+    assert!(ended.is_some(), "the film never reached its end");
+    if !before_finished {
+        w.run_until(3_000, |w| w.n(issuer).notices.iter().any(|n| n.1 == Notice::Finished));
+    }
+    let base = w.n(issuer).p.loads;
+    w.command(issuer, url("https://example.test/b.mp4"));
+    w.run(3_000);
+    assert!(w.all_playing(&[0, 1]), "the next film never started on both");
+    w.n(issuer).p.loads - base
+}
+
+#[test]
+fn a_new_source_at_the_end_of_a_film_loads_once_on_the_one_who_asked() {
+    for who in [0usize, 1] {
+        for before in [true, false] {
+            assert_eq!(
+                loads_for_new_source_at_eof(who, before),
+                1,
+                "issuer {who} before_finished={before}"
+            );
+        }
+    }
+}
