@@ -40,6 +40,7 @@ pub const VALUED_FLAGS: &[&str] = &[
     "gain-db",
     "volume",
     "levels",
+    "visemes",
     "seconds",
     "yaw",
     "audio-state",
@@ -188,6 +189,9 @@ pub struct Config {
     pub audio_state: Option<PathBuf>,
     /// The supervising session's pipe is this process's stdin (`--tray-stdin`).
     pub tray_stdin: bool,
+    /// Where to publish the microphone's viseme weights for the local avatar's mouth
+    /// (`voice.visemes`, `prim_client::visemes`). None: no lip sync analysis runs.
+    pub visemes_path: Option<PathBuf>,
 }
 
 impl Default for Config {
@@ -222,6 +226,7 @@ impl Default for Config {
             audio: None,
             audio_state: None,
             tray_stdin: false,
+            visemes_path: None,
         }
     }
 }
@@ -320,6 +325,7 @@ impl Config {
         c.stats_path = f.value("stats").map(PathBuf::from);
         c.audio_state = f.value("audio-state").map(PathBuf::from);
         c.tray_stdin = f.has("tray-stdin");
+        c.visemes_path = f.value("visemes").map(PathBuf::from);
         c.stats_tone = f.has("stats-tone");
         c.dtx = !f.has("no-dtx");
         if let Some(v) = f.value("incarnation") {

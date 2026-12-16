@@ -24,6 +24,7 @@ hound = "3.5"
 libc = "0.2"
 prim-sys = { path = "../prim-sys" }
 prim-client = { path = "../prim-client" }
+prim-viseme = { path = "../prim-viseme", features = ["embedded"] }
 prim-hrtf = { git = "https://github.com/hiinaspace/prim-hrtf", rev = "e38fa7d" }
 room-core = { path = "../room-core" }
 serde_json = "1"

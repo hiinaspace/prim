@@ -489,6 +489,7 @@ impl Voice {
             // Poses are read from the room daemon: say where it is instead of letting voice guess.
             format!("--room-socket={}", sock.display()),
             format!("--levels={}", paths::voice_levels(sock).display()),
+            format!("--visemes={}", paths::voice_visemes(sock).display()),
             format!("--audio-state={}", paths::voice_audio_state(sock).display()),
             "--tray-stdin".to_string(),
             format!("--capture={capture}"),

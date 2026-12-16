@@ -26,6 +26,11 @@ pub fn voice_levels(room_sock: &Path) -> PathBuf {
     room_sock.with_file_name("voice.levels")
 }
 
+/// Where `prim voice` publishes the viseme weights of the microphone (the local mouth).
+pub fn voice_visemes(room_sock: &Path) -> PathBuf {
+    room_sock.with_file_name("voice.visemes")
+}
+
 /// Where `prim voice` publishes the device lists, selection and gains for the menu.
 pub fn voice_audio_state(room_sock: &Path) -> PathBuf {
     room_sock.with_file_name("voice.audio.json")

@@ -285,30 +285,28 @@ Native Windows uses the normal Windows loader.
 
 ## Voice viseme runtime and checks
 
-Before packaging either platform, stage the hash-pinned CPU ONNX Runtime:
+Lip sync runs in the `prim-viseme` crate (plain Rust, no ML crate, no ONNX Runtime).
+The model file `native/viseme-model/model.onnx` is embedded in the native extension and
+its float32 initializers are read at start-up; nothing else is staged or packaged for it.
 
 ```sh
-python3 tools/fetch-viseme-runtime.py --platform all
 cargo build
 cp target/debug/libprim_native.so project/bin/linux/
 ```
 
-The model is embedded in the native extension. Keep `native/viseme-model` notices
-with distributions; packaging copies these and ONNX Runtime notices automatically.
-The runtime can be overridden for diagnostics with `PRIM_ONNXRUNTIME_LIBRARY`.
+Keep `native/viseme-model` notices with distributions; packaging copies them automatically.
 
 ```sh
 python3 tools/fetch-viseme-fixture.py # requires ffmpeg; media stays in .local
 PRIM_TEST_SPEECH_PCM="$PWD/.local/viseme/speech.f32" "$GODOT" --headless --path project --xr-mode off --script res://tests/visemes.gd
 PRIM_VISEME_PREVIEW="$PWD/.local/viseme-preview.png" "$GODOT" --path project --xr-mode off --script res://tests/viseme_preview.gd
 cargo build --example viseme_probe
-python3 tools/test-viseme-reference.py .local/viseme/speech.f32 --rate 48000 --runtime project/bin/linux/libonnxruntime.so --out .local/viseme/parity-48000
+python3 tools/test-viseme-reference.py .local/viseme/speech.f32 --rate 48000 --out .local/viseme/parity-48000
 ```
 
-The reference check requires NumPy and Python ONNX Runtime. Repeat with the
-fixture's 16000 and 44100 Hz files. For the missing-runtime case add
-`PRIM_TEST_NO_ORT=1 PRIM_ONNXRUNTIME_LIBRARY=/nonexistent/onnxruntime.so` to the
-speech test. The regular process integration test also checks live visemes.
+The reference check requires NumPy and Python ONNX Runtime (a dev-only oracle, never
+packaged). Repeat with the fixture's 16000 and 44100 Hz files.
+The evaluator itself is checked against ONNX Runtime with `tools/test-viseme-rust.py`. The regular process integration test also checks live visemes.
 For packaged tests export `tests/visemes.gd` with `export-test-pack.py`, replace
 `prim.pck` in a disposable test bundle, and pass the PCM fixture environment
 variable (a Windows path under Wine). Templates may reject `--main-pack`.

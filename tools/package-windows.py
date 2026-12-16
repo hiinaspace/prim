@@ -15,7 +15,6 @@ seeds = {
     root/'project/bin/windows/libgodot-openvr-overlay.windows.template_debug.x86_64.dll': 'libgodot-openvr-overlay.windows.template_debug.x86_64.dll',
     root/'project/bin/windows/prim-openvr-helper.exe': 'prim-openvr-helper.exe',
     root/'project/bin/windows/openvr_api.dll': 'openvr_api.dll',
-    root/'project/bin/windows/onnxruntime.dll': 'onnxruntime.dll',
     build/'godot/bin/godot.windows.template_debug.x86_64.exe': 'prim.exe',
     build/'rust-build/x86_64-pc-windows-gnu/debug/prim_native.dll': 'prim_native.dll',
     build/'video-build/bin/libmpv_zero.windows.template_debug.x86_64.dll': 'libmpv_zero.windows.template_debug.x86_64.dll',
@@ -73,6 +72,3 @@ viseme_notices.mkdir(parents=True, exist_ok=True)
 for source in (root / 'native/viseme-model').iterdir():
     if source.name in ['LICENSE', 'NOTICE.md', 'THIRD_PARTY_NOTICES.md', 'config.json']:
         shutil.copy2(source, viseme_notices / source.name)
-for source in (root / '.local/viseme-runtime/windows').iterdir():
-    if source.name in ['LICENSE', 'ThirdPartyNotices.txt']:
-        shutil.copy2(source, viseme_notices / ('onnxruntime-' + source.name))

@@ -345,6 +345,9 @@ fn encoder_loop(sh: &Shared) {
     let mut gate_gain = if sh.ctl.mic_live.load(Ordering::SeqCst) { 1.0 } else { 0.0 };
     let mut counts = GateCounts::default();
     let fade = !sh.cfg.test_no_fade;
+    // Lip sync for the local avatar: the same samples the encoder is about to be given, only while
+    // the microphone is live (the mute gate's own decision), published for the window to read.
+    let mut visemes = sh.cfg.visemes_path.clone().map(crate::visemes::VisemeSink::start);
     while !sh.is_shutdown() {
         // The control version this pass will honour: read before the frame boundaries it
         // covers, so "seen" means "every frame from here on used the new target".
@@ -371,6 +374,9 @@ fn encoder_loop(sh: &Shared) {
                 gate_gain = old.gain;
             }
             sh.cap_ring.clear();
+            if let Some(v) = visemes.as_mut() {
+                v.reset();
+            }
             my_gen = g;
             sh.gen.ack.store(g, Ordering::SeqCst);
             sh.stats.bump("device_changes");
@@ -379,6 +385,15 @@ fn encoder_loop(sh: &Shared) {
         if n > 0 {
             // The loopback test records what is about to be encoded (after the input gain).
             sh.loopback.feed(sh.gen.capture_rate.load(Ordering::SeqCst), &tmp[..n], mono_us());
+        }
+        if let Some(v) = visemes.as_mut() {
+            if sh.ctl.mic_gate() && !sh.loopback.blocks_send() {
+                if n > 0 {
+                    v.feed(sh.gen.capture_rate.load(Ordering::SeqCst).max(8000), &tmp[..n]);
+                }
+            } else {
+                v.reset();
+            }
         }
         if n == 0 && enc.is_none() {
             sh.ctl.enc_seen.store(ctl_version, Ordering::SeqCst);
