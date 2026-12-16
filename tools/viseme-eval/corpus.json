@@ -640,28 +640,32 @@
    "zip": "https://zenodo.org/records/1227121/files/DLIVING_16k.zip",
    "member": "DLIVING/ch01.wav",
    "kind": "room tone (living room, domestic)",
-   "seconds": 60
+   "seconds": 60,
+   "sha256": "a5588a825cc6c72068602421f4c76298d61331700554c3baaaf7021afd0767f2"
   },
   {
    "id": "demand-washing",
    "zip": "https://zenodo.org/records/1227121/files/DWASHING_16k.zip",
    "member": "DWASHING/ch01.wav",
    "kind": "washing machine (appliance/fan-like)",
-   "seconds": 60
+   "seconds": 60,
+   "sha256": "4759b5848ace45fadeb0c52ede8c7b5c68f1bf529e2a5cee6b69979c5bf33126"
   },
   {
    "id": "demand-office",
    "zip": "https://zenodo.org/records/1227121/files/OOFFICE_16k.zip",
    "member": "OOFFICE/ch01.wav",
    "kind": "office: keyboard typing, mouse, distant talk",
-   "seconds": 60
+   "seconds": 60,
+   "sha256": "37828f6758255d9359abf2069b8c1c215e2ab2239cf8a1a84f0565cf75093546"
   },
   {
    "id": "demand-cafeteria",
    "zip": "https://zenodo.org/records/1227121/files/PCAFETER_16k.zip",
    "member": "PCAFETER/ch01.wav",
    "kind": "cafeteria babble",
-   "seconds": 60
+   "seconds": 60,
+   "sha256": "0fec85b63e671d84f748344551f18737350f4e137c798ddbff1c94390264f1f0"
   }
  ],
  "noise_license": "CC BY 4.0 - DEMAND (Thiemann, Ito, Vincent 2013), https://zenodo.org/records/1227121"
