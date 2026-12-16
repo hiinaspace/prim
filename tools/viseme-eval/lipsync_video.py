@@ -107,7 +107,7 @@ def cmd_render(a):
         argv = [godot, "--path", str(proj), "--rendering-driver", "vulkan", "--display-driver", "wayland", "--resolution", "1920x1080",
                 "--write-movie", str(out / "frames.avi"), "--fixed-fps", str(a.fps), "-s", "res://avatar/lipsync_video.gd", "--",
                 "--avatar", a.avatar, "--weights", str(Path(a.weights).resolve()), "--frames", str(n), "--log", str(out / "log.json"),
-                "--caption", a.caption, "--table", a.table, "--light", str(a.light)]
+                "--caption", a.caption, "--table", a.table, "--light", str(a.light), "--top", str(a.top)]
         t0 = time.time()
         g = subprocess.Popen(argv, env=ge, stdout=open(out / "godot.log", "w"), stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                              start_new_session=True, cwd=proj, preexec_fn=die_with(parent))
@@ -185,6 +185,21 @@ def cmd_sync(a):
                           uncompensated_offset_ms=(first_log - onset) * 1000 + float(d["delay_ms"]), frame_ms=1000 / fps)))
 
 
+def cmd_stats(a):
+    """The largest single blend shape change per video frame (what the face shows) over the frames that hold speech in the fed audio."""
+    import soundfile as sf
+    x, rate = sf.read(str(a_wav(a.npz)), dtype="float32")
+    log = json.loads(Path(a.log).read_text())
+    sp = np.array(log["spread"])
+    win = int(rate * 0.025)
+    db = np.array([10 * np.log10(max(float(np.mean(x[max(0, int((k + 1) / 60 * rate) - win):int((k + 1) / 60 * rate)] ** 2)), 1e-12)) for k in range(len(sp))])
+    m = db > max(np.percentile(db, 95) - 30.0, -70.0)
+    v = sp[m]
+    print(json.dumps(dict(avatar=log["avatar"], table=log["table"], speech_frames=int(m.sum()), p50=float(np.percentile(v, 50)), p90=float(np.percentile(v, 90)),
+                          max=float(v.max()), above_0_2=float((v > 0.2).mean()), above_0_4=float((v > 0.4).mean()), above_0_6=float((v > 0.6).mean()),
+                          mismatch_frames=log["publish_read_mismatch_frames"])))
+
+
 def main():
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -192,10 +207,11 @@ def main():
     p.add_argument("--latency-ms", type=float); p.set_defaults(f=cmd_weights)
     p = sub.add_parser("render"); p.add_argument("--bundle", required=True); p.add_argument("--weights", required=True); p.add_argument("--avatar", required=True)
     p.add_argument("--out", required=True); p.add_argument("--table", default="current"); p.add_argument("--caption", default=""); p.add_argument("--fps", type=int, default=60)
-    p.add_argument("--gpu", action="store_true"); p.add_argument("--light", type=float, default=1.0); p.add_argument("--mesa", default=os.environ.get("PRIM_MESA")); p.add_argument("--render-node", default="/dev/dri/renderD128")
+    p.add_argument("--gpu", action="store_true"); p.add_argument("--light", type=float, default=1.0); p.add_argument("--top", type=float, default=1.28); p.add_argument("--mesa", default=os.environ.get("PRIM_MESA")); p.add_argument("--render-node", default="/dev/dri/renderD128")
     p.add_argument("--timeout", type=int, default=3600); p.set_defaults(f=cmd_render)
     p = sub.add_parser("mux"); p.add_argument("avi"); p.add_argument("wav"); p.add_argument("out"); p.set_defaults(f=cmd_mux)
     p = sub.add_parser("side"); p.add_argument("out"); p.add_argument("inputs", nargs="+"); p.set_defaults(f=cmd_side)
+    p = sub.add_parser("stats"); p.add_argument("npz"); p.add_argument("log"); p.set_defaults(f=cmd_stats)
     p = sub.add_parser("sync"); p.add_argument("npz"); p.add_argument("log"); p.add_argument("video"); p.set_defaults(f=cmd_sync)
     a = ap.parse_args()
     a.f(a)
