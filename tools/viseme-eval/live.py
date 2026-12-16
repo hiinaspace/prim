@@ -190,6 +190,9 @@ def main():
         else:
             sys.exit("session: no rt.sock; see session.log")
         fd = os.open(fifo, os.O_RDWR | os.O_NONBLOCK)  # keeps the pipe open across clips
+        # The capture stream only counts as open once samples flow: feed silence while the voice client starts.
+        warm = threading.Thread(target=feed, args=(fd, np.zeros(rate * 6, dtype="<i2"), rate, channels, "steady", threading.Event()), daemon=True)
+        warm.start()
         voice = subprocess.Popen([a.prim, "voice", f"--rt-socket={d}/rt.sock", f"--room-socket={d}/room.sock", f"--visemes={vis}",
                                   f"--levels={d}/voice.levels", "--capture=device", "--input-device=pulseaudio:vmic", "--output=null", f"--stats={d}/stats.json",
                                   f"--audio-state={d}/audio-state.json"], env=env, stderr=open(d / "voice.log", "wb"), stdout=subprocess.DEVNULL)
@@ -206,7 +209,7 @@ def main():
                 p.start()
         reader = Reader(vis)
         reader.start()
-        time.sleep(1.5)
+        warm.join()
         for cid in a.clips.split(","):
             x48 = common.load_clip(cid, a.corpus)
             mask = common.speech_mask(x48)
