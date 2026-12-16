@@ -20,9 +20,10 @@ signal edit_requested(id: String, label: String, text: String)
 const Playlist := preload("res://media/video_panel/playlist.gd")
 const LOGICAL := Vector2(2000, 1090)
 const BAR_RECT := Rect2(0, 940, 2000, 150)
-const LIST_RECT := Rect2(0, 0, 1000, 920)
-const ROW_H := 100.0
-const FONT := 30
+const LIST_RECT := Rect2(0, 0, 2000, 920)
+const ROW_H := 110.0
+const FONT := 44 # queue rows: 4.4 cm at the default width (VizVid's rows are 3.2 cm)
+const FONT_PATH := "res://media/video_panel/fonts/Comfortaa-Regular.ttf"
 
 # VizVid's default skin colours (measured off its prefabs), our shapes and icons.
 const C_BODY := Color("37424f")
@@ -167,6 +168,10 @@ class Icon:
 				draw_polyline(PackedVector2Array([m + Vector2(-0.9, 0.5) * s, m + Vector2(-0.2, 0.5) * s, m + Vector2(0.3, -0.5) * s, m + Vector2(0.75, -0.5) * s]), c, w)
 				draw_colored_polygon(PackedVector2Array([m + Vector2(0.7, 0.2) * s, m + Vector2(1.0, 0.5) * s, m + Vector2(0.7, 0.8) * s]), c)
 				draw_colored_polygon(PackedVector2Array([m + Vector2(0.7, -0.8) * s, m + Vector2(1.0, -0.5) * s, m + Vector2(0.7, -0.2) * s]), c)
+			"copy":
+				draw_rect(Rect2(m + Vector2(-0.35, -0.8) * s, Vector2(1.15, 1.2) * s), c, false, w)
+				draw_rect(Rect2(m + Vector2(-0.8, -0.35) * s, Vector2(1.15, 1.2) * s), Color(0.031, 0.051, 0.047, 1.0))
+				draw_rect(Rect2(m + Vector2(-0.8, -0.35) * s, Vector2(1.15, 1.2) * s), c, false, w)
 			"clear":
 				draw_rect(Rect2(m + Vector2(-0.6, -0.45) * s, Vector2(1.2, 1.3) * s), c, false, w)
 				draw_line(m + Vector2(-0.85, -0.6) * s, m + Vector2(0.85, -0.6) * s, c, w)
@@ -238,6 +243,14 @@ func _init() -> void:
 	size = LOGICAL
 	custom_minimum_size = LOGICAL
 	mouse_filter = Control.MOUSE_FILTER_IGNORE
+	var f = load(FONT_PATH) # Comfortaa (OFL), as VizVid's own skin; the system fallback covers what it lacks (CJK, symbols)
+	if f is Font:
+		var fv := FontVariation.new()
+		fv.base_font = f
+		fv.fallbacks = [ThemeDB.fallback_font]
+		var th := Theme.new()
+		th.default_font = fv
+		theme = th
 
 
 func setup(v) -> void:
@@ -306,15 +319,15 @@ func _build() -> void:
 	list.add_theme_stylebox_override("panel", _sb(C_BODY, 40))
 	add_child(list)
 	_c["queue_panel"] = list
-	var head := _label("Queue", 40, C_TEXT)
-	head.position = Vector2(40, 20)
-	head.size = Vector2(200, 80)
+	var head := _label("Queue", 48, C_TEXT)
+	head.position = Vector2(50, 20)
+	head.size = Vector2(240, 80)
 	list.add_child(head)
 	_count = _label("", 30, C_ACCENT)
-	_count.position = Vector2(205, 20)
+	_count.position = Vector2(300, 20)
 	_count.size = Vector2(110, 80)
 	list.add_child(_count)
-	var hx := 1000.0 - 40.0 - 80.0
+	var hx := LIST_RECT.size.x - 40.0 - 80.0
 	var ic: Icon
 	ic = _icon("clear", "clear", Rect2(hx, 20, 80, 80), C_TEXT, true)
 	ic.pressed.connect(_on_clear)
@@ -334,7 +347,7 @@ func _build() -> void:
 	_scroll = ScrollContainer.new()
 	_scroll.name = "QueueScroll"
 	_scroll.position = Vector2(30, 120)
-	_scroll.size = Vector2(940, 770)
+	_scroll.size = Vector2(1940, 770)
 	_scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
 	_scroll.vertical_scroll_mode = ScrollContainer.SCROLL_MODE_SHOW_ALWAYS
 	var vb := _scroll.get_v_scroll_bar()
@@ -350,9 +363,9 @@ func _build() -> void:
 	_rows.add_theme_constant_override("separation", 8)
 	_rows.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_scroll.add_child(_rows)
-	_empty = _label("Nothing queued. Paste or type a link below.", 34, C_DIM, HORIZONTAL_ALIGNMENT_CENTER)
-	_empty.position = Vector2(60, 330)
-	_empty.size = Vector2(880, 120)
+	_empty = _label("Nothing queued. Paste or type a link below.", 40, C_DIM, HORIZONTAL_ALIGNMENT_CENTER)
+	_empty.position = Vector2(300, 330)
+	_empty.size = Vector2(1400, 120)
 	_empty.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	_empty.clip_text = false
 	list.add_child(_empty)
@@ -415,11 +428,11 @@ func _build() -> void:
 	_url.gui_input.connect(_url_gui_input)
 	bar.add_child(_url)
 	_c["url"] = _url
-	_status = _label("", 28, C_ACCENT, HORIZONTAL_ALIGNMENT_CENTER)
+	_status = _label("", 32, C_ACCENT, HORIZONTAL_ALIGNMENT_CENTER)
 	_status.position = Vector2(330, 20)
 	_status.size = Vector2(1030, 70)
 	bar.add_child(_status)
-	_title = _label("", 28, C_TEXT)
+	_title = _label("", 34, C_TEXT)
 	_title.position = Vector2(330, 20)
 	_title.size = Vector2(640, 70)
 	bar.add_child(_title)
@@ -714,38 +727,46 @@ func _make_row(i: int) -> Control:
 	row.name = "Row%d" % i
 	row.custom_minimum_size = Vector2(0, ROW_H)
 	row.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	var RW := 1900.0 # the row's width: the scroll area less its bar
+	var BTN := 88.0
+	var GAP := 8.0
+	var bx := RW - (4.0 * BTN + 3.0 * GAP)
 	var main := Button.new()
 	main.name = "RowMain"
 	main.focus_mode = Control.FOCUS_NONE
 	main.alignment = HORIZONTAL_ALIGNMENT_LEFT
 	main.clip_text = true
 	main.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
-	main.text = "%s%d   %s" % ["▶ " if playing else "", i + 1, Playlist.title_for(e.url, e.title)]
+	main.text = "%s%d    %s" % ["▶ " if playing else "", i + 1, Playlist.title_for(e.url, e.title)]
 	main.add_theme_font_size_override("font_size", FONT)
 	var tc := C_TEXT if playing else (C_DIM if played else C_ACCENT)
 	for s in ["font_color", "font_hover_color", "font_pressed_color", "font_focus_color"]:
 		main.add_theme_color_override(s, tc)
 	var base := Color(0.53, 0.89, 0.9, 0.26) if playing else C_WELL
-	main.add_theme_stylebox_override("normal", _sb(base, 22, C_ACCENT if playing else Color(0, 0, 0, 0), 4 if playing else 0))
-	main.add_theme_stylebox_override("hover", _sb(base.lightened(0.18), 22, C_ACCENT if playing else Color(0, 0, 0, 0), 4 if playing else 0))
-	main.add_theme_stylebox_override("pressed", _sb(base.lightened(0.3), 22))
+	main.add_theme_stylebox_override("normal", _pad(_sb(base, 55, C_ACCENT if playing else Color(0, 0, 0, 0), 4 if playing else 0), 36))
+	main.add_theme_stylebox_override("hover", _pad(_sb(base.lightened(0.18), 55, C_ACCENT if playing else Color(0, 0, 0, 0), 4 if playing else 0), 36))
+	main.add_theme_stylebox_override("pressed", _pad(_sb(base.lightened(0.3), 55), 36))
 	main.add_theme_stylebox_override("focus", StyleBoxEmpty.new())
 	main.position = Vector2(0, 0)
-	main.size = Vector2(590, ROW_H)
+	main.size = Vector2(bx - 16.0, ROW_H)
 	main.set_meta("index", i)
 	main.pressed.connect(func(): _play_index(_index_of(e.id)))
 	row.add_child(main)
 	_c["row%d" % i] = main
-	var x := 600.0
-	var up := _icon("up%d" % i, "up", Rect2(x, 10, 80, 80), C_TEXT, true)
+	var cp := _icon("copy%d" % i, "copy", Rect2(bx, 11, BTN, BTN), C_TEXT, true)
+	cp.pressed.connect(func():
+		DisplayServer.clipboard_set(e.url)
+		_say("Link copied."))
+	row.add_child(cp)
+	var up := _icon("up%d" % i, "up", Rect2(bx + (BTN + GAP), 11, BTN, BTN), C_TEXT, true)
 	up.disabled = i == 0
 	up.pressed.connect(func(): playlist.move(_index_of(e.id), -1))
 	row.add_child(up)
-	var dn := _icon("down%d" % i, "down", Rect2(x + 88, 10, 80, 80), C_TEXT, true)
+	var dn := _icon("down%d" % i, "down", Rect2(bx + 2.0 * (BTN + GAP), 11, BTN, BTN), C_TEXT, true)
 	dn.disabled = i == playlist.size() - 1
 	dn.pressed.connect(func(): playlist.move(_index_of(e.id), 1))
 	row.add_child(dn)
-	var del := _icon("del%d" % i, "close", Rect2(x + 176, 10, 80, 80), C_TEXT, true)
+	var del := _icon("del%d" % i, "close", Rect2(bx + 3.0 * (BTN + GAP), 11, BTN, BTN), C_TEXT, true)
 	del.pressed.connect(func(): playlist.remove(_index_of(e.id)))
 	row.add_child(del)
 	return row
@@ -845,10 +866,10 @@ func refresh() -> void:
 			tone = C_ERR
 		_:
 			pass
-	if msg_on and mode in ["idle", "unavailable", "ended"]:
+	if msg_on:
 		ptxt = _msg
 		tone = C_ACCENT
-	if mode in ["playing", "paused", "buffering", "ended", "live"]:
+	if mode in ["playing", "paused", "buffering", "ended", "live"] and not msg_on:
 		var cur := _current_title(src)
 		_title.text = cur
 		_title.add_theme_color_override("font_color", C_TEXT if mode != "paused" else C_DIM)
