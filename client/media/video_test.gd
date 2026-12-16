@@ -174,7 +174,7 @@ func _panel_state() -> Dictionary:
 	var p = host.panel
 	return {"status": p._status.text if p._status.visible else "", "title": p._title.text if p._title.visible else "",
 		"time": p._time.text if p._time.visible else "", "seek": p._seek.value, "seek_on": p._seek.enabled, "popup": p._popup.visible,
-		"url": p.url_text(), "queue": p.playlist.size(), "shared": p.shared, "pending": p.playlist.pending_ops.size(), "record_rev": p.playlist.record_rev, "current": p.playlist.current, "vol": p._vol_pct, "visible": host.visible, "marker": main.view != null and main.view.placement.get("video_panel") != null,
+		"url": p.url_text(), "queue": p.playlist.size(), "urls": p.playlist.entries.map(func(e): return e.url), "shared": p.shared, "pending": p.playlist.pending_ops.size(), "record_rev": p.playlist.record_rev, "current": p.playlist.current, "vol": p._vol_pct, "visible": host.visible, "marker": main.view != null and main.view.placement.get("video_panel") != null,
 		"play_kind": p.ctl("play").kind, "starts": p.starts, "loaded_token": p._loaded_token}
 
 

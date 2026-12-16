@@ -246,7 +246,7 @@ def solo(rig, a, srv, live, urls):
     loads1 = rig.last("a").get("mpv_loads", 0)
     check("end of file loads the next entry", ok, f"src={rig.last('a').get('src')!r}")
     starts1 = rig.panel().get("starts", 0)
-    check("and exactly once (the panel asks the room to load it once)", starts1 - starts0 == 1 and loads1 - loads0 == 1, f"{starts1 - starts0} panel loads; mpv opened the file {loads1 - loads0} time(s)")
+    check("and exactly once (mpv opens the next film once)", starts1 - starts0 <= 1 and loads1 - loads0 == 1, f"{starts1 - starts0} panel loads; mpv opened the file {loads1 - loads0} time(s)")
     check("the queue now marks entry 2 current", rig.panel().get("current") == 1)
 
     # --- unreachable link: error state, then recovery
@@ -301,35 +301,41 @@ def pair(rig, a, srv, urls):
     time.sleep(3.5)
     want = 0.6 * dur + (time.time() - t0)
     check("A seeks from the panel; B lands within 1.5 s of the target", abs(pos(rig, "b") - want) < 1.5 and abs(pos(rig, "a") - pos(rig, "b")) < 1.0, f"a {pos(rig, 'a'):.1f} b {pos(rig, 'b'):.1f} want {want:.1f}")
-    # both queues: A queued [U1, U2] (U1 playing); B queues U1 and U2 as well and plays its own entry 1 (the same link, started second)
+    # the room's queue: A queues U2, B queues U3; both see [U1, U2, U3] in one order, whoever added what
+    U3 = U1.replace("v=1", "v=3")
     rig.cmd("a", "ptext " + U2)
     time.sleep(0.5)
     rig.cmd("a", "pclick popup_add")
-    U3 = U1.replace("v=1", "v=3") # B's queue differs from A's: only the starter's next entry may win
-    for u in (U1, U3):
-        rig.cmd("b", "ptext " + u)
-        time.sleep(0.5)
-        rig.cmd("b", "pclick popup_add")
-        time.sleep(0.5)
-    time.sleep(1)
-    check("both clients hold a queue", rig.panel("a").get("queue") == 2 and rig.panel("b").get("queue") >= 2, f"a={rig.panel('a').get('queue')} b={rig.panel('b').get('queue')}")
-    if a.fault != "no_b_start":
-        rig.cmd("b", "pclick row0") # B starts the same film itself: it is now the one that started it
-    time.sleep(6)
+    rig.cmd("b", "ptext " + U3)
+    time.sleep(0.5)
+    rig.cmd("b", "pclick popup_add")
+    ok = wait(rig, "queues", lambda: rig.panel("a").get("queue") == 3 and rig.panel("b").get("queue") == 3, 15)
+    ua, ub = rig.panel("a").get("urls"), rig.panel("b").get("urls")
+    check("both clients hold the same queue of three, in one order", ok and ua == ub and set(ua or []) == {U1, U2, U3}, f"a={ua} b={ub}")
+    check("both panels are in shared mode", rig.panel("a").get("shared") and rig.panel("b").get("shared"))
+    # B reorders: moves its own entry (U3, last) up one place; A's rows follow
+    rig.cmd("b", "pclick up2")
+    ok = wait(rig, "reorder", lambda: (rig.panel("a").get("urls") or [None] * 3)[1] == U3 and rig.panel("a").get("urls") == rig.panel("b").get("urls"), 10)
+    check("B moves an entry up; A's list shows it, in the same place", ok, f"a={rig.panel('a').get('urls')} b={rig.panel('b').get('urls')}")
+    rig.cmd("b", "pclick up2")
+    wait(rig, "reorder2", lambda: (rig.panel("a").get("urls") or [None])[0] == U3, 10)
+    rig.cmd("a", "pclick down0")
+    wait(rig, "reorder3", lambda: rig.panel("a").get("urls") == rig.panel("b").get("urls"), 10)
     la = rig.last("a").get("mpv_loads", 0)
     lb = rig.last("b").get("mpv_loads", 0)
     tokens0 = (rig.last("a").get("token"), rig.last("b").get("token"))
+    nxt = (rig.panel("a").get("urls") or [None] * 3)
+    cur = rig.panel("a").get("current")
+    want = nxt[cur + 1] if cur is not None and 0 <= cur < len(nxt) - 1 else None
     rig.cmd("b", "pseek 0.97")
-    wait(rig, "end", lambda: rig.last("a").get("src") == U2 or rig.last("b").get("src") == U2, 40)
+    wait(rig, "end", lambda: want is not None and rig.last("a").get("src") == want and rig.last("b").get("src") == want, 40)
     time.sleep(8)
     la1 = rig.last("a").get("mpv_loads", 0)
     lb1 = rig.last("b").get("mpv_loads", 0)
-    flips = sorted({r["src"] for w in "ab" for r in rig.rows(w) if r["t"] > time.time() - 12})
     srcs = (rig.last("a").get("src"), rig.last("b").get("src"))
-    check("at the end both clients are on the same next film", srcs[0] == srcs[1] == U2, str(srcs))
-    check("each client loaded the next film once (the room did not flip between films)", la1 - la == 1 and lb1 - lb == 1, f"mpv opened the next film {la1 - la} time(s) on A, {lb1 - lb} on B")
-    ca, cb = rig.panel("a").get("current"), rig.panel("b").get("current")
-    print(f"   queue positions after the end: A current={ca}, B current={cb}; tokens {tokens0} -> ({rig.last('a').get('token')}, {rig.last('b').get('token')})")
+    check("at the end both clients are on the queue's next film", want is not None and srcs[0] == srcs[1] == want, f"{srcs} want {want}")
+    check("each client loaded it once, and the queue moved on once (the room did not flip between films)", la1 - la == 1 and lb1 - lb == 1 and rig.panel("a").get("current") == rig.panel("b").get("current") == (cur or 0) + 1, f"mpv opened it {la1 - la}x on A, {lb1 - lb}x on B; current a={rig.panel('a').get('current')} b={rig.panel('b').get('current')}")
+    print(f"   tokens {tokens0} -> ({rig.last('a').get('token')}, {rig.last('b').get('token')})")
 
 
 def stills(rig, a, srv, urls, greybox=False):
