@@ -198,6 +198,7 @@ def main():
                                   f"--levels={d}/voice.levels", "--capture=device", "--input-device=pulseaudio:vmic", "--output=null", f"--stats={d}/stats.json",
                                   f"--audio-state={d}/audio-state.json"], env=env, stderr=open(d / "voice.log", "wb"), stdout=subprocess.DEVNULL)
         procs.append(voice)
+        t_voice = time.perf_counter()
         for _ in range(100):
             if vis.exists():
                 break
@@ -211,6 +212,9 @@ def main():
         reader = Reader(vis)
         reader.start()
         warm.join()
+        live_rows = [r for r in reader.rows if r[2]]
+        startup = dict(first_live_s=(live_rows[0][0] - t_voice) if live_rows else None,
+                       first_nonzero_s=next((r[0] - t_voice for r in reader.rows if r[5].any()), None))
         for cid in a.clips.split(","):
             x48 = common.load_clip(cid, a.corpus)
             mask = common.speech_mask(x48)
@@ -227,6 +231,7 @@ def main():
             t_end = time.perf_counter()
             # Offline twin: the same chain on the same samples (the evaluator alone), for comparison and latency.
             results.append(analyse(cid, rows, t_start, t_end, mask, y, a))
+            results[-1]["startup"] = startup
             print(json.dumps(results[-1]), flush=True)
             time.sleep(1.0)
         reader.stop_flag.set()
