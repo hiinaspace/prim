@@ -13,7 +13,7 @@ adapted material and include its notice with a contribution.
 
 | Material | Terms and retained notices |
 | --- | --- |
-| `native/src/viseme/frontend.rs`, `native/src/viseme/model.rs`, and `native/viseme-model/` | Apache-2.0 OpenLipSync adaptations/model; [license](native/viseme-model/LICENSE), [provenance and modification notice](native/viseme-model/NOTICE.md), [third-party notices](native/viseme-model/THIRD_PARTY_NOTICES.md). The native crate's SPDX expression is `Unlicense AND Apache-2.0` because it contains both kinds of material. |
+| `native/src/viseme/frontend.rs`, `native/src/viseme/model.rs`, and `native/viseme-model/` | Apache-2.0 OpenLipSync adaptations/model; [license](native/viseme-model/LICENSE), [provenance and modification notice](native/viseme-model/NOTICE.md), [third-party notices](native/viseme-model/THIRD_PARTY_NOTICES.md). Inference runs in `crates/prim-viseme` (Apache-2.0, hand-written, reads the embedded `model.onnx`); ONNX Runtime is no longer built or shipped. The native crate's SPDX expression is `Unlicense AND Apache-2.0` because it contains both kinds of material. |
 | `project/addons/vrm/` | MIT with retained upstream copyrights; [license](project/addons/vrm/LICENSE). Sample assets have their own terms. |
 | `project/addons/Godot-MToon-Shader/` | MIT; [license](project/addons/Godot-MToon-Shader/LICENSE). |
 | `project/addons/renik/` | MIT; [license](project/addons/renik/LICENSE.txt). |

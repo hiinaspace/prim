@@ -1,6 +1,12 @@
 Third-Party Software Notices
 ============================
 
+This is the upstream package notice, kept verbatim. Prim does not ship or load
+Microsoft ONNX Runtime (or Newtonsoft.Json): it evaluates the model with its own
+`crates/prim-viseme` code, so the first two entries below do not apply to Prim
+packages and are retained only as upstream provenance. LibriSpeech and the model
+entries apply.
+
 This package includes or depends on the following third-party components:
 
 ## Microsoft ONNX Runtime

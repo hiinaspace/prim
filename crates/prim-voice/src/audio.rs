@@ -10,8 +10,11 @@
 //!
 //! Where processing would slot in later: `Audio::condition_input` is the one place the
 //! capture path touches samples before the encoder (and before the meter). Noise
-//! suppression, AGC or echo cancellation belong there, after gain and before the meter
-//! reads, so the meter and the loopback test show what others get.
+//! suppression or echo cancellation belong there, after gain and before the meter
+//! reads. The automatic gain on the sent voice (`agc.rs`) is not there: it is applied by the
+//! encoder thread (`send::level_voice`) after the meter, so the meter keeps showing the
+//! microphone's own level (what its gain setting does) while the loopback test and the viseme
+//! analyzer take the levelled samples that are sent.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -37,6 +40,12 @@ pub struct Settings {
     pub input: Option<DeviceRef>,
     pub output: Option<DeviceRef>,
     pub gain_db: f32,
+    /// Automatic gain on the voice that is sent (`agc.rs`): quiet and loud talkers come out at a similar level.
+    /// On unless the file says `"agc": false`.
+    pub agc: bool,
+    /// Noise suppression on the voice that is sent (`denoise.rs`, RNNoise). Off unless the file says `"denoise": true`
+    /// (or `--denoise`); read live, so it can be flipped in a running session by editing the file.
+    pub denoise: bool,
     /// Linear output volume, 0.0..=2.0.
     pub volume: f32,
     /// Master gain on everyone's received voice, hundredths of a dB (`gains::SILENT`: off).
@@ -52,6 +61,8 @@ impl Default for Settings {
             input: None,
             output: None,
             gain_db: 0.0,
+            agc: true,
+            denoise: false,
             volume: 1.0,
             voice_cdb: 0,
             people: Default::default(),
@@ -109,6 +120,8 @@ impl Settings {
                 .and_then(Value::as_f64)
                 .map(|g| (g as f32).clamp(GAIN_DB_RANGE.0, GAIN_DB_RANGE.1))
                 .unwrap_or(0.0),
+            agc: v.get("agc").and_then(Value::as_bool).unwrap_or(true),
+            denoise: v.get("denoise").and_then(Value::as_bool).unwrap_or(false),
             volume: v
                 .get("volume")
                 .and_then(Value::as_f64)
@@ -136,7 +149,7 @@ impl Settings {
             std::fs::create_dir_all(d)?;
         }
         let v = json!({"v": 1, "input": dev_to_json(&self.input), "output": dev_to_json(&self.output),
-                       "gain_db": self.gain_db, "volume": self.volume,
+                       "gain_db": self.gain_db, "agc": self.agc, "denoise": self.denoise, "volume": self.volume,
                        "voice_cdb": self.voice_cdb, "people": self.people});
         write_atomic(path, &v)
     }
@@ -275,6 +288,8 @@ pub struct Audio {
     /// voice runs (`set_input`, `set_output`).
     sel: Mutex<(Option<DeviceRef>, Option<DeviceRef>)>,
     gain: AtomicU32,
+    agc: AtomicBool,
+    denoise: AtomicBool,
     volume: AtomicU32,
     pub levels: Levels,
     /// Receive-mix gains, see `gains`.
@@ -290,6 +305,8 @@ impl Audio {
         Audio {
             sel: Mutex::new((s.input.clone(), s.output.clone())),
             gain: AtomicU32::new(db_to_linear(s.gain_db).to_bits()),
+            agc: AtomicBool::new(s.agc),
+            denoise: AtomicBool::new(s.denoise),
             volume: AtomicU32::new(s.volume.to_bits()),
             levels: Levels::default(),
             gains: crate::gains::Gains::new(s.voice_cdb, &s.people),
@@ -358,6 +375,24 @@ impl Audio {
             .store(db_to_linear(db.clamp(GAIN_DB_RANGE.0, GAIN_DB_RANGE.1)).to_bits(), Ordering::Relaxed);
     }
 
+    /// Is the sent voice levelled (`agc.rs`)? Read by the encoder thread every pass.
+    pub fn agc_enabled(&self) -> bool {
+        self.agc.load(Ordering::Relaxed)
+    }
+
+    pub fn set_agc(&self, on: bool) {
+        self.agc.store(on, Ordering::Relaxed);
+    }
+
+    /// Is the sent voice denoised (`denoise.rs`)? Read by the encoder thread every pass.
+    pub fn denoise_enabled(&self) -> bool {
+        self.denoise.load(Ordering::Relaxed)
+    }
+
+    pub fn set_denoise(&self, on: bool) {
+        self.denoise.store(on, Ordering::Relaxed);
+    }
+
     pub fn set_volume(&self, v: f32) {
         self.volume.store(v.clamp(0.0, 2.0).to_bits(), Ordering::Relaxed);
     }
@@ -378,7 +413,7 @@ impl Audio {
             if a >= 0.999 {
                 clips += 1;
             }
-            // Processing (noise suppression, AGC) would go here, per sample or per block.
+            // Processing (noise suppression) would go here, per sample or per block. The sent voice's AGC runs later, on the encoder thread.
         }
         if !buf.is_empty() {
             self.levels.last_in_us.store(crate::clock::mono_us(), Ordering::Relaxed);
@@ -566,6 +601,8 @@ pub fn spawn_levels_writer(
                         if m.is_some() {
                             let s = Settings::load_from(&settings_path);
                             audio.set_gain_db(s.gain_db);
+                            audio.set_agc(s.agc);
+                            audio.set_denoise(s.denoise);
                             audio.set_volume(s.volume);
                         }
                     }
@@ -587,6 +624,12 @@ pub fn from_flags(f: &dyn Flags) -> Result<Arc<Audio>> {
     }
     if let Some(v) = f.value("gain-db") {
         s.gain_db = v.parse().with_context(|| format!("--gain-db {v:?}"))?;
+    }
+    if f.has("no-agc") {
+        s.agc = false;
+    }
+    if f.has("denoise") {
+        s.denoise = true;
     }
     if let Some(v) = f.value("volume") {
         s.volume = v.parse().with_context(|| format!("--volume {v:?}"))?;
@@ -1261,13 +1304,37 @@ mod tests {
     fn settings_round_trip_and_clamp() {
         let dir = tempdir();
         let p = dir.join("audio.json");
-        let s = Settings { input: Some(d("i", "In")), output: None, gain_db: 6.5, volume: 0.5, voice_cdb: -600, people: [("ab".to_string(), 300)].into() };
+        let s = Settings { input: Some(d("i", "In")), output: None, gain_db: 6.5, agc: false, denoise: true, volume: 0.5, voice_cdb: -600, people: [("ab".to_string(), 300)].into() };
         s.save_to(&p).unwrap();
         assert_eq!(Settings::load_from(&p), s);
         std::fs::write(&p, r#"{"gain_db": 99, "volume": -3}"#).unwrap();
         let l = Settings::load_from(&p);
         assert_eq!((l.gain_db, l.volume), (GAIN_DB_RANGE.1, 0.0));
         assert_eq!(Settings::load_from(&dir.join("missing.json")), Settings::default());
+    }
+
+    #[test]
+    fn the_agc_switch_defaults_on_and_is_read_from_the_file() {
+        let dir = tempdir();
+        let p = dir.join("audio.json");
+        assert!(Settings::load_from(&p).agc, "no file: on");
+        std::fs::write(&p, r#"{"gain_db": 1}"#).unwrap();
+        assert!(Settings::load_from(&p).agc, "no key: on");
+        std::fs::write(&p, r#"{"agc": false}"#).unwrap();
+        let s = Settings::load_from(&p);
+        assert!(!s.agc);
+        let a = Audio::new(&s);
+        assert!(!a.agc_enabled());
+        a.set_agc(true);
+        assert!(a.agc_enabled());
+        assert!(!Settings::load_from(&p).denoise, "denoise defaults off");
+        std::fs::write(&p, r#"{"denoise": true}"#).unwrap();
+        let s = Settings::load_from(&p);
+        assert!(s.denoise);
+        let a = Audio::new(&s);
+        assert!(a.denoise_enabled());
+        a.set_denoise(false);
+        assert!(!a.denoise_enabled());
     }
 
     #[test]
