@@ -58,7 +58,10 @@ func _run() -> void:
 	if model == null:
 		quit(2)
 		return
+	DisplayServer.window_set_size(Vector2i(1920, 1080))
 	root.size = Vector2i(1920, 1080)
+	await process_frame
+	print("lipsync: window ", DisplayServer.window_get_size(), " root ", root.size, " content_scale ", root.content_scale_mode)
 	root.add_child(model)
 	var env := Environment.new() # the avatar picker's light: one soft key, a fill, linear tonemap
 	env.background_mode = Environment.BG_COLOR
