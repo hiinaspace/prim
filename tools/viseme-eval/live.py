@@ -158,6 +158,7 @@ def main():
     ap.add_argument("--agc", choices=["on", "off"], default="on")
     ap.add_argument("--corpus", default=str(common.CORPUS))
     ap.add_argument("--load", type=int, default=6, help="busy processes in the load scenario")
+    ap.add_argument("--level", type=float, default=conditions.BASE_LEVEL, help="speech RMS in dBFS fed to the source")
     ap.add_argument("--out", default="")
     a = ap.parse_args()
     d = Path(tempfile.mkdtemp(prefix="vlive-"))
@@ -213,7 +214,7 @@ def main():
         for cid in a.clips.split(","):
             x48 = common.load_clip(cid, a.corpus)
             mask = common.speech_mask(x48)
-            y = conditions.q16(conditions.at_level(x48, mask, conditions.BASE_LEVEL))
+            y = conditions.q16(conditions.at_level(x48, mask, a.level))
             src = conditions.resample(y, rate) if rate != 48000 else y
             pcm = np.round(src * 32767).astype("<i2")
             pcm = np.concatenate([np.zeros(rate // 2, dtype="<i2"), pcm, np.zeros(rate, dtype="<i2")])  # 0.5 s lead, 1 s tail
@@ -248,8 +249,8 @@ def main():
             Path(a.out).mkdir(parents=True, exist_ok=True)
             for n in ("voice.log", "pa.log", "stats.json", "session.log"):
                 if (d / n).exists():
-                    shutil.copy(d / n, Path(a.out) / f"{a.scenario}-{a.agc}-{n}")
-            (Path(a.out) / f"{a.scenario}-{a.agc}.json").write_text(json.dumps(results))
+                    shutil.copy(d / n, Path(a.out) / f"{a.scenario}-{a.agc}{a.level:+.0f}-{n}")
+            (Path(a.out) / f"{a.scenario}-{a.agc}{a.level:+.0f}.json").write_text(json.dumps(results))
         shutil.rmtree(d, ignore_errors=True)
 
 
@@ -273,7 +274,7 @@ def analyse(cid, rows, t_start, t_end, mask, y48, a):
         off = common.prim_smoothed_open(arr[:, 95:])
     shutil.rmtree(f.parent, ignore_errors=True)
     speech_t0 = 0.5  # the clip starts this far into the feed
-    res = dict(clip=cid, scenario=a.scenario, agc=a.agc, frames=len(rows), seconds=float(t_end - t_start))
+    res = dict(clip=cid, scenario=a.scenario, agc=a.agc, level=a.level, frames=len(rows), seconds=float(t_end - t_start))
     if len(rows) == 0:
         return res
     # Update rate and gaps while talking: sequence changes per second over the clip, and the longest stretch the file did not change.
