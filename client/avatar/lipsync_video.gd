@@ -58,25 +58,26 @@ func _run() -> void:
 	if model == null:
 		quit(2)
 		return
+	root.size = Vector2i(1920, 1080)
 	root.add_child(model)
 	var env := Environment.new() # the avatar picker's light: one soft key, a fill, linear tonemap
 	env.background_mode = Environment.BG_COLOR
 	env.background_color = Color(0.55, 0.6, 0.65)
 	env.ambient_light_source = Environment.AMBIENT_SOURCE_COLOR
 	env.ambient_light_color = Color(0.92, 0.92, 0.95)
-	env.ambient_light_energy = 0.55
+	env.ambient_light_energy = 0.4
 	env.tonemap_mode = Environment.TONE_MAPPER_LINEAR
 	var we := WorldEnvironment.new()
 	we.environment = env
 	root.add_child(we)
 	var key := DirectionalLight3D.new()
 	key.rotation = Vector3(deg_to_rad(-30.0), deg_to_rad(20.0), 0.0)
-	key.light_energy = 0.9
+	key.light_energy = 0.7
 	key.light_color = Color(1.0, 0.98, 0.96)
 	root.add_child(key)
 	var fill := DirectionalLight3D.new()
 	fill.rotation = Vector3(deg_to_rad(-10.0), deg_to_rad(-140.0), 0.0)
-	fill.light_energy = 0.35
+	fill.light_energy = 0.25
 	fill.light_color = Color(0.9, 0.93, 1.0)
 	root.add_child(fill)
 	var cam := Camera3D.new()
@@ -89,15 +90,19 @@ func _run() -> void:
 	var bone := func(nm: String) -> Vector3:
 		var b := sk.find_bone(nm)
 		return sk.global_transform * sk.get_bone_global_pose(b).origin if b >= 0 else Vector3.ZERO
+	for side in [["LeftUpperArm", -1.0], ["RightUpperArm", 1.0]]: # arms down from the T rest pose, as a person stands
+		var ab := sk.find_bone(side[0])
+		if ab >= 0:
+			sk.set_bone_pose_rotation(ab, Quaternion(Vector3(0, 0, 1), deg_to_rad(float(args.get("arm", "65"))) * side[1]))
+	await process_frame
 	var head: Vector3 = bone.call("Head")
 	var neck: Vector3 = bone.call("Neck")
 	var chest: Vector3 = bone.call("UpperChest") if sk.find_bone("UpperChest") >= 0 else bone.call("Chest")
 	var top := head.y
 	for mi in model.find_children("*", "MeshInstance3D", true, false):
 		var bb: AABB = (mi as MeshInstance3D).global_transform * (mi as MeshInstance3D).get_aabb()
-		if bb.end.y < head.y + 0.6 and bb.position.y > neck.y - 0.1:
+		if bb.end.y > head.y and bb.end.y < head.y + 0.5:
 			top = maxf(top, bb.end.y)
-	top = maxf(top, head.y + (head.y - neck.y) * 1.8)
 	var bottom := chest.y - 0.02
 	var mid := Vector3(head.x, (top + bottom) * 0.5, head.z + (head.y - neck.y) * 0.3)
 	var span := top - bottom
