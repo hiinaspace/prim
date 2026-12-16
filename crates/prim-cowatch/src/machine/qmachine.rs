@@ -153,6 +153,7 @@ impl Cowatch {
         let scope = if mode == Mode::Coordinator { WriteScope::Room } else { WriteScope::Member };
         let prev = if scope == WriteScope::Room { self.q.room.clone() } else { self.q.acting.get(&me).cloned().map(|q| (me, q)) };
         let value = q.encode();
+        let skip_write = self.cfg.faults.queue_no_write;
         if scope == WriteScope::Room {
             self.q.room = Some((me, q));
         } else {
@@ -161,7 +162,12 @@ impl Cowatch {
         self.q.ghost = None;
         let token = self.token();
         self.q.writes.insert(token, QWrite { scope, prev, rev, reply, retry });
-        out.push(Action::Write { token, scope, name: NAME_QUEUE, value });
+        if skip_write {
+            // The seeded fault: nobody else ever hears of it. The write "succeeds".
+            self.q.writes.remove(&token);
+        } else {
+            out.push(Action::Write { token, scope, name: NAME_QUEUE, value });
+        }
         (rev, token)
     }
 
@@ -215,10 +221,12 @@ impl Cowatch {
     /// (no reply to send; the answer is the notice or the new record).
     pub(super) fn queue_apply(&mut self, now_us: u64, sender: Key, req_id: u32, op: QueueOp, local: bool, out: &mut Vec<Action>) {
         let Some(auth) = self.auth else { return };
-        let base = self.q_effective().map(|(_, q)| q.clone()).unwrap_or_default();
+        let fresh = self.cfg.faults.queue_fresh_on_takeover && self.q_effective().is_some_and(|(w, _)| w != self.cfg.me);
+        let base = if fresh { QueueRec::default() } else { self.q_effective().map(|(_, q)| q.clone()).unwrap_or_default() };
         let answer = |status: QueueStatus, rev: u32, id: u32| Control::QueueReply { req_id, status, rev, id };
         // Duplicates and replays: exactly-once, in order, per sender.
-        if let Some(last) = base.last_applied(&sender) {
+        let dedupe = !self.cfg.faults.queue_no_dedupe;
+        if let Some(last) = base.last_applied(&sender).filter(|_| dedupe) {
             if req_id == last {
                 let c = answer(QueueStatus::Applied, base.rev, 0);
                 if !local {
@@ -234,7 +242,7 @@ impl Cowatch {
                 return;
             }
         }
-        if let Some((r, status, rev, id)) = self.q.seen.get(&sender).copied() {
+        if let Some((r, status, rev, id)) = self.q.seen.get(&sender).copied().filter(|_| dedupe) {
             if r == req_id {
                 if !local {
                     self.send_control(sender, answer(status, rev, id), out);
@@ -243,7 +251,7 @@ impl Cowatch {
             }
         }
         let mut q = base;
-        match q.apply(&op) {
+        match q.apply_with(&op, !self.cfg.faults.queue_no_cap) {
             Err(why) => {
                 let status = QueueStatus::Refused(why);
                 self.q.seen.insert(sender, (req_id, status, q.rev, 0));
@@ -292,7 +300,7 @@ impl Cowatch {
 
     /// The film ended cleanly (every member sees it; only the authority acts).
     pub(super) fn queue_on_finished(&mut self, now_us: u64, out: &mut Vec<Action>) {
-        if !self.is_authority() {
+        if !self.is_authority() && !self.cfg.faults.queue_advance_any {
             return;
         }
         let Some(auth) = self.auth else { return };
@@ -300,7 +308,7 @@ impl Cowatch {
         let playing_rev = self.effective().map_or(0, |(_, i)| i.rev);
         // The playback record that carries the queue's playing entry has not landed: this end is
         // the previous film's, which was already advanced from.
-        if playing_rev < q.cur_rev {
+        if playing_rev < q.cur_rev && !self.cfg.faults.queue_double_advance {
             return;
         }
         let mut q = q.clone();
@@ -329,6 +337,9 @@ impl Cowatch {
         let mut q = q;
         if !in_scope {
             // Continue the same queue under our scope so everyone rekeys onto us.
+            if self.cfg.faults.queue_fresh_on_takeover {
+                q = QueueRec::default();
+            }
             self.write_queue(auth.mode, q.clone(), None, None, out);
             acted = true;
             if let Some((_, nq)) = self.q_effective() {
@@ -348,7 +359,7 @@ impl Cowatch {
                 nq.cur_rev = 0;
                 self.write_queue(auth.mode, nq, None, None, out);
                 acted = true;
-            } else if !landed {
+            } else if !landed && !self.cfg.faults.queue_no_complete {
                 let mut nq = q.clone();
                 nq.cur_rev = self.max_rev().saturating_add(1);
                 self.write_queue(auth.mode, nq, None, None, out);
@@ -368,6 +379,15 @@ impl Cowatch {
         }
         if self.q.out.len() >= 16 {
             out.push(Action::Notice(Notice::QueueRefused(Refusal::Full)));
+            return;
+        }
+        if self.cfg.faults.queue_lww && !self.is_authority() {
+            // The seeded fault: edit our copy and write it, as if we were the authority.
+            let mut q = self.q_effective().map(|(_, q)| q.clone()).unwrap_or_default();
+            if q.apply(&op).is_ok() {
+                let mode = self.auth.map_or(Mode::Acting, |a| a.mode);
+                self.write_queue(mode, q, None, None, out);
+            }
             return;
         }
         self.queue_push(now_us, op, None);

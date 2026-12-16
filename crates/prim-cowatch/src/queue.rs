@@ -204,13 +204,19 @@ impl QueueRec {
     /// Apply one request of `sender`. The caller has already dropped duplicates (`last_applied`)
     /// and records the ack on success; a refusal leaves the queue untouched.
     pub fn apply(&mut self, op: &QueueOp) -> Result<Effect, Refusal> {
+        self.apply_with(op, true)
+    }
+
+    /// `limits: false` is the seeded fault of the tests: no entry or size cap.
+    #[doc(hidden)]
+    pub fn apply_with(&mut self, op: &QueueOp, limits: bool) -> Result<Effect, Refusal> {
         let mut eff = Effect::default();
         match op {
             QueueOp::Add { kind, source, next } => {
                 if source.is_empty() || source.len() > MAX_LINK || *kind == SourceKind::None {
                     return Err(Refusal::BadLink);
                 }
-                if self.entries.len() >= MAX_ENTRIES {
+                if limits && self.entries.len() >= MAX_ENTRIES {
                     return Err(Refusal::Full);
                 }
                 let id = self.next_id.max(1);
@@ -222,7 +228,7 @@ impl QueueRec {
                 let mut t = self.clone();
                 t.next_id = id + 1;
                 t.entries.insert(at, Entry { id, kind: *kind, source: source.clone() });
-                if t.encode().len() > MAX_RECORD {
+                if limits && t.encode().len() > MAX_RECORD {
                     return Err(Refusal::TooLarge);
                 }
                 *self = t;

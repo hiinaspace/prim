@@ -280,6 +280,22 @@ pub struct Faults {
     pub always_reload: bool,
     /// Never tell the player to seek or change speed.
     pub no_correction: bool,
+    /// The queue: a follower applies its own edits to its copy and writes the record itself.
+    pub queue_lww: bool,
+    /// The queue: every member whose film ends advances, not only the authority.
+    pub queue_advance_any: bool,
+    /// The queue: no entry or size limit.
+    pub queue_no_cap: bool,
+    /// The queue: a request id is applied however often it arrives.
+    pub queue_no_dedupe: bool,
+    /// The queue: the record is changed locally but never written.
+    pub queue_no_write: bool,
+    /// The queue: an authority that takes over starts from an empty queue.
+    pub queue_fresh_on_takeover: bool,
+    /// The queue: an advance whose playback write never landed is not finished by the next authority.
+    pub queue_no_complete: bool,
+    /// The queue: an end is advanced from even when the playing entry is already the next one.
+    pub queue_double_advance: bool,
 }
 
 #[derive(Clone, Debug)]

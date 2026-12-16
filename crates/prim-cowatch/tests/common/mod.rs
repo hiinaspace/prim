@@ -184,6 +184,8 @@ pub struct Node {
 }
 
 pub struct World {
+    /// Nodes whose `playback` writes vanish on the way (a crash between two writes), though the machine is told they were taken.
+    pub lose_playback: std::collections::BTreeSet<usize>,
     pub sim: Sim,
     pub nodes: Vec<Option<Node>>,
     pub faults: Faults,
@@ -211,6 +213,7 @@ impl World {
         }
         sim.run_for(15_000);
         World {
+            lose_playback: Default::default(),
             sim,
             nodes: (0..n).map(|_| None).collect(),
             faults: Faults::default(),
@@ -345,6 +348,10 @@ impl World {
                         WriteScope::Member => Scope::Member,
                     };
                     let name = name.to_string();
+                    if name == "playback" && self.lose_playback.contains(&i) {
+                        q.push(Event::WriteResult { token, ok: true });
+                        continue;
+                    }
                     let r = self.sim.request(i, |req| LocalCommand::Write {
                         req,
                         scope,
@@ -660,5 +667,12 @@ pub fn url(s: &str) -> UserCommand {
     UserCommand::Load {
         kind: SourceKind::Url,
         source: s.as_bytes().to_vec(),
+    }
+}
+
+impl World {
+    /// Hand node `i`'s machine an event directly (a crafted message, say).
+    pub fn inject(&mut self, i: usize, ev: Event) {
+        self.drain(i, vec![ev]);
     }
 }
