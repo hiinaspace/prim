@@ -47,17 +47,18 @@ def speech_mask(clean48):
     return db > max(p95 - 30.0, -70.0)
 
 
-def mouth_open(w):
-    """Python twin of prim_viseme::mouth_open (checked against the Rust one by parity.py)."""
+def mouth_open(w, closure_from=(0, 1)):
+    """Python twin of prim_viseme::mouth_open. `closure_from` names the visemes that close the mouth (default sil and PP,
+    as expressions.gd does); () is no closure at all."""
     w = np.atleast_2d(w)
-    closure = np.maximum(w[:, 0], w[:, 1])
+    closure = np.max(w[:, list(closure_from)], axis=1) if closure_from else np.zeros(len(w))
     v = np.stack([w[:, i] * (1 - closure) for i in VOWELS], axis=1)
     for i, m in MIX.items():
         v += (w[:, i] * (1 - closure))[:, None] * np.array(m)[None, :]
     return v.max(axis=1) / np.maximum(1.0, v.sum(axis=1))
 
 
-def prim_smoothed_open(w, fps=90.0):
+def prim_smoothed_open(w, fps=90.0, closure_from=(0, 1), gain=1.0):
     """What client/avatar/expressions.gd does after the file: the latest hop's weights held, sampled every
     1/fps, one-pole per viseme (rise 45/s, fall 35/s), closure from sil/PP, then mouth_open on the result.
     Returns the opening per 10 ms hop (the render frame nearest the end of each hop)."""
@@ -71,7 +72,9 @@ def prim_smoothed_open(w, fps=90.0):
         t = f * dt
         hop = min(n - 1, int(t / 0.01))
         target = np.clip(w[hop], 0, 1).copy()
-        closure = max(target[0], target[1])
+        if gain != 1.0:
+            target[1:] = np.minimum(1.0, target[1:] * gain)
+        closure = max([target[i] for i in closure_from], default=0.0)
         target[2:] *= 1 - closure
         k = np.where(target > cur, 45.0, 35.0)
         cur = cur + (target - cur) * (1 - np.exp(-dt * k))
