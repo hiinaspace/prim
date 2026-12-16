@@ -79,16 +79,16 @@ static func build() -> Theme:
 	# ---- queue rows: a pill with the title inset SP_6; the current row has the accent border
 	for n in ["Row", "RowCurrent", "RowPlayed"]:
 		_variation(th, n, "Button")
-		var cur := n == "RowCurrent"
-		var fill := Color(0.53, 0.89, 0.9, 0.26) if cur else T.C_WELL
-		var bw := T.BORDER if cur else 0
-		var bc := T.C_ACCENT if cur else Color.TRANSPARENT
+		var cur: bool = n == "RowCurrent"
+		var fill: Color = Color(0.53, 0.89, 0.9, 0.26) if cur else T.C_WELL
+		var bw: int = T.BORDER if cur else 0
+		var bc: Color = T.C_ACCENT if cur else Color.TRANSPARENT
 		th.set_stylebox("normal", n, box(fill, T.R_PILL, bw, bc, T.SP_6, T.SP_6, 0, 0))
 		th.set_stylebox("hover", n, box(fill.lightened(0.18), T.R_PILL, bw, bc, T.SP_6, T.SP_6, 0, 0))
 		th.set_stylebox("pressed", n, box(fill.lightened(0.3), T.R_PILL, bw, bc, T.SP_6, T.SP_6, 0, 0))
 		th.set_stylebox("focus", n, StyleBoxEmpty.new())
 		th.set_font_size("font_size", n, T.T_ROW)
-		var col := T.C_TEXT if cur else (T.C_DIM if n == "RowPlayed" else T.C_ACCENT)
+		var col: Color = T.C_TEXT if cur else (T.C_DIM if n == "RowPlayed" else T.C_ACCENT)
 		for c in ["font_color", "font_hover_color", "font_pressed_color", "font_focus_color"]:
 			th.set_color(c, n, col)
 
