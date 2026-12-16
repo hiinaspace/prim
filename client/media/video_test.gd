@@ -51,6 +51,8 @@ func _process(dt: float) -> void:
 		_ft_last_us = us
 	_poll_cmds()
 	_aim()
+	if _pcam_arg != "" and main.video_panel != null and main.camera != null:
+		_pcam(_pcam_arg) # re-applied each frame: the spawn placement and the walk code also set the camera
 	_state_t -= dt
 	if _state_t <= 0.0 and video.available:
 		_state_t = 0.1
@@ -69,6 +71,9 @@ func _process(dt: float) -> void:
 
 ## The panel's real input path: events go into the window as the mouse would send them, through the camera onto the
 ## quad (panel_host.gd). `pcam seat|close|screen|X Y Z LX LY LZ` puts the camera (the panel is a board in the world).
+var _pcam_arg := ""
+
+
 func _pcam(arg: String) -> void:
 	_aim_on = false
 	var host = main.video_panel
@@ -83,12 +88,13 @@ func _pcam(arg: String) -> void:
 			cam = c + n * 0.9 + Vector3(0.1, 0.0, 0)
 		"screen":
 			_aim_on = true
+			_pcam_arg = ""
 			return
 		_:
 			var f := arg.split(" ", false)
 			cam = Vector3(float(f[0]), float(f[1]), float(f[2]))
 			look = Vector3(float(f[3]), float(f[4]), float(f[5]))
-	if main.menu != null and main.menu.has_method("set_open"):
+	if main.menu != null and main.menu.has_method("set_open") and main.menu.open:
 		main.menu.set_open(false)
 	main.camera.global_position = cam
 	main.camera.look_at(look)
@@ -168,7 +174,7 @@ func _panel_state() -> Dictionary:
 	var p = host.panel
 	return {"status": p._status.text if p._status.visible else "", "title": p._title.text if p._title.visible else "",
 		"time": p._time.text if p._time.visible else "", "seek": p._seek.value, "seek_on": p._seek.enabled, "popup": p._popup.visible,
-		"url": p.url_text(), "queue": p.playlist.size(), "current": p.playlist.current, "vol": p._vol_pct, "visible": host.visible,
+		"url": p.url_text(), "queue": p.playlist.size(), "current": p.playlist.current, "vol": p._vol_pct, "visible": host.visible, "marker": main.view != null and main.view.placement.get("video_panel") != null,
 		"play_kind": p.ctl("play").kind, "loaded_token": p._loaded_token}
 
 
@@ -214,7 +220,8 @@ func _run(line: String) -> void:
 		"vrrun":
 			var a := arg.split(" ", false)
 			_vr_run.call_deferred(int(a[0]), int(a[1]))
-		"pcam": _pcam(arg)
+		"pcam": _pcam_arg = arg
+		"world": main.choose_world(arg)
 		"ptext": main.video_panel.panel.set_url_text(arg)
 		"pclick": _pclick.call_deferred(arg)
 		"pseek": _pbar.call_deferred("seek", float(arg), float(arg))

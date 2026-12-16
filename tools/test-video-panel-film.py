@@ -414,12 +414,17 @@ def main():
         if two:
             rig.daemon_b()
         vf = a.fault if a.fault in ("ignore_load", "ignore_pause", "ignore_volume", "no_ended", "advance_any") or a.fault.startswith("offset:") else ""
-        rig.client("a", fault=vf, world=world)
+        rig.client("a", fault=vf)
         if two:
-            rig.client("b", fault=vf, world=world)
+            rig.client("b", fault=vf)
         want = ("a", "b") if two else ("a",)
-        if not rig.wait_for("clients up", lambda: all(rig.last(w).get("view", {}).get("clock_ready") is not None and rig.last(w).get("panel", {}).get("visible") for w in want), 120):
+        if not rig.wait_for("clients up", lambda: all(rig.last(w).get("view", {}).get("clock_ready") is True and rig.last(w).get("panel", {}).get("visible") for w in want), 120):
             sys.exit("clients did not come up with a visible panel; see " + str(rig.out))
+        if world is not None:
+            rig.cmd("a", "world video-panel-test")  # a room's choice: it reaches B too
+            if not rig.wait_for("test world", lambda: all(rig.last(w).get("panel", {}).get("marker") for w in want), 60):
+                sys.exit("the Video panel test world did not load; see " + str(rig.out))
+            time.sleep(1.5)
         if a.scenario == "solo":
             solo(rig, a, srv, live_url, urls)
         elif a.scenario == "pair":
