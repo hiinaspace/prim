@@ -8,17 +8,20 @@ mpv and cowatch, short local clips served over a local HTTP server, a private co
 Clicks go into the window as mouse events through the camera onto the panel (client/media/video_test.gd `pclick`, `pseek`,
 `pdrag`, `pvol`); the oracle reads mpv's position, the screen's pixels (block clock) and the private sink's level.
 
-  tools/test-video-panel-film.py solo|pair|stills [--fault NAME] [--bundle DIR] [--out DIR]
+  tools/test-video-panel-film.py solo|pair|four|stills [--fault NAME] [--bundle DIR] [--out DIR]
 
 solo    one client: Play now (picture, sound, position), pause/resume, click-seek and drag-seek, the time readout and bar,
         volume and mute at the sink, auto-advance at the end exactly once, an unreachable link (error, then recovery),
         LIVE for an unbounded source.
 pair    two clients in one room (private profiles, loopback): the panel on A drives B through cowatch; both have queues
         and the film ends: who advances.
+four    two clients, a queue of four short clips (use --seconds 12) played through to the end: each client opens each entry exactly once
+        and in the queue's order (mpv's load count per client), nothing is skipped or repeated, nothing loads after the last entry ends.
 stills  the real panel with a film playing: far seat and close in the test world, and the default placement in the greybox.
 
 FAULT (each must make the matching check, and so the run, fail)
   ignore_load      Play now does nothing           ignore_pause   the pause is dropped     offset:20   seeks land 20 s off
+  double_load      (four) every load opens the file twice
   ignore_volume    volume and mute do nothing      no_ended       the end is never seen    advance_any pair: every queue advances
   reachable_error  the "unreachable" link is served (error check)    finite_live  the "live" source is a finite file
 """
@@ -334,6 +337,47 @@ def pair(rig, a, srv, urls):
     print(f"   tokens {tokens0} -> ({rig.last('a').get('token')}, {rig.last('b').get('token')})")
 
 
+def four(rig, a, srv, urls):
+    U1, U2 = urls
+    U3, U4 = U1.replace("v=1", "v=3"), U1.replace("v=1", "v=4")
+    for w in "ab":
+        rig.cmd(w, "menu off")
+        rig.cmd(w, "pcam seat")
+    time.sleep(1)
+    base = {w: rig.last(w).get("mpv_loads", 0) for w in "ab"}
+    rig.cmd("a", "ptext " + U1)
+    time.sleep(0.6)
+    rig.cmd("a", "pclick popup_play")
+    ok = wait(rig, "both playing the first", lambda: all(rig.last(w).get("src") == U1 and rig.last(w).get("state") == "ready" and pos(rig, w) > 1 for w in "ab"), 40)
+    check("both clients play the first clip", ok)
+    if not ok:
+        return
+    for who, u in (("a", U2), ("b", U3), ("a", U4)):
+        rig.cmd(who, "ptext " + u)
+        time.sleep(0.5)
+        rig.cmd(who, "pclick popup_add")
+        time.sleep(0.5)
+    ok = wait(rig, "queue of four", lambda: rig.panel("a").get("queue") == 4 and rig.panel("a").get("urls") == rig.panel("b").get("urls"), 20)
+    order = rig.panel("a").get("urls") or []
+    check("both clients hold one queue of four", ok and len(order) == 4 and order[0] == U1 and set(order) == {U1, U2, U3, U4}, f"{order}")
+    n = a.seconds
+    # the whole queue plays through: four clips, a little slack per film for the load and the start gate
+    wait(rig, "last entry reached", lambda: bool(order) and all(rig.last(w).get("src") == order[-1] for w in "ab"), n * 4 + 60)
+    wait(rig, "last entry ends", lambda: all(rig.last(w).get("state") == "ended" for w in "ab"), n + 30)
+    mid = {w: rig.last(w).get("mpv_loads", 0) for w in "ab"}
+    time.sleep(12)  # and nothing more happens once the queue is over
+    end = {w: rig.last(w).get("mpv_loads", 0) for w in "ab"}
+    for w in "ab":
+        seq = []
+        for r in rig.rows(w):
+            if r.get("src") and (not seq or seq[-1] != r["src"]):
+                seq.append(r["src"])
+        check(f"client {w} played the four entries in the queue's order, none twice or skipped", seq == order, f"{seq}")
+        check(f"client {w}: mpv opened each of the three later entries exactly once", mid[w] - base[w] == 4, f"{mid[w] - base[w]} opens since the run began (first clip + 3)")
+        check(f"client {w}: nothing loaded after the queue ended", end[w] == mid[w], f"{mid[w]} -> {end[w]}")
+    check("both panels agree the queue is on its last entry", rig.panel("a").get("current") == rig.panel("b").get("current") == 3, f"a={rig.panel('a').get('current')} b={rig.panel('b').get('current')}")
+
+
 def stills(rig, a, srv, urls, greybox=False):
     U1, _ = urls
     out = rig.out / "a"
@@ -376,7 +420,7 @@ def main():
     for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
         signal.signal(sig, lambda *_: sys.exit(130))
     ap = argparse.ArgumentParser()
-    ap.add_argument("scenario", choices=["solo", "pair", "stills", "stills-greybox"])
+    ap.add_argument("scenario", choices=["solo", "pair", "four", "stills", "stills-greybox"])
     ap.add_argument("--fault", default="")
     ap.add_argument("--bundle", default=str(ROOT))
     ap.add_argument("--out", default=None)
@@ -401,10 +445,10 @@ def main():
     try:
         rig.pulse()
         rig.daemon_a()
-        two = a.scenario == "pair"
+        two = a.scenario in ("pair", "four")
         if two:
             rig.daemon_b()
-        vf = a.fault if a.fault in ("ignore_load", "ignore_pause", "ignore_volume", "no_ended", "advance_any") or a.fault.startswith("offset:") else ""
+        vf = a.fault if a.fault in ("ignore_load", "ignore_pause", "ignore_volume", "no_ended", "advance_any", "stale_end", "double_load") or a.fault.startswith("offset:") else ""
         rig.client("a", fault=vf)
         if two:
             rig.client("b", fault=vf)
@@ -420,6 +464,8 @@ def main():
             solo(rig, a, srv, live_url, urls)
         elif a.scenario == "pair":
             pair(rig, a, srv, urls)
+        elif a.scenario == "four":
+            four(rig, a, srv, urls)
         else:
             stills(rig, a, srv, urls, greybox=a.scenario == "stills-greybox")
         bad = [c for c in CHECKS if not c[1]]

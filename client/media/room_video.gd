@@ -318,6 +318,9 @@ func _on_cmd(kind: String, a: Dictionary) -> void:
 			_gate_pos_ms = 0
 			player.set_playback_speed(1.0)
 			player.load(a.source)
+			if fault == "double_load":
+				mpv_loads += 1 # the seeded fault: the same file opened twice for one load
+				player.load(a.source)
 			player.set_paused(true)
 			status_text = "Loading…"
 		"seek":
