@@ -21,7 +21,9 @@ import numpy as np
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--out", default=str(Path(__file__).resolve().parents[1] / "client/room/greybox.glb"))
-out_path = ap.parse_args().out
+ap.add_argument("--panel-marker", action="store_true", help="also place a video_panel marker (the video panel test world)")
+_a = ap.parse_args()
+out_path = _a.out
 
 X0, X1, Z0, Z1, H = -4.0, 4.0, -6.0, 6.0, 3.6
 SCREEN_W, SCREEN_H, SCREEN_Y = 4.0, 2.25, 1.8
@@ -186,6 +188,10 @@ for nm, ch, x in (("LeftSpeaker", "left", -SPK_X), ("RightSpeaker", "right", SPK
     root_children.append(node(nm, mesh=box(nm, SPK_SIZE, m_dark), translation=[x, SCREEN_Y, Z0 + SPK_SIZE[2] / 2],
                               extensions={"PRIM_world": {"role": "speaker", "channel": ch}}))
 root_children.append(node("Spawn", translation=[0, 0, 0], extensions={"PRIM_world": {"role": "spawn"}}))
+if _a.panel_marker:
+    # the video panel on the left wall, centre 1.1 m up, turned to face +X (into the room); 2 m wide, so 1.09 m tall
+    root_children.append(node("VideoPanel", translation=[X0 + 0.05, 1.1, -1.0], rotation=[0, 0.70710678, 0, 0.70710678],
+                              extensions={"PRIM_world": {"role": "video_panel", "width": 2.0}}))
 
 # one directional light from above and slightly behind the viewers (travelling toward the screen); no shadows (the loader leaves them off for this world)
 d = np.array([0.05, -1.0, -0.30]); d /= np.linalg.norm(d)
