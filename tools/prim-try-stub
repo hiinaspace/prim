@@ -86,7 +86,7 @@ def gh_api(path, accept=None, timeout=20):
         raise FetchError(f"gh api {path} timed out")
     if p.returncode != 0:
         why = p.stderr.decode("utf-8", "replace").strip().splitlines()
-        raise FetchError(f"gh api {path} failed: {why[-1][:160] if why else 'exit ' + str(p.returncode)}")
+        raise FetchError(f"gh api {path} failed: {why[0][:160] if why else 'exit ' + str(p.returncode)}")
     return p.stdout
 
 
