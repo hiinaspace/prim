@@ -45,6 +45,8 @@ def main():
     for c in CLIPS:
         base = cell[(c, "level-25")]
         for cond, ratio in (("level-45", 0.75), ("level-6", 0.75), ("noise-washing-snr10", 0.6), ("opus24", 0.8), ("rate44100", 0.8), ("rate16000", 0.8)):
+            if (c, cond) not in cell:
+                continue  # opus cells are skipped when ffmpeg is missing
             got = cell[(c, cond)]["p50"]
             if got < ratio * base["p50"]:
                 bad.append(f"{c} {cond}: p50 {got:.2f} < {ratio} x clean {base['p50']:.2f}")

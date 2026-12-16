@@ -5,6 +5,7 @@ Speech level is the RMS over the clip's speech hops (common.speech_mask), in dBF
 """
 import hashlib
 import os
+import shutil
 import subprocess
 import tempfile
 from pathlib import Path
@@ -107,13 +108,14 @@ def build(clip_id, x, noise):
             put(f"noise-{bed.split('-', 1)[1]}-snr{snr}", mix_noise(spk, mask, noise[bed], snr, seeded(clip_id, bed + str(snr))))
     for hz in (3400, 4000, 8000, 16000):
         put(f"lowpass{hz}", lowpass(base, hz))
-    for kbps in (16, 24, 32):
-        put(f"opus{kbps}", opus(base, kbps))
-    put("opus24-dtx", opus(base, 24, dtx=True))
-    if "demand-living" in noise:
-        nz = mix_noise(spk, mask, noise["demand-living"], 10, seeded(clip_id, "opusnoise"))
-        put("opus24-noise10", opus(nz, 24))
-        put("opus24-dtx-noise10", opus(nz, 24, dtx=True))
+    if shutil.which(FFMPEG):  # the Opus cells need ffmpeg with libopus; without it they are left out
+        for kbps in (16, 24, 32):
+            put(f"opus{kbps}", opus(base, kbps))
+        put("opus24-dtx", opus(base, 24, dtx=True))
+        if "demand-living" in noise:
+            nz = mix_noise(spk, mask, noise["demand-living"], 10, seeded(clip_id, "opusnoise"))
+            put("opus24-noise10", opus(nz, 24))
+            put("opus24-dtx-noise10", opus(nz, 24, dtx=True))
     cells["rate44100"] = (q16(resample(base, 44100)), 44100)
     cells["rate16000"] = (q16(resample(base, 16000)), 16000)
     for rt in (0.3, 0.6):
