@@ -52,6 +52,8 @@ pub(super) struct QState {
     pub ghost: Option<(Key, QueueRec)>,
     pub caps: BTreeSet<Key>,
     pub last_written: u32,
+    /// This member just became the authority: look once at whether the film it holds already ended.
+    pub takeover: bool,
     pub out: VecDeque<QPending>,
     pub next_req: u32,
     pub writes: BTreeMap<u64, QWrite>,
@@ -366,6 +368,12 @@ impl Cowatch {
                 self.apply_body_inner(now_us, Body { source: Some((cur.kind, cur.source)), ..Default::default() }, out);
                 acted = true;
             }
+        }
+        // The film ended while nobody who understood it held the authority (the last one went
+        // around its end): the end is this member's to act on, once.
+        if std::mem::take(&mut self.q.takeover) && self.finished && !acted {
+            self.queue_on_finished(now_us, out);
+            acted = true;
         }
         acted
     }

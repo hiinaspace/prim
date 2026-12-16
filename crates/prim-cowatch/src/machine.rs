@@ -960,6 +960,7 @@ impl Cowatch {
                 let changed_role =
                     old.is_none_or(|o| o.key.holder != self.cfg.me || o.mode != a.mode);
                 if changed_role {
+                    self.q.takeover = true;
                     self.anchor(now_us, a.mode, out);
                 }
             }
