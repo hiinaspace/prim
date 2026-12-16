@@ -107,8 +107,10 @@ fn the_film_ending_advances_the_queue_once_with_three_clients() {
 }
 
 #[test]
-fn red_every_member_advancing_skips_entries() {
-    let f = Faults { queue_advance_any: true, ..Faults::default() };
+fn red_every_member_advancing_with_no_guard_skips_entries() {
+    // Two protections, either one enough: only the authority advances, and an end is advanced from
+    // only once the playback record that carries the playing entry has landed. Both off: red.
+    let f = Faults { queue_advance_any: true, queue_double_advance: true, ..Faults::default() };
     let (ok, _) = advance_once(f);
     assert!(!ok, "the oracle did not catch every member advancing");
 }
@@ -122,6 +124,9 @@ fn race_advance(faults: Faults) -> bool {
     }
     settle(&mut w);
     let ids: Vec<u32> = ids_urls(&w, 0).iter().map(|e| e.0).collect();
+    if ids.len() < 4 {
+        return false; // the adds did not all land: the oracle fails
+    }
     w.command(2, UserCommand::Queue(QueueOp::PlayAt { id: ids[0] }));
     w.run_until(8_000, |w| w.n(0).p.src.ends_with(b"film-1.mp4") && w.all_playing(&[0, 1, 2]));
     // Just before the end: one member removes the next entry, another moves the last to the front.
@@ -240,6 +245,7 @@ fn handover(faults: Faults, lose_playback: bool) -> (bool, bool) {
     let q = qv(&w, rest[0]).unwrap();
     // On entry two, once: not skipped to three.
     let on_two = q.cur == ids[1] && rest.iter().all(|&i| w.n(i).p.src.ends_with(b"film-2.mp4"));
+    eprintln!("handover: kept={kept} cur={} want={} srcs={:?}", q.cur, ids[1], rest.iter().map(|&i| String::from_utf8_lossy(&w.n(i).p.src).into_owned()).collect::<Vec<_>>());
     (kept, on_two)
 }
 
@@ -279,6 +285,7 @@ fn red_ignoring_the_playback_revision_advances_twice() {
 // --- the cap -----------------------------------------------------------------------------------
 
 fn cap(faults: Faults) -> (usize, Vec<Notice>) {
+    // The most any member holds: the authority is the one that applies, a follower only sees what was written.
     let mut w = room(faults, 2, 120.0);
     // The member that is not the authority does the adding, so the refusal travels back.
     let who = 1 - authority(&mut w, 2);
@@ -287,7 +294,7 @@ fn cap(faults: Faults) -> (usize, Vec<Notice>) {
         w.run(120);
     }
     settle(&mut w);
-    let n = qv(&w, who).map_or(0, |q| q.entries.len());
+    let n = (0..2).map(|i| qv(&w, i).map_or(0, |q| q.entries.len())).max().unwrap();
     let notices = w.n(who).notices.iter().map(|x| x.1).filter(|n| matches!(n, Notice::QueueRefused(_))).collect();
     (n, notices)
 }
