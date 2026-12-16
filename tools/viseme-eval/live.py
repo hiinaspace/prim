@@ -136,8 +136,10 @@ def feed(fifo_w, pcm_s16, rate, channels, scenario, stop):
             except BlockingIOError:  # nobody is reading the pipe (no capture stream): the samples are lost, like a stalled source
                 time.sleep(0.005)
             except BrokenPipeError:
+                print("feed: broken pipe", file=sys.stderr)
                 return
         pos += take
+    print(f"feed: done {pos}/{n} samples in {time.perf_counter() - t0:.2f}s", file=sys.stderr)
 
 
 def busy(stop_after):
