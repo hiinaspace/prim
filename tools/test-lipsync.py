@@ -5,11 +5,11 @@
 # ///
 """Lip sync oracle: recorded speech in, the in-tree Alicia's mouth blend shape weights must move.
 
-  tools/test-lipsync.py [--godot BIN] [--bundle DIR] [--out DIR] [--speech FILE] [--fault mouth-unbound]
+  tools/test-lipsync.py [--godot BIN] [--bundle DIR] [--out DIR] [--speech FILE] [--fault mouth-unbound|level-gate]
 
 Runs client/avatar/mouth_test.gd under `godot --headless` (needs a debug-assertions libprim_native: the evaluator hook is
 debug-only). The speech is 16 kHz mono f32le: .local/viseme/speech-16000.f32 after tools/fetch-viseme-fixture.py (an attributed
-LibriSpeech clip kept out of the tree). `--fault mouth-unbound` sets PRIM_FAULT so the mouth is bound to nothing: the run must
+LibriSpeech clip kept out of the tree). `--fault mouth-unbound` sets PRIM_FAULT so the mouth is bound to nothing (or, `level-gate`, quiet speech is hidden from the evaluator): the run must
 exit non-zero. Everything is scratch (HOME, XDG, runtime dir); the Godot child dies with this runner.
 """
 import argparse, ctypes, json, os, shutil, signal, subprocess, sys, tempfile
@@ -21,7 +21,7 @@ ap.add_argument("--godot")
 ap.add_argument("--bundle", default=str(ROOT))
 ap.add_argument("--out", default=None)
 ap.add_argument("--speech", default=str(ROOT / ".local/viseme/speech-16000.f32"))
-ap.add_argument("--fault", choices=["mouth-unbound"])
+ap.add_argument("--fault", choices=["mouth-unbound", "level-gate"])
 a = ap.parse_args()
 _TEST_PID = os.getpid()
 
@@ -95,7 +95,7 @@ try:
         sys.exit("no report (rc=%d)" % p.returncode)
     r = json.loads(out.read_text())
     for c in r["checks"]:
-        print(("PASS " if c["pass"] else "FAIL ") + c["name"] + ("" if c["pass"] else "  " + json.dumps(c["detail"])))
+        print(("PASS " if c["pass"] else "FAIL ") + c["name"] + ("" if not c["detail"] else "  " + json.dumps(c["detail"])))
     fails = r["failures"]
     print(f"{len(r['checks'])} checks, {fails} failed")
     sys.exit(1 if fails else 0)

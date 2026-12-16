@@ -25,7 +25,7 @@ var args := {}
 
 func _check(n: String, ok: bool, detail := {}) -> void:
 	checks.append({"name": n, "pass": ok, "detail": detail})
-	print("lipsync: %s %s %s" % ["PASS" if ok else "FAIL", n, JSON.stringify(detail) if not ok else ""])
+	print("lipsync: %s %s %s" % ["PASS" if ok else "FAIL", n, JSON.stringify(detail) if not detail.is_empty() else ""])
 
 
 func _initialize() -> void:
@@ -55,6 +55,26 @@ func _spread(ex) -> float:
 	for b in ex.owned:
 		m = maxf(m, absf(b[0].get_blend_shape_value(b[1]) - b[2]))
 	return m
+
+
+func _rms_db(x: PackedFloat32Array) -> float:
+	var sum := 0.0
+	for v in x:
+		sum += v * v
+	return 10.0 * log(maxf(sum / maxf(x.size(), 1), 1e-20)) / log(10.0)
+
+
+## The seeded fault: 10 ms frames whose RMS is under `db` are silenced.
+func _gate(x: PackedFloat32Array, db: float) -> void:
+	var i := 0
+	while i + 160 <= x.size():
+		var s := 0.0
+		for k in range(160):
+			s += x[i + k] * x[i + k]
+		if 10.0 * log(maxf(s / 160.0, 1e-20)) / log(10.0) < db:
+			for k in range(160):
+				x[i + k] = 0.0
+		i += 160
 
 
 func _run() -> void:
@@ -116,6 +136,66 @@ func _run() -> void:
 		h += 5
 	_check("speech moves Alicia's mouth shapes", peak > 0.3, {"peak": peak, "rest": rest})
 	_check("the mouth opens and closes with the words, not once", open_steps >= 5 and seen.size() >= 6, {"open_steps": open_steps, "levels": seen.size()})
+
+	# Level independence: the same speech at -40, -25 and -10 dBFS RMS moves the mouth alike, and room tone / digital silence do not
+	# move it at all. PRIM_FAULT=level-gate hides the quiet speech (frames under -35 dBFS read as silence) to show the oracle sees that.
+	var body := pcm.slice(0, pcm.size() - 16000)
+	var base_db := _rms_db(body)
+	var fault: String = OS.get_environment("PRIM_FAULT") if OS.has_environment("PRIM_FAULT") else ""
+	var peaks := {}
+	var means := {}
+	for lvl in [-50.0, -45.0, -40.0, -35.0, -25.0, -15.0, -10.0, -6.0]:
+		var scaled := PackedFloat32Array()
+		scaled.resize(pcm.size())
+		var g := pow(10.0, (lvl - base_db) / 20.0)
+		for k in range(pcm.size()):
+			scaled[k] = clampf(pcm[k] * g, -1.0, 1.0)
+		if fault == "level-gate":
+			_gate(scaled, -35.0)
+		var fl: PackedFloat32Array = pm.test_evaluate(scaled, 16000)
+		var lpeak := 0.0
+		var lsum := 0.0
+		var lcount := 0
+		var hh := 0
+		while hh < fl.size() / 15 - 100:
+			pm.test_publish(vfile, fl.slice(hh * 15, hh * 15 + 15), true, seq)
+			seq += 1
+			await create_timer(0.02).timeout
+			lpeak = maxf(lpeak, _spread(ex))
+			lsum += _spread(ex)
+			lcount += 1
+			hh += 4
+		peaks[lvl] = lpeak
+		means[lvl] = lsum / maxf(lcount, 1)
+	var lo := minf(peaks[-40.0], minf(peaks[-25.0], peaks[-10.0]))
+	var hi := maxf(peaks[-40.0], maxf(peaks[-25.0], peaks[-10.0]))
+	_check("speech at -40, -25 and -10 dBFS opens the mouth alike (peak within 1.5x, above 0.3)", lo > 0.3 and hi / maxf(lo, 1e-6) <= 1.5, {"peaks": peaks, "means": means})
+	var noise := PackedFloat32Array()
+	noise.resize(16000 * 4)
+	var st := 12345
+	var b0 := 0.0
+	var b1 := 0.0
+	var b2 := 0.0
+	for k in range(noise.size()):
+		st = (st * 1103515245 + 12345) & 0x7fffffff
+		var w := float(st) / 1073741824.0 - 1.0
+		b0 = 0.99765 * b0 + w * 0.0990460
+		b1 = 0.96300 * b1 + w * 0.2965164
+		b2 = 0.57000 * b2 + w * 1.0526913
+		noise[k] = b0 + b1 + b2 + w * 0.1848
+	var ng := pow(10.0, (-50.0 - _rms_db(noise)) / 20.0) # exactly -50 dBFS RMS
+	for k in range(noise.size()):
+		noise[k] *= ng
+	var nfl: PackedFloat32Array = pm.test_evaluate(noise, 16000)
+	var npeak := 0.0
+	var nh := 50
+	while nh < nfl.size() / 15:
+		pm.test_publish(vfile, nfl.slice(nh * 15, nh * 15 + 15), true, seq)
+		seq += 1
+		await create_timer(0.01).timeout
+		npeak = maxf(npeak, _spread(ex))
+		nh += 10
+	_check("room noise at -50 dBFS keeps the mouth closed", npeak < 0.05, {"peak": npeak, "noise_db": _rms_db(noise)})
 
 	# The microphone goes quiet (muted, or the voice client stopped): the mouth closes again.
 	pm.test_publish(vfile, PackedFloat32Array(), false, seq)  # wrong size: refused, the file stays at the last speech reading

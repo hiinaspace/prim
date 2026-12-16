@@ -12,6 +12,8 @@ embedded = []
 # Test-only mutants: each breaks one thing the oracle tests must catch. Never enabled in a build that ships.
 mutant-wrong-dilation = []
 mutant-wrong-cache-shift = []
+# A level gate in the frontend (frames under -35 dBFS read as silence): the level oracles must catch it.
+mutant-level-gate = []
 
 [dependencies]
 serde_json = "1"

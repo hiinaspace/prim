@@ -5,6 +5,7 @@
 //! packets from a capture source, and renders everyone else's voice through the playout receiver and
 //! prim-hrtf onto an output. `prim voice` is a thin wrapper over [`run`].
 
+pub mod agc;
 pub mod audio;
 pub mod capture;
 pub mod client;

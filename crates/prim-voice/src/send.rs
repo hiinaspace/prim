@@ -51,6 +51,21 @@ pub fn envelope(p: &VoicePacket, incarnation: u32, sent_count: u64) -> VoiceEnve
 /// silent frame per pop and falls behind whenever a pop holds more than one frame. One
 /// poll per whole 20 ms frame in the pop (at the capture rate), plus two to work off any
 /// remainder.
+/// The sent voice's automatic gain (`agc.rs`), for the encoder loop: levels `pcm` in place when the
+/// audio settings have it on (and there are settings at all: library tests without them pass the samples
+/// untouched). The state is rebuilt when the capture rate changes, and dropped while it is off.
+pub fn level_voice(audio: Option<&crate::audio::Audio>, state: &mut Option<(u32, crate::agc::Agc)>, rate: u32, pcm: &mut [f32]) {
+    match audio {
+        Some(a) if a.agc_enabled() => {
+            if state.as_ref().map(|s| s.0) != Some(rate) {
+                *state = Some((rate, crate::agc::Agc::new(rate)));
+            }
+            state.as_mut().unwrap().1.process(pcm);
+        }
+        _ => *state = None,
+    }
+}
+
 pub fn poll_budget(n: usize, rate: u32) -> usize {
     let frame = (rate as usize / 50).max(1);
     n / frame + 2
@@ -347,6 +362,7 @@ fn encoder_loop(sh: &Shared) {
     let fade = !sh.cfg.test_no_fade;
     // Lip sync for the local avatar: the same samples the encoder is about to be given, only while
     // the microphone is live (the mute gate's own decision), published for the window to read.
+    let mut agc: Option<(u32, crate::agc::Agc)> = None;
     let mut visemes = sh.cfg.visemes_path.clone().map(crate::visemes::VisemeSink::start);
     while !sh.is_shutdown() {
         // The control version this pass will honour: read before the frame boundaries it
@@ -374,6 +390,7 @@ fn encoder_loop(sh: &Shared) {
                 gate_gain = old.gain;
             }
             sh.cap_ring.clear();
+            agc = None;
             if let Some(v) = visemes.as_mut() {
                 v.reset();
             }
@@ -383,6 +400,8 @@ fn encoder_loop(sh: &Shared) {
         }
         let n = sh.cap_ring.pop(&mut tmp);
         if n > 0 {
+            // Before the loopback test and the viseme analyzer, so they take what the room is sent.
+            level_voice(sh.cfg.audio.as_deref(), &mut agc, sh.gen.capture_rate.load(Ordering::SeqCst).max(8000), &mut tmp[..n]);
             // The loopback test records what is about to be encoded (after the input gain).
             sh.loopback.feed(sh.gen.capture_rate.load(Ordering::SeqCst), &tmp[..n], mono_us());
         }
@@ -739,6 +758,32 @@ mod tests {
         });
         assert!(pkts.iter().all(|p| p.payload.is_empty()), "nothing voiced left while muted");
         assert_eq!(gate.pending(), frame / 2);
+    }
+
+    #[test]
+    fn the_sent_voice_is_levelled_only_when_the_setting_is_on() {
+        use crate::audio::{Audio, Settings};
+        let rate = 48_000;
+        let tone = |db: f32, n: usize| -> Vec<f32> {
+            (0..n).map(|i| (i as f32 * 0.05).sin() * 10f32.powf(db / 20.0) * 1.414).collect()
+        };
+        let level = |x: &[f32]| 10.0 * (x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32).log10();
+        let on = Audio::new(&Settings::default());
+        let off = Audio::new(&Settings { agc: false, ..Default::default() });
+        let mut st = None;
+        let mut a = tone(-38.0, rate as usize * 3);
+        // A quiet room first (the gate needs a floor to compare with), then the voice.
+        let mut quiet = vec![0.0f32; rate as usize];
+        level_voice(Some(&on), &mut st, rate, &mut quiet);
+        level_voice(Some(&on), &mut st, rate, &mut a);
+        assert!(level(&a[a.len() - 4800..]) > -30.0, "levelled: {}", level(&a[a.len() - 4800..]));
+        let mut b = tone(-38.0, rate as usize * 3);
+        level_voice(Some(&off), &mut st, rate, &mut b);
+        assert!((level(&b) - level(&tone(-38.0, rate as usize * 3))).abs() < 0.01, "off: untouched");
+        assert!(st.is_none(), "off drops the state");
+        let mut c = tone(-38.0, 4800);
+        level_voice(None, &mut st, rate, &mut c);
+        assert_eq!(c, tone(-38.0, 4800), "no settings: untouched");
     }
 
     #[test]
