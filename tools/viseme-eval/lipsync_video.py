@@ -140,7 +140,7 @@ def ff(*args):
 
 
 def cmd_mux(a):
-    ff("-i", a.avi, "-i", a.wav, "-map", "0:v", "-map", "1:a", "-c:v", "libx264", "-preset", "slow", "-crf", "23", "-pix_fmt", "yuv420p",
+    ff("-i", a.avi, "-i", a.wav, "-map", "0:v", "-map", "1:a", "-c:v", "libx264", "-preset", "slow", "-crf", "23", "-vf", "scale=in_range=pc:out_range=tv,format=yuv420p",
        "-r", "60", "-c:a", "aac", "-b:a", "128k", "-shortest", "-movflags", "+faststart", a.out)
 
 
@@ -148,7 +148,7 @@ def cmd_side(a):
     ins = a.inputs
     chain = "".join(f"[{i}:v]crop=1080:1080:420:0,scale=720:720[v{i}];" for i in range(len(ins)))
     labels = "".join(f"[v{i}]" for i in range(len(ins)))
-    ff(*sum((["-i", p] for p in ins), []), "-filter_complex", f"{chain}{labels}hstack=inputs={len(ins)}[v]", "-map", "[v]", "-map", "0:a",
+    ff(*sum((["-i", p] for p in ins), []), "-filter_complex", f"{chain}{labels}hstack=inputs={len(ins)},format=yuv420p[v]", "-map", "[v]", "-map", "0:a",
        "-c:v", "libx264", "-preset", "slow", "-crf", "24", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "128k", "-shortest", "-movflags", "+faststart", a.out)
 
 

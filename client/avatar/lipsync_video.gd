@@ -148,6 +148,9 @@ func _run() -> void:
 					continue
 				for bind in ex.binds[VOWELS[v]]:
 					ex.binds[i].append([bind[0], bind[1], bind[2] * amount])
+	var base := {}
+	for b in ex.owned:
+		base[str(b[0].get_instance_id()) + ":" + str(b[1])] = b[2]
 	var spread: Array = []
 	var stale := 0
 	for k in range(n):
@@ -161,9 +164,10 @@ func _run() -> void:
 		if not same:
 			stale += 1
 		await process_frame
-		var m := 0.0
-		for b in ex.owned:
-			m = maxf(m, absf(b[0].get_blend_shape_value(b[1]) - b[2]))
+		var m := 0.0 # the largest change of any shape the open classes drive (sil and PP are the closed mouth, not an opening)
+		for cls in range(2, 15):
+			for bind in ex.binds[cls]:
+				m = maxf(m, absf(bind[0].get_blend_shape_value(bind[1]) - base[str(bind[0].get_instance_id()) + ":" + str(bind[1])]))
 		spread.append(snappedf(m, 0.0001))
 	report["spread"] = spread
 	report["publish_read_mismatch_frames"] = stale
