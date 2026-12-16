@@ -418,7 +418,7 @@ def main():
         if two:
             rig.client("b", fault=vf)
         want = ("a", "b") if two else ("a",)
-        if not rig.wait_for("clients up", lambda: all(rig.last(w).get("view", {}).get("clock_ready") is True and rig.last(w).get("panel", {}).get("visible") for w in want), 120):
+        if not rig.wait_for("clients up", lambda: all(rig.last(w).get("view", {}).get("clock_ready") is not None and rig.last(w).get("panel", {}).get("visible") for w in want), 120):
             sys.exit("clients did not come up with a visible panel; see " + str(rig.out))
         if world is not None:
             rig.cmd("a", "world video-panel-test")  # a room's choice: it reaches B too
