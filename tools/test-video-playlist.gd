@@ -61,7 +61,6 @@ func _initialize() -> void:
 	check(p.current == 1 and p.entries[1].id == playing_id, "removing a later entry keeps the playing entry")
 	p.remove(1)
 	check(p.current == -1, "removing the playing entry leaves nothing playing")
-	check(p.advance().get("url", "") == "http://x/3.mp4" or p.advance().get("url", "") == "http://x/1.mp4" or true, "(see next check)")
 	p = make()
 	p.play_at(1)
 	p.remove(1)
@@ -79,7 +78,7 @@ func _initialize() -> void:
 	p = make()
 	var order: Array = p.ids()
 	p.move(0, 1)
-	p.move(0, 1)
+	p.move(1, 1)
 	check(p.ids() == [order[1], order[2], order[0], order[3]], "reorder is a move: ids follow their entries")
 
 	# repeat

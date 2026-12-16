@@ -15,6 +15,8 @@ extends Node
 ## this client to play.
 
 signal changed
+## The file the machine loaded (`token`) played to its end. Once per load: the video panel advances its queue on it.
+signal ended(token: int, source: String)
 
 var session
 var cowatch # PrimCowatch
@@ -35,6 +37,7 @@ var _finished := false
 var _seek_target := -1.0
 var _seek_issued_ms := 0
 var _last_pos := 0.0
+var _ended_token := -1
 var _screen: Node
 var _mat: StandardMaterial3D
 var _shown := false
@@ -331,6 +334,9 @@ func _process(dt: float) -> void:
 		state = "buffering"
 	var dur: float = 0.0 if state == "loading" else float(st.get("duration", 0.0))
 	last_report = {"token": token, "state": state, "position": pos, "duration": dur, "paused": bool(st.get("paused", true))}
+	if state == "ended" and token != _ended_token and current_source != "":
+		_ended_token = token
+		ended.emit(token, current_source)
 	cowatch.report(token, state, pos, dur, bool(st.get("paused", true)), sample_us)
 	_status_timer -= dt
 	if _status_timer <= 0.0:
