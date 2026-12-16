@@ -93,6 +93,11 @@ def cmd_render(a):
             time.sleep(0.1)
         else:
             sys.exit("sway: no wayland socket")
+        time.sleep(0.5)
+        ipc = glob.glob(str(rt / "run/sway-ipc.*.sock"))
+        if ipc:  # the headless output starts at 1280x720: ask for the real size
+            r = subprocess.run(["swaymsg", "-s", ipc[0], "output", "*", "resolution", "1920x1080"], env=se, capture_output=True, text=True, timeout=20)
+            print("swaymsg", r.stdout.strip(), r.stderr.strip())
         ge = dict(e)
         ge["WAYLAND_DISPLAY"] = Path(socks[0]).name
         n = os.path.getsize(a.weights) // 60
