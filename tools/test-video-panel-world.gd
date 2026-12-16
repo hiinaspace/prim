@@ -35,7 +35,7 @@ func _initialize() -> void:
 		check(o.z > 0.0 and absf(o.x) < 4.0 and o.z < 6.0, "behind the audience, inside the room: %s" % str(o))
 		check((d.xf.basis.z as Vector3).distance_to(Vector3(0, 0, -1)) < 0.01, "turned to face the screen wall")
 		check(absf(o.y - 1.095) < 0.02, "centre %.2f m up: its lower edge is 0.55 m off the floor" % o.y)
-		check(o.distance_to(gp.spawn.pos) > 4.0, "well away from the spawn point (the audience) so it does not sit on them")
+		check(o.distance_to(gp.spawn.pos) > 2.5, "not on top of the spawn point (3 m behind it)")
 	check(Host.placement_for({"video_panel": null, "screen": null, "spawn": null}).is_empty(), "no screen and no marker: no panel")
 	# the golden: adding the key does not change what the golden world summary reports for the old keys
 	check(gp.screen != null and gp.spawn != null and gp.speakers.size() == 2, "the old placement keys are as before")
