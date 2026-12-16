@@ -70,17 +70,19 @@ func _run() -> void:
 	env.ambient_light_color = Color(0.92, 0.92, 0.95)
 	env.ambient_light_energy = 0.4
 	env.tonemap_mode = Environment.TONE_MAPPER_LINEAR
+	var ls := float(args.get("light", "1"))
+	env.ambient_light_energy *= ls
 	var we := WorldEnvironment.new()
 	we.environment = env
 	root.add_child(we)
 	var key := DirectionalLight3D.new()
 	key.rotation = Vector3(deg_to_rad(-30.0), deg_to_rad(20.0), 0.0)
-	key.light_energy = 0.7
+	key.light_energy = 0.7 * ls
 	key.light_color = Color(1.0, 0.98, 0.96)
 	root.add_child(key)
 	var fill := DirectionalLight3D.new()
 	fill.rotation = Vector3(deg_to_rad(-10.0), deg_to_rad(-140.0), 0.0)
-	fill.light_energy = 0.25
+	fill.light_energy = 0.25 * ls
 	fill.light_color = Color(0.9, 0.93, 1.0)
 	root.add_child(fill)
 	var cam := Camera3D.new()
