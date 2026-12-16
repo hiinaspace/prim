@@ -231,8 +231,10 @@ func _run() -> void:
 	video.set_state("ready", 10.0, 30.0)
 	var before: int = video.loads.size()
 	if fault != "no-advance":
+		var t0: int = video.token
+		var s0: String = video.current_source
 		video.finish()
-		video.ended.emit(video.token, video.current_source) # a duplicate delivery of the same end must not load twice
+		video.ended.emit(t0, s0) # a duplicate delivery of the same end (same token) must not load twice
 	await frames(4)
 	var gained: int = video.loads.size() - before
 	ok("EOF loads the next entry exactly once", gained == 1 and video.loads[-1].ends_with("three.mp4") and panel.playlist.current == 2, "%d %s" % [gained, str(video.loads.slice(before))])
