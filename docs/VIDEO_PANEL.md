@@ -35,7 +35,7 @@ gives them back.
 - At end of file the room moves to the next entry, once, for everyone: the playback authority advances the room's queue. (With
   a local list, only the client that loaded the ended entry advances.) If a film is loaded that is not the playing entry, the
   queue stops claiming it.
-- Limits: 50 entries and 3900 bytes in the room's queue (a refusal is shown in the panel); 200 in a local list. Titles come from the
+- Limits: 50 entries and 4096 bytes (worst case, see VIDEO_QUEUE.md) in the room's queue (a refusal is shown in the panel); the local list stops at the same 50. Titles come from the
   file name or YouTube id.
 
 ## Differences from VizVid, and why
