@@ -130,7 +130,7 @@ func _pclick(id: String) -> void:
 		print("video-test: no panel control %s" % id)
 		return
 	var p := _pt(c.get_global_rect().get_center())
-	print("video-test: pclick %s rect=%s -> window %s cam=%s" % [id, c.get_global_rect(), p, main.camera.global_position])
+	print("video-test: pclick %s rect=%s -> window %s cam=%s host=%s quad=%s vis=%s world=%s" % [id, c.get_global_rect(), p, main.camera.global_position, main.video_panel.global_transform, main.video_panel.quad.global_transform.origin, main.video_panel.quad.is_visible_in_tree(), main.view.placement.get("video_panel")])
 	_mouse(p)
 	await get_tree().process_frame
 	_mouse(p, true)
