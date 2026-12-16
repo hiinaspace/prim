@@ -3,8 +3,7 @@ extends SceneTree
 ## host with a desktop camera, and plain mouse events cast through the camera onto the quad and pushed into the panel's
 ## viewport (media/video_panel/panel_host.gd). No renderer is needed; layout and input are the engine's own.
 ##   godot --headless --xr-mode off --path client --script ../tools/test-video-panel.gd
-## PRIM_PANEL_FAULT=<name> seeds a fault in this test's fake or in the way it drives the panel, to prove a check can fail:
-##   "no-advance": the fake never emits `ended`;  "double-end": it emits it twice with fresh tokens.
+## PRIM_PANEL_FAULT=no-advance seeds a fault in the fake (it never emits `ended`), to prove the advance checks can fail.
 
 const Host := preload("res://media/video_panel/panel_host.gd")
 const PanelS := preload("res://media/video_panel/video_panel.gd")
@@ -233,13 +232,10 @@ func _run() -> void:
 	var before: int = video.loads.size()
 	if fault != "no-advance":
 		video.finish()
+		video.ended.emit(video.token, video.current_source) # a duplicate delivery of the same end must not load twice
 	await frames(4)
 	var gained: int = video.loads.size() - before
 	ok("EOF loads the next entry exactly once", gained == 1 and video.loads[-1].ends_with("three.mp4") and panel.playlist.current == 2, "%d %s" % [gained, str(video.loads.slice(before))])
-	if fault == "double-end":
-		video.token += 1
-		video.ended.emit(video.token, video.current_source)
-		await frames(2)
 	# the last entry ends: nothing more loads
 	video.set_state("ready", 5.0, 30.0)
 	before = video.loads.size()
