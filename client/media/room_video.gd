@@ -46,6 +46,9 @@ var last_report := {}
 ## What the machine told the player to do, counted by kind and logged with wall-clock time, so a
 ## test can say "no seeks and no speed changes happened in this window".
 var cmd_counts := {}
+var mpv_loads := 0 # loads handed to mpv (a repeat of the same file within one frame is folded, see _on_cmd)
+var _last_load_src := ""
+var _last_load_ms := -1000
 var cmd_log: Array = []
 var last_age := 0.0
 var last_now := {}
@@ -235,9 +238,17 @@ func _on_cmd(kind: String, a: Dictionary) -> void:
 			_errored = false
 			_finished = false
 			_seek_target = -1.0
-			player.set_playback_speed(1.0)
-			player.load(a.source)
-			player.set_paused(true)
+			# The machine can ask for the same file twice in one frame (a request landing in the frame the
+			# old film ended); the second is the same load under a new token, not a second open.
+			var now_ms := Time.get_ticks_msec()
+			var repeat: bool = a.source == _last_load_src and now_ms - _last_load_ms < 100
+			_last_load_src = a.source
+			_last_load_ms = now_ms
+			if not repeat:
+				mpv_loads += 1
+				player.set_playback_speed(1.0)
+				player.load(a.source)
+				player.set_paused(true)
 			status_text = "Loading…"
 		"seek":
 			if _load_pending:

@@ -238,15 +238,15 @@ def solo(rig, a, srv, live, urls):
     rig.cmd("a", "pvol 1.0")
 
     # --- auto-advance at EOF, exactly once
-    loads0 = (rig.last("a").get("cmds") or {}).get("load", 0)
+    loads0 = rig.last("a").get("mpv_loads", 0)
     starts0 = rig.panel().get("starts", 0)
     rig.cmd("a", "pseek 0.97")
     ok = wait(rig, "advanced", lambda: rig.last("a").get("src") == U2 and rig.last("a").get("state") == "ready", 30)
     time.sleep(4)
-    loads1 = (rig.last("a").get("cmds") or {}).get("load", 0)
+    loads1 = rig.last("a").get("mpv_loads", 0)
     check("end of file loads the next entry", ok, f"src={rig.last('a').get('src')!r}")
     starts1 = rig.panel().get("starts", 0)
-    check("and exactly once (the panel asks the room to load it once)", starts1 - starts0 == 1, f"{starts1 - starts0} panel loads; the player logged {loads1 - loads0} load commands")
+    check("and exactly once (the panel asks the room to load it once)", starts1 - starts0 == 1 and loads1 - loads0 == 1, f"{starts1 - starts0} panel loads; mpv opened the file {loads1 - loads0} time(s)")
     check("the queue now marks entry 2 current", rig.panel().get("current") == 1)
 
     # --- unreachable link: error state, then recovery
@@ -315,18 +315,18 @@ def pair(rig, a, srv, urls):
     if a.fault != "no_b_start":
         rig.cmd("b", "pclick row0") # B starts the same film itself: it is now the one that started it
     time.sleep(6)
-    la = (rig.last("a").get("cmds") or {}).get("load", 0)
-    lb = (rig.last("b").get("cmds") or {}).get("load", 0)
+    la = rig.last("a").get("mpv_loads", 0)
+    lb = rig.last("b").get("mpv_loads", 0)
     tokens0 = (rig.last("a").get("token"), rig.last("b").get("token"))
     rig.cmd("b", "pseek 0.97")
     wait(rig, "end", lambda: rig.last("a").get("src") == U2 or rig.last("b").get("src") == U2, 40)
     time.sleep(8)
-    la1 = (rig.last("a").get("cmds") or {}).get("load", 0)
-    lb1 = (rig.last("b").get("cmds") or {}).get("load", 0)
+    la1 = rig.last("a").get("mpv_loads", 0)
+    lb1 = rig.last("b").get("mpv_loads", 0)
     flips = sorted({r["src"] for w in "ab" for r in rig.rows(w) if r["t"] > time.time() - 12})
     srcs = (rig.last("a").get("src"), rig.last("b").get("src"))
     check("at the end both clients are on the same next film", srcs[0] == srcs[1] == U2, str(srcs))
-    check("each client loaded the next film once (the room did not flip between films)", la1 - la == 1 and lb1 - lb == 1, f"A loads {la1 - la}, B loads {lb1 - lb}")
+    check("each client loaded the next film once (the room did not flip between films)", la1 - la == 1 and lb1 - lb == 1, f"mpv opened the next film {la1 - la} time(s) on A, {lb1 - lb} on B")
     ca, cb = rig.panel("a").get("current"), rig.panel("b").get("current")
     print(f"   queue positions after the end: A current={ca}, B current={cb}; tokens {tokens0} -> ({rig.last('a').get('token')}, {rig.last('b').get('token')})")
 
