@@ -12,7 +12,7 @@ fn link(n: u32) -> Vec<u8> {
 }
 
 fn add(n: u32) -> UserCommand {
-    UserCommand::Queue(QueueOp::Add { kind: SourceKind::Url, source: link(n), next: false })
+    UserCommand::Queue(QueueOp::Add { kind: SourceKind::Url, source: link(n), next: false, play: false })
 }
 
 fn qv(w: &World, i: usize) -> Option<QueueView> {
@@ -318,7 +318,7 @@ fn a_record_that_would_not_fit_is_refused_as_too_large() {
         s
     };
     for n in 0..10 {
-        w.command(who, UserCommand::Queue(QueueOp::Add { kind: SourceKind::Url, source: long(n), next: false }));
+        w.command(who, UserCommand::Queue(QueueOp::Add { kind: SourceKind::Url, source: long(n), next: false, play: false }));
         w.run(150);
     }
     settle(&mut w);
@@ -345,14 +345,14 @@ fn replay(faults: Faults) -> usize {
     let from_key = w.sim.key(from).0;
     let now = w.sim.now_us;
     let key = w.n(auth).m.view(now).authority.unwrap().key;
-    let payload = Control::QueueRequest { req_id: 77, key, op: QueueOp::Add { kind: SourceKind::Url, source: link(1), next: false } }.encode();
+    let payload = Control::QueueRequest { req_id: 77, key, op: QueueOp::Add { kind: SourceKind::Url, source: link(1), next: false, play: false } }.encode();
     for _ in 0..3 {
         w.inject(auth, Event::Message { from: from_key, payload: payload.clone() });
         w.run(100);
     }
     // And a request with an older id, after a newer one.
-    let newer = Control::QueueRequest { req_id: 79, key, op: QueueOp::Add { kind: SourceKind::Url, source: link(2), next: false } }.encode();
-    let older = Control::QueueRequest { req_id: 78, key, op: QueueOp::Add { kind: SourceKind::Url, source: link(3), next: false } }.encode();
+    let newer = Control::QueueRequest { req_id: 79, key, op: QueueOp::Add { kind: SourceKind::Url, source: link(2), next: false, play: false } }.encode();
+    let older = Control::QueueRequest { req_id: 78, key, op: QueueOp::Add { kind: SourceKind::Url, source: link(3), next: false, play: false } }.encode();
     w.inject(auth, Event::Message { from: from_key, payload: newer });
     w.run(100);
     w.inject(auth, Event::Message { from: from_key, payload: older });
@@ -402,12 +402,11 @@ fn records_and_requests_round_trip_and_reject_garbage() {
 
     let key = AuthKey { generation: 1, term: 2, holder: [7; 32] };
     for op in [
-        QueueOp::Add { kind: SourceKind::Url, source: link(1), next: true },
+        QueueOp::Add { kind: SourceKind::Url, source: link(1), next: true, play: true },
         QueueOp::Remove { id: 4 },
         QueueOp::Move { id: 4, after: 0 },
         QueueOp::Clear,
         QueueOp::PlayAt { id: 3 },
-        QueueOp::PlayNow { kind: SourceKind::Url, source: link(2) },
         QueueOp::Next,
         QueueOp::Previous,
         QueueOp::SetMode { repeat: Some(Repeat::One), shuffle: None },

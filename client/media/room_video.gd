@@ -17,6 +17,8 @@ extends Node
 signal changed
 ## The file the machine loaded (`token`) played to its end. Once per load: the video panel advances its queue on it.
 signal ended(token: int, source: String)
+## The room's queue turned an edit of ours down, or this room cannot hold one (`text` is for the person).
+signal queue_notice(kind: String, text: String)
 
 var session
 var cowatch # PrimCowatch
@@ -126,6 +128,57 @@ func _session_changed() -> void:
 
 
 # ---- person commands (the menu and the test driver call these) ----------------------
+
+# ---- the room's queue (prim-cowatch, docs/VIDEO_QUEUE.md) -------------------------------------------
+
+## The member that holds the playback authority understands the shared queue. Otherwise the panel keeps its own.
+func queue_capable() -> bool:
+	return available and cowatch.is_ready() and bool(cowatch.view().get("queue_capable", false))
+
+
+func queue_stamp() -> int:
+	return cowatch.queue_stamp() if available and cowatch.is_ready() else 0
+
+
+func queue_view() -> Dictionary:
+	return cowatch.queue_view() if available and cowatch.is_ready() else {}
+
+
+func queue_add(url: String, next: bool, play: bool) -> void:
+	if play and fault == "ignore_load":
+		return # the seeded fault of the film oracle: the load never reaches the room
+	cowatch.queue_add(url, next, play)
+
+
+func queue_remove(id: int) -> void:
+	cowatch.queue_remove(id)
+
+
+func queue_move(id: int, after: int) -> void:
+	cowatch.queue_move(id, after)
+
+
+func queue_clear() -> void:
+	cowatch.queue_clear()
+
+
+func queue_play_at(id: int) -> void:
+	if fault == "ignore_load":
+		return
+	cowatch.queue_play_at(id)
+
+
+func queue_next() -> void:
+	cowatch.queue_next()
+
+
+func queue_previous() -> void:
+	cowatch.queue_previous()
+
+
+func queue_set_mode(repeat: int, shuffle: int) -> void:
+	cowatch.queue_set_mode(repeat, shuffle)
+
 
 func load_source(src: String) -> void:
 	if _blocked("Load") or fault == "ignore_load":
@@ -290,6 +343,9 @@ func _on_error(message: String) -> void:
 
 
 func _on_notice(kind: String, text: String) -> void:
+	if kind == "queue_refused" or kind == "queue_unavailable":
+		queue_notice.emit(kind, text)
+		return
 	notice_text = text
 	print("room-video: notice %s %s" % [kind, text])
 	changed.emit()
@@ -345,6 +401,8 @@ func _process(dt: float) -> void:
 		state = "seeking"
 	elif st.get("buffering", false):
 		state = "buffering"
+	if state == "ended" and fault == "no_ended":
+		state = "ready" # the seeded fault: the machine is never told the film ended
 	var dur: float = 0.0 if state == "loading" else float(st.get("duration", 0.0))
 	last_report = {"token": token, "state": state, "position": pos, "duration": dur, "paused": bool(st.get("paused", true))}
 	if state == "ended" and token != _ended_token and current_source != "" and fault != "no_ended":

@@ -333,19 +333,11 @@ impl PrimCowatch {
         Some((kind_of(&src), src.into_bytes()))
     }
 
-    /// Queue a link: at the end, or `next` (right after the playing entry).
+    /// Queue a link: at the end, or `next` (right after the playing entry); `play`: and start it now.
     #[func]
-    fn queue_add(&mut self, source: GString, next: bool) {
+    fn queue_add(&mut self, source: GString, next: bool, play: bool) {
         if let Some((kind, source)) = self.queue_link(&source) {
-            self.command(UserCommand::Queue(QueueOp::Add { kind, source, next }));
-        }
-    }
-
-    /// Play a link that is not in the queue.
-    #[func]
-    fn queue_play_now(&mut self, source: GString) {
-        if let Some((kind, source)) = self.queue_link(&source) {
-            self.command(UserCommand::Queue(QueueOp::PlayNow { kind, source }));
+            self.command(UserCommand::Queue(QueueOp::Add { kind, source, next, play }));
         }
     }
 
@@ -431,10 +423,6 @@ impl PrimCowatch {
                     put(&mut x, "kind", GString::from("add"));
                     put(&mut x, "url", GString::from(String::from_utf8_lossy(source).as_ref()));
                     put(&mut x, "next", *next);
-                }
-                QueueOp::PlayNow { source, .. } => {
-                    put(&mut x, "kind", GString::from("play_now"));
-                    put(&mut x, "url", GString::from(String::from_utf8_lossy(source).as_ref()));
                 }
                 QueueOp::Remove { id } => {
                     put(&mut x, "kind", GString::from("remove"));

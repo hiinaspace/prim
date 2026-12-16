@@ -472,7 +472,7 @@ impl Cowatch {
         // A member may play and queue what it likes (the room is its own trust domain), but only links:
         // a file name means something different on every member's machine.
         let bad = match &op {
-            QueueOp::Add { kind, .. } | QueueOp::PlayNow { kind, .. } => *kind != SourceKind::Url,
+            QueueOp::Add { kind, .. } => *kind != SourceKind::Url,
             _ => false,
         };
         if bad {

@@ -6,8 +6,10 @@ extends RefCounted
 ## Every entry has a stable `id`, so a reorder is visible to a test (and to a screen reader) as a
 ## move, not as a rewrite.
 ##
-## This queue is local to the client that holds it (docs/VIDEO_PANEL.md): the room shares one
-## playing source, not a list. Nothing here knows that; the panel decides who advances.
+## Two lives. Local (a room whose playback host predates the shared queue): this object is the
+## queue and the panel edits it. Shared (docs/VIDEO_QUEUE.md): the room holds the record, this
+## object is a view of it (`apply_record`), every edit is a request to the room and the next
+## `apply_record` is the answer, so nothing here can disagree with the room for longer than a round trip.
 
 signal changed
 
@@ -21,11 +23,50 @@ var current := -1
 var repeat := 0
 var shuffle := false
 
+## Edits sent to the room and not yet answered: [{kind: "add", url: String}]. Shown dimmed, gone with the answer.
+var pending_ops: Array = []
+## The room's queue revision this view shows (0: not from a record).
+var record_rev := 0
+
 var _next_id := 1
 ## After the playing entry was removed: the index the next entry now sits at.
 var _resume := 0
 var _rng := RandomNumberGenerator.new()
 var _played: Dictionary = {} # entry id -> true, for shuffle: each entry once per round
+
+
+## Replace this view with the room's record (`PrimCowatch.queue_view()`; {} when the room has none).
+## Returns true when anything the panel draws changed.
+func apply_record(v: Dictionary) -> bool:
+	var ents: Array = []
+	var hi := 0
+	for e in v.get("entries", []):
+		ents.append({"id": int(e.id), "url": str(e.url), "title": title_for(str(e.url))})
+		hi = maxi(hi, int(e.id))
+	var cur := -1
+	for i in ents.size():
+		if ents[i].id == int(v.get("cur", 0)):
+			cur = i
+	var pend: Array = []
+	for p in v.get("pending", []):
+		if str(p.get("kind", "")) == "add":
+			pend.append({"kind": "add", "url": str(p.get("url", ""))})
+	var rep := int(v.get("repeat", 0))
+	var shuf := bool(v.get("shuffle", false))
+	var rev := int(v.get("rev", 0))
+	var same := ents == entries and cur == current and rep == repeat and shuf == shuffle and pend == pending_ops
+	record_rev = rev
+	if same:
+		return false
+	entries = ents
+	current = cur
+	repeat = rep
+	shuffle = shuf
+	pending_ops = pend
+	_next_id = maxi(_next_id, hi + 1)
+	_resume = 0
+	changed.emit()
+	return true
 
 
 func seed_rng(s: int) -> void:

@@ -67,8 +67,8 @@ pub struct QueueRec {
 /// request means the same thing whatever order other requests landed in.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum QueueOp {
-    /// Append (or, with `next`, insert after the playing entry).
-    Add { kind: SourceKind, source: Vec<u8>, next: bool },
+    /// Append (or, with `next`, insert after the playing entry); with `play`, start it at once.
+    Add { kind: SourceKind, source: Vec<u8>, next: bool, play: bool },
     Remove { id: u32 },
     /// Put `id` right after `after` (0: first).
     Move { id: u32, after: u32 },
@@ -76,8 +76,6 @@ pub enum QueueOp {
     Clear,
     /// Play this entry now.
     PlayAt { id: u32 },
-    /// Play a link that is not in the queue (the queue keeps its entries and nothing of it plays).
-    PlayNow { kind: SourceKind, source: Vec<u8> },
     /// Skip to the next entry (repeat-one does not hold you).
     Next,
     Previous,
@@ -212,7 +210,7 @@ impl QueueRec {
     pub fn apply_with(&mut self, op: &QueueOp, limits: bool) -> Result<Effect, Refusal> {
         let mut eff = Effect::default();
         match op {
-            QueueOp::Add { kind, source, next } => {
+            QueueOp::Add { kind, source, next, play } => {
                 if source.is_empty() || source.len() > MAX_LINK || *kind == SourceKind::None {
                     return Err(Refusal::BadLink);
                 }
@@ -233,6 +231,9 @@ impl QueueRec {
                 }
                 *self = t;
                 eff.created = id;
+                if *play {
+                    self.start(id, &mut eff);
+                }
             }
             QueueOp::Remove { id } => {
                 let i = self.index_of(*id).ok_or(Refusal::NoSuchEntry)?;
@@ -274,14 +275,6 @@ impl QueueRec {
             QueueOp::PlayAt { id } => {
                 self.index_of(*id).ok_or(Refusal::NoSuchEntry)?;
                 self.start(*id, &mut eff);
-            }
-            QueueOp::PlayNow { kind, source } => {
-                if source.is_empty() || source.len() > MAX_SOURCE || *kind == SourceKind::None {
-                    return Err(Refusal::BadLink);
-                }
-                self.cur = 0;
-                self.cur_rev = 0;
-                eff.play = Some((*kind, source.clone()));
             }
             QueueOp::Next => {
                 let next = self.next_after(true).ok_or(Refusal::Nothing)?;
@@ -451,8 +444,8 @@ impl QueueOp {
             o.extend_from_slice(s);
         }
         match self {
-            QueueOp::Add { kind, source, next } => {
-                o.push(1 | (*next as u8) << 7);
+            QueueOp::Add { kind, source, next, play } => {
+                o.push(1 | (*next as u8) << 7 | (*play as u8) << 6);
                 src(o, *kind, source);
             }
             QueueOp::Remove { id } => {
@@ -468,10 +461,6 @@ impl QueueOp {
             QueueOp::PlayAt { id } => {
                 o.push(5);
                 o.extend_from_slice(&id.to_le_bytes());
-            }
-            QueueOp::PlayNow { kind, source } => {
-                o.push(6);
-                src(o, *kind, source);
             }
             QueueOp::Next => o.push(7),
             QueueOp::Previous => o.push(8),
@@ -498,19 +487,15 @@ impl QueueOp {
             }
             Ok((kind, r.take(n)?.to_vec()))
         };
-        let op = match h & 0x7f {
+        let op = match h & 0x3f {
             1 => {
                 let (kind, source) = source(&mut r)?;
-                QueueOp::Add { kind, source, next: h & 0x80 != 0 }
+                QueueOp::Add { kind, source, next: h & 0x80 != 0, play: h & 0x40 != 0 }
             }
             2 if h == 2 => QueueOp::Remove { id: r.u32()? },
             3 if h == 3 => QueueOp::Move { id: r.u32()?, after: r.u32()? },
             4 if h == 4 => QueueOp::Clear,
             5 if h == 5 => QueueOp::PlayAt { id: r.u32()? },
-            6 if h == 6 => {
-                let (kind, source) = source(&mut r)?;
-                QueueOp::PlayNow { kind, source }
-            }
             7 if h == 7 => QueueOp::Next,
             8 if h == 8 => QueueOp::Previous,
             9 if h == 9 => {

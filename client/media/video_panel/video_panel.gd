@@ -65,6 +65,10 @@ var _muted_from := -1.0
 var _dirty := true
 var _sig := ""
 var _seek_sent_ms := 0
+## The room's playback host understands the shared queue (docs/VIDEO_QUEUE.md): the list is the room's record and every
+## edit is a request to the room. Otherwise the list is this panel's own.
+var shared := false
+var _q_stamp := -1
 var _hold_note := ""
 
 
@@ -249,6 +253,12 @@ func setup(v) -> void:
 			video.ended.connect(_on_ended)
 		if video.has_signal("changed"):
 			video.changed.connect(func(): _dirty = true)
+		if video.has_signal("queue_notice"):
+			video.queue_notice.connect(func(kind: String, text: String):
+				if text != "":
+					_say(text)
+				elif kind == "queue_unavailable":
+					_say("The queue stays on this computer."))
 		var i := AudioServer.get_bus_index("Media")
 		if i >= 0:
 			_vol_pct = clampf(db_to_linear(AudioServer.get_bus_volume_db(i)) * 100.0, 0.0, 100.0)
@@ -326,8 +336,18 @@ func _build() -> void:
 		head.add_child(ic)
 	_c.scroll_up.pressed.connect(func(): _page(-1))
 	_c.scroll_down.pressed.connect(func(): _page(1))
-	_c.repeat.pressed.connect(func(): playlist.repeat = (playlist.repeat + 1) % 3; _dirty = true)
-	_c.shuffle.pressed.connect(func(): playlist.shuffle = not playlist.shuffle; _dirty = true)
+	_c.repeat.pressed.connect(func():
+		if shared:
+			video.queue_set_mode((playlist.repeat + 1) % 3, -1)
+		else:
+			playlist.repeat = (playlist.repeat + 1) % 3
+		_dirty = true)
+	_c.shuffle.pressed.connect(func():
+		if shared:
+			video.queue_set_mode(-1, 0 if playlist.shuffle else 1)
+		else:
+			playlist.shuffle = not playlist.shuffle
+		_dirty = true)
 	_c.clear.pressed.connect(_on_clear)
 	_scroll = ScrollContainer.new()
 	_scroll.name = "QueueScroll"
@@ -554,6 +574,18 @@ func _commit(how: int) -> void:
 		return
 	var idle := _is_idle()
 	var title := Playlist.title_for(url)
+	if shared:
+		# The room orders it, and refuses with a message when it is full; the row appears when the room's record has it.
+		if playlist.size() + playlist.pending_ops.size() >= Playlist.MAX_ENTRIES:
+			_say("The queue is full (%d). Remove something first." % Playlist.MAX_ENTRIES)
+			return
+		starts += 1 if (how == 0 or idle) else 0
+		if how == 0 or idle:
+			_loaded_url = url
+			_loaded_at = Time.get_ticks_msec()
+		video.queue_add(url, how < 2, how == 0 or idle)
+		_clear_url()
+		return
 	var id: int = playlist.add_next(url, title) if how < 2 else playlist.add(url, title)
 	if id == 0:
 		_say("The queue is full (%d). Remove something first." % Playlist.MAX_ENTRIES if playlist.is_full() else "Nothing to add.")
@@ -591,6 +623,11 @@ func _is_idle() -> bool:
 # ---- the buttons -----------------------------------------------------------------------------------
 
 func _play_index(i: int) -> void:
+	if shared:
+		if i >= 0 and i < playlist.size():
+			starts += 1
+			video.queue_play_at(playlist.entries[i].id)
+		return
 	var e: Dictionary = playlist.play_at(i)
 	if e.is_empty():
 		return
@@ -639,6 +676,9 @@ func _on_play_pause() -> void:
 
 
 func _on_next() -> void:
+	if shared:
+		video.queue_next()
+		return
 	var e: Dictionary = playlist.skip()
 	if e.is_empty():
 		_say("End of the queue.")
@@ -650,6 +690,9 @@ func _on_prev() -> void:
 	if video != null and video.position_s() > 3.0 or playlist.current <= 0:
 		if video != null and video.current_source != "":
 			video.seek_to(0.0)
+		return
+	if shared:
+		video.queue_previous()
 		return
 	var e: Dictionary = playlist.previous()
 	if not e.is_empty():
@@ -691,7 +734,37 @@ func _on_mute() -> void:
 
 
 func _on_clear() -> void:
-	playlist.clear()
+	if shared:
+		video.queue_clear()
+	else:
+		playlist.clear()
+
+
+## Move entry `id` one place up (-1) or down (+1): in the room as "after this one", which means the same thing
+## whatever else was moved meanwhile.
+func _move(id: int, dir: int) -> void:
+	var i := _index_of(id)
+	if i < 0:
+		return
+	if not shared:
+		playlist.move(i, dir)
+		return
+	var j := i + dir
+	if j < 0 or j >= playlist.size():
+		return
+	var after := 0
+	if dir < 0:
+		after = int(playlist.entries[i - 2].id) if i >= 2 else 0
+	else:
+		after = int(playlist.entries[i + 1].id)
+	video.queue_move(id, after)
+
+
+func _remove(id: int) -> void:
+	if shared:
+		video.queue_remove(id)
+	else:
+		playlist.remove(_index_of(id))
 
 
 func _page(dir: int) -> void:
@@ -715,9 +788,20 @@ func _rebuild_rows() -> void:
 			_rows.remove_child(c)
 			c.queue_free()
 	var n: int = playlist.size()
-	_empty.visible = n == 0
 	for i in n:
 		_rows.add_child(_make_row(i))
+	for k in playlist.pending_ops.size():
+		# An add that the room has not answered yet: dimmed, and gone (or a real row) with the answer.
+		var pr := Button.new()
+		pr.name = "Pending%d" % k
+		pr.theme_type_variation = "RowPlayed"
+		pr.disabled = true
+		pr.alignment = HORIZONTAL_ALIGNMENT_LEFT
+		pr.clip_text = true
+		pr.text = "…    %s" % Playlist.title_for(playlist.pending_ops[k].url)
+		pr.custom_minimum_size.y = T.H_ROW
+		_rows.add_child(pr)
+	_empty.visible = n == 0 and playlist.pending_ops.is_empty()
 	_count.text = "" if n == 0 else str(n)
 	_scroll.set_deferred("scroll_vertical", keep)
 
@@ -751,14 +835,14 @@ func _make_row(i: int) -> Control:
 	row.add_child(cp)
 	var up := _icon("up%d" % i, "up", C_TEXT, true)
 	up.disabled = i == 0
-	up.pressed.connect(func(): playlist.move(_index_of(e.id), -1))
+	up.pressed.connect(func(): _move(e.id, -1))
 	row.add_child(up)
 	var dn := _icon("down%d" % i, "down", C_TEXT, true)
 	dn.disabled = i == playlist.size() - 1
-	dn.pressed.connect(func(): playlist.move(_index_of(e.id), 1))
+	dn.pressed.connect(func(): _move(e.id, 1))
 	row.add_child(dn)
 	var del := _icon("del%d" % i, "close", C_TEXT, true)
-	del.pressed.connect(func(): playlist.remove(_index_of(e.id)))
+	del.pressed.connect(func(): _remove(e.id))
 	row.add_child(del)
 	return row
 
@@ -771,6 +855,8 @@ func _on_ended(token: int, source: String) -> void:
 	if token == _last_ended_token:
 		return
 	_last_ended_token = token
+	if shared:
+		return # the room's playback host advances the room's queue, once
 	if playlist.current < 0 or playlist.current >= playlist.size():
 		return
 	if playlist.entries[playlist.current].url != source or _loaded_url != source or (token != _loaded_token and str(video.get("fault")) != "advance_any"):
@@ -781,15 +867,34 @@ func _on_ended(token: int, source: String) -> void:
 
 
 func _process(_dt: float) -> void:
+	_sync_shared()
 	_adopt_token()
 	_detach_if_taken_over()
 	refresh()
 	_place_popup()
 
 
+## Follow the room's record while its playback host understands it.
+func _sync_shared() -> void:
+	var sh: bool = video != null and video.available and video.has_method("queue_capable") and video.queue_capable()
+	if sh != shared:
+		shared = sh
+		_q_stamp = -1
+		_dirty = true
+	if shared:
+		var st: int = video.queue_stamp()
+		if st != _q_stamp:
+			_q_stamp = st
+			if playlist.apply_record(video.queue_view()):
+				_dirty = true
+	elif not playlist.pending_ops.is_empty():
+		playlist.pending_ops = []
+		_rebuild_rows()
+
+
 ## Somebody else loaded something into the room: this queue no longer holds the playing entry.
 func _detach_if_taken_over() -> void:
-	if video == null or playlist.current < 0 or playlist.current >= playlist.size():
+	if shared or video == null or playlist.current < 0 or playlist.current >= playlist.size():
 		return
 	var src: String = video.current_source
 	if src == "" or src == playlist.entries[playlist.current].url:
