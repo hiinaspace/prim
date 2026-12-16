@@ -10,6 +10,7 @@
 use godot::prelude::*;
 use prim_client::transport::LocalTransport;
 use prim_client::{Client, ClientEvent};
+use prim_cowatch::queue::{QueueOp, Refusal, Repeat};
 use prim_cowatch::{Config, Cowatch, Event, Notice, PlayerCmd, PlayerReport, PlayerState, UserCommand};
 use prim_cowatch::wire::SourceKind;
 use prim_watch::host::{self, hex_key, mono_us, now_ms, Host, Sink};
@@ -88,6 +89,19 @@ fn notice_kind(n: Notice) -> &'static str {
         Notice::ControlUnavailable => "control_unavailable",
         Notice::NoAuthority => "no_authority",
         Notice::AuthorityFound => "authority_found",
+        Notice::QueueRefused(_) => "queue_refused",
+        Notice::QueueUnavailable => "queue_unavailable",
+    }
+}
+
+/// What the panel says when the queue turned an edit down.
+fn refusal_text(r: Refusal) -> &'static str {
+    match r {
+        Refusal::Full => "The queue is full (50 links).",
+        Refusal::TooLarge => "The queue has no room for that link.",
+        Refusal::BadLink => "That link can't be queued.",
+        Refusal::NoSuchEntry => "That entry is no longer in the queue.",
+        Refusal::Nothing => "",
     }
 }
 
@@ -205,7 +219,11 @@ impl PrimCowatch {
             self.base_mut().emit_signal("player_cmd", &[GString::from(kind).to_variant(), d.to_variant()]);
         }
         for n in notices {
-            let text = host::notice_text(n).unwrap_or_default();
+            let text = match n {
+                Notice::QueueRefused(r) => refusal_text(r).to_string(),
+                Notice::QueueUnavailable => "This room's player host is an older version: the queue stays on this computer.".to_string(),
+                _ => host::notice_text(n).unwrap_or_default(),
+            };
             self.base_mut().emit_signal(
                 "notice",
                 &[GString::from(notice_kind(n)).to_variant(), GString::from(text.as_str()).to_variant()],
@@ -303,6 +321,133 @@ impl PrimCowatch {
         self.command(UserCommand::Load { kind: kind_of(&src), source: src.into_bytes() });
     }
 
+    // ---- the room's shared queue (prim_cowatch::queue) -------------------------------------
+
+    fn queue_link(&mut self, source: &GString) -> Option<(SourceKind, Vec<u8>)> {
+        let s = source.to_string();
+        let s = s.trim();
+        if s.is_empty() {
+            return None;
+        }
+        let src = normalize_source(s);
+        Some((kind_of(&src), src.into_bytes()))
+    }
+
+    /// Queue a link: at the end, or `next` (right after the playing entry).
+    #[func]
+    fn queue_add(&mut self, source: GString, next: bool) {
+        if let Some((kind, source)) = self.queue_link(&source) {
+            self.command(UserCommand::Queue(QueueOp::Add { kind, source, next }));
+        }
+    }
+
+    /// Play a link that is not in the queue.
+    #[func]
+    fn queue_play_now(&mut self, source: GString) {
+        if let Some((kind, source)) = self.queue_link(&source) {
+            self.command(UserCommand::Queue(QueueOp::PlayNow { kind, source }));
+        }
+    }
+
+    #[func]
+    fn queue_remove(&mut self, id: i64) {
+        self.command(UserCommand::Queue(QueueOp::Remove { id: id as u32 }));
+    }
+
+    /// Put entry `id` right after entry `after` (0: first).
+    #[func]
+    fn queue_move(&mut self, id: i64, after: i64) {
+        self.command(UserCommand::Queue(QueueOp::Move { id: id as u32, after: after as u32 }));
+    }
+
+    #[func]
+    fn queue_clear(&mut self) {
+        self.command(UserCommand::Queue(QueueOp::Clear));
+    }
+
+    #[func]
+    fn queue_play_at(&mut self, id: i64) {
+        self.command(UserCommand::Queue(QueueOp::PlayAt { id: id as u32 }));
+    }
+
+    #[func]
+    fn queue_next(&mut self) {
+        self.command(UserCommand::Queue(QueueOp::Next));
+    }
+
+    #[func]
+    fn queue_previous(&mut self) {
+        self.command(UserCommand::Queue(QueueOp::Previous));
+    }
+
+    /// `repeat`: 0 off, 1 all, 2 one, -1 leave; `shuffle`: 0 off, 1 on, -1 leave.
+    #[func]
+    fn queue_set_mode(&mut self, repeat: i64, shuffle: i64) {
+        let repeat = match repeat {
+            0 => Some(Repeat::Off),
+            1 => Some(Repeat::All),
+            2 => Some(Repeat::One),
+            _ => None,
+        };
+        let shuffle = match shuffle {
+            0 => Some(false),
+            1 => Some(true),
+            _ => None,
+        };
+        self.command(UserCommand::Queue(QueueOp::SetMode { repeat, shuffle }));
+    }
+
+    /// Changes whenever the record or the list of edits waiting for an answer does.
+    #[func]
+    fn queue_stamp(&self) -> i64 {
+        let Some(h) = &self.host else { return 0 };
+        h.cw.queue_view().map_or(0, |q| (q.rev as i64) * 64 + q.pending.len() as i64 + 1)
+    }
+
+    /// The queue as the room holds it: {rev, cur, repeat, shuffle, entries: [{id, url}], pending: [{kind, url|id}]}.
+    /// Empty when the room has none.
+    #[func]
+    fn queue_view(&self) -> VarDictionary {
+        let mut d = VarDictionary::new();
+        let Some(h) = &self.host else { return d };
+        let Some(q) = h.cw.queue_view() else { return d };
+        put(&mut d, "rev", q.rev as i64);
+        put(&mut d, "cur", q.cur as i64);
+        put(&mut d, "repeat", q.repeat as i64);
+        put(&mut d, "shuffle", q.shuffle);
+        let mut entries = VarArray::new();
+        for e in &q.entries {
+            let mut x = VarDictionary::new();
+            put(&mut x, "id", e.id as i64);
+            put(&mut x, "url", GString::from(String::from_utf8_lossy(&e.source).as_ref()));
+            entries.push(&x.to_variant());
+        }
+        put(&mut d, "entries", entries);
+        let mut pend = VarArray::new();
+        for op in &q.pending {
+            let mut x = VarDictionary::new();
+            match op {
+                QueueOp::Add { source, next, .. } => {
+                    put(&mut x, "kind", GString::from("add"));
+                    put(&mut x, "url", GString::from(String::from_utf8_lossy(source).as_ref()));
+                    put(&mut x, "next", *next);
+                }
+                QueueOp::PlayNow { source, .. } => {
+                    put(&mut x, "kind", GString::from("play_now"));
+                    put(&mut x, "url", GString::from(String::from_utf8_lossy(source).as_ref()));
+                }
+                QueueOp::Remove { id } => {
+                    put(&mut x, "kind", GString::from("remove"));
+                    put(&mut x, "id", *id as i64);
+                }
+                _ => put(&mut x, "kind", GString::from("other")),
+            }
+            pend.push(&x.to_variant());
+        }
+        put(&mut d, "pending", pend);
+        d
+    }
+
     #[func]
     fn user_play(&mut self) {
         self.command(UserCommand::Play);
@@ -342,6 +487,7 @@ impl PrimCowatch {
         put(&mut d, "failed", v.failed);
         put(&mut d, "reload_attempts", v.reload_attempts as i64);
         put(&mut d, "request_pending", v.request_pending);
+        put(&mut d, "queue_capable", v.queue_capable);
         put(&mut d, "drift_s", v.drift_s.unwrap_or(f64::NAN));
         put(&mut d, "rtt_ms", v.rtt_ms.unwrap_or(f64::NAN));
         d

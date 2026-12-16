@@ -29,6 +29,7 @@ pub fn notice_text(n: Notice) -> Option<String> {
         Notice::Reloading { attempt, of, .. } => Some(format!("Connection dropped; reloading ({attempt}/{of})")),
         Notice::Failed => Some("Could not keep the video going".to_string()),
         Notice::ControlUnavailable => Some("Nobody in the room can take control right now".to_string()),
+        Notice::QueueRefused(_) | Notice::QueueUnavailable => None,
     }
 }
 
@@ -38,7 +39,14 @@ pub fn attach(client: &Client) -> Result<HashMap<u32, &'static str>> {
         client.register_channel(ch)?;
     }
     let mut subs = HashMap::new();
-    for (pat, kind) in [("room/playback", "room"), ("member/*/playback", "member"), ("member/*/cowatch", "cap")] {
+    for (pat, kind) in [
+        ("room/playback", "room"),
+        ("member/*/playback", "member"),
+        ("member/*/cowatch", "cap"),
+        ("room/queue", "qroom"),
+        ("member/*/queue", "qmember"),
+        ("member/*/cowqueue", "qcap"),
+    ] {
         subs.insert(client.subscribe(pat)?, kind);
     }
     Ok(subs)
@@ -283,6 +291,9 @@ impl<P: Sink> Host<P> {
     }
 
     fn update(&mut self, kind: &'static str, u: UpdateJson) {
+        if kind.starts_with('q') {
+            return self.update_queue(kind, u);
+        }
         let room = kind == "room";
         match u {
             UpdateJson::Reset => self.feed(if kind == "cap" {
@@ -311,11 +322,38 @@ impl<P: Sink> Host<P> {
             }
             UpdateJson::SnapshotDone => {
                 self.snaps.insert(kind);
-                if !self.synced && self.snaps.len() == 3 {
+                if !self.synced && ["room", "member", "cap"].iter().all(|k| self.snaps.contains(k)) {
                     self.synced = true;
                     self.feed(Event::Synced);
                 }
             }
+        }
+    }
+
+    /// The queue's records. The playback machine does not wait for their snapshots to call itself synced:
+    /// a queue that arrives a moment later is drawn when it does.
+    fn update_queue(&mut self, kind: &'static str, u: UpdateJson) {
+        let room = kind == "qroom";
+        match u {
+            UpdateJson::Reset => self.feed(if kind == "qcap" { Event::QueueCapsReset } else { Event::QueueReset { room } }),
+            UpdateJson::Value { writer, value, .. } => {
+                let (Some(writer), Ok(value)) = (hex_key(&writer), BASE64.decode(value.as_bytes())) else { return };
+                self.feed(match (kind, value.is_empty()) {
+                    ("qcap", true) => Event::QueueCapRemoved { writer },
+                    ("qcap", false) => Event::QueueCap { writer, value },
+                    (_, true) => Event::QueueRemoved { room, writer: Some(writer) },
+                    (_, false) => Event::Queue { room, writer, value },
+                });
+            }
+            UpdateJson::Removed { path } => {
+                let w = path.split('/').nth(1).and_then(hex_key);
+                match (kind, w) {
+                    ("qcap", Some(writer)) => self.feed(Event::QueueCapRemoved { writer }),
+                    ("qcap", None) => {}
+                    _ => self.feed(Event::QueueRemoved { room, writer: if room { None } else { w } }),
+                }
+            }
+            UpdateJson::SnapshotDone => {}
         }
     }
 }

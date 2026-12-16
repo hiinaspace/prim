@@ -259,6 +259,9 @@ impl World {
             (1u32, "room/playback"),
             (2, "member/*/playback"),
             (3, "member/*/cowatch"),
+            (4, "room/queue"),
+            (5, "member/*/queue"),
+            (6, "member/*/cowqueue"),
         ] {
             self.sim.subscribe(i, sub, pat);
         }
@@ -486,7 +489,7 @@ impl World {
                 _ => {}
             }
         }
-        for sub in [1u32, 2, 3] {
+        for sub in [1u32, 2, 3, 4, 5, 6] {
             let ups: Vec<Update> = {
                 let n = self.nodes[i].as_mut().unwrap();
                 let all = self.sim.nodes[i]
@@ -499,6 +502,31 @@ impl World {
                 all[from..].to_vec()
             };
             for u in ups {
+                if sub >= 4 {
+                    // The queue's records (4 room, 5 member) and capability (6).
+                    match u {
+                        Update::Reset => q.push(match sub {
+                            6 => Event::QueueCapsReset,
+                            s => Event::QueueReset { room: s == 4 },
+                        }),
+                        Update::Value { writer, value, .. } => q.push(match (sub, value.is_empty()) {
+                            (6, true) => Event::QueueCapRemoved { writer: writer.0 },
+                            (6, false) => Event::QueueCap { writer: writer.0, value },
+                            (s, true) => Event::QueueRemoved { room: s == 4, writer: Some(writer.0) },
+                            (s, false) => Event::Queue { room: s == 4, writer: writer.0, value },
+                        }),
+                        Update::Removed { path } => {
+                            let w = path.split('/').nth(1).and_then(RKey::from_hex).map(|k| k.0);
+                            match (sub, w) {
+                                (6, Some(w)) => q.push(Event::QueueCapRemoved { writer: w }),
+                                (6, None) => {}
+                                (s, w) => q.push(Event::QueueRemoved { room: s == 4, writer: if s == 4 { None } else { w } }),
+                            }
+                        }
+                        Update::SnapshotDone => {}
+                    }
+                    continue;
+                }
                 match u {
                     Update::Reset => q.push(if sub == 3 {
                         Event::CapsReset
