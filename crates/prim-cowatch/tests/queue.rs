@@ -80,31 +80,29 @@ fn red_last_writer_wins_loses_a_concurrent_add() {
 
 // --- advance exactly once ------------------------------------------------------------------
 
-/// Three members, a queue of three, the first entry playing a short film: at its end the room
-/// must be on the second entry, once, on every member.
-fn advance_once(faults: Faults) -> (bool, u32) {
+/// Three members, a queue of three, the first entry playing a short film. A moment before its end
+/// one member removes the second entry; at the end the room must go to the third, once, on every
+/// member. (A member that advanced from a copy that had not heard of the removal would play the second.)
+fn advance_once(faults: Faults) -> bool {
     let mut w = room(faults, 3, 30.0);
     for n in 1..=3 {
         w.command(1, add(n));
     }
     settle(&mut w);
-    let first = ids_urls(&w, 0)[0].0;
-    w.command(2, UserCommand::Queue(QueueOp::PlayAt { id: first }));
+    let ids: Vec<u32> = ids_urls(&w, 0).iter().map(|e| e.0).collect();
+    w.command(2, UserCommand::Queue(QueueOp::PlayAt { id: ids[0] }));
     w.run_until(8_000, |w| w.all_playing(&[0, 1, 2]) && w.n(0).p.src.ends_with(b"film-1.mp4"));
-    // The film is 30 s: run past its end.
-    w.run_until(40_000, |w| (0..3).all(|i| w.n(i).p.src.ends_with(b"film-2.mp4")));
+    w.run_until(40_000, |w| (0..3).map(|i| w.n(i).p.pos).fold(f64::MAX, f64::min) > 29.9);
+    w.command(2, UserCommand::Queue(QueueOp::Remove { id: ids[1] }));
+    w.run(8_000);
     settle(&mut w);
     let q = qv(&w, 0).unwrap();
-    let want_cur = q.entries[1].id;
-    let srcs: Vec<bool> = (0..3).map(|i| w.n(i).p.src.ends_with(b"film-2.mp4")).collect();
-    let loads_of_2: u32 = (0..3).map(|i| w.n(i).p.loads).max().unwrap();
-    (q.cur == want_cur && srcs.iter().all(|b| *b) && all_same(&w, &[0, 1, 2]), loads_of_2)
+    q.cur == ids[2] && (0..3).all(|i| w.n(i).p.src.ends_with(b"film-3.mp4")) && all_same(&w, &[0, 1, 2])
 }
 
 #[test]
 fn the_film_ending_advances_the_queue_once_with_three_clients() {
-    let (ok, _) = advance_once(Faults::default());
-    assert!(ok);
+    assert!(advance_once(Faults::default()));
 }
 
 #[test]
@@ -112,8 +110,7 @@ fn red_every_member_advancing_with_no_guard_skips_entries() {
     // Two protections, either one enough: only the authority advances, and an end is advanced from
     // only once the playback record that carries the playing entry has landed. Both off: red.
     let f = Faults { queue_advance_any: true, queue_double_advance: true, ..Faults::default() };
-    let (ok, _) = advance_once(f);
-    assert!(!ok, "the oracle did not catch every member advancing");
+    assert!(!advance_once(f), "the oracle did not catch every member advancing from its own copy");
 }
 
 // --- move / remove racing an advance ---------------------------------------------------------
