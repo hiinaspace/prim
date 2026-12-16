@@ -147,6 +147,7 @@ func _ready() -> void:
 		add_child(video_panel) # after the menu: its _input runs first when the mouse is on the panel
 		video_panel.setup(video, null if xr_active else camera, menu.vr if xr_active else null)
 		video_panel.visible = false
+		_place_video_panel() # the first world may have been shown (world_changed) before this panel existed
 	world_sync = preload("res://world/world_sync.gd").new()
 	add_child(world_sync)
 	world_sync.setup(client, func(): return session.phase == "in_room" and session.lifecycle == "open" and session.me != "")
