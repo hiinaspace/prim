@@ -892,7 +892,7 @@ func refresh() -> void:
 		_time.visible = false
 		_status.visible = false
 	_url.theme_type_variation = "Field" if typing else "FieldIdle" # idle: the text is drawn by the title/status labels, not the field
-	_url.placeholder_text = "" if _title.visible else "Paste or type a link…" # the title sits over the field's well
+	_url.placeholder_text = "" if (_title.visible or _status.visible) else "Paste or type a link…" # a label over the well replaces the hint
 	# --- buttons
 	var play: Icon = _c.play
 	var can_play: bool = avail and (src != "" and rs != "loading" and rs != "error" and mode != "live" or playlist.size() > 0 and src == "")
