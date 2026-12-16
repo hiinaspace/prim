@@ -122,3 +122,4 @@ viseme_notices.mkdir(parents=True, exist_ok=True)
 for source in (root / 'native/viseme-model').iterdir():
     if source.name in ['LICENSE', 'NOTICE.md', 'THIRD_PARTY_NOTICES.md', 'config.json']:
         shutil.copy2(source, viseme_notices / source.name)
+shutil.copy2(root / 'crates/prim-voice/NOTICE-nnnoiseless.md', viseme_notices / 'nnnoiseless-NOTICE.md')

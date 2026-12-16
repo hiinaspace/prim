@@ -374,6 +374,7 @@ def main() -> None:
                      ("native/viseme-model/LICENSE", "viseme-model-LICENSE-Apache-2.0"),
                      ("native/viseme-model/NOTICE.md", "viseme-model-NOTICE.md"),
                      ("native/viseme-model/THIRD_PARTY_NOTICES.md", "viseme-model-THIRD_PARTY_NOTICES.md"),
+                     ("crates/prim-voice/NOTICE-nnnoiseless.md", "nnnoiseless-NOTICE.md"),
                      ("client/addons/vrm/LICENSE", "vrm-addon-LICENSE"),
                      ("client/addons/Godot-MToon-Shader/LICENSE", "MToon-LICENSE"),
                      ("client/addons/renik/LICENSE.txt", "renik-LICENSE.txt"),
