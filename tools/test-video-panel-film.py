@@ -40,29 +40,21 @@ def check(name, ok, detail=""):
 
 
 class LiveServer:
-    """An endless live HLS stream (a sliding playlist, no end tag, so no duration): ffmpeg re-reads the clip at real speed."""
+    """An unbounded RTMP source (the one kind prim-cowatch calls live): ffmpeg listens and streams the clip on a loop at real
+    speed to the one client that connects."""
 
     def __init__(self, clip, d):
-        d.mkdir(parents=True, exist_ok=True)
-        self.ff = subprocess.Popen(["ffmpeg", "-loglevel", "error", "-re", "-stream_loop", "-1", "-i", str(clip), "-c:v", "libx264", "-preset", "ultrafast", "-g", "30",
-                                    "-c:a", "aac", "-f", "hls", "-hls_time", "2", "-hls_list_size", "6", "-hls_flags", "delete_segments+omit_endlist+independent_segments",
-                                    str(d / "live.m3u8")], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-        handler = lambda *a, **k: http.server.SimpleHTTPRequestHandler(*a, directory=str(d), **k)
-
-        class S(socketserver.ThreadingMixIn, http.server.HTTPServer):
-            daemon_threads = True
-
-        http.server.SimpleHTTPRequestHandler.log_message = lambda *a: None
-        self.httpd = S(("127.0.0.1", 0), handler)
-        self.port = self.httpd.server_address[1]
-        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
-        for _ in range(100):
-            if (d / "live.m3u8").exists():
-                break
-            time.sleep(0.1)
+        import socket
+        sk = socket.socket()
+        sk.bind(("127.0.0.1", 0))
+        self.port = sk.getsockname()[1]
+        sk.close()
+        self.ff = subprocess.Popen(["ffmpeg", "-loglevel", "error", "-re", "-stream_loop", "-1", "-i", str(clip), "-c", "copy", "-f", "flv", "-listen", "1",
+                                    f"rtmp://127.0.0.1:{self.port}/live/stream"], stdout=subprocess.DEVNULL, stderr=open(d / "ffmpeg-live.log", "wb") if d.exists() else subprocess.DEVNULL,
+                                   start_new_session=True)
 
     def url(self):
-        return f"http://127.0.0.1:{self.port}/live.m3u8"
+        return f"rtmp://127.0.0.1:{self.port}/live/stream"
 
     def stop(self):
         try:
@@ -166,6 +158,11 @@ def solo(rig, a, srv, live, urls):
     p = rig.panel()
     check("the panel shows title, time and an enabled bar", p.get("title") != "" and parse_time(p.get("time")) is not None and p.get("seek_on") is True, str({k: p.get(k) for k in ("title", "time", "seek_on")}))
     check("the panel's queue holds the entry and marks it current", p.get("queue") == 1 and p.get("current") == 0)
+    rig.cmd("a", "ptext " + U2)
+    time.sleep(0.6)
+    rig.cmd("a", "pclick popup_add")
+    time.sleep(1.0)
+    check("a second link is queued, not played", rig.panel().get("queue") == 2 and rig.last("a").get("src") == U1, f"queue={rig.panel().get('queue')} src={rig.last('a').get('src')!r}")
     # picture: the block clock on the screen
     rig.cmd("a", "pcam screen")
     time.sleep(1.0)
@@ -241,13 +238,6 @@ def solo(rig, a, srv, live, urls):
     rig.cmd("a", "pvol 1.0")
 
     # --- auto-advance at EOF, exactly once
-    rig.cmd("a", "pseek 0.4")
-    time.sleep(2.0)
-    rig.cmd("a", "ptext " + U2)
-    time.sleep(0.6)
-    rig.cmd("a", "pclick popup_add")
-    time.sleep(1.0)
-    check("a second link is queued, not played", rig.panel().get("queue") == 2 and rig.last("a").get("src") == U1, f"queue={rig.panel().get('queue')} src={rig.last('a').get('src')!r}")
     loads0 = (rig.last("a").get("cmds") or {}).get("load", 0)
     rig.cmd("a", "pseek 0.97")
     ok = wait(rig, "advanced", lambda: rig.last("a").get("src") == U2 and rig.last("a").get("state") == "ready", 30)
@@ -397,7 +387,7 @@ def main():
         (cache / "CACHEDIR.TAG").write_text("Signature: 8a477f597d28d172789f06886806bc55\n")
         subprocess.run([sys.executable, str(TOOLS / "blockclock.py"), str(clip), "--seconds", str(a.seconds), "--tone"], check=True)
     srv = p2w.Server(clip)
-    live = LiveServer(clip, rig.out / "hls")
+    live = LiveServer(clip, rig.out)
     srv.dead_url = ("http://127.0.0.1:%d/bc.mp4?dead=1" % srv.port) if a.fault == "reachable_error" else "http://127.0.0.1:9/nothing.mp4"
     live_url = srv.url("live") if a.fault == "finite_live" else live.url()
     urls = (srv.url("1"), srv.url("2"))
