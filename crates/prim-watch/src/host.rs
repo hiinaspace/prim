@@ -29,7 +29,7 @@ pub fn notice_text(n: Notice) -> Option<String> {
         Notice::Reloading { attempt, of, .. } => Some(format!("Connection dropped; reloading ({attempt}/{of})")),
         Notice::Failed => Some("Could not keep the video going".to_string()),
         Notice::ControlUnavailable => Some("Nobody in the room can take control right now".to_string()),
-        Notice::QueueRefused(_) | Notice::QueueUnavailable => None,
+        Notice::QueueRefused(_) | Notice::QueueUnavailable | Notice::QueueNewer => None,
     }
 }
 
@@ -320,18 +320,11 @@ impl<P: Sink> Host<P> {
                     _ => Event::PlaybackRemoved { room, writer: if room { None } else { w } },
                 });
             }
-            UpdateJson::SnapshotDone => {
-                self.snaps.insert(kind);
-                if !self.synced && ["room", "member", "cap"].iter().all(|k| self.snaps.contains(k)) {
-                    self.synced = true;
-                    self.feed(Event::Synced);
-                }
-            }
+            UpdateJson::SnapshotDone => self.snapshot_done(kind),
         }
     }
 
-    /// The queue's records. The playback machine does not wait for their snapshots to call itself synced:
-    /// a queue that arrives a moment later is drawn when it does.
+    /// The queue's records. Their snapshots count towards "synced" (see `snapshot_done`).
     fn update_queue(&mut self, kind: &'static str, u: UpdateJson) {
         let room = kind == "qroom";
         match u {
@@ -353,7 +346,15 @@ impl<P: Sink> Host<P> {
                     _ => self.feed(Event::QueueRemoved { room, writer: if room { None } else { w } }),
                 }
             }
-            UpdateJson::SnapshotDone => {}
+            UpdateJson::SnapshotDone => self.snapshot_done(kind),
+        }
+    }
+
+    fn snapshot_done(&mut self, kind: &'static str) {
+        self.snaps.insert(kind);
+        if !self.synced && ["room", "member", "cap", "qroom", "qmember", "qcap"].iter().all(|k| self.snaps.contains(k)) {
+            self.synced = true;
+            self.feed(Event::Synced);
         }
     }
 }

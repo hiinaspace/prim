@@ -97,7 +97,14 @@ fn advance_once(faults: Faults) -> bool {
     w.run(8_000);
     settle(&mut w);
     let q = qv(&w, 0).unwrap();
-    q.cur == ids[2] && (0..3).all(|i| w.n(i).p.src.ends_with(b"film-3.mp4")) && all_same(&w, &[0, 1, 2])
+    // Counted, not just where it ended up: a second advance (past the entry) would leave the room on
+    // the last entry too, but it would show as a load of something that must never play, or twice.
+    let once = (0..3).all(|i| {
+        let l = &w.n(i).p.load_log;
+        let count = |s: &[u8]| l.iter().filter(|x| x.ends_with(s)).count();
+        count(b"film-1.mp4") == 1 && count(b"film-2.mp4") == 0 && count(b"film-3.mp4") == 1
+    });
+    once && q.cur == ids[2] && (0..3).all(|i| w.n(i).p.src.ends_with(b"film-3.mp4")) && all_same(&w, &[0, 1, 2])
 }
 
 #[test]

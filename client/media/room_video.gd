@@ -48,9 +48,8 @@ var last_report := {}
 ## What the machine told the player to do, counted by kind and logged with wall-clock time, so a
 ## test can say "no seeks and no speed changes happened in this window".
 var cmd_counts := {}
-var mpv_loads := 0 # loads handed to mpv (a repeat of the same file within one frame is folded, see _on_cmd)
-var _last_load_src := ""
-var _last_load_ms := -1000
+var mpv_loads := 0 # loads handed to mpv (the film-end oracle checks this is one per entry per client)
+var _loaded_frame := -1000 # the frame mpv said "file loaded" in, for this load
 var cmd_log: Array = []
 var last_age := 0.0
 var last_now := {}
@@ -73,6 +72,7 @@ var fault_offset := 0.0
 ## runs ahead of a picture that is still coming over the network. `START_WAIT_MS` bounds the wait: a stream that
 ## never shows a picture (sound only, or broken video) starts anyway.
 const START_WAIT_MS := 15000
+const END_SETTLE_FRAMES := 3
 const SOUND_ONLY_GRACE_MS := 2500
 var _want_play := false # the machine's last set_paused(false)
 var _start_gated := false # a load has not reached its first picture yet
@@ -112,7 +112,10 @@ func setup(s) -> void:
 	movie.changed.connect(func(): changed.emit())
 	player.file_loaded.connect(_on_file_loaded)
 	player.playback_error.connect(_on_error)
-	player.playback_finished.connect(func(): _finished = true)
+	# An end-of-file event that arrives while a load is pending belongs to the film being replaced.
+	player.playback_finished.connect(func():
+		if not _load_pending:
+			_finished = true)
 	cowatch = ClassDB.instantiate("PrimCowatch")
 	cowatch.name = "PrimCowatch"
 	add_child(cowatch)
@@ -307,22 +310,15 @@ func _on_cmd(kind: String, a: Dictionary) -> void:
 			_errored = false
 			_finished = false
 			_seek_target = -1.0
-			# The machine can ask for the same file twice in one frame (a request landing in the frame the
-			# old film ended); the second is the same load under a new token, not a second open.
-			var now_ms := Time.get_ticks_msec()
-			var repeat: bool = a.source == _last_load_src and now_ms - _last_load_ms < 100
-			_last_load_src = a.source
-			_last_load_ms = now_ms
-			if not repeat:
-				mpv_loads += 1
-				_start_gated = not fault.contains("no_start_gate")
-				_load_ms = Time.get_ticks_msec()
-				_want_play = false
-				_gate_wait_ms = 0
-				_gate_pos_ms = 0
-				player.set_playback_speed(1.0)
-				player.load(a.source)
-				player.set_paused(true)
+			mpv_loads += 1
+			_start_gated = not fault.contains("no_start_gate")
+			_load_ms = Time.get_ticks_msec()
+			_want_play = false
+			_gate_wait_ms = 0
+			_gate_pos_ms = 0
+			player.set_playback_speed(1.0)
+			player.load(a.source)
+			player.set_paused(true)
 			status_text = "Loading…"
 		"seek":
 			if _load_pending:
@@ -387,6 +383,7 @@ func _try_open_start_gate() -> void:
 
 func _on_file_loaded() -> void:
 	_load_pending = false
+	_loaded_frame = Engine.get_process_frames()
 	player.set_paused(true) # the machine unpauses when the room is playing
 	_show_screen()
 	status_text = "Ready"
@@ -463,6 +460,10 @@ func _process(dt: float) -> void:
 		state = "seeking"
 	elif st.get("buffering", false):
 		state = "buffering"
+	if state == "ended" and Engine.get_process_frames() - _loaded_frame < END_SETTLE_FRAMES and fault != "stale_end":
+		# mpv's observed properties are drained once per frame: for a frame or two after "file loaded"
+		# eof and the position can still be the previous film's. The machine is not told it ended.
+		state = "ready"
 	if state == "ended" and fault == "no_ended":
 		state = "ready" # the seeded fault: the machine is never told the film ended
 	var paused_now: bool = bool(st.get("paused", true))

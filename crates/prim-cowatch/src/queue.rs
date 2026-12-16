@@ -18,8 +18,11 @@ pub const NAME_QUEUE: &str = "queue";
 pub const MAX_ENTRIES: usize = 50;
 /// Longest link a queue entry may carry. (Playing one directly may be longer: [`MAX_SOURCE`].)
 pub const MAX_LINK: usize = 600;
-/// The largest encoded record. A durable record may hold 4096 bytes; the rest is slack.
-pub const MAX_RECORD: usize = 3900;
+/// The largest value the daemon takes for a durable record.
+pub const MAX_RECORD: usize = 4096;
+/// Ids, request ids and revisions at or above this are never written (they would leave no room to
+/// count); a record carrying one is hostile or corrupt.
+pub const ID_LIMIT: u32 = 0x8000_0000;
 /// Senders whose last request id the record remembers; the least recently applied is forgotten first.
 pub const MAX_ACKS: usize = 12;
 
@@ -120,6 +123,15 @@ impl QueueRec {
         self.acks.iter().find(|a| a.0 == *sender).map(|a| a.1)
     }
 
+    /// The encoded size this record could grow to without any entry being added: every ack slot
+    /// filled and every entry marked played. An add is only accepted if even that fits, so a write
+    /// the daemon would refuse can never be caused by later, unrelated requests.
+    pub fn worst_len(&self) -> usize {
+        let acks = MAX_ACKS.saturating_sub(self.acks.len());
+        let played = self.entries.len().saturating_sub(self.played.len());
+        self.encode().len() + 36 * acks + 4 * played
+    }
+
     pub fn ack(&mut self, sender: Key, req_id: u32) {
         self.acks.retain(|a| a.0 != sender);
         self.acks.push((sender, req_id));
@@ -161,7 +173,7 @@ impl QueueRec {
         }
         let i = match cur_i {
             Some(i) => i + 1,
-            None => self.resume_index(),
+            None => self.resume_next()?,
         };
         if i < n {
             Some(self.entries[i].id)
@@ -176,6 +188,16 @@ impl QueueRec {
     /// have been played, i.e. the first entry not in `played`; the front when none has.
     fn resume_index(&self) -> usize {
         self.entries.iter().position(|e| !self.played.contains(&e.id)).unwrap_or(0)
+    }
+
+    /// Where an advance goes when nothing of the queue is playing: None when the round is over
+    /// (every entry played) and repeat-all does not start another.
+    fn resume_next(&self) -> Option<usize> {
+        match self.entries.iter().position(|e| !self.played.contains(&e.id)) {
+            Some(i) => Some(i),
+            None if self.repeat == Repeat::All && !self.entries.is_empty() => Some(0),
+            None => None,
+        }
     }
 
     fn start(&mut self, id: u32, out: &mut Effect) {
@@ -218,6 +240,9 @@ impl QueueRec {
                     return Err(Refusal::Full);
                 }
                 let id = self.next_id.max(1);
+                if id >= ID_LIMIT - 1 {
+                    return Err(Refusal::Full);
+                }
                 let at = if *next {
                     self.index_of(self.cur).map_or_else(|| self.resume_index().min(self.entries.len()), |i| i + 1)
                 } else {
@@ -226,7 +251,7 @@ impl QueueRec {
                 let mut t = self.clone();
                 t.next_id = id + 1;
                 t.entries.insert(at, Entry { id, kind: *kind, source: source.clone() });
-                if limits && t.encode().len() > MAX_RECORD {
+                if limits && t.worst_len() > MAX_RECORD {
                     return Err(Refusal::TooLarge);
                 }
                 *self = t;
@@ -295,9 +320,9 @@ impl QueueRec {
                     self.repeat = *r;
                 }
                 if let Some(s) = shuffle {
-                    changed |= self.shuffle != *s;
-                    self.shuffle = *s;
-                    if changed {
+                    if self.shuffle != *s {
+                        changed = true;
+                        self.shuffle = *s;
                         self.played = self.current().map(|e| e.id).into_iter().collect();
                     }
                 }
@@ -354,6 +379,9 @@ impl QueueRec {
         };
         let shuffle = flags & 4 != 0;
         let next_id = r.u32()?;
+        if next_id > ID_LIMIT {
+            return Err(DecodeError::Field("next id"));
+        }
         let cur = r.u32()?;
         let cur_rev = r.u32()?;
         let n_acks = r.u8()? as usize;
@@ -362,7 +390,11 @@ impl QueueRec {
         }
         let mut acks = Vec::with_capacity(n_acks);
         for _ in 0..n_acks {
-            acks.push((r.key()?, r.u32()?));
+            let (k, id) = (r.key()?, r.u32()?);
+            if id >= ID_LIMIT {
+                return Err(DecodeError::Field("ack"));
+            }
+            acks.push((k, id));
         }
         let n_played = r.u16()? as usize;
         if n_played > MAX_ENTRIES {

@@ -13,7 +13,9 @@ extends RefCounted
 
 signal changed
 
-const MAX_ENTRIES := 200
+## The room's queue holds 50 (crates/prim-cowatch/src/queue.rs MAX_ENTRIES); the panel's local list stops at the same
+## number so a list that moves between the two never changes size.
+const MAX_ENTRIES := 50
 
 ## [{id: int, url: String, title: String}]
 var entries: Array = []

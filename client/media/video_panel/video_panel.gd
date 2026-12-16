@@ -881,6 +881,8 @@ func _sync_shared() -> void:
 		shared = sh
 		_q_stamp = -1
 		_dirty = true
+		if shared:
+			_carry_local_list_over()
 	if shared:
 		var st: int = video.queue_stamp()
 		if st != _q_stamp:
@@ -890,6 +892,21 @@ func _sync_shared() -> void:
 	elif not playlist.pending_ops.is_empty():
 		playlist.pending_ops = []
 		_rebuild_rows()
+
+
+## The room's playback host now understands the shared queue and this panel has a list of its own: offer it
+## to the room when the room has none, otherwise say it stays here (an edit made on this computer is never
+## silently dropped).
+func _carry_local_list_over() -> void:
+	if playlist.entries.is_empty() or video == null:
+		return
+	var room_has: bool = not video.queue_view().get("entries", []).is_empty()
+	if room_has:
+		_say("The room already has a queue: %d link(s) from this computer's list were not added." % playlist.entries.size())
+		return
+	for e in playlist.entries:
+		video.queue_add(str(e.url), false, false)
+	_say("Added %d link(s) from this computer's list to the room's queue." % playlist.entries.size())
 
 
 ## Somebody else loaded something into the room: this queue no longer holds the playing entry.

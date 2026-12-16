@@ -46,6 +46,14 @@ pub struct Player {
     pub loads: u32,
     pub seeks: u32,
     pub swallow_seeks: bool,
+    /// Every source this player was told to load, in order.
+    pub load_log: Vec<Vec<u8>>,
+    /// Every seek it was given: (source at the time, target).
+    pub seek_log: Vec<(Vec<u8>, f64)>,
+    /// After a load finishes, report `Ended` at the previous film's end for this long before the
+    /// real state (what mpv's observed properties can still say for a moment).
+    pub stale_end_ms: u64,
+    stale_until: Option<u64>,
 }
 
 impl Player {
@@ -70,6 +78,10 @@ impl Player {
             loads: 0,
             seeks: 0,
             swallow_seeks: false,
+            load_log: Vec::new(),
+            seek_log: Vec::new(),
+            stale_end_ms: 0,
+            stale_until: None,
         }
     }
 
@@ -79,9 +91,22 @@ impl Player {
         if let Some(t) = self.load_done {
             if now_us >= t {
                 self.load_done = None;
-                self.state = PlayerState::Ready;
                 self.pos = 0.0;
                 self.paused = true;
+                if self.stale_end_ms > 0 {
+                    self.state = PlayerState::Ended;
+                    self.pos = self.duration;
+                    self.stale_until = Some(now_us + self.stale_end_ms * 1000);
+                } else {
+                    self.state = PlayerState::Ready;
+                }
+            }
+        }
+        if let Some(t) = self.stale_until {
+            if now_us >= t {
+                self.stale_until = None;
+                self.state = PlayerState::Ready;
+                self.pos = 0.0;
             }
         }
         if let Some((t, to)) = self.seek_done {
@@ -113,6 +138,8 @@ impl Player {
                 self.token = *token;
                 self.src = source.clone();
                 self.loads += 1;
+                self.load_log.push(source.clone());
+                self.stale_until = None;
                 self.has_src = true;
                 self.seek_done = None;
                 self.speed = 1.0;
@@ -127,6 +154,7 @@ impl Player {
             }
             PlayerCmd::Seek(to) => {
                 self.seeks += 1;
+                self.seek_log.push((self.src.clone(), *to));
                 if self.swallow_seeks || self.state == PlayerState::Loading {
                     return;
                 }
@@ -186,6 +214,10 @@ pub struct Node {
 pub struct World {
     /// Nodes whose `playback` writes vanish on the way (a crash between two writes), though the machine is told they were taken.
     pub lose_playback: std::collections::BTreeSet<usize>,
+    /// Nodes that never publish `cowqueue`: players that predate the shared queue.
+    pub no_qcap: std::collections::BTreeSet<usize>,
+    /// Nodes whose queue writes the daemon refuses (a stale view of who may write), while set.
+    pub refuse_queue: std::collections::BTreeSet<usize>,
     pub sim: Sim,
     pub nodes: Vec<Option<Node>>,
     pub faults: Faults,
@@ -214,6 +246,8 @@ impl World {
         sim.run_for(15_000);
         World {
             lose_playback: Default::default(),
+            no_qcap: Default::default(),
+            refuse_queue: Default::default(),
             sim,
             nodes: (0..n).map(|_| None).collect(),
             faults: Faults::default(),
@@ -350,6 +384,14 @@ impl World {
                     let name = name.to_string();
                     if name == "playback" && self.lose_playback.contains(&i) {
                         q.push(Event::WriteResult { token, ok: true });
+                        continue;
+                    }
+                    if name == "cowqueue" && self.no_qcap.contains(&i) {
+                        q.push(Event::WriteResult { token, ok: true });
+                        continue;
+                    }
+                    if name == "queue" && self.refuse_queue.contains(&i) && !value.is_empty() {
+                        q.push(Event::WriteResult { token, ok: false });
                         continue;
                     }
                     let r = self.sim.request(i, |req| LocalCommand::Write {
@@ -674,5 +716,25 @@ impl World {
     /// Hand node `i`'s machine an event directly (a crafted message, say).
     pub fn inject(&mut self, i: usize, ev: Event) {
         self.drain(i, vec![ev]);
+    }
+}
+
+impl World {
+    /// A write straight to the daemon as member `i`, bypassing its machine (a buggy or hostile peer).
+    pub fn raw_write(&mut self, i: usize, scope: WriteScope, name: &str, value: Vec<u8>) {
+        let scope = match scope {
+            WriteScope::Room => Scope::Room,
+            WriteScope::Member => Scope::Member,
+        };
+        let name = name.to_string();
+        let r = self.sim.request(i, |req| LocalCommand::Write {
+            req,
+            scope,
+            name,
+            class: Class::Durable,
+            lifetime: Lifetime::PresenceBound,
+            value,
+        });
+        assert_eq!(r, Reply::Ok, "the daemon refused the raw write");
     }
 }

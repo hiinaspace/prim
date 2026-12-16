@@ -19,6 +19,8 @@ pub(super) struct QPending {
     pub deadline_us: u64,
     pub next_try_us: u64,
     pub attempt: usize,
+    /// Times the authority's capability record was missing when this edit's turn came.
+    pub waited_cap: u8,
 }
 
 /// A queue write in flight.
@@ -26,8 +28,11 @@ pub(super) struct QWrite {
     scope: WriteScope,
     prev: Option<(Key, QueueRec)>,
     rev: u32,
-    /// Answer the sender once the daemon took the record.
-    reply: Option<(Key, Control)>,
+    /// Who asked for this change (sender, request id), so a retry that arrives before the daemon
+    /// answered is attached to this write instead of being answered from an uncommitted record.
+    from: Option<(Key, u32)>,
+    /// Answers to send once the daemon took the record (the request and any retries of it).
+    replies: Vec<(Key, Control)>,
     /// A local edit to try again if the daemon refuses the write.
     retry: Option<QueueOp>,
 }
@@ -51,6 +56,10 @@ pub(super) struct QState {
     pub acting: BTreeMap<Key, QueueRec>,
     pub ghost: Option<(Key, QueueRec)>,
     pub caps: BTreeSet<Key>,
+    /// Members this view has named the authority at some point: only their acting records count.
+    pub trusted: BTreeSet<Key>,
+    /// A record of a version this build cannot read is in the room: do not act, and say so.
+    pub newer: BTreeSet<(bool, Key)>,
     pub last_written: u32,
     /// This member just became the authority: look once at whether the film it holds already ended.
     pub takeover: bool,
@@ -66,11 +75,19 @@ impl Cowatch {
     // ----- record store ------------------------------------------------------------
 
     pub(super) fn store_queue(&mut self, room: bool, writer: Key, q: QueueRec) {
-        if q.rev >= 0x8000_0000 {
+        if q.rev >= ID_LIMIT {
             return; // hostile or corrupt: it would freeze the queue
         }
-        self.q.ghost = None;
         let me = self.cfg.me;
+        // A revision far above what we hold is not an edit.
+        if let Some((_, top)) = self.q_effective() {
+            if writer != me && q.rev > top.rev.saturating_add(1 << 20) {
+                return;
+            }
+        }
+        if self.q.ghost.as_ref().is_some_and(|(_, g)| g.rev <= q.rev) {
+            self.q.ghost = None;
+        }
         if room {
             if let Some((w, old)) = &self.q.room {
                 if *w == me && writer == me && old.rev > q.rev {
@@ -84,17 +101,19 @@ impl Cowatch {
                     return;
                 }
             }
+            // Held, but it counts only once `writer` is the authority (see `q_trusts`).
             self.q.acting.insert(writer, q);
         }
     }
 
     pub(super) fn drop_queue(&mut self, room: bool, writer: Option<Key>) {
-        if let Some((w, q)) = self.q_effective().map(|(w, q)| (w, q.clone())) {
-            let hit = if room { self.q.room.as_ref().is_some_and(|r| r.0 == w) } else { writer == Some(w) };
-            if hit {
-                self.q.ghost = Some((w, q));
+        match writer {
+            Some(w) => {
+                self.q.newer.remove(&(room, w));
             }
+            None => self.q.newer.retain(|(r, _)| *r != room),
         }
+        self.q_ghost_if(|me_, w| if room { me_.q.room.as_ref().is_some_and(|r| r.0 == w) } else { writer == Some(w) });
         if room {
             self.q.room = None;
         } else if let Some(w) = writer {
@@ -102,14 +121,39 @@ impl Cowatch {
         }
     }
 
-    /// Highest revision wins; at equal revisions a room record beats an acting one, then the lowest writer.
+    /// The whole of one scope was forgotten (a resubscribe): keep what was in force as the ghost, so
+    /// an edit made in the gap does not start from an empty queue.
+    pub(super) fn reset_queue(&mut self, room: bool) {
+        self.q.newer.retain(|(r, _)| *r != room);
+        self.q_ghost_if(|me_, w| if room { me_.q.room.as_ref().is_some_and(|r| r.0 == w) } else { me_.q.acting.contains_key(&w) });
+        if room {
+            self.q.room = None;
+        } else {
+            self.q.acting.clear();
+        }
+    }
+
+    fn q_ghost_if(&mut self, hit: impl Fn(&Self, Key) -> bool) {
+        if let Some((w, q)) = self.q_effective().map(|(w, q)| (w, q.clone())) {
+            if hit(self, w) {
+                self.q.ghost = Some((w, q));
+            }
+        }
+    }
+
+    /// Whose acting records count: ours, and those of members this view has named the authority.
+    fn q_trusts(&self, w: &Key) -> bool {
+        *w == self.cfg.me || self.q.trusted.contains(w)
+    }
+
+    /// Highest revision wins; at equal revisions a room record beats an acting one beats the ghost
+    /// (what was in force when its writer went), then the lowest writer. Acting records of members
+    /// that were never the authority are not candidates.
     pub(super) fn q_effective(&self) -> Option<(Key, &QueueRec)> {
-        let room = self.q.room.iter().map(|(w, q)| (*w, q, true));
-        let acting = self.q.acting.iter().map(|(w, q)| (*w, q, false));
-        room.chain(acting)
-            .max_by_key(|(w, q, r)| (q.rev, *r, std::cmp::Reverse(*w)))
-            .map(|(w, q, _)| (w, q))
-            .or_else(|| self.q.ghost.as_ref().map(|(w, q)| (*w, q)))
+        let room = self.q.room.iter().map(|(w, q)| (*w, q, 2u8));
+        let acting = self.q.acting.iter().filter(|(w, _)| self.q_trusts(w)).map(|(w, q)| (*w, q, 1u8));
+        let ghost = self.q.ghost.iter().map(|(w, q)| (*w, q, 0u8));
+        room.chain(acting).chain(ghost).max_by_key(|(w, q, r)| (q.rev, *r, std::cmp::Reverse(*w))).map(|(w, q, _)| (w, q))
     }
 
     fn q_max_rev(&self) -> u32 {
@@ -117,8 +161,10 @@ impl Cowatch {
         if let Some((_, q)) = &self.q.room {
             m = m.max(q.rev);
         }
-        for q in self.q.acting.values() {
-            m = m.max(q.rev);
+        for (w, q) in &self.q.acting {
+            if self.q_trusts(w) {
+                m = m.max(q.rev);
+            }
         }
         if let Some((_, q)) = &self.q.ghost {
             m = m.max(q.rev);
@@ -146,8 +192,9 @@ impl Cowatch {
 
     // ----- writing (authority) ------------------------------------------------------
 
-    /// Write `q` as the next revision under this member's scope. Returns the revision.
-    fn write_queue(&mut self, mode: Mode, mut q: QueueRec, reply: Option<(Key, Control)>, retry: Option<QueueOp>, out: &mut Vec<Action>) -> (u32, u64) {
+    /// Write `q` as the next revision under this member's scope. `from`: the request this write
+    /// answers (sender, request id), `None` for a change of our own accord. Returns (revision, token).
+    fn write_queue(&mut self, mode: Mode, mut q: QueueRec, from: Option<(Key, u32)>, retry: Option<QueueOp>, out: &mut Vec<Action>) -> (u32, u64) {
         let rev = self.q_max_rev().saturating_add(1);
         q.rev = rev;
         self.q.last_written = rev;
@@ -163,7 +210,7 @@ impl Cowatch {
         }
         self.q.ghost = None;
         let token = self.token();
-        self.q.writes.insert(token, QWrite { scope, prev, rev, reply, retry });
+        self.q.writes.insert(token, QWrite { scope, prev, rev, from, replies: Vec::new(), retry });
         if skip_write {
             // The seeded fault: nobody else ever hears of it. The write "succeeds".
             self.q.writes.remove(&token);
@@ -176,23 +223,34 @@ impl Cowatch {
     pub(super) fn on_queue_write_result(&mut self, now_us: u64, token: u64, ok: bool, out: &mut Vec<Action>) -> bool {
         let Some(w) = self.q.writes.remove(&token) else { return false };
         if ok {
-            if let Some((to, c)) = w.reply {
+            for (to, c) in w.replies {
                 self.send_control(to, c, out);
             }
             return true;
         }
-        // The daemon refused: we were not the one allowed to write. Undo; the sender (or, for our
-        // own edit, we) ask again once the view has settled.
+        // The daemon refused: we were not the one allowed to write. Everything written on top of the
+        // refused record is void with it: go back to the state before the oldest of them and ask
+        // again for each edit, in order (the senders ask again for theirs).
         let me = self.cfg.me;
-        match w.scope {
+        let later: Vec<u64> = self.q.writes.range(token..).map(|(t, _)| *t).collect();
+        let mut chain = vec![w];
+        for t in later {
+            if let Some(x) = self.q.writes.remove(&t) {
+                chain.push(x);
+            }
+        }
+        let first_rev = chain[0].rev;
+        let scope = chain[0].scope;
+        let prev = chain[0].prev.clone();
+        match scope {
             WriteScope::Room => {
-                if self.q.room.as_ref().is_some_and(|(wr, q)| *wr == me && q.rev == w.rev) {
-                    self.q.room = w.prev;
+                if self.q.room.as_ref().is_some_and(|(wr, q)| *wr == me && q.rev >= first_rev) {
+                    self.q.room = prev;
                 }
             }
             WriteScope::Member => {
-                if self.q.acting.get(&me).is_some_and(|q| q.rev == w.rev) {
-                    match w.prev {
+                if self.q.acting.get(&me).is_some_and(|q| q.rev >= first_rev) {
+                    match prev {
                         Some((_, q)) => {
                             self.q.acting.insert(me, q);
                         }
@@ -203,8 +261,10 @@ impl Cowatch {
                 }
             }
         }
-        if let Some(op) = w.retry {
-            self.queue_push(now_us, op, Some(now_us + 500_000));
+        for x in chain {
+            if let Some(op) = x.retry {
+                self.queue_push(now_us, op, Some(now_us + 500_000));
+            }
         }
         if self.coord.is_some_and(|c| c.holder == me) {
             self.blocked.insert(me, (now_us, 0));
@@ -223,11 +283,28 @@ impl Cowatch {
     /// (no reply to send; the answer is the notice or the new record).
     pub(super) fn queue_apply(&mut self, now_us: u64, sender: Key, req_id: u32, op: QueueOp, local: bool, out: &mut Vec<Action>) {
         let Some(auth) = self.auth else { return };
+        if !self.q.newer.is_empty() {
+            // A record we cannot read is in the room: starting from an empty queue would overwrite it.
+            if local {
+                out.push(Action::Notice(Notice::QueueNewer));
+            } else {
+                self.send_control(sender, Control::QueueReply { req_id, status: QueueStatus::Newer, rev: 0, id: 0 }, out);
+            }
+            return;
+        }
+        let answer = |status: QueueStatus, rev: u32, id: u32| Control::QueueReply { req_id, status, rev, id };
+        let dedupe = !self.cfg.faults.queue_no_dedupe;
+        // The same request again while its write is still with the daemon: answer it with that write.
+        if dedupe && !local {
+            if let Some(w) = self.q.writes.values_mut().find(|w| w.from == Some((sender, req_id))) {
+                let c = Control::QueueReply { req_id, status: QueueStatus::Applied, rev: w.rev, id: 0 };
+                w.replies.push((sender, c));
+                return;
+            }
+        }
         let fresh = self.cfg.faults.queue_fresh_on_takeover && self.q_effective().is_some_and(|(w, _)| w != self.cfg.me);
         let base = if fresh { QueueRec::default() } else { self.q_effective().map(|(_, q)| q.clone()).unwrap_or_default() };
-        let answer = |status: QueueStatus, rev: u32, id: u32| Control::QueueReply { req_id, status, rev, id };
         // Duplicates and replays: exactly-once, in order, per sender.
-        let dedupe = !self.cfg.faults.queue_no_dedupe;
         if let Some(last) = base.last_applied(&sender).filter(|_| dedupe) {
             if req_id == last {
                 let c = answer(QueueStatus::Applied, base.rev, 0);
@@ -271,10 +348,13 @@ impl Cowatch {
                 }
                 let retry = local.then(|| op.clone());
                 // The answer goes out once the daemon took the record: until then the edit may still be undone.
-                let (rev, token) = self.write_queue(auth.mode, q, None, retry, out);
+                let from = (!local).then_some((sender, req_id));
+                let (rev, token) = self.write_queue(auth.mode, q, from, retry, out);
                 if !local {
                     if let Some(w) = self.q.writes.get_mut(&token) {
-                        w.reply = Some((sender, answer(QueueStatus::Applied, rev, eff.created)));
+                        w.replies.push((sender, answer(QueueStatus::Applied, rev, eff.created)));
+                    } else {
+                        self.send_control(sender, answer(QueueStatus::Applied, rev, eff.created), out);
                     }
                 }
                 if let Some((kind, source)) = eff.play {
@@ -287,6 +367,9 @@ impl Cowatch {
     /// A body with a new source was applied by someone other than the queue: nothing of the queue plays now.
     pub(super) fn queue_detach_for(&mut self, kind: SourceKind, source: &[u8], out: &mut Vec<Action>) {
         let Some(auth) = self.auth else { return };
+        if !self.q.newer.is_empty() {
+            return;
+        }
         let Some((_, q)) = self.q_effective() else { return };
         let Some(cur) = q.current() else { return };
         if cur.kind == kind && cur.source == source {
@@ -305,13 +388,45 @@ impl Cowatch {
         if !self.is_authority() && !self.cfg.faults.queue_advance_any {
             return;
         }
+        self.queue_advance(now_us, out);
+    }
+
+    /// The authority's own player gave up on the film (its reloads are used up). The queue must not
+    /// stall behind one host's trouble with a link: the authority skips the entry. The rule, in one
+    /// line: the authority moves on when its player ends the entry cleanly or has given up on it.
+    /// Others who could play it are cut short; that is the price of not having the room wait for ever
+    /// on a link only the authority cannot open. (A film that fails for everyone moves on the same way.)
+    pub(super) fn queue_on_failed(&mut self, now_us: u64, out: &mut Vec<Action>) {
+        if !self.is_authority() {
+            return;
+        }
+        let Some((_, q)) = self.q_effective() else { return };
+        // Only an entry of the queue (a film loaded from outside it is the person's to deal with).
+        if q.current().is_none() {
+            return;
+        }
+        self.queue_advance(now_us, out);
+    }
+
+    fn queue_advance(&mut self, now_us: u64, out: &mut Vec<Action>) {
         let Some(auth) = self.auth else { return };
+        if !self.q.newer.is_empty() {
+            return;
+        }
         let Some((_, q)) = self.q_effective() else { return };
         let playing_rev = self.effective().map_or(0, |(_, i)| i.rev);
         // The playback record that carries the queue's playing entry has not landed: this end is
         // the previous film's, which was already advanced from.
         if playing_rev < q.cur_rev && !self.cfg.faults.queue_double_advance {
             return;
+        }
+        // What ended must be what the queue is playing: an end of some other film (or of a film the
+        // player has already replaced) is not this entry's.
+        if let Some(cur) = q.current() {
+            let ours = self.player_src.as_ref().is_some_and(|(k, s)| *k == cur.kind && *s == cur.source);
+            if !ours && !self.cfg.faults.queue_double_advance {
+                return;
+            }
         }
         let mut q = q.clone();
         let Some(eff) = q.advance() else { return };
@@ -321,16 +436,33 @@ impl Cowatch {
         self.apply_body_inner(now_us, Body { source: Some((kind, source)), ..Default::default() }, out);
     }
 
-    /// Run on every pass while this member holds the authority: take over a queue that lives in
-    /// someone else's scope (or that nobody holds any more), and finish an advance whose playback
-    /// write never landed.
+    /// Run on every pass: a member that holds no authority (or not in the scope its record is in)
+    /// retracts its own acting record, so it cannot come back as a stale copy; one that holds the
+    /// authority takes over a queue that lives in someone else's scope (or that nobody holds any
+    /// more) and finishes an advance whose playback write never landed.
     pub(super) fn queue_maintain(&mut self, now_us: u64, out: &mut Vec<Action>) -> bool {
+        let me = self.cfg.me;
+        let Some(auth) = self.auth else { return false };
+        // An acting record is only the room's while we are the acting authority.
+        if self.q.acting.contains_key(&me) && (auth.key.holder != me || auth.mode != Mode::Acting) {
+            let still_ours = self.q.writes.values().any(|w| w.scope == WriteScope::Member);
+            if !still_ours {
+                self.drop_queue(false, Some(me));
+                let token = self.token();
+                out.push(Action::Write { token, scope: WriteScope::Member, name: NAME_QUEUE, value: Vec::new() });
+            }
+        }
         if !self.is_authority() {
             return false;
         }
-        let Some(auth) = self.auth else { return false };
-        let me = self.cfg.me;
-        let Some((w, q)) = self.q_effective().map(|(w, q)| (w, q.clone())) else { return false };
+        if !self.q.newer.is_empty() {
+            self.q.takeover = false;
+            return false;
+        }
+        let Some((w, q)) = self.q_effective().map(|(w, q)| (w, q.clone())) else {
+            self.q.takeover = false;
+            return false;
+        };
         let in_scope = match auth.mode {
             Mode::Coordinator => self.q.room.as_ref().is_some_and(|(rw, _)| *rw == me) && w == me,
             Mode::Acting => w == me && self.q.acting.contains_key(&me),
@@ -383,15 +515,20 @@ impl Cowatch {
     // ----- this member's own edits -------------------------------------------------------
 
     pub(super) fn queue_command(&mut self, now_us: u64, op: QueueOp, out: &mut Vec<Action>) {
-        if !self.queue_capable() {
-            out.push(Action::Notice(Notice::QueueUnavailable));
+        if !self.q.newer.is_empty() {
+            out.push(Action::Notice(Notice::QueueNewer));
+            return;
+        }
+        // Links only: a file name means something different on every member's machine.
+        if matches!(&op, QueueOp::Add { kind, .. } if *kind != SourceKind::Url) {
+            out.push(Action::Notice(Notice::QueueRefused(Refusal::BadLink)));
             return;
         }
         if self.q.out.len() >= 16 {
             out.push(Action::Notice(Notice::QueueRefused(Refusal::Full)));
             return;
         }
-        if self.cfg.faults.queue_lww && !self.is_authority() {
+        if self.cfg.faults.queue_lww && !self.is_authority() && self.queue_capable() {
             // The seeded fault: edit our copy and write it, as if we were the authority.
             let mut q = self.q_effective().map(|(_, q)| q.clone()).unwrap_or_default();
             if q.apply(&op).is_ok() {
@@ -412,6 +549,7 @@ impl Cowatch {
             deadline_us: now_us + self.cfg.request_ttl_ms * 1000,
             next_try_us: not_before_us.unwrap_or(now_us),
             attempt: 0,
+            waited_cap: 0,
         });
     }
 
@@ -434,6 +572,14 @@ impl Cowatch {
             return;
         }
         if !self.q.caps.contains(&auth.key.holder) {
+            // Just after a handover the new authority's capability record may not have reached us:
+            // give it a few seconds before saying the room's player is too old.
+            let p = self.q.out.front_mut().unwrap();
+            p.waited_cap += 1;
+            if p.waited_cap <= 6 {
+                p.next_try_us = now_us + 500_000;
+                return;
+            }
             let _ = self.q.out.pop_front();
             out.push(Action::Notice(Notice::QueueUnavailable));
             return;
@@ -465,6 +611,9 @@ impl Cowatch {
 
     pub(super) fn on_queue_request(&mut self, now_us: u64, from: Key, req_id: u32, key: AuthKey, op: QueueOp, out: &mut Vec<Action>) {
         let ok = self.auth.is_some_and(|a| a.key == key && a.key.holder == self.cfg.me);
+        if ok && !self.synced {
+            return; // the queue is not known yet: the sender asks again
+        }
         if !ok {
             self.send_control(from, Control::QueueReply { req_id, status: QueueStatus::WrongAuthority, rev: 0, id: 0 }, out);
             return;
@@ -483,6 +632,10 @@ impl Cowatch {
     }
 
     pub(super) fn on_queue_reply(&mut self, now_us: u64, from: Key, req_id: u32, status: QueueStatus, rev: u32, out: &mut Vec<Action>) {
+        // Only the member we asked: a reply from anyone else is noise (request ids are guessable).
+        if self.auth.is_none_or(|a| a.key.holder != from) {
+            return;
+        }
         self.alive(&from);
         if self.q.out.front().is_none_or(|p| p.req_id != req_id) {
             return;
@@ -495,9 +648,15 @@ impl Cowatch {
                 self.q.out.pop_front();
                 out.push(Action::Notice(Notice::QueueRefused(why)));
             }
+            QueueStatus::Newer => {
+                self.q.out.pop_front();
+                out.push(Action::Notice(Notice::QueueNewer));
+            }
             QueueStatus::Stale => {
                 // The authority has applied a higher id from us (we restarted, or an old retry): ask again above it.
-                if rev >= req_id {
+                if rev >= ID_LIMIT {
+                    self.q.out.pop_front(); // not a request id of ours or anyone's
+                } else if rev >= req_id {
                     self.q.next_req = self.q.next_req.max(rev.saturating_add(1));
                     let id = self.q.next_req;
                     self.q.next_req = id.saturating_add(1);

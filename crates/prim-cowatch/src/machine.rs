@@ -239,6 +239,8 @@ pub enum Notice {
     QueueRefused(Refusal),
     /// An edit of the queue needs an authority that understands it; this room's does not (or there is none).
     QueueUnavailable,
+    /// The room's queue was written by a newer version of Prim: this one leaves it alone.
+    QueueNewer,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -296,6 +298,10 @@ pub struct Faults {
     pub queue_no_complete: bool,
     /// The queue: no once-per-end protection (neither the playback-revision guard nor the finished-advance rule).
     pub queue_double_advance: bool,
+    /// The queue: an end state is believed the moment it is reported, whatever load it was read under.
+    pub queue_ended_unsettled: bool,
+    /// A seek or pause is applied whatever film it was made against.
+    pub queue_stale_request: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -375,8 +381,13 @@ pub struct View {
 // The machine
 // ---------------------------------------------------------------------------
 
+/// How long an `Ended` report under a load the player has not yet shown alive must stand.
+const ENDED_SETTLE_US: u64 = 400_000;
+
 struct Pending {
     body: Body,
+    /// The film a seek or pause was made against (None: it carries its own source).
+    tag: Option<u32>,
     req_id: u32,
     deadline_us: u64,
     next_try_us: u64,
@@ -443,6 +454,12 @@ pub struct Cowatch {
     drift_s: Option<f64>,
     seen_rev: Option<u32>,
     finished: bool,
+    /// A report under the current load token showed the player in a live state (not loading, not
+    /// ended, not failed): from then on an `Ended` is the film's own.
+    armed: bool,
+    /// Since when `Ended` has been reported without the token being armed (a stale end state read
+    /// under a fresh token vanishes within a report or two; a short film that really ended stays).
+    ended_since_us: Option<u64>,
     reload_attempts: u32,
     reload_at: Option<(u64, f64)>,
     failed: bool,
@@ -529,6 +546,8 @@ impl Cowatch {
             drift_s: None,
             seen_rev: None,
             finished: false,
+            armed: false,
+            ended_since_us: None,
             reload_attempts: 0,
             reload_at: None,
             failed: false,
@@ -713,19 +732,19 @@ impl Cowatch {
                 }
                 self.reevaluate(now_us, &mut out);
             }
-            Event::Queue { room, writer, value } => {
-                if let Ok(q) = QueueRec::decode(&value) {
-                    self.store_queue(room, writer, q);
+            Event::Queue { room, writer, value } => match QueueRec::decode(&value) {
+                Ok(q) => {
+                    self.q.newer.remove(&(room, writer));
+                    self.store_queue(room, writer, q)
                 }
-            }
+                Err(DecodeError::Version) => {
+                    // A newer build wrote it. Starting from an empty queue now would overwrite it.
+                    self.q.newer.insert((room, writer));
+                }
+                Err(_) => {}
+            },
             Event::QueueRemoved { room, writer } => self.drop_queue(room, writer),
-            Event::QueueReset { room } => {
-                if room {
-                    self.q.room = None;
-                } else {
-                    self.q.acting.clear();
-                }
-            }
+            Event::QueueReset { room } => self.reset_queue(room),
             Event::QueueCap { writer, value } => {
                 if value.first() == Some(&1) {
                     self.q.caps.insert(writer);
@@ -951,6 +970,9 @@ impl Cowatch {
         // Where the room is right now, from the estimate that may be about to be dropped.
         let carry = self.target(now_us).map(|(p, paused, _)| (p, paused));
         self.auth = new;
+        if let Some(a) = new {
+            self.q.trusted.insert(a.key.holder);
+        }
         self.fails.clear();
         if carry.is_some() {
             self.carry = carry;
@@ -1271,17 +1293,25 @@ impl Cowatch {
         let req_id = self.next_req;
         self.next_req = self.next_req.saturating_add(1);
         let deadline = now_us + self.cfg.request_ttl_ms * 1000;
+        let tag_now = self.effective().map(|(_, i)| source_tag(i.kind, &i.source));
         match &mut self.pending {
             Some(p) => {
                 p.body.merge(body);
+                if p.body.source.is_some() {
+                    p.tag = None;
+                } else if p.tag.is_none() {
+                    p.tag = tag_now;
+                }
                 p.req_id = req_id;
                 p.deadline_us = deadline;
                 p.attempt = 0;
                 p.next_try_us = not_before_us.unwrap_or(now_us);
             }
             None => {
+                let tag = if body.source.is_some() { None } else { tag_now };
                 self.pending = Some(Pending {
                     body,
+                    tag,
                     req_id,
                     deadline_us: deadline,
                     next_try_us: not_before_us.unwrap_or(now_us),
@@ -1302,6 +1332,14 @@ impl Cowatch {
             return;
         }
         let Some(auth) = self.auth else { return };
+        // A seek or pause made against a film that is no longer the one playing is not for this one.
+        if let Some(tag) = p.tag {
+            let now_tag = self.effective().map(|(_, i)| source_tag(i.kind, &i.source));
+            if now_tag.is_some_and(|t| t != tag) && !self.cfg.faults.queue_stale_request {
+                self.pending = None;
+                return;
+            }
+        }
         if auth.key.holder == self.cfg.me {
             let p = self.pending.take().unwrap();
             self.apply_body(now_us, p.body, out);
@@ -1312,10 +1350,10 @@ impl Cowatch {
         p.attempt += 1;
         p.next_try_us = now_us + backoff * 1000;
         let req_id = p.req_id;
-        let payload = Control::Request {
-            req_id,
-            key: auth.key,
-            body: p.body.clone(),
+        let capable = self.q.caps.contains(&auth.key.holder);
+        let payload = match p.tag {
+            Some(tag) if capable && p.body.source.is_none() => Control::RequestFor { req_id, key: auth.key, tag, body: p.body.clone() },
+            _ => Control::Request { req_id, key: auth.key, body: p.body.clone() },
         }
         .encode();
         let to = if auth.mode == Mode::Coordinator {
@@ -1409,74 +1447,76 @@ impl Cowatch {
             return;
         };
         match c {
-            Control::Request { req_id, key, body } => {
-                let ok = self
-                    .auth
-                    .is_some_and(|a| a.key == key && a.key.holder == self.cfg.me);
-                if !ok {
-                    self.send_reply(from, req_id, ReplyStatus::WrongAuthority, 0, out);
-                    return;
-                }
-                if let Some((last, status, rev)) = self.last_from.get(&from).copied() {
-                    if req_id == last {
-                        self.send_reply(from, req_id, status, rev, out);
-                        return;
-                    }
-                    if req_id < last {
-                        // A stale reply carries the highest request id seen from this sender, so a
-                        // restarted sender (ids back at 1) can jump past it.
-                        let _ = rev;
-                        self.send_reply(from, req_id, ReplyStatus::Stale, last, out);
-                        return;
-                    }
-                }
-                let valid = !body.is_empty()
-                    && body.source.as_ref().is_none_or(|(k, s)| {
-                        *k != SourceKind::None && !s.is_empty() && s.len() <= MAX_SOURCE
-                    });
-                let (status, rev) = if !valid {
-                    (ReplyStatus::BadRequest, 0)
-                } else {
-                    match self.apply_body(now_us, body, out) {
-                        Some(r) => (ReplyStatus::Applied, r),
-                        None => (ReplyStatus::BadRequest, 0),
-                    }
-                };
-                self.last_from.insert(from, (req_id, status, rev));
-                self.send_reply(from, req_id, status, rev, out);
-            }
+            Control::Request { req_id, key, body } => self.on_request(now_us, from, req_id, key, None, body, out),
+            Control::RequestFor { req_id, key, tag, body } => self.on_request(now_us, from, req_id, key, Some(tag), body, out),
             Control::QueueRequest { req_id, key, op } => self.on_queue_request(now_us, from, req_id, key, op, out),
             Control::QueueReply { req_id, status, rev, .. } => self.on_queue_reply(now_us, from, req_id, status, rev, out),
-            Control::Reply {
-                req_id,
-                status,
-                rev,
-            } => {
-                self.alive(&from);
-                if self.pending.as_ref().is_none_or(|p| p.req_id != req_id) {
-                    return;
+            Control::Reply { req_id, status, rev } => self.on_reply(now_us, from, req_id, status, rev),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn on_request(&mut self, now_us: u64, from: Key, req_id: u32, key: AuthKey, tag: Option<u32>, body: Body, out: &mut Vec<Action>) {
+        let ok = self.auth.is_some_and(|a| a.key == key && a.key.holder == self.cfg.me);
+        if !ok {
+            self.send_reply(from, req_id, ReplyStatus::WrongAuthority, 0, out);
+            return;
+        }
+        if let Some((last, status, rev)) = self.last_from.get(&from).copied() {
+            if req_id == last {
+                self.send_reply(from, req_id, status, rev, out);
+                return;
+            }
+            if req_id < last {
+                // A stale reply carries the highest request id seen from this sender, so a
+                // restarted sender (ids back at 1) can jump past it.
+                let _ = rev;
+                self.send_reply(from, req_id, ReplyStatus::Stale, last, out);
+                return;
+            }
+        }
+        let valid = !body.is_empty()
+            && body.source.as_ref().is_none_or(|(k, s)| *k != SourceKind::None && !s.is_empty() && s.len() <= MAX_SOURCE);
+        // A seek or pause made against a film that is no longer playing: not for this one.
+        let wrong_film = !self.cfg.faults.queue_stale_request && tag.is_some_and(|t| {
+            self.effective().is_some_and(|(_, i)| source_tag(i.kind, &i.source) != t)
+        });
+        let (status, rev) = if !valid || wrong_film {
+            (ReplyStatus::BadRequest, 0)
+        } else {
+            match self.apply_body(now_us, body, out) {
+                Some(r) => (ReplyStatus::Applied, r),
+                None => (ReplyStatus::BadRequest, 0),
+            }
+        };
+        self.last_from.insert(from, (req_id, status, rev));
+        self.send_reply(from, req_id, status, rev, out);
+    }
+
+    fn on_reply(&mut self, now_us: u64, from: Key, req_id: u32, status: ReplyStatus, rev: u32) {
+        self.alive(&from);
+        if self.pending.as_ref().is_none_or(|p| p.req_id != req_id) {
+            return;
+        }
+        match status {
+            ReplyStatus::Applied | ReplyStatus::BadRequest => self.pending = None,
+            ReplyStatus::Stale => {
+                // Our ids are behind what the authority has seen from us (we
+                // restarted): this request is the newest we have, so re-send it
+                // with an id above the authority's.
+                if rev >= req_id {
+                    self.next_req = self.next_req.max(rev.saturating_add(1));
+                    let id = self.next_req;
+                    self.next_req = self.next_req.saturating_add(1);
+                    let p = self.pending.as_mut().unwrap();
+                    p.req_id = id;
+                    p.next_try_us = now_us;
+                } else {
+                    self.pending = None;
                 }
-                match status {
-                    ReplyStatus::Applied | ReplyStatus::BadRequest => self.pending = None,
-                    ReplyStatus::Stale => {
-                        // Our ids are behind what the authority has seen from us (we
-                        // restarted): this request is the newest we have, so re-send it
-                        // with an id above the authority's.
-                        if rev >= req_id {
-                            self.next_req = self.next_req.max(rev.saturating_add(1));
-                            let id = self.next_req;
-                            self.next_req = self.next_req.saturating_add(1);
-                            let p = self.pending.as_mut().unwrap();
-                            p.req_id = id;
-                            p.next_try_us = now_us;
-                        } else {
-                            self.pending = None;
-                        }
-                    }
-                    ReplyStatus::WrongAuthority => {
-                        self.pending.as_mut().unwrap().next_try_us = now_us + 500_000;
-                    }
-                }
+            }
+            ReplyStatus::WrongAuthority => {
+                self.pending.as_mut().unwrap().next_try_us = now_us + 500_000;
             }
         }
     }
@@ -1613,8 +1653,9 @@ impl Cowatch {
             }
         }
         match r.state {
-            PlayerState::Loading => {}
+            PlayerState::Loading => self.ended_since_us = None,
             PlayerState::Error => {
+                self.ended_since_us = None;
                 if self.reload_at.is_none() && !self.failed {
                     self.loaded = true;
                     self.schedule_reload(now_us, r.position_s, out);
@@ -1625,11 +1666,20 @@ impl Cowatch {
                     self.loaded = true;
                     self.loaded_at_us = now_us;
                 }
-                if !self.finished && self.reload_at.is_none() && !self.failed {
+                // An end state under a token the player has not yet shown alive may be what the
+                // previous film left in the player's observed properties: believe it only once
+                // it has stood for a moment.
+                let since = *self.ended_since_us.get_or_insert(now_us);
+                let settled = self.armed
+                    || self.cfg.faults.queue_ended_unsettled
+                    || now_us.saturating_sub(since) >= ENDED_SETTLE_US;
+                if settled && !self.finished && self.reload_at.is_none() && !self.failed {
                     self.on_ended(now_us, r, out);
                 }
             }
             _ => {
+                self.ended_since_us = None;
+                self.armed = true;
                 if !self.loaded {
                     self.loaded = true;
                     self.loaded_at_us = now_us;
@@ -1663,6 +1713,7 @@ impl Cowatch {
         if self.reload_attempts >= n {
             self.failed = true;
             out.push(Action::Notice(Notice::Failed));
+            self.queue_on_failed(now_us, out);
             return;
         }
         let delay = self.cfg.reload_backoff_ms[self.reload_attempts as usize];
@@ -1685,6 +1736,8 @@ impl Cowatch {
         self.awaiting_seek = true;
         self.was_buffering = false;
         self.finished = false;
+        self.armed = false;
+        self.ended_since_us = None;
         self.cmd_speed = None;
         self.cmd_paused = None;
         self.seek_hold_until_us = 0;

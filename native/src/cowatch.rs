@@ -91,6 +91,7 @@ fn notice_kind(n: Notice) -> &'static str {
         Notice::AuthorityFound => "authority_found",
         Notice::QueueRefused(_) => "queue_refused",
         Notice::QueueUnavailable => "queue_unavailable",
+        Notice::QueueNewer => "queue_unavailable",
     }
 }
 
@@ -222,6 +223,7 @@ impl PrimCowatch {
             let text = match n {
                 Notice::QueueRefused(r) => refusal_text(r).to_string(),
                 Notice::QueueUnavailable => "This room's player host is an older version: the queue stays on this computer.".to_string(),
+                Notice::QueueNewer => "The room's queue was saved by a newer version of Prim; update to change it.".to_string(),
                 _ => host::notice_text(n).unwrap_or_default(),
             };
             self.base_mut().emit_signal(
@@ -389,11 +391,14 @@ impl PrimCowatch {
         self.command(UserCommand::Queue(QueueOp::SetMode { repeat, shuffle }));
     }
 
-    /// Changes whenever the record or the list of edits waiting for an answer does.
+    /// Changes whenever the record, who wrote it (two writers can hold the same revision after a fork)
+    /// or the list of edits waiting for an answer does.
     #[func]
     fn queue_stamp(&self) -> i64 {
         let Some(h) = &self.host else { return 0 };
-        h.cw.queue_view().map_or(0, |q| (q.rev as i64) * 64 + q.pending.len() as i64 + 1)
+        h.cw.queue_view().map_or(0, |q| {
+            ((q.rev as i64) << 24) | ((q.writer[0] as i64) << 16) | ((q.writer[1] as i64) << 8) | (q.pending.len().min(254) as i64 + 1)
+        })
     }
 
     /// The queue as the room holds it: {rev, cur, repeat, shuffle, entries: [{id, url}], pending: [{kind, url|id}]}.
