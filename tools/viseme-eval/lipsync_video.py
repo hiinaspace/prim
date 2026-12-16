@@ -176,8 +176,8 @@ def cmd_sync(a):
     # pixels: mouth-region change in the encoded video against its first frame (the mouth is closed at the start)
     import subprocess as sp_
     w, h = 1920, 1080
-    raw = sp_.run(["ffmpeg", "-nostdin", "-v", "error", "-i", a.video, "-vf", "crop=360:240:780:420,format=gray", "-f", "rawvideo", "-"], capture_output=True, check=True).stdout
-    fr = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 240, 360).astype(np.float32)
+    raw = sp_.run(["ffmpeg", "-nostdin", "-v", "error", "-i", a.video, "-vf", f"crop={a.mouth[2]}:{a.mouth[3]}:{a.mouth[0]}:{a.mouth[1]},format=gray", "-f", "rawvideo", "-"], capture_output=True, check=True).stdout
+    fr = np.frombuffer(raw, dtype=np.uint8).reshape(-1, a.mouth[3], a.mouth[2]).astype(np.float32)
     diff = np.abs(fr - fr[:3].mean(axis=0)).mean(axis=(1, 2))
     first_px = float(np.argmax(diff > 0.25 * diff.max()) / fps)
     print(json.dumps(dict(audio_onset_s=onset, first_opening_log_s=first_log, first_opening_pixels_s=first_px,
@@ -212,7 +212,7 @@ def main():
     p = sub.add_parser("mux"); p.add_argument("avi"); p.add_argument("wav"); p.add_argument("out"); p.set_defaults(f=cmd_mux)
     p = sub.add_parser("side"); p.add_argument("out"); p.add_argument("inputs", nargs="+"); p.set_defaults(f=cmd_side)
     p = sub.add_parser("stats"); p.add_argument("npz"); p.add_argument("log"); p.set_defaults(f=cmd_stats)
-    p = sub.add_parser("sync"); p.add_argument("npz"); p.add_argument("log"); p.add_argument("video"); p.set_defaults(f=cmd_sync)
+    p = sub.add_parser("sync"); p.add_argument("npz"); p.add_argument("log"); p.add_argument("video"); p.add_argument("--mouth", type=int, nargs=4, default=[720, 690, 300, 180], metavar=("X", "Y", "W", "H")); p.set_defaults(f=cmd_sync)
     a = ap.parse_args()
     a.f(a)
 
