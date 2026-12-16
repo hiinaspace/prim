@@ -40,41 +40,35 @@ def check(name, ok, detail=""):
 
 
 class LiveServer:
-    """An endless Matroska stream over HTTP (no length, no duration): ffmpeg re-reads the clip at real speed."""
+    """An endless live HLS stream (a sliding playlist, no end tag, so no duration): ffmpeg re-reads the clip at real speed."""
 
-    def __init__(self, clip):
-        class H(http.server.BaseHTTPRequestHandler):
-            protocol_version = "HTTP/1.0"
-
-            def log_message(self, *a):
-                pass
-
-            def do_GET(self):
-                self.send_response(200)
-                self.send_header("Content-Type", "video/x-matroska")
-                self.end_headers()
-                p = subprocess.Popen(["ffmpeg", "-loglevel", "error", "-re", "-stream_loop", "-1", "-i", str(clip), "-c", "copy", "-f", "matroska", "-"],
-                                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-                try:
-                    while True:
-                        b = p.stdout.read(32768)
-                        if not b:
-                            break
-                        self.wfile.write(b)
-                except (BrokenPipeError, ConnectionResetError):
-                    pass
-                finally:
-                    p.kill()
+    def __init__(self, clip, d):
+        d.mkdir(parents=True, exist_ok=True)
+        self.ff = subprocess.Popen(["ffmpeg", "-loglevel", "error", "-re", "-stream_loop", "-1", "-i", str(clip), "-c:v", "libx264", "-preset", "ultrafast", "-g", "30",
+                                    "-c:a", "aac", "-f", "hls", "-hls_time", "2", "-hls_list_size", "6", "-hls_flags", "delete_segments+omit_endlist+independent_segments",
+                                    str(d / "live.m3u8")], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        handler = lambda *a, **k: http.server.SimpleHTTPRequestHandler(*a, directory=str(d), **k)
 
         class S(socketserver.ThreadingMixIn, http.server.HTTPServer):
             daemon_threads = True
 
-        self.httpd = S(("127.0.0.1", 0), H)
+        http.server.SimpleHTTPRequestHandler.log_message = lambda *a: None
+        self.httpd = S(("127.0.0.1", 0), handler)
         self.port = self.httpd.server_address[1]
         threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+        for _ in range(100):
+            if (d / "live.m3u8").exists():
+                break
+            time.sleep(0.1)
 
     def url(self):
-        return f"http://127.0.0.1:{self.port}/live.mkv"
+        return f"http://127.0.0.1:{self.port}/live.m3u8"
+
+    def stop(self):
+        try:
+            os.killpg(self.ff.pid, signal.SIGKILL)
+        except OSError:
+            pass
 
 
 class Rig(p2w.Rig):
@@ -247,6 +241,8 @@ def solo(rig, a, srv, live, urls):
     rig.cmd("a", "pvol 1.0")
 
     # --- auto-advance at EOF, exactly once
+    rig.cmd("a", "pseek 0.4")
+    time.sleep(2.0)
     rig.cmd("a", "ptext " + U2)
     time.sleep(0.6)
     rig.cmd("a", "pclick popup_add")
@@ -401,7 +397,7 @@ def main():
         (cache / "CACHEDIR.TAG").write_text("Signature: 8a477f597d28d172789f06886806bc55\n")
         subprocess.run([sys.executable, str(TOOLS / "blockclock.py"), str(clip), "--seconds", str(a.seconds), "--tone"], check=True)
     srv = p2w.Server(clip)
-    live = LiveServer(clip)
+    live = LiveServer(clip, rig.out / "hls")
     srv.dead_url = ("http://127.0.0.1:%d/bc.mp4?dead=1" % srv.port) if a.fault == "reachable_error" else "http://127.0.0.1:9/nothing.mp4"
     live_url = srv.url("live") if a.fault == "finite_live" else live.url()
     urls = (srv.url("1"), srv.url("2"))
@@ -436,6 +432,7 @@ def main():
         print(("PASS" if not bad else f"FAIL ({len(bad)} of {len(CHECKS)} checks)"), a.scenario, a.fault or "")
         rc = 0 if not bad else 1
     finally:
+        live.stop()
         rig.stop()
     sys.exit(rc)
 
