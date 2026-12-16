@@ -177,6 +177,16 @@ def main():
         cfg.mkdir(parents=True)
         (cfg / "audio.json").write_text(json.dumps({"agc": a.agc == "on"}))
         vis = d / "voice.visemes"
+        # The session daemon (no voice of its own) provides the realtime socket the voice client connects to.
+        session = subprocess.Popen([a.prim, "session", "--socket", str(d / "room.sock"), "--no-voice"], env=env,
+                                   stdout=open(d / "session.log", "wb"), stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+        procs.append(session)
+        for _ in range(100):
+            if (d / "rt.sock").exists():
+                break
+            time.sleep(0.1)
+        else:
+            sys.exit("session: no rt.sock; see session.log")
         fd = os.open(fifo, os.O_RDWR | os.O_NONBLOCK)  # keeps the pipe open across clips
         voice = subprocess.Popen([a.prim, "voice", f"--rt-socket={d}/rt.sock", f"--room-socket={d}/room.sock", f"--visemes={vis}",
                                   f"--levels={d}/voice.levels", "--capture=device", "--input-device=pulseaudio:vmic", "--output=null", f"--stats={d}/stats.json",
@@ -231,7 +241,7 @@ def main():
             pass
         if a.out:
             Path(a.out).mkdir(parents=True, exist_ok=True)
-            for n in ("voice.log", "pa.log", "stats.json"):
+            for n in ("voice.log", "pa.log", "stats.json", "session.log"):
                 if (d / n).exists():
                     shutil.copy(d / n, Path(a.out) / f"{a.scenario}-{a.agc}-{n}")
             (Path(a.out) / f"{a.scenario}-{a.agc}.json").write_text(json.dumps(results))
