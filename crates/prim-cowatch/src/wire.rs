@@ -9,6 +9,8 @@
 //! | requests and replies | app message channel [`CH_CONTROL`] (reliable) |
 //! | clock probes | app datagram channel [`CH_PROBE`] |
 
+use crate::queue::{QueueOp, Refusal};
+
 pub type Key = [u8; 32];
 
 /// App message channel carrying requests and replies. (Room chat uses 100.)
@@ -264,6 +266,44 @@ pub enum ReplyStatus {
     Stale = 3,
 }
 
+/// The answer to a queue request. The first four values are [`ReplyStatus`]'s; 4..=8 are a
+/// [`crate::queue::Refusal`] (the queue is untouched).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QueueStatus {
+    Applied,
+    WrongAuthority,
+    BadRequest,
+    /// `req_id` is not above the last applied from this sender; `rev` carries that one.
+    Stale,
+    Refused(Refusal),
+}
+
+impl QueueStatus {
+    pub fn code(self) -> u8 {
+        match self {
+            QueueStatus::Applied => 0,
+            QueueStatus::WrongAuthority => 1,
+            QueueStatus::BadRequest => 2,
+            QueueStatus::Stale => 3,
+            QueueStatus::Refused(r) => r as u8,
+        }
+    }
+    pub fn from_code(c: u8) -> Option<Self> {
+        Some(match c {
+            0 => QueueStatus::Applied,
+            1 => QueueStatus::WrongAuthority,
+            2 => QueueStatus::BadRequest,
+            3 => QueueStatus::Stale,
+            4 => QueueStatus::Refused(Refusal::Full),
+            5 => QueueStatus::Refused(Refusal::TooLarge),
+            6 => QueueStatus::Refused(Refusal::BadLink),
+            7 => QueueStatus::Refused(Refusal::NoSuchEntry),
+            8 => QueueStatus::Refused(Refusal::Nothing),
+            _ => return None,
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Control {
     Request {
@@ -275,6 +315,21 @@ pub enum Control {
         req_id: u32,
         status: ReplyStatus,
         rev: u32,
+    },
+    /// Kind 3: an edit of the shared queue (`queue.rs`). A client that predates the queue rejects
+    /// the unknown kind and ignores the message; it never sends one.
+    QueueRequest {
+        req_id: u32,
+        key: AuthKey,
+        op: QueueOp,
+    },
+    /// Kind 4: the answer. `id` is the entry an add created (else 0), `rev` the queue revision
+    /// after the request (for `Stale`: the last request id applied from this sender).
+    QueueReply {
+        req_id: u32,
+        status: QueueStatus,
+        rev: u32,
+        id: u32,
     },
 }
 
@@ -308,6 +363,19 @@ impl Control {
                 o.extend_from_slice(&req_id.to_le_bytes());
                 o.push(*status as u8);
                 o.extend_from_slice(&rev.to_le_bytes());
+            }
+            Control::QueueRequest { req_id, key, op } => {
+                o.push(VER << 4 | 3);
+                o.extend_from_slice(&req_id.to_le_bytes());
+                key.put(&mut o);
+                op.encode(&mut o);
+            }
+            Control::QueueReply { req_id, status, rev, id } => {
+                o.push(VER << 4 | 4);
+                o.extend_from_slice(&req_id.to_le_bytes());
+                o.push(status.code());
+                o.extend_from_slice(&rev.to_le_bytes());
+                o.extend_from_slice(&id.to_le_bytes());
             }
         }
         o
@@ -367,6 +435,18 @@ impl Control {
                     status,
                     rev: r.u32()?,
                 }
+            }
+            3 => {
+                let req_id = r.u32()?;
+                let key = AuthKey::get(&mut r)?;
+                let op = QueueOp::decode_from(r.0)?;
+                r.0 = &[];
+                Control::QueueRequest { req_id, key, op }
+            }
+            4 => {
+                let req_id = r.u32()?;
+                let status = QueueStatus::from_code(r.u8()?).ok_or(DecodeError::Field("status"))?;
+                Control::QueueReply { req_id, status, rev: r.u32()?, id: r.u32()? }
             }
             _ => return Err(DecodeError::Kind),
         };

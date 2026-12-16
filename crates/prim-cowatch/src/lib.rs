@@ -11,6 +11,7 @@
 pub mod clock;
 pub mod correct;
 pub mod machine;
+pub mod queue;
 pub mod wire;
 
 pub use machine::*;
