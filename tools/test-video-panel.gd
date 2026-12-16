@@ -7,7 +7,7 @@ extends SceneTree
 ##   "no-advance": the fake never emits `ended`;  "double-end": it emits it twice with fresh tokens.
 
 const Host := preload("res://media/video_panel/panel_host.gd")
-const Panel := preload("res://media/video_panel/video_panel.gd")
+const PanelS := preload("res://media/video_panel/video_panel.gd")
 
 class FakeVideo extends Node:
 	signal changed
@@ -293,7 +293,7 @@ func _run() -> void:
 	ok("the list scrolls (content taller than the panel)", panel._scroll.get_v_scroll_bar().max_value > panel._scroll.size.y)
 	var long := "https://example.test/" + "x".repeat(900)
 	await type_url(long)
-	ok("a very long link does not widen the panel", panel.size == Panel.LOGICAL and panel.ctl("popup").visible)
+	ok("a very long link does not widen the panel", panel.size == PanelS.LOGICAL and panel.ctl("popup").visible)
 	panel.set_url_text("")
 
 	# ---- clear keeps the playing entry
