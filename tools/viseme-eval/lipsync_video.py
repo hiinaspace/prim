@@ -61,6 +61,7 @@ def cmd_render(a):
         proj = rt / "proj"
         shutil.copytree(ROOT / "client", proj, ignore=shutil.ignore_patterns(".godot", "bin"))
         os.symlink(bundle / "client/bin", proj / "bin")
+        (proj / "override.cfg").write_text("[display]\nwindow/size/viewport_width=1920\nwindow/size/viewport_height=1080\n")  # Movie Maker takes its size from here
         for d in ("home", "cfg", "data", "state", "cache", "run"):
             (rt / d).mkdir()
         (rt / "run").chmod(0o700)
