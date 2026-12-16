@@ -27,10 +27,15 @@ pub struct VisemeSink {
 impl VisemeSink {
     /// Start the worker, publishing to `path`. The weights are parsed on the worker, not here.
     pub fn start(path: PathBuf) -> VisemeSink {
+        VisemeSink::start_logged(path, None)
+    }
+
+    /// As `start`, and the worker also adds every hop's weights to the level log's window.
+    pub fn start_logged(path: PathBuf, log: Option<std::sync::Arc<crate::levellog::Windows>>) -> VisemeSink {
         let (tx, rx) = sync_channel::<Msg>(64);
         let worker = std::thread::Builder::new()
             .name("voice-visemes".into())
-            .spawn(move || run(path, rx))
+            .spawn(move || run(path, rx, log))
             .ok();
         VisemeSink { tx: Some(tx), worker, closed: true }
     }
@@ -70,7 +75,7 @@ impl Drop for VisemeSink {
     }
 }
 
-fn run(path: PathBuf, rx: Receiver<Msg>) {
+fn run(path: PathBuf, rx: Receiver<Msg>, log: Option<std::sync::Arc<crate::levellog::Windows>>) {
     let file = std::fs::OpenOptions::new().write(true).create(true).truncate(true).open(&path).ok();
     let mut seq = 0u32;
     let mut publish = |live: bool, w: &[f32; COUNT]| {
@@ -103,7 +108,14 @@ fn run(path: PathBuf, rx: Receiver<Msg>) {
                     }
                 }
                 let mut last = None;
-                analyzer.push(model.as_ref().unwrap(), &pcm, rate, |w| last = Some(w));
+                let mut win = crate::levellog::VisWin::default();
+                analyzer.push(model.as_ref().unwrap(), &pcm, rate, |w| {
+                    last = Some(w);
+                    win.add(&w);
+                });
+                if let (Some(l), true) = (&log, win.hops > 0) {
+                    l.vis.lock().unwrap_or_else(|e| e.into_inner()).merge(&win);
+                }
                 if let Some(w) = last {
                     publish(true, &w);
                 }

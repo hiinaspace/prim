@@ -63,6 +63,11 @@ pub struct Agc {
     lin: f32,
     mul: f32,
     fault: Fault,
+    /// Whether the gain is applied to the samples (false: the analysis still runs, for the level log).
+    apply: bool,
+    /// Whether frames are counted into `win` (the microphone is live).
+    counting: bool,
+    win: crate::levellog::AgcWin,
 }
 
 fn lin(db: f32) -> f32 {
@@ -90,7 +95,25 @@ impl Agc {
             lin: 1.0,
             mul: 1.0,
             fault: Fault::None,
+            apply: true,
+            counting: false,
+            win: Default::default(),
         }
+    }
+
+    /// Apply the gain to the samples (default) or only analyse them.
+    pub fn set_apply(&mut self, on: bool) {
+        self.apply = on;
+    }
+
+    /// Count frames into the log window from now on (the microphone is live) or stop.
+    pub fn set_counting(&mut self, on: bool) {
+        self.counting = on;
+    }
+
+    /// The frames counted since the last call, for the level log.
+    pub fn take_window(&mut self) -> crate::levellog::AgcWin {
+        std::mem::take(&mut self.win)
     }
 
     pub fn with_fault(rate: u32, fault: Fault) -> Agc {
@@ -117,7 +140,9 @@ impl Agc {
             self.n += 1;
             let y = x * self.lin;
             self.lin *= self.mul;
-            *s = if self.fault == Fault::NoLimiter { y } else { soft_limit(y) };
+            *s = if !self.apply {
+                x
+            } else if self.fault == Fault::NoLimiter { y } else { soft_limit(y) };
             if self.n == self.frame {
                 self.end_frame();
             }
@@ -136,6 +161,9 @@ impl Agc {
         }
         let floor = self.floor_db().unwrap_or(f);
         let speech = self.fault == Fault::NoGate || (f > ABS_GATE_DB && f > floor + SPEECH_OVER_FLOOR_DB);
+        if self.counting {
+            self.win.add(f, speech, floor, self.gain_db, self.apply);
+        }
         if speech {
             self.hang = HANG_FRAMES;
             self.level = Some(match self.level {

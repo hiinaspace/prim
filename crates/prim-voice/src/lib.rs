@@ -16,6 +16,7 @@ pub mod device;
 pub mod devstate;
 pub mod gains;
 pub mod hist;
+pub mod levellog;
 pub mod loopback;
 pub mod mixer;
 pub mod output;
