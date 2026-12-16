@@ -101,7 +101,7 @@ class Rig(p2w.Rig):
         d = self.out / who
         d.mkdir(exist_ok=True)
         env = self.display(who)
-        env.update(PRIM_BIN=str(self.prim), PRIM_VIDEO_FAULT=fault, XDG_DATA_HOME=str(self.rt / f"{who}-data"), XDG_STATE_HOME=str(self.rt / f"{who}-state"),
+        env.update(PRIM_BIN=str(self.prim), PRIM_VIDEO_FAULT=fault, PRIM_PANEL_DEBUG="1", XDG_DATA_HOME=str(self.rt / f"{who}-data"), XDG_STATE_HOME=str(self.rt / f"{who}-state"),
                    PULSE_SERVER=self.pulse_server, PULSE_SINK="film")
         for k in ("PRIM_SOCKET", "PRIM_EVENT_LOG", "PRIM_WORLD"):
             env.pop(k, None)

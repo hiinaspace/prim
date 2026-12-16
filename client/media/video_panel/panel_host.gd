@@ -27,6 +27,7 @@ var _down := false
 var _last := Vector2(-1, -1)
 var _vr_surf
 var _typing := false
+var _debug := OS.get_environment("PRIM_PANEL_DEBUG") != ""
 
 
 ## `video` is RoomVideo (or a stand-in). `cam` is the desktop camera, `vr` the headset's VrMenu; at most one is given.
@@ -183,6 +184,8 @@ func _button(px: Vector2, idx: int, pressed: bool) -> void:
 
 ## Desktop mouse, as plain events (also what the oracle sends). `ev` is in main-window coordinates.
 func desktop_event(ev: InputEvent) -> bool:
+	if _debug and ev is InputEventMouseButton:
+		print("panel-host: button %s pressed=%s at %s cam=%s menu_open=%s hit=%s" % [ev.button_index, ev.pressed, ev.position, camera != null, _menu_open(), _mouse_hit(ev.position)])
 	if camera == null or _menu_open():
 		return false
 	if ev is InputEventMouseMotion:
