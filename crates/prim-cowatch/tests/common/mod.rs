@@ -216,6 +216,10 @@ pub struct World {
     pub lose_playback: std::collections::BTreeSet<usize>,
     /// Nodes that never publish `cowqueue`: players that predate the shared queue.
     pub no_qcap: std::collections::BTreeSet<usize>,
+    /// Machines are started with the shared queue on (the queue's tests) or off (the default of a real client).
+    pub shared_queue: bool,
+    /// What every machine asked its host to do: `write:<scope>:<name>` and `send:<control kind>`.
+    pub action_log: Vec<String>,
     /// Nodes whose queue writes the daemon refuses (a stale view of who may write), while set.
     pub refuse_queue: std::collections::BTreeSet<usize>,
     pub sim: Sim,
@@ -247,6 +251,8 @@ impl World {
         World {
             lose_playback: Default::default(),
             no_qcap: Default::default(),
+            shared_queue: false,
+            action_log: Vec::new(),
             refuse_queue: Default::default(),
             sim,
             nodes: (0..n).map(|_| None).collect(),
@@ -270,6 +276,7 @@ impl World {
         let me = self.sim.key(i).0;
         let mut cfg = prim_cowatch::Config::new(me, 1_800_000_000_000 + now / 1000);
         cfg.faults = self.faults;
+        cfg.shared_queue = self.shared_queue;
         let clk = self.clock_of(now, ppm, off_us);
         let (m, actions) = Cowatch::new(cfg, clk);
         self.nodes[i] = Some(Node {
@@ -382,6 +389,7 @@ impl World {
                         WriteScope::Member => Scope::Member,
                     };
                     let name = name.to_string();
+                    self.action_log.push(format!("write:{}:{}", if scope == Scope::Room { "room" } else { "member" }, name));
                     if name == "playback" && self.lose_playback.contains(&i) {
                         q.push(Event::WriteResult { token, ok: true });
                         continue;
@@ -408,6 +416,7 @@ impl World {
                     });
                 }
                 Action::Send { token, to, payload } => {
+                    self.action_log.push(format!("send:{}", payload[0] & 15));
                     let to = match to {
                         Dest::Coordinator => To::Coordinator,
                         Dest::Member(k) => To::Member(RKey(k)),

@@ -302,6 +302,8 @@ pub struct Faults {
     pub queue_ended_unsettled: bool,
     /// A seek or pause is applied whatever film it was made against.
     pub queue_stale_request: bool,
+    /// The queue switched off, yet the capability is still published (a client that says it has the queue and does not).
+    pub queue_publish_cap_off: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -322,6 +324,11 @@ pub struct Config {
     /// A drift above this for `persist_after_ms` is corrected by a seek, not by speed.
     pub persist_drift_s: f64,
     pub persist_after_ms: u64,
+    /// The room's shared queue (`crate::queue`) is used: experimental, off by default. Off, this member speaks
+    /// the playback protocol exactly as before the queue existed: it publishes no `cowqueue`, writes no `queue`
+    /// record, sends no queue request and no tagged request (control kind 5), and ignores queue records, queue
+    /// capability records and kinds 3, 4 and 5.
+    pub shared_queue: bool,
     pub faults: Faults,
 }
 
@@ -340,6 +347,7 @@ impl Config {
             block_ms: 30_000,
             persist_drift_s: 0.25,
             persist_after_ms: 2_000,
+            shared_queue: false,
             faults: Faults::default(),
         }
     }
@@ -580,8 +588,10 @@ impl Cowatch {
             }
             .encode(),
         });
-        let tok = m.token();
-        out.push(Action::Write { token: tok, scope: WriteScope::Member, name: NAME_QCAP, value: vec![1] });
+        if m.cfg.shared_queue || m.cfg.faults.queue_publish_cap_off {
+            let tok = m.token();
+            out.push(Action::Write { token: tok, scope: WriteScope::Member, name: NAME_QCAP, value: vec![1] });
+        }
         m.reevaluate(now_us, &mut out);
         (m, out)
     }
@@ -590,16 +600,17 @@ impl Cowatch {
     pub fn stop(&mut self) -> Vec<Action> {
         let token = self.token();
         let qtoken = self.token();
-        vec![
-            Action::Write {
-                token,
-                scope: WriteScope::Member,
-                name: NAME_CAP,
-                value: Vec::new(),
-            },
-            Action::Write { token: qtoken, scope: WriteScope::Member, name: NAME_QCAP, value: Vec::new() },
-            Action::Player(PlayerCmd::Stop),
-        ]
+        let mut v = vec![Action::Write {
+            token,
+            scope: WriteScope::Member,
+            name: NAME_CAP,
+            value: Vec::new(),
+        }];
+        if self.cfg.shared_queue || self.cfg.faults.queue_publish_cap_off {
+            v.push(Action::Write { token: qtoken, scope: WriteScope::Member, name: NAME_QCAP, value: Vec::new() });
+        }
+        v.push(Action::Player(PlayerCmd::Stop));
+        v
     }
 
     fn token(&mut self) -> u64 {
@@ -732,6 +743,13 @@ impl Cowatch {
                 }
                 self.reevaluate(now_us, &mut out);
             }
+            Event::Queue { .. }
+            | Event::QueueRemoved { .. }
+            | Event::QueueReset { .. }
+            | Event::QueueCap { .. }
+            | Event::QueueCapRemoved { .. }
+            | Event::QueueCapsReset
+                if !self.cfg.shared_queue => {}
             Event::Queue { room, writer, value } => match QueueRec::decode(&value) {
                 Ok(q) => {
                     self.q.newer.remove(&(room, writer));
@@ -1293,7 +1311,7 @@ impl Cowatch {
         let req_id = self.next_req;
         self.next_req = self.next_req.saturating_add(1);
         let deadline = now_us + self.cfg.request_ttl_ms * 1000;
-        let tag_now = self.effective().map(|(_, i)| source_tag(i.kind, &i.source));
+        let tag_now = self.effective().filter(|_| self.cfg.shared_queue).map(|(_, i)| source_tag(i.kind, &i.source));
         match &mut self.pending {
             Some(p) => {
                 p.body.merge(body);
@@ -1350,7 +1368,7 @@ impl Cowatch {
         p.attempt += 1;
         p.next_try_us = now_us + backoff * 1000;
         let req_id = p.req_id;
-        let capable = self.q.caps.contains(&auth.key.holder);
+        let capable = self.cfg.shared_queue && self.q.caps.contains(&auth.key.holder);
         let payload = match p.tag {
             Some(tag) if capable && p.body.source.is_none() => Control::RequestFor { req_id, key: auth.key, tag, body: p.body.clone() },
             _ => Control::Request { req_id, key: auth.key, body: p.body.clone() },
@@ -1447,6 +1465,7 @@ impl Cowatch {
             return;
         };
         match c {
+            Control::QueueRequest { .. } | Control::QueueReply { .. } | Control::RequestFor { .. } if !self.cfg.shared_queue => {}
             Control::Request { req_id, key, body } => self.on_request(now_us, from, req_id, key, None, body, out),
             Control::RequestFor { req_id, key, tag, body } => self.on_request(now_us, from, req_id, key, Some(tag), body, out),
             Control::QueueRequest { req_id, key, op } => self.on_queue_request(now_us, from, req_id, key, op, out),

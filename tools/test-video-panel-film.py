@@ -8,7 +8,10 @@ mpv and cowatch, short local clips served over a local HTTP server, a private co
 Clicks go into the window as mouse events through the camera onto the panel (client/media/video_test.gd `pclick`, `pseek`,
 `pdrag`, `pvol`); the oracle reads mpv's position, the screen's pixels (block clock) and the private sink's level.
 
-  tools/test-video-panel-film.py solo|pair|four|stills [--fault NAME] [--bundle DIR] [--out DIR]
+  tools/test-video-panel-film.py solo|pair|four|stills [--shared-queue] [--fault NAME] [--bundle DIR] [--out DIR]
+
+The clients run with the shared room queue OFF (the default of the product): one client owns a local list and only the client that
+loaded the current film advances it. `--shared-queue` runs them with PRIM_SHARED_QUEUE=1 and the room's queue instead.
 
 solo    one client: Play now (picture, sound, position), pause/resume, click-seek and drag-seek, the time readout and bar,
         volume and mute at the sink, auto-advance at the end exactly once, an unreachable link (error, then recovery),
@@ -91,7 +94,7 @@ class Rig(p2w.Rig):
         d.mkdir(exist_ok=True)
         env = self.display(who)
         env.update(PRIM_BIN=str(self.prim), PRIM_VIDEO_FAULT=fault, PRIM_PANEL_DEBUG="1", XDG_DATA_HOME=str(self.rt / f"{who}-data"), XDG_STATE_HOME=str(self.rt / f"{who}-state"),
-                   PULSE_SERVER=self.pulse_server, PULSE_SINK="film")
+                   PULSE_SERVER=self.pulse_server, PULSE_SINK="film", PRIM_SHARED_QUEUE="1" if getattr(self.a, "shared_queue", False) else "0")
         for k in ("PRIM_SOCKET", "PRIM_EVENT_LOG", "PRIM_WORLD"):
             env.pop(k, None)
         if world:
@@ -304,22 +307,31 @@ def pair(rig, a, srv, urls):
     time.sleep(3.5)
     want = 0.6 * dur + (time.time() - t0)
     check("A seeks from the panel; B lands within 1.5 s of the target", abs(pos(rig, "b") - want) < 1.5 and abs(pos(rig, "a") - pos(rig, "b")) < 1.0, f"a {pos(rig, 'a'):.1f} b {pos(rig, 'b'):.1f} want {want:.1f}")
-    # the room's queue: A queues U2, B queues U3; both see [U1, U2, U3] in one order, whoever added what
     U3 = U1.replace("v=1", "v=3")
-    rig.cmd("a", "ptext " + U2)
-    time.sleep(0.5)
-    rig.cmd("a", "pclick popup_add")
-    rig.cmd("b", "ptext " + U3)
-    time.sleep(0.5)
-    rig.cmd("b", "pclick popup_add")
-    ok = wait(rig, "queues", lambda: rig.panel("a").get("queue") == 3 and rig.panel("b").get("queue") == 3, 15)
-    ua, ub = rig.panel("a").get("urls"), rig.panel("b").get("urls")
-    check("both clients hold the same queue of three, in one order", ok and ua == ub and set(ua or []) == {U1, U2, U3}, f"a={ua} b={ub}")
-    check("both panels are in shared mode", rig.panel("a").get("shared") and rig.panel("b").get("shared"))
-    # B reorders: moves its own entry (U3, last) up one place; A's rows follow
-    rig.cmd("b", "pclick up2")
-    ok = wait(rig, "reorder", lambda: (rig.panel("a").get("urls") or [None] * 3)[1] == U3 and rig.panel("a").get("urls") == rig.panel("b").get("urls"), 10)
-    check("B moves an entry up; A's list shows it, in the same place", ok, f"a={rig.panel('a').get('urls')} b={rig.panel('b').get('urls')}")
+    shared = a.shared_queue
+    if shared:
+        # the room's queue: A queues U2, B queues U3; both see [U1, U2, U3] in one order, whoever added what
+        rig.cmd("a", "ptext " + U2)
+        time.sleep(0.5)
+        rig.cmd("a", "pclick popup_add")
+        rig.cmd("b", "ptext " + U3)
+        time.sleep(0.5)
+        rig.cmd("b", "pclick popup_add")
+        ok = wait(rig, "queues", lambda: rig.panel("a").get("queue") == 3 and rig.panel("b").get("queue") == 3, 15)
+        ua, ub = rig.panel("a").get("urls"), rig.panel("b").get("urls")
+        check("both clients hold the same queue of three, in one order", ok and ua == ub and set(ua or []) == {U1, U2, U3}, f"a={ua} b={ub}")
+        check("both panels are in shared mode", rig.panel("a").get("shared") and rig.panel("b").get("shared"))
+        rig.cmd("b", "pclick up2")
+        ok = wait(rig, "reorder", lambda: (rig.panel("a").get("urls") or [None] * 3)[1] == U3 and rig.panel("a").get("urls") == rig.panel("b").get("urls"), 10)
+        check("B moves an entry up; A's list shows it, in the same place", ok, f"a={rig.panel('a').get('urls')} b={rig.panel('b').get('urls')}")
+    else:
+        # the local list: A owns it (A queues U2 and U3); B's panel has none and B only follows
+        for u in (U2, U3):
+            rig.cmd("a", "ptext " + u)
+            time.sleep(0.5)
+            rig.cmd("a", "pclick popup_add")
+        ok = wait(rig, "queue", lambda: rig.panel("a").get("queue") == 2, 15)
+        check("A holds its local list (two more entries pending after the one playing); the panels are not in shared mode", ok and not rig.panel("a").get("shared") and not rig.panel("b").get("shared") and rig.panel("b").get("queue") == 0, f"a={rig.panel('a').get('queue')} b={rig.panel('b').get('queue')}")
     la = rig.last("a").get("mpv_loads", 0)
     lb = rig.last("b").get("mpv_loads", 0)
     tokens0 = (rig.last("a").get("token"), rig.last("b").get("token"))
@@ -333,7 +345,7 @@ def pair(rig, a, srv, urls):
     lb1 = rig.last("b").get("mpv_loads", 0)
     srcs = (rig.last("a").get("src"), rig.last("b").get("src"))
     check("at the end both clients are on the queue's next film", want is not None and srcs[0] == srcs[1] == want, f"{srcs} want {want}")
-    check("each client loaded it once, and the queue moved on once (the room did not flip between films)", la1 - la == 1 and lb1 - lb == 1 and rig.panel("a").get("current") == rig.panel("b").get("current") == (cur or 0) + 1, f"mpv opened it {la1 - la}x on A, {lb1 - lb}x on B; current a={rig.panel('a').get('current')} b={rig.panel('b').get('current')}")
+    check("each client loaded it once, and the queue moved on once (the room did not flip between films)", la1 - la == 1 and lb1 - lb == 1 and rig.panel("a").get("current") == (cur or 0) + 1 and (not shared or rig.panel("b").get("current") == (cur or 0) + 1), f"mpv opened it {la1 - la}x on A, {lb1 - lb}x on B; current a={rig.panel('a').get('current')} b={rig.panel('b').get('current')}")
     print(f"   tokens {tokens0} -> ({rig.last('a').get('token')}, {rig.last('b').get('token')})")
 
 
@@ -352,14 +364,14 @@ def four(rig, a, srv, urls):
     check("both clients play the first clip", ok)
     if not ok:
         return
-    for who, u in (("a", U2), ("b", U3), ("a", U4)):
+    for who, u in (("a", U2), ("b" if a.shared_queue else "a", U3), ("a", U4)):
         rig.cmd(who, "ptext " + u)
         time.sleep(0.5)
         rig.cmd(who, "pclick popup_add")
         time.sleep(0.5)
-    ok = wait(rig, "queue of four", lambda: rig.panel("a").get("queue") == 4 and rig.panel("a").get("urls") == rig.panel("b").get("urls"), 20)
+    ok = wait(rig, "queue of four", lambda: rig.panel("a").get("queue") == (4 if a.shared_queue else 3) and (not a.shared_queue or rig.panel("a").get("urls") == rig.panel("b").get("urls")), 20)
     order = rig.panel("a").get("urls") or []
-    check("both clients hold one queue of four", ok and len(order) == 4 and order[0] == U1 and set(order) == {U1, U2, U3, U4}, f"{order}")
+    check("the queue of four is held (by both clients when shared, by A alone when local)", len(order) == 4 and order[0] == U1 and set(order) == {U1, U2, U3, U4}, f"waited ok={ok} {order}")
     n = a.seconds
     # the whole queue plays through: four clips, a little slack per film for the load and the start gate
     wait(rig, "last entry reached", lambda: bool(order) and all(rig.last(w).get("src") == order[-1] for w in "ab"), n * 4 + 60)
@@ -375,7 +387,7 @@ def four(rig, a, srv, urls):
         check(f"client {w} played the four entries in the queue's order, none twice or skipped", seq == order, f"{seq}")
         check(f"client {w}: mpv opened each of the three later entries exactly once", mid[w] - base[w] == 4, f"{mid[w] - base[w]} opens since the run began (first clip + 3)")
         check(f"client {w}: nothing loaded after the queue ended", end[w] == mid[w], f"{mid[w]} -> {end[w]}")
-    check("both panels agree the queue is on its last entry", rig.panel("a").get("current") == rig.panel("b").get("current") == 3, f"a={rig.panel('a').get('current')} b={rig.panel('b').get('current')}")
+    check("the panels agree the queue is on its last entry (A's when local)", rig.panel("a").get("current") in (3, -1) and (not a.shared_queue or rig.panel("b").get("current") == 3), f"a={rig.panel('a').get('current')} b={rig.panel('b').get('current')}")
 
 
 def stills(rig, a, srv, urls, greybox=False):
@@ -422,6 +434,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("scenario", choices=["solo", "pair", "four", "stills", "stills-greybox"])
     ap.add_argument("--fault", default="")
+    ap.add_argument("--shared-queue", action="store_true", help="run the clients with the shared room queue on (PRIM_SHARED_QUEUE=1); the default is off, the local list")
     ap.add_argument("--bundle", default=str(ROOT))
     ap.add_argument("--out", default=None)
     ap.add_argument("--display", default="sway")

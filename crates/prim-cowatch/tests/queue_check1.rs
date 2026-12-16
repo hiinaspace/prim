@@ -52,6 +52,7 @@ fn coord(term: u32, who: u8, state: CoordState) -> Event {
 fn machine(me: u8, since: u64, faults: Faults) -> Cowatch {
     let mut cfg = Config::new(k(me), since);
     cfg.faults = faults;
+    cfg.shared_queue = true;
     let mut m = Cowatch::new(cfg, 0).0;
     m.handle(0, Event::Synced);
     m
@@ -694,6 +695,7 @@ fn t18_a_frozen_version_1_record_still_reads_and_a_later_version_is_told_apart()
 
 fn room_of(n: usize, secs: f64, stale_end_ms: u64) -> World {
     let mut w = World::new(33, n, net(0, 10));
+    w.shared_queue = true;
     for i in 0..n {
         w.start(i, secs, 0.0, 1_000_000 * (i as i64 + 1) * 3, (i as f64 - 1.0) * 4_000.0);
         w.nm(i).p.stale_end_ms = stale_end_ms;
@@ -718,6 +720,7 @@ fn srcs(w: &World, i: usize) -> Vec<String> {
 /// "ended" for a moment after each load, and `racing` members seek near each film's end.
 fn four_films(stale: u64, racing: bool, faults: Faults) -> (Vec<Vec<String>>, Vec<(String, f64)>) {
     let mut w = World::new(33, 3, net(0, 10));
+    w.shared_queue = true;
     w.faults = faults;
     for i in 0..3 {
         w.start(i, 10.0, 0.0, 1_000_000 * (i as i64 + 1) * 3, (i as f64 - 1.0) * 4_000.0);
@@ -813,6 +816,7 @@ fn f4_an_edit_made_while_the_daemon_refuses_the_authoritys_writes_lands_once() {
 #[test]
 fn f16_an_older_authority_without_the_queue_is_never_sent_queue_requests() {
     let mut w = World::new(34, 2, net(0, 10));
+    w.shared_queue = true;
     for i in 0..2 {
         if i == 0 {
             w.no_qcap.insert(0);

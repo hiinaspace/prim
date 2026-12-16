@@ -36,6 +36,7 @@ struct Pre {
     client: Client,
     subs: HashMap<u32, &'static str>,
     me: [u8; 32],
+    shared_queue: bool,
 }
 
 #[derive(GodotClass)]
@@ -121,6 +122,7 @@ impl PrimCowatch {
             if up {
                 let pre = self.pre.take().unwrap();
                 let mut cfg = Config::new(pre.me, now_ms());
+                cfg.shared_queue = pre.shared_queue;
                 cfg.faults.no_correction = self.fault_no_correction;
                 if self.fault_truncate_off {
                     cfg.early_eof_slack_s = 1e9; // every end of stream counts as a clean finish
@@ -222,7 +224,7 @@ impl PrimCowatch {
         for n in notices {
             let text = match n {
                 Notice::QueueRefused(r) => refusal_text(r).to_string(),
-                Notice::QueueUnavailable => "This room's player host is an older version: the queue stays on this computer.".to_string(),
+                Notice::QueueUnavailable => "The shared queue is off here (or this room's player host does not have it): the queue stays on this computer.".to_string(),
                 Notice::QueueNewer => "The room's queue was saved by a newer version of Prim; update to change it.".to_string(),
                 _ => host::notice_text(n).unwrap_or_default(),
             };
@@ -261,8 +263,9 @@ impl PrimCowatch {
         let Some(me) = hex_key(&me_hex.to_string()) else { return false };
         self.stop();
         let client = Client::start(LocalTransport::new(std::path::Path::new(&socket.to_string())));
-        let Ok(subs) = host::attach(&client) else { return false };
-        self.pre = Some(Pre { client, subs, me });
+        let shared_queue = host::shared_queue_enabled();
+        let Ok(subs) = host::attach(&client, shared_queue) else { return false };
+        self.pre = Some(Pre { client, subs, me, shared_queue });
         self.has_src = false;
         self.report = None;
         true

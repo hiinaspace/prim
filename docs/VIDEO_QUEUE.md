@@ -7,6 +7,28 @@ calls), `client/media/video_panel/playlist.gd` (the panel's view). Tests: `crate
 `crates/prim-cowatch/tests/queue_check1.rs` (one test per finding of the outside check, with the finding's number),
 `tools/test-video-queue-view.gd`, and the real-film solo and pair runs in `tools/test-video-panel-film.py`.
 
+## The switch (off by default)
+
+The shared queue is **experimental and off**. A client turns it on with `PRIM_SHARED_QUEUE=1` in its environment, or a line
+`shared_queue = true` in `<config dir>/prim/experiments.conf` (`~/.config/prim/experiments.conf`); the environment variable, when set, wins
+(`PRIM_SHARED_QUEUE=0` forces it off). Code: `prim_watch::host::shared_queue_enabled`, `Config::shared_queue`. There is no UI.
+
+With it **off** the client speaks exactly the playback protocol of main before the queue: it publishes no `cowqueue`, writes no
+`room/queue` or `member/<me>/queue`, does not subscribe to the queue's records, sends no kind 3 request and no kind 5 tagged request,
+ignores kinds 3, 4 and 5 and any queue record, reports `queue_capable() == false`, and the panel keeps its local list (a person's
+queue edit that reaches the machine is answered with "The shared queue is off here ... the queue stays on this computer."). In a local
+list only the client that loaded the current film advances to its next entry. Test: `tests/queue_gate.rs` runs a scripted two-client session in the
+simulator and compares the set of records written and control kinds sent with main's (`write:member:cowatch`, `write:room:playback`,
+`send:1`, `send:2`, measured on main 8d1cbf1 with the same logging); a seeded fault that publishes `cowqueue` with the switch off is caught.
+
+Check-1 changes that stay active with the switch off, and why each is safe for playback alone: (a) the machine believes an `Ended` report only
+after the player showed a live state under that load token or the report has stood 400 ms: local interpretation of the player's reports, no
+wire change, delays a real end by at most 400 ms in the one case where the player never showed a live state; (b) the client holds "ended"
+back for 3 frames after "file loaded" and ignores an end-of-file event that arrives while a load is pending, and the 100 ms same-file load
+fold is gone: all inside `room_video.gd`, local; (c) `on_reply`/`on_request` were split out of `on_message` without a change of behaviour.
+Everything else of the check-1 round (trust, ghost, size, tagged requests, failure advance, newer-version refusal, sender-side drop of stale
+seeks) sits behind the switch.
+
 ## Shape
 
 - One **record**, `room/queue` (written by the playback authority while it is the room coordinator) or `member/<authority>/queue`

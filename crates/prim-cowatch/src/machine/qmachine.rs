@@ -174,6 +174,9 @@ impl Cowatch {
 
     /// Whether the member that holds the authority understands queue requests.
     pub fn queue_capable(&self) -> bool {
+        if !self.cfg.shared_queue {
+            return false;
+        }
         self.auth.is_some_and(|a| a.key.holder == self.cfg.me || self.q.caps.contains(&a.key.holder))
     }
 
@@ -366,6 +369,9 @@ impl Cowatch {
 
     /// A body with a new source was applied by someone other than the queue: nothing of the queue plays now.
     pub(super) fn queue_detach_for(&mut self, kind: SourceKind, source: &[u8], out: &mut Vec<Action>) {
+        if !self.cfg.shared_queue {
+            return;
+        }
         let Some(auth) = self.auth else { return };
         if !self.q.newer.is_empty() {
             return;
@@ -385,6 +391,9 @@ impl Cowatch {
 
     /// The film ended cleanly (every member sees it; only the authority acts).
     pub(super) fn queue_on_finished(&mut self, now_us: u64, out: &mut Vec<Action>) {
+        if !self.cfg.shared_queue {
+            return;
+        }
         if !self.is_authority() && !self.cfg.faults.queue_advance_any {
             return;
         }
@@ -397,6 +406,9 @@ impl Cowatch {
     /// Others who could play it are cut short; that is the price of not having the room wait for ever
     /// on a link only the authority cannot open. (A film that fails for everyone moves on the same way.)
     pub(super) fn queue_on_failed(&mut self, now_us: u64, out: &mut Vec<Action>) {
+        if !self.cfg.shared_queue {
+            return;
+        }
         if !self.is_authority() {
             return;
         }
@@ -441,6 +453,9 @@ impl Cowatch {
     /// authority takes over a queue that lives in someone else's scope (or that nobody holds any
     /// more) and finishes an advance whose playback write never landed.
     pub(super) fn queue_maintain(&mut self, now_us: u64, out: &mut Vec<Action>) -> bool {
+        if !self.cfg.shared_queue {
+            return false;
+        }
         let me = self.cfg.me;
         let Some(auth) = self.auth else { return false };
         // An acting record is only the room's while we are the acting authority.
@@ -515,6 +530,10 @@ impl Cowatch {
     // ----- this member's own edits -------------------------------------------------------
 
     pub(super) fn queue_command(&mut self, now_us: u64, op: QueueOp, out: &mut Vec<Action>) {
+        if !self.cfg.shared_queue {
+            out.push(Action::Notice(Notice::QueueUnavailable));
+            return;
+        }
         if !self.q.newer.is_empty() {
             out.push(Action::Notice(Notice::QueueNewer));
             return;
@@ -555,6 +574,9 @@ impl Cowatch {
 
     /// Send (or, as the authority, apply) the edit at the front of the line.
     pub(super) fn queue_pump(&mut self, now_us: u64, out: &mut Vec<Action>) {
+        if !self.cfg.shared_queue {
+            return;
+        }
         let Some(p) = self.q.out.front() else { return };
         if now_us >= p.deadline_us {
             self.q.out.pop_front();

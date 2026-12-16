@@ -31,6 +31,7 @@ fn authority(w: &mut World, n: usize) -> usize {
 /// `n` members with players, all queue-capable and sharing one playing film of `secs` seconds.
 fn room(faults: Faults, n: usize, secs: f64) -> World {
     let mut w = World::new(21, n, net(0, 10));
+    w.shared_queue = true;
     w.faults = faults;
     for i in 0..n {
         // Media clocks a little apart: the players do not all reach the end in the same step.
@@ -179,6 +180,7 @@ fn red_the_race_oracle_notices_clients_writing_the_record_themselves() {
 
 fn late_joiner(faults: Faults) -> bool {
     let mut w = World::new(33, 3, net(0, 10));
+    w.shared_queue = true;
     w.faults = faults;
     for i in 0..2 {
         w.start(i, 120.0, 0.0, 1_000_000 * (i as i64 + 1) * 3, 0.0);
