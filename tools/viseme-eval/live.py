@@ -81,7 +81,7 @@ class Reader(threading.Thread):
 
 def start_pulse(d, rate, channels, env):
     fifo = d / "mic.fifo"
-    cmd = ["pulseaudio", "-n", "--daemonize=no", "--exit-idle-time=-1", f"--log-target=file:{d}/pa.log",
+    cmd = ["pulseaudio", "-n", "--daemonize=no", *(["-vvvv"] if os.environ.get("LIVE_PA_VERBOSE") else []), "--exit-idle-time=-1", f"--log-target=file:{d}/pa.log",
            "-L", f"module-native-protocol-unix socket={d}/pulse.sock auth-anonymous=1",
            "-L", f"module-pipe-source source_name=vmic file={fifo} format=s16le rate={rate} channels={channels}",
            "-L", "module-null-sink sink_name=nul"]
