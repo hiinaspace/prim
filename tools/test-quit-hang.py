@@ -13,7 +13,7 @@ Property: when the window is closed on Wayland, the engine process is gone withi
 Each cycle starts its own headless sway (pixman compositor), one `prim session` and the windowed client (software Vulkan, no GPU),
 waits until the compositor shows the client's window plus --settle seconds, then closes the window from outside (`swaymsg kill`,
 the compositor's close request) and times how long the engine process takes to exit. A process still alive after --deadline seconds
-is a HANG: its threads' backtraces are captured (gdb when present, else each thread's kernel wait point from /proc), then it is killed
+is a HANG: its threads' backtraces are captured (each thread's name and kernel wait point from /proc, which is enough to tell the join-in-poll hang; plus gdb's `thread apply all bt` where gdb may attach, which the cluster pods refuse), then it is killed
 by PID (its own process group). A client that exits with a non-zero status or a signal is a failure of its own kind ("crash"), not a
 quick exit. Everything is private to the cycle (its own runtime dir, HOME, XDG dirs, no session bus, no sound server, no XR runtime),
 every child dies with this script (PDEATHSIG) and is stopped by PID at the end of its cycle, and a final check that none of the
@@ -83,6 +83,7 @@ class Cycle:
         self.out.mkdir()
         self.rt = Path(tempfile.mkdtemp(prefix="quithang-"))
         self.procs: list[subprocess.Popen] = []
+        self.eng = None
 
     def env(self):
         rt = self.rt
@@ -176,6 +177,7 @@ class Cycle:
             if a.fault == "stuck-client":
                 # ignores SIGTERM and the close: a process that never leaves, mapped as a window by nobody; the harness must still judge it a hang
                 g = self.spawn("godot", [sys.executable, "-c", "import signal,time\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\nwhile True: time.sleep(1)"], penv)
+                self.eng = g.pid
                 time.sleep(1)
                 close_t = time.time()
             else:
@@ -189,8 +191,11 @@ class Cycle:
                 genv = dict(penv, WAYLAND_DISPLAY=wl)
                 g = self.spawn("godot", [godot_bin(), "--display-driver", "wayland", "--audio-driver", "Dummy", "--path", BUNDLE / "client", "--xr-mode", "off",
                                          "--max-fps", "30", "--resolution", "1280x720", "--", "--desktop", "--name", "quithang", "--no-publish"], genv)
+                self.eng = g.pid
                 end = time.time() + a.window_wait
-                while time.time() < end and g.poll() is None and not self.has_window(g.pid):
+                while time.time() < end and g.poll() is None:
+                    if self.has_window(g.pid):
+                        break
                     time.sleep(0.5)
                 if g.poll() is not None:
                     return dict(verdict="unjudged", note=f"the client was gone before the window was closed (rc={g.returncode})")
@@ -199,12 +204,12 @@ class Cycle:
                 time.sleep(a.settle)
                 if g.poll() is not None:
                     return dict(verdict="unjudged", note=f"the client exited by itself before the close (rc={g.returncode})")
-                self.swaymsg("[pid=%d] kill" % g.pid)
+                self.swaymsg("[pid=%d] kill" % self.eng)
                 close_t = time.time()
             try:
                 rc = g.wait(a.deadline)
             except subprocess.TimeoutExpired:
-                st = self.stacks(g.pid)
+                st = self.stacks(self.eng)
                 try:
                     os.killpg(g.pid, signal.SIGKILL)
                 except Exception:
