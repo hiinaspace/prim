@@ -181,9 +181,23 @@ def cmd_sync(a):
     diff = np.abs(fr - fr[15:23].mean(axis=0)).mean(axis=(1, 2))  # reference: the closed mouth just before the audio starts (video time 0.25 s)
     diff[:24] = 0
     first_px = float(np.argmax(diff > 0.25 * diff.max()) / fps)
+    # whole-clip alignment: the lag (video frames) that best correlates the audio's level envelope with the mouth opening / mouth pixel change
+    import soundfile as sf
+    x, rate = sf.read(str(a_wav(a.npz)), dtype="float32")
+    nfr = min(len(sp), len(diff))
+    env = np.array([np.sqrt(np.mean(x[max(0, int((k + 1) / fps * rate) - int(rate * 0.025)):int((k + 1) / fps * rate)] ** 2) + 1e-12) for k in range(nfr)])
+    def lag(sig):
+        best = None
+        for L in range(-12, 13):
+            u, v = (env[: nfr - L], sig[L:nfr]) if L >= 0 else (env[-L:nfr], sig[: nfr + L])
+            c = float(np.corrcoef(u, v)[0, 1])
+            if best is None or c > best[1]:
+                best = (L, c)
+        return best
+    lag_log, lag_px = lag(sp[:nfr]), lag(diff[:nfr])
     print(json.dumps(dict(audio_onset_s=onset, first_opening_log_s=first_log, first_opening_pixels_s=first_px,
                           chain_latency_ms=float(d["delay_ms"]), offset_log_ms=(first_log - onset) * 1000, offset_pixels_ms=(first_px - onset) * 1000,
-                          uncompensated_offset_ms=(first_log - onset) * 1000 + float(d["delay_ms"]), frame_ms=1000 / fps)))
+                          uncompensated_offset_ms=(first_log - onset) * 1000 + float(d["delay_ms"]), frame_ms=1000 / fps, envelope_lag_frames_log=lag_log[0], envelope_corr_log=lag_log[1], envelope_lag_frames_pixels=lag_px[0], envelope_corr_pixels=lag_px[1])))
 
 
 def cmd_stats(a):
