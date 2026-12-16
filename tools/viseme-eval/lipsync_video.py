@@ -178,7 +178,8 @@ def cmd_sync(a):
     w, h = 1920, 1080
     raw = sp_.run(["ffmpeg", "-nostdin", "-v", "error", "-i", a.video, "-vf", f"crop={a.mouth[2]}:{a.mouth[3]}:{a.mouth[0]}:{a.mouth[1]},format=gray", "-f", "rawvideo", "-"], capture_output=True, check=True).stdout
     fr = np.frombuffer(raw, dtype=np.uint8).reshape(-1, a.mouth[3], a.mouth[2]).astype(np.float32)
-    diff = np.abs(fr - fr[:3].mean(axis=0)).mean(axis=(1, 2))
+    diff = np.abs(fr - fr[15:23].mean(axis=0)).mean(axis=(1, 2))  # reference: the closed mouth just before the audio starts (video time 0.25 s)
+    diff[:24] = 0
     first_px = float(np.argmax(diff > 0.25 * diff.max()) / fps)
     print(json.dumps(dict(audio_onset_s=onset, first_opening_log_s=first_log, first_opening_pixels_s=first_px,
                           chain_latency_ms=float(d["delay_ms"]), offset_log_ms=(first_log - onset) * 1000, offset_pixels_ms=(first_px - onset) * 1000,
