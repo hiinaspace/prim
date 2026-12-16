@@ -131,8 +131,8 @@ def feed(fifo_w, pcm_s16, rate, channels, scenario, stop):
         deadline = time.perf_counter() + 2.0
         while data and not stop.is_set() and time.perf_counter() < deadline:
             try:
-                n = os.write(fifo_w, data)
-                data = data[n:]
+                wrote = os.write(fifo_w, data)
+                data = data[wrote:]
             except BlockingIOError:  # nobody is reading the pipe (no capture stream): the samples are lost, like a stalled source
                 time.sleep(0.005)
             except BrokenPipeError:
