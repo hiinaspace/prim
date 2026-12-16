@@ -10,8 +10,11 @@
 //!
 //! Where processing would slot in later: `Audio::condition_input` is the one place the
 //! capture path touches samples before the encoder (and before the meter). Noise
-//! suppression, AGC or echo cancellation belong there, after gain and before the meter
-//! reads, so the meter and the loopback test show what others get.
+//! suppression or echo cancellation belong there, after gain and before the meter
+//! reads. The automatic gain on the sent voice (`agc.rs`) is not there: it is applied by the
+//! encoder thread (`send::level_voice`) after the meter, so the meter keeps showing the
+//! microphone's own level (what its gain setting does) while the loopback test and the viseme
+//! analyzer take the levelled samples that are sent.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -394,7 +397,7 @@ impl Audio {
             if a >= 0.999 {
                 clips += 1;
             }
-            // Processing (noise suppression, AGC) would go here, per sample or per block.
+            // Processing (noise suppression) would go here, per sample or per block. The sent voice's AGC runs later, on the encoder thread.
         }
         if !buf.is_empty() {
             self.levels.last_in_us.store(crate::clock::mono_us(), Ordering::Relaxed);
