@@ -111,9 +111,10 @@ func _run() -> void:
 	var host = Host.new()
 	root.add_child(host)
 	root.add_child(room)
-	var panel = PanelS.new()
-	host.viewport.add_child(panel)
-	panel.setup(room)
+	var cam := Camera3D.new()
+	root.add_child(cam)
+	host.setup(room, cam, null)
+	var panel = host.panel
 	panel.playlist.fault = fault
 	await frames()
 	ok("a room whose playback host understands the queue puts the panel in shared mode", panel.shared)
