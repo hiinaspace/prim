@@ -550,11 +550,21 @@ pub fn read_levels(path: &Path) -> Option<LevelsReading> {
 }
 
 /// Rewrites the levels file 20 times a second (one ~50 ms window each), publishes the same
-/// reading for reports, and re-reads gain and volume from the settings file twice a second.
+/// reading for reports, and re-reads gain, volume, agc and denoise from the settings file twice a second (only the keys that were edited, see `SettingsWatch`).
 /// Ends when `stop` is set.
 pub fn spawn_levels_writer(
     audio: Arc<Audio>,
     path: Option<PathBuf>,
+    stop: Arc<AtomicBool>,
+) -> std::thread::JoinHandle<()> {
+    spawn_levels_writer_at(audio, path, Settings::path(), stop)
+}
+
+/// As `spawn_levels_writer`, watching the settings file at `settings_path`.
+pub fn spawn_levels_writer_at(
+    audio: Arc<Audio>,
+    path: Option<PathBuf>,
+    settings_path: PathBuf,
     stop: Arc<AtomicBool>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::Builder::new()
@@ -568,10 +578,9 @@ pub fn spawn_levels_writer(
                     .open(p)
                     .ok()
             });
-            let settings_path = Settings::path();
             let mut seq = 0u32;
             let mut tick = 0u32;
-            let mut mtime = None;
+            let mut watch = SettingsWatch::new(settings_path);
             while !stop.load(Ordering::Relaxed) {
                 let (peak, rms, clips, out, n) = audio.snapshot();
                 audio.publish(peak, rms, n);
@@ -595,17 +604,7 @@ pub fn spawn_levels_writer(
                 }
                 tick += 1;
                 if tick % 10 == 0 {
-                    let m = std::fs::metadata(&settings_path).and_then(|m| m.modified()).ok();
-                    if m != mtime {
-                        mtime = m;
-                        if m.is_some() {
-                            let s = Settings::load_from(&settings_path);
-                            audio.set_gain_db(s.gain_db);
-                            audio.set_agc(s.agc);
-                            audio.set_denoise(s.denoise);
-                            audio.set_volume(s.volume);
-                        }
-                    }
+                    watch.poll(&audio);
                 }
                 std::thread::sleep(Duration::from_millis(LEVELS_PERIOD_MS));
             }
@@ -613,9 +612,71 @@ pub fn spawn_levels_writer(
         .expect("spawn levels writer")
 }
 
+/// The keys the running voice process re-reads from the settings file.
+const WATCHED: [&str; 4] = ["gain_db", "agc", "denoise", "volume"];
+
+/// Watches the settings file for edits made while voice runs.
+///
+/// Precedence: a command-line flag (`--gain-db`, `--no-agc`, `--denoise`, `--volume`) wins over the file's value at start;
+/// with no flag the file's value applies at start; after that an edit of a key (its value or its presence in the file
+/// changed since the last look) wins from then on. A key the edit leaves alone keeps what it has, so the first look at
+/// a file that already existed at start changes nothing, and a device choice saved by `persist` does not undo a flag.
+struct SettingsWatch {
+    path: PathBuf,
+    mtime: Option<std::time::SystemTime>,
+    seen: [Option<Value>; 4],
+}
+
+impl SettingsWatch {
+    /// The file as it is now is the baseline.
+    fn new(path: PathBuf) -> SettingsWatch {
+        let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+        let seen = Self::raw(&path).unwrap_or_default();
+        SettingsWatch { path, mtime, seen }
+    }
+
+    /// The watched keys as the file has them; `None` when the file cannot be read or parsed (half written: look again).
+    fn raw(path: &Path) -> Option<[Option<Value>; 4]> {
+        let v = serde_json::from_str::<Value>(&std::fs::read_to_string(path).ok()?).ok()?;
+        Some(WATCHED.map(|k| v.get(k).cloned()))
+    }
+
+    fn poll(&mut self, audio: &Audio) {
+        let m = std::fs::metadata(&self.path).and_then(|m| m.modified()).ok();
+        if m == self.mtime {
+            return;
+        }
+        if m.is_none() {
+            self.mtime = m;
+            return;
+        }
+        let Some(now) = Self::raw(&self.path) else { return };
+        self.mtime = m;
+        let s = Settings::load_from(&self.path);
+        if now[0] != self.seen[0] {
+            audio.set_gain_db(s.gain_db);
+        }
+        if now[1] != self.seen[1] {
+            audio.set_agc(s.agc);
+        }
+        if now[2] != self.seen[2] {
+            audio.set_denoise(s.denoise);
+        }
+        if now[3] != self.seen[3] {
+            audio.set_volume(s.volume);
+        }
+        self.seen = now;
+    }
+}
+
 /// Build the shared audio state from the saved settings and the command line.
 pub fn from_flags(f: &dyn Flags) -> Result<Arc<Audio>> {
-    let mut s = Settings::load();
+    from_flags_at(f, Settings::path())
+}
+
+/// As `from_flags`, with the settings file at `path`.
+pub fn from_flags_at(f: &dyn Flags, path: PathBuf) -> Result<Arc<Audio>> {
+    let mut s = Settings::load_from(&path);
     if let Some(v) = f.value("input-device") {
         s.input = Some(DeviceRef { id: v.to_string(), name: v.to_string() });
     }
@@ -634,7 +695,7 @@ pub fn from_flags(f: &dyn Flags) -> Result<Arc<Audio>> {
     if let Some(v) = f.value("volume") {
         s.volume = v.parse().with_context(|| format!("--volume {v:?}"))?;
     }
-    Ok(Arc::new(Audio::stored(&s, Settings::path())))
+    Ok(Arc::new(Audio::stored(&s, path)))
 }
 
 // ---- devices (cpal)
@@ -1335,6 +1396,114 @@ mod tests {
         assert!(a.denoise_enabled());
         a.set_denoise(false);
         assert!(!a.denoise_enabled());
+    }
+
+    struct TestFlags(Vec<(&'static str, Option<&'static str>)>);
+    impl Flags for TestFlags {
+        fn positional(&self) -> &[String] {
+            &[]
+        }
+        fn has(&self, name: &str) -> bool {
+            self.0.iter().any(|(n, _)| *n == name)
+        }
+        fn value(&self, name: &str) -> Option<&str> {
+            self.0.iter().find(|(n, _)| *n == name).and_then(|(_, v)| *v)
+        }
+        fn values(&self, name: &str) -> Vec<&str> {
+            self.value(name).into_iter().collect()
+        }
+    }
+
+    fn wait_for(what: &str, mut ok: impl FnMut() -> bool) {
+        let end = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < end {
+            if ok() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        panic!("timed out waiting for: {what}");
+    }
+
+    /// Command-line flags against a settings file that already exists: the flag holds until that key is edited.
+    /// (The watcher used to reload every key on its first look at an existing file, about half a second in.)
+    fn flags_vs_file(file_at_start: &str, flags: Vec<(&'static str, Option<&'static str>)>, edit: &str, check_start: impl Fn(&Audio), check_after_edit: impl Fn(&Audio)) {
+        let dir = tempdir();
+        let p = dir.join("audio.json");
+        std::fs::write(&p, file_at_start).unwrap();
+        let audio = from_flags_at(&TestFlags(flags), p.clone()).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let w = spawn_levels_writer_at(audio.clone(), None, p.clone(), stop.clone());
+        std::thread::sleep(Duration::from_millis(1400)); // the watcher looks at the file every 0.5 s
+        check_start(&audio);
+        // An edit after start applies live (the mtime may share a granule with the first write: set it forward).
+        std::fs::write(&p, edit).unwrap();
+        let f = std::fs::OpenOptions::new().write(true).open(&p).unwrap();
+        f.set_modified(std::time::SystemTime::now() + Duration::from_secs(5)).unwrap();
+        drop(f);
+        wait_for("the edit to apply", || {
+            let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| check_after_edit(&audio))).is_ok();
+            ok
+        });
+        stop.store(true, Ordering::Relaxed);
+        w.join().unwrap();
+    }
+
+    #[test]
+    fn flags_hold_against_an_existing_empty_settings_file_until_it_is_edited() {
+        flags_vs_file(
+            "{}",
+            vec![("no-agc", None), ("denoise", None), ("gain-db", Some("6")), ("volume", Some("0.5"))],
+            r#"{"agc": true, "denoise": false, "gain_db": -3, "volume": 1.5}"#,
+            |a| {
+                assert!(!a.agc_enabled(), "--no-agc lost to the file");
+                assert!(a.denoise_enabled(), "--denoise lost to the file");
+                assert!((f32::from_bits(a.gain.load(Ordering::Relaxed)) - db_to_linear(6.0)).abs() < 1e-6, "--gain-db lost to the file");
+                assert_eq!(f32::from_bits(a.volume.load(Ordering::Relaxed)), 0.5, "--volume lost to the file");
+            },
+            |a| {
+                assert!(a.agc_enabled() && !a.denoise_enabled());
+                assert!((f32::from_bits(a.gain.load(Ordering::Relaxed)) - db_to_linear(-3.0)).abs() < 1e-6);
+                assert_eq!(f32::from_bits(a.volume.load(Ordering::Relaxed)), 1.5);
+            },
+        );
+    }
+
+    #[test]
+    fn a_flag_beats_the_files_value_at_start_and_a_key_the_edit_leaves_alone_keeps_the_flag() {
+        // The file sets other keys (and agc on); --no-agc wins at start. Editing only the volume leaves agc as the flag set it;
+        // editing agc itself wins from then on. With no flag, the file's value applies.
+        flags_vs_file(
+            r#"{"agc": true, "gain_db": 2, "volume": 0.8}"#,
+            vec![("no-agc", None)],
+            r#"{"agc": true, "gain_db": 2, "volume": 0.3}"#,
+            |a| {
+                assert!(!a.agc_enabled(), "the flag wins over the file's value at start");
+                assert!((f32::from_bits(a.gain.load(Ordering::Relaxed)) - db_to_linear(2.0)).abs() < 1e-6, "no flag: the file's value");
+                assert_eq!(f32::from_bits(a.volume.load(Ordering::Relaxed)), 0.8);
+            },
+            |a| {
+                assert_eq!(f32::from_bits(a.volume.load(Ordering::Relaxed)), 0.3);
+                assert!(!a.agc_enabled(), "a key that was not edited keeps the flag's value");
+            },
+        );
+        flags_vs_file(
+            r#"{"agc": true}"#,
+            vec![("no-agc", None)],
+            r#"{"agc": false, "denoise": true}"#,
+            |a| assert!(!a.agc_enabled()),
+            |a| {
+                assert!(a.denoise_enabled(), "an edited key applies");
+                assert!(!a.agc_enabled());
+            },
+        );
+        flags_vs_file(
+            r#"{"agc": false}"#,
+            vec![("no-agc", None)],
+            r#"{"agc": true}"#,
+            |a| assert!(!a.agc_enabled()),
+            |a| assert!(a.agc_enabled(), "editing the key the flag set wins from then on"),
+        );
     }
 
     #[test]

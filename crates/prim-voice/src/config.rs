@@ -91,6 +91,7 @@ options:
   --output-device ID    speakers, likewise
   --gain-db N           microphone gain before the encoder and the meter
   --volume X            output volume (1.0 = unchanged)
+                        (--gain-db, --volume, --no-agc and --denoise beat audio.json at start; editing that key in audio.json later wins)
   --levels PATH         publish the live mic level here (for the room window)
   --duration SECS       exit after this long (default: run until SIGINT/SIGTERM)
   SIGUSR1               reopen the audio devices on the current default
