@@ -45,8 +45,17 @@ overrides. Desktop clients start with `--xr-mode off`, so they never open a sess
 Needs on PATH: gh (logged in, with access to the CI mirror) and nix (for the engine's
 store path). Bundles are kept under ~/.cache/prim-try (newest 5; --keep N).
 
-The same file is meant to be copied to ~/.local/bin on each test machine: it depends on
-nothing in a checkout.
+This file is the launcher. Test machines do not hold a copy of it: they hold the small stub
+tools/prim-try-stub as ~/.local/bin/prim-try, which keeps the launcher of the repository's main
+branch in ~/.cache/prim-try/launcher (refreshed when its last check is over 10 minutes old, verified
+against the commit's git hashes) and runs it, so an old copy can never be what runs. See
+docs/PRIM_TRY.md.
+
+  prim-try --install                   write the current stub to ~/.local/bin/prim-try (atomic, no backup)
+  prim-try --self-check                the stub's version, this launcher's revision and age, and
+                                       whether it is the tip of main
+  prim-try --launcher PATH REF ...     (the stub's flag) run PATH as the launcher, e.g. a bundle's own
+                                       tools/prim-try, instead of main's
 """
 from __future__ import annotations
 
@@ -67,6 +76,13 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+
+# What the stub and the launcher need of each other. LAUNCHER_PROTOCOL is what this launcher
+# speaks (a bundle's own tools/prim-try declares the one it needs); MIN_STUB_VERSION is the oldest
+# stub (tools/prim-try-stub, STUB_VERSION) that can start it correctly. Raise MIN_STUB_VERSION only
+# when the stub itself must change; stubs are meant to change almost never.
+LAUNCHER_PROTOCOL = 1
+MIN_STUB_VERSION = 1
 
 OWNER = "hiinaspace"
 PUBLIC = "prim"
@@ -731,6 +747,152 @@ def xr_runtime_problem(engine_exe: Path) -> str | None:
             f"a nixpkgs with glibc >= {fmt_version(max(needs))}; PRIM_TRY_IGNORE_XR_GLIBC=1 skips this check.")
 
 
+def bundle_problem(build: Path) -> str | None:
+    """A plain sentence when this launcher cannot start the bundle correctly, else None.
+    Decided from the bundle's own files, never by running it."""
+    short = build.name
+    try:
+        need = int(next(iter(re.findall(r"^LAUNCHER_PROTOCOL = (\d+)", (build / "tools/prim-try").read_text(), re.M)), 0))
+    except (OSError, ValueError):
+        need = 0
+    if need > LAUNCHER_PROTOCOL:
+        return (f"commit {short} was written for launcher protocol {need} and this launcher speaks "
+                f"{LAUNCHER_PROTOCOL} (it is main's, and main is behind that commit). Use that commit's own launcher: "
+                f"prim-try --launcher {build}/tools/prim-try REF")
+    try:
+        opens = "open --wait" in (build / "tools/run-client").read_text()
+    except OSError:
+        return None  # missing run-client: session_open_cmd fails closed on its own terms
+    try:
+        gd = (build / "client/net/room_session.gd").read_text()
+    except OSError:
+        return None  # before the session client: the old dev path never needed one
+    if not opens and "No Prim session to attach to" in gd and "PRIM_DEV_ENSURE_SESSION" not in gd:
+        return (f"commit {short} is from the middle of the session rework: its client will not start a Prim session "
+                f"and it has no `prim open` to start one, so it cannot run with any launcher. "
+                f"Try a commit from before or after it.")
+    return None
+
+
+def git_blob_sha(data: bytes) -> str:
+    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+
+
+def age_text(secs: float) -> str:
+    secs = max(0, int(secs))
+    return f"{secs} s" if secs < 90 else f"{round(secs / 60)} min" if secs < 5400 else f"{round(secs / 3600)} h" \
+        if secs < 172800 else f"{round(secs / 86400)} days"
+
+
+def stub_version() -> int | None:
+    try:
+        return int(os.environ["PRIM_TRY_STUB_VERSION"])
+    except (KeyError, ValueError):
+        return None
+
+
+def stub_too_old() -> str | None:
+    v = stub_version()
+    if v is None or v >= MIN_STUB_VERSION:
+        return None
+    return (f"the installed prim-try stub ({os.environ.get('PRIM_TRY_STUB_PATH', '?')}) is version {v} and this launcher "
+            f"needs version {MIN_STUB_VERSION} or newer. Reinstall it with one command:  prim-try --install")
+
+
+def install_path() -> Path:
+    return Path(os.environ.get("PRIM_TRY_INSTALL_PATH") or Path.home() / ".local/bin/prim-try")
+
+
+def install() -> int:
+    """Write the stub that sits beside this launcher (in its cache, a checkout or a bundle) as the
+    installed command: through a temporary file and one rename, so a running prim-try or an
+    interrupted install never leaves half a file, and nothing is kept as a backup."""
+    src = Path(__file__).resolve().with_name("prim-try-stub")
+    try:
+        data = src.read_bytes()
+    except OSError:
+        die(f"no prim-try-stub beside this launcher ({src}); fetch one with `prim-try --refresh-launcher`, or from a checkout "
+            f"copy tools/prim-try-stub to {install_path()}")
+    dest = install_path()
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        same = dest.read_bytes() == data and os.access(dest, os.X_OK) and not dest.is_symlink()
+    except OSError:
+        same = False
+    if same:
+        say(f"{dest} is already the current stub")
+    else:
+        tmp = dest.with_name(f".{dest.name}.new-{os.getpid()}")
+        try:
+            tmp.write_bytes(data)
+            tmp.chmod(0o755)
+            os.replace(tmp, dest)
+        finally:
+            tmp.unlink(missing_ok=True)
+        say(f"installed the stub as {dest}")
+    old = sorted(p.name for p in dest.parent.glob(dest.name + ".*") if re.search(r"bak|old|orig|~", p.name))
+    if old:
+        say(f"older copies are still beside it ({', '.join(old)}); nothing reads them, delete them when you like")
+    on_path = shutil.which("prim-try")
+    if on_path and Path(on_path).resolve() != dest.resolve():
+        say(f"note: `prim-try` on PATH is {on_path}, not {dest}")
+    return 0
+
+
+def self_check() -> int:
+    ok = True
+
+    def line(good: bool, what: str, detail: str = "") -> None:
+        nonlocal ok
+        ok = ok and good
+        print(f"  {'ok  ' if good else 'FAIL'} {what}{(': ' + detail) if detail else ''}")
+
+    def note(what: str) -> None:
+        print(f"  note {what}")
+
+    print("prim-try self-check:")
+    v = stub_version()
+    me = Path(__file__).resolve()
+    if v is None:
+        note(f"no stub: this launcher ({me}) was started directly, not through an installed prim-try")
+    else:
+        bad = stub_too_old()
+        line(bad is None, f"stub version {v} at {os.environ.get('PRIM_TRY_STUB_PATH', '?')}",
+             bad or f"this launcher needs {MIN_STUB_VERSION} or newer")
+    commit = os.environ.get("PRIM_TRY_LAUNCHER_COMMIT")
+    if commit:
+        ref = os.environ.get("PRIM_TRY_LAUNCHER_REF", "main")
+        checked = float(os.environ.get("PRIM_TRY_LAUNCHER_CHECKED") or 0)
+        print(f"  note launcher {ref}@{commit[:7]} ({me}), checked {age_text(time.time() - checked)} ago")
+        if os.environ.get("PRIM_TRY_LAUNCHER_NOTE"):
+            line(False, "launcher is up to date", "could not refresh: " + os.environ["PRIM_TRY_LAUNCHER_NOTE"])
+        else:
+            p = gh("api", f"repos/{OWNER}/{PUBLIC}/commits/{ref}", "-H", "Accept: application/vnd.github.sha", check=False)
+            tip = p.stdout.strip()
+            if p.returncode != 0 or len(tip) != 40:
+                line(False, f"launcher is {ref}'s", "could not ask GitHub where it is now")
+            elif tip == commit:
+                line(True, f"launcher is the tip of {ref}")
+            else:
+                note(f"{ref} has moved to {tip[:7]} since; the launcher updates on a run more than 10 min after its last check "
+                     f"(or: prim-try --refresh-launcher)")
+        sb = os.environ.get("PRIM_TRY_LAUNCHER_STUB_BLOB")
+        installed = os.environ.get("PRIM_TRY_STUB_PATH")
+        if sb and installed:
+            try:
+                same = git_blob_sha(Path(installed).read_bytes()) == sb
+            except OSError:
+                same = False
+            if same:
+                line(True, "installed stub is the repository's current stub")
+            else:
+                note("the repository has a different stub than the installed one; it is only required when the launcher says so "
+                     "(prim-try --install updates it)")
+    else:
+        note(f"launcher protocol {LAUNCHER_PROTOCOL}, not fetched from the repository (running from {me})")
+    return 0 if ok else 1
+
+
 def check(build: Path) -> int:
     env = env_for(build)
     ok = True
@@ -1138,8 +1300,17 @@ def main() -> int:
     ap.add_argument("--fresh", action="store_true")
     ap.add_argument("--stop", action="store_true")
     ap.add_argument("--voice", choices=["a", "b", "both", "none"], default="a")
+    ap.add_argument("--install", action="store_true", help="write the current stub to ~/.local/bin/prim-try")
+    ap.add_argument("--self-check", action="store_true", help="stub version, launcher revision and age")
     a = ap.parse_args(argv)
     a.rest = rest
+    if a.install:
+        return install()
+    if a.self_check:
+        return self_check()
+    too_old = stub_too_old()
+    if too_old:
+        die(too_old)
     settle_xr_runtime()
     if a.list:
         return listing()
@@ -1171,6 +1342,9 @@ def main() -> int:
     say(f"{matched} = {sha[:12]} in {build}")
     if a.fetch:
         return 0
+    problem = bundle_problem(build)
+    if problem:
+        die(problem)
     if a.check and not a.pair:
         return check(build)
 
