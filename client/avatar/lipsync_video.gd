@@ -93,19 +93,10 @@ func _run() -> void:
 	var bone := func(nm: String) -> Vector3:
 		var b := sk.find_bone(nm)
 		return sk.global_transform * sk.get_bone_global_pose(b).origin if b >= 0 else Vector3.ZERO
-	for side in [["LeftUpperArm", -1.0], ["RightUpperArm", 1.0]]: # arms down from the T rest pose, as a person stands
-		var ab := sk.find_bone(side[0])
-		if ab >= 0:
-			sk.set_bone_pose_rotation(ab, Quaternion(Vector3(0, 0, 1), deg_to_rad(float(args.get("arm", "65"))) * side[1]))
-	await process_frame
 	var head: Vector3 = bone.call("Head")
 	var neck: Vector3 = bone.call("Neck")
 	var chest: Vector3 = bone.call("UpperChest") if sk.find_bone("UpperChest") >= 0 else bone.call("Chest")
-	var top := head.y
-	for mi in model.find_children("*", "MeshInstance3D", true, false):
-		var bb: AABB = (mi as MeshInstance3D).global_transform * (mi as MeshInstance3D).get_aabb()
-		if bb.end.y > head.y and bb.end.y < head.y + 0.5:
-			top = maxf(top, bb.end.y)
+	var top := head.y * float(args.get("top", "1.16")) # the head bone's height scaled: hair bows and ears stay out of the measure
 	var bottom := chest.y - 0.02
 	var mid := Vector3(head.x, (top + bottom) * 0.5, head.z + (head.y - neck.y) * 0.3)
 	var span := top - bottom
