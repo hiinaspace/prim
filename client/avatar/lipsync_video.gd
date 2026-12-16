@@ -98,8 +98,8 @@ func _run() -> void:
 	var head: Vector3 = bone.call("Head")
 	var neck: Vector3 = bone.call("Neck")
 	var chest: Vector3 = bone.call("UpperChest") if sk.find_bone("UpperChest") >= 0 else bone.call("Chest")
-	var top := head.y * float(args.get("top", "1.28")) # the head bone's height scaled: hair bows and ears stay out of the measure
-	var bottom := chest.y - 0.02
+	var top := head.y * float(args.get("top", "1.22")) # the head bone's height scaled: hair bows and ears stay out of the measure
+	var bottom := neck.y - 0.03 + float(args.get("bottom", "0")) # about the collarbones
 	var mid := Vector3(head.x, (top + bottom) * 0.5, head.z + (head.y - neck.y) * 0.3)
 	var span := top - bottom
 	var dist := span * 0.5 / tan(deg_to_rad(cam.fov * 0.5)) * 1.05

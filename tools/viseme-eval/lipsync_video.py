@@ -207,7 +207,7 @@ def main():
     p.add_argument("--latency-ms", type=float); p.set_defaults(f=cmd_weights)
     p = sub.add_parser("render"); p.add_argument("--bundle", required=True); p.add_argument("--weights", required=True); p.add_argument("--avatar", required=True)
     p.add_argument("--out", required=True); p.add_argument("--table", default="current"); p.add_argument("--caption", default=""); p.add_argument("--fps", type=int, default=60)
-    p.add_argument("--gpu", action="store_true"); p.add_argument("--light", type=float, default=1.0); p.add_argument("--top", type=float, default=1.28); p.add_argument("--mesa", default=os.environ.get("PRIM_MESA")); p.add_argument("--render-node", default="/dev/dri/renderD128")
+    p.add_argument("--gpu", action="store_true"); p.add_argument("--light", type=float, default=1.0); p.add_argument("--top", type=float, default=1.22); p.add_argument("--mesa", default=os.environ.get("PRIM_MESA")); p.add_argument("--render-node", default="/dev/dri/renderD128")
     p.add_argument("--timeout", type=int, default=3600); p.set_defaults(f=cmd_render)
     p = sub.add_parser("mux"); p.add_argument("avi"); p.add_argument("wav"); p.add_argument("out"); p.set_defaults(f=cmd_mux)
     p = sub.add_parser("side"); p.add_argument("out"); p.add_argument("inputs", nargs="+"); p.set_defaults(f=cmd_side)
