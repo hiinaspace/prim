@@ -8,7 +8,7 @@
   lipsync_video.py weights DUMP/CLIP.npz --out W.f32 [--fps 60] [--latency-ms N]   per-video-frame weights from live.py --dump readings
   lipsync_video.py render --bundle DIR --weights W.f32 --avatar alicia|PATH --out DIR [--table reference] [--caption T] [--gpu]
   lipsync_video.py mux AVI WAV OUT.mp4                      H.264 yuv420p + AAC
-  lipsync_video.py side OUT.mp4 A.mp4 B.mp4 [C.mp4]         centre squares side by side (caption stays inside), audio of the first
+  lipsync_video.py side OUT.mp4 A.mp4 B.mp4 [C.mp4]         centre 1280x1080 crops side by side (caption stays inside), audio of the first
   lipsync_video.py sync DUMP/CLIP.npz LOG.json VIDEO.mp4    audio onset to first mouth opening: from the render log and from the pixels
 
 The renderer is the windowed Godot client project (the committed avatar/lipsync_video.gd) in a private headless sway, Movie Maker at a
@@ -146,7 +146,7 @@ def cmd_mux(a):
 
 def cmd_side(a):
     ins = a.inputs
-    chain = "".join(f"[{i}:v]crop=1080:1080:420:0,scale=720:720[v{i}];" for i in range(len(ins)))
+    chain = "".join(f"[{i}:v]crop=1280:1080:320:0,scale=800:-2[v{i}];" for i in range(len(ins)))
     labels = "".join(f"[v{i}]" for i in range(len(ins)))
     ff(*sum((["-i", p] for p in ins), []), "-filter_complex", f"{chain}{labels}hstack=inputs={len(ins)},format=yuv420p[v]", "-map", "[v]", "-map", "0:a",
        "-c:v", "libx264", "-preset", "slow", "-crf", "24", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "128k", "-shortest", "-movflags", "+faststart", a.out)
