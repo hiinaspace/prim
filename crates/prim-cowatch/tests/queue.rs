@@ -245,6 +245,10 @@ fn handover(faults: Faults, lose_playback: bool) -> (bool, bool) {
     let q = qv(&w, rest[0]).unwrap();
     // On entry two, once: not skipped to three.
     let on_two = q.cur == ids[1] && rest.iter().all(|&i| w.n(i).p.src.ends_with(b"film-2.mp4"));
+    for &i in &rest {
+        let now = w.sim.now_us;
+        eprintln!("  node {i}: view={:?} notices={:?} pos={:.1} state={:?} {}", w.n(i).m.view(now), w.n(i).notices.iter().map(|n| n.1).collect::<Vec<_>>(), w.n(i).p.pos, w.n(i).p.state, w.n(i).m.debug_state());
+    }
     eprintln!("handover: kept={kept} cur={} want={} srcs={:?}", q.cur, ids[1], rest.iter().map(|&i| String::from_utf8_lossy(&w.n(i).p.src).into_owned()).collect::<Vec<_>>());
     (kept, on_two)
 }
