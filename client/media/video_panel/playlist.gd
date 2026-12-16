@@ -226,3 +226,11 @@ static func title_for(url: String, given := "") -> String:
 		return f.uri_decode()
 	var no_scheme := base.get_slice("://", 1) if "://" in base else base
 	return no_scheme.trim_suffix("/")
+
+
+## The sources prim-cowatch calls live (it ignores seeks on them): mpv may still report a growing "duration" for them.
+static func is_live_url(u: String) -> bool:
+	for p in ["rtsp://", "rtsps://", "rtmp://", "rtmps://"]:
+		if u.begins_with(p):
+			return true
+	return false

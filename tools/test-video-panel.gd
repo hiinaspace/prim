@@ -287,7 +287,10 @@ func _run() -> void:
 	for i in 30:
 		panel.playlist.add("https://example.test/path/with/a/very/long/name/that-goes-on-and-on-%02d-the-quick-brown-fox-jumps-over-the-lazy-dog.mp4" % i, "")
 	await frames(4)
-	ok("30 entries make 30 rows", panel._rows.get_child_count() == 30, str(panel._rows.get_child_count()))
+	var nrows := 0
+	for c in panel._rows.get_children():
+		nrows += 1 if str(c.name).begins_with("Row") else 0
+	ok("30 entries make 30 rows", nrows == 30, str(nrows))
 	ok("the list scrolls (content taller than the panel)", panel._scroll.get_v_scroll_bar().max_value > panel._scroll.size.y)
 	var long := "https://example.test/" + "x".repeat(900)
 	await type_url(long)

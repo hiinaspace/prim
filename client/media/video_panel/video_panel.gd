@@ -19,22 +19,15 @@ signal edit_requested(id: String, label: String, text: String)
 
 const Playlist := preload("res://media/video_panel/playlist.gd")
 const LOGICAL := Vector2(2000, 1090)
-const BAR_RECT := Rect2(0, 940, 2000, 150)
-const LIST_RECT := Rect2(0, 0, 2000, 920)
-const ROW_H := 110.0
-const FONT := 44 # queue rows: 4.4 cm at the default width (VizVid's rows are 3.2 cm)
-const FONT_PATH := "res://media/video_panel/fonts/Comfortaa-Regular.ttf"
-
-# VizVid's default skin colours (measured off its prefabs), our shapes and icons.
-const C_BODY := Color("37424f")
-const C_WELL := Color(0.031, 0.051, 0.047, 0.6)
-const C_WELL_DEEP := Color("080d0c")
-const C_ACCENT := Color("87e2e5")
-const C_TEXT := Color.WHITE
-const C_DIM := Color(1, 1, 1, 0.5)
-const C_ERR := Color("ff9a8f")
-const C_HOVER := Color(1, 1, 1, 0.14)
-const C_PRESS := Color(1, 1, 1, 0.26)
+const T := preload("res://ui/theme/tokens.gd")
+const PanelTheme := preload("res://ui/theme/panel_theme.gd")
+const C_BODY := T.C_BODY
+const C_WELL := T.C_WELL
+const C_WELL_DEEP := T.C_WELL_DEEP
+const C_ACCENT := T.C_ACCENT
+const C_TEXT := T.C_TEXT
+const C_DIM := T.C_DIM
+const C_ERR := T.C_ERR
 
 var video
 var playlist = Playlist.new()
@@ -60,6 +53,7 @@ var _count: Label
 var _seek
 var _vol
 var _last_ended_token := -1
+var starts := 0 # how many times this panel asked the room to load something (tests count it)
 var _loaded_url := "" # the address this panel last asked the room to play
 var _loaded_at := 0
 var _token_before := -1 # the film's load counter when we asked
@@ -82,13 +76,12 @@ class Icon:
 	var kind := "play"
 	var tone := Color.WHITE
 	var well := false # a resting dark well behind the glyph, like VizVid's reload and queue buttons
-	var radius := 14.0
+	var radius := T.R_SM
 
 	func _init() -> void:
 		flat = true
 		focus_mode = Control.FOCUS_NONE
-		for s in ["normal", "hover", "pressed", "disabled", "focus"]:
-			add_theme_stylebox_override(s, StyleBoxEmpty.new())
+		theme_type_variation = "IconButton" # no boxes of its own: it draws its glyph and its hover/press tint in _draw
 
 	func _ready() -> void:
 		mouse_entered.connect(queue_redraw)
@@ -100,11 +93,11 @@ class Icon:
 		var r := Rect2(Vector2.ZERO, size)
 		var bg := Color(0, 0, 0, 0)
 		if well:
-			bg = Color(0.031, 0.051, 0.047, 0.6)
+			bg = T.C_WELL
 		if not disabled and button_pressed:
-			bg = Color(1, 1, 1, 0.26)
+			bg = T.C_PRESS
 		elif not disabled and is_hovered():
-			bg = Color(1, 1, 1, 0.14) if not well else Color(0.2, 0.26, 0.28, 0.95)
+			bg = T.C_HOVER if not well else Color(0.2, 0.26, 0.28, 0.95)
 		if bg.a > 0.0:
 			var sb := StyleBoxFlat.new()
 			sb.bg_color = bg
@@ -172,7 +165,7 @@ class Icon:
 				draw_colored_polygon(PackedVector2Array([m + Vector2(0.7, -0.8) * s, m + Vector2(1.0, -0.5) * s, m + Vector2(0.7, -0.2) * s]), c)
 			"copy":
 				draw_rect(Rect2(m + Vector2(-0.35, -0.8) * s, Vector2(1.15, 1.2) * s), c, false, w)
-				draw_rect(Rect2(m + Vector2(-0.8, -0.35) * s, Vector2(1.15, 1.2) * s), Color(0.031, 0.051, 0.047, 1.0))
+				draw_rect(Rect2(m + Vector2(-0.8, -0.35) * s, Vector2(1.15, 1.2) * s), T.C_WELL_DEEP)
 				draw_rect(Rect2(m + Vector2(-0.8, -0.35) * s, Vector2(1.15, 1.2) * s), c, false, w)
 			"clear":
 				draw_rect(Rect2(m + Vector2(-0.6, -0.45) * s, Vector2(1.2, 1.3) * s), c, false, w)
@@ -189,7 +182,7 @@ class Bar:
 	var enabled := true
 	var kind := "seek" # "seek": a thin line along the bar's bottom, "volume": a rounded well with a fill
 	var dragging := false
-	var track := 20.0
+	var track := float(T.SEEK_TRACK)
 
 	func _gui_input(e: InputEvent) -> void:
 		if not enabled:
@@ -220,19 +213,19 @@ class Bar:
 		if kind == "volume":
 			var r := Rect2(0, 0, size.x, size.y)
 			var sb := StyleBoxFlat.new()
-			sb.bg_color = Color(0.031, 0.051, 0.047, 0.6)
+			sb.bg_color = T.C_WELL
 			sb.set_corner_radius_all(int(size.y / 2.0))
 			draw_style_box(sb, r)
 			var fill := StyleBoxFlat.new()
-			fill.bg_color = Color("87e2e5") if enabled else Color(1, 1, 1, 0.3)
+			fill.bg_color = T.C_ACCENT if enabled else Color(1, 1, 1, 0.3)
 			fill.set_corner_radius_all(int(size.y / 2.0))
 			var w := maxf(size.y, size.x * value)
 			draw_style_box(fill, Rect2(0, 0, w, size.y))
 		else:
 			var y := size.y - track
-			draw_rect(Rect2(0, y, size.x, track), Color("080d0c"))
+			draw_rect(Rect2(0, y, size.x, track), T.C_WELL_DEEP)
 			if value > 0.0:
-				draw_rect(Rect2(0, y, size.x * value, track), Color("87e2e5") if enabled else Color(0.53, 0.89, 0.9, 0.35))
+				draw_rect(Rect2(0, y, size.x * value, track), T.C_ACCENT if enabled else Color(0.53, 0.89, 0.9, 0.35))
 			if dragging or (enabled and get_viewport() != null and get_viewport().gui_get_hovered_control() == self):
 				var hx := size.x * value
 				draw_rect(Rect2(hx - 5, y - 6, 10, track + 12), Color.WHITE)
@@ -245,14 +238,7 @@ func _init() -> void:
 	size = LOGICAL
 	custom_minimum_size = LOGICAL
 	mouse_filter = Control.MOUSE_FILTER_IGNORE
-	var f = load(FONT_PATH) # Comfortaa (OFL), as VizVid's own skin; the system fallback covers what it lacks (CJK, symbols)
-	if f is Font:
-		var fv := FontVariation.new()
-		fv.base_font = f
-		fv.fallbacks = [ThemeDB.fallback_font]
-		var th := Theme.new()
-		th.default_font = fv
-		theme = th
+	theme = PanelTheme.build() # the one Theme: every role below is a type variation of it (ui/theme/)
 
 
 func setup(v) -> void:
@@ -272,26 +258,11 @@ func setup(v) -> void:
 	refresh()
 
 
-func _sb(color: Color, radius: int, border := Color(0, 0, 0, 0), bw := 0) -> StyleBoxFlat:
-	var s := StyleBoxFlat.new()
-	s.bg_color = color
-	s.set_corner_radius_all(radius)
-	if bw > 0:
-		s.border_color = border
-		s.set_border_width_all(bw)
-	return s
-
-
-func _pad(sb: StyleBoxFlat, left: float) -> StyleBoxFlat:
-	sb.content_margin_left = left
-	return sb
-
-
-func _label(txt: String, size_px: int, color := C_TEXT, align := HORIZONTAL_ALIGNMENT_LEFT) -> Label:
+## A role-styled label: `role` is a type variation of the panel's Theme.
+func _text(txt: String, role: String, align := HORIZONTAL_ALIGNMENT_LEFT) -> Label:
 	var l := Label.new()
 	l.text = txt
-	l.add_theme_font_size_override("font_size", size_px)
-	l.add_theme_color_override("font_color", color)
+	l.theme_type_variation = role
 	l.horizontal_alignment = align
 	l.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
 	l.mouse_filter = Control.MOUSE_FILTER_IGNORE
@@ -300,220 +271,216 @@ func _label(txt: String, size_px: int, color := C_TEXT, align := HORIZONTAL_ALIG
 	return l
 
 
-func _icon(id: String, kind: String, rect: Rect2, tone := C_TEXT, well := false) -> Icon:
+func _icon(id: String, kind: String, tone := C_TEXT, well := false, wide := T.H_BUTTON) -> Icon:
 	var b := Icon.new()
 	b.name = id
 	b.kind = kind
 	b.tone = tone
 	b.well = well
-	b.position = rect.position
-	b.size = rect.size
+	b.custom_minimum_size = Vector2(wide, T.H_BUTTON)
+	b.size_flags_vertical = Control.SIZE_SHRINK_CENTER
 	_c[id] = b
 	return b
 
 
+func _spacer() -> Control:
+	var c := Control.new()
+	c.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	c.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	return c
+
+
+## The whole panel is containers: a VBox (queue panel over bar), each a PanelContainer whose Theme variation carries the
+## padding and radius, rows of HBoxes with the Theme's separation. Coordinates appear only where a comment says so.
 func _build() -> void:
-	# ---- the queue panel (above the bar, left) ----
-	var list := Panel.new()
+	var layout := VBoxContainer.new()
+	layout.name = "Layout"
+	layout.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	layout.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	add_child(layout)
+
+	# ---- the queue panel
+	var list := PanelContainer.new()
 	list.name = "QueuePanel"
-	list.position = LIST_RECT.position
-	list.size = LIST_RECT.size
-	list.add_theme_stylebox_override("panel", _sb(C_BODY, 40))
-	add_child(list)
+	list.theme_type_variation = "QueuePanel"
+	list.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	layout.add_child(list)
 	_c["queue_panel"] = list
-	var head := _label("Queue", 48, C_TEXT)
-	head.position = Vector2(50, 20)
-	head.size = Vector2(240, 80)
-	list.add_child(head)
-	_count = _label("", 30, C_ACCENT)
-	_count.position = Vector2(300, 20)
-	_count.size = Vector2(110, 80)
-	list.add_child(_count)
-	var hx := LIST_RECT.size.x - 40.0 - 80.0
+	var lv := VBoxContainer.new()
+	list.add_child(lv)
+	var head := HBoxContainer.new()
+	head.name = "QueueHeader"
+	lv.add_child(head)
+	var htitle := _text("Queue", "Heading")
+	htitle.custom_minimum_size.y = T.H_BUTTON
+	head.add_child(htitle)
+	_count = _text("", "Count")
+	head.add_child(_count)
+	head.add_child(_spacer())
 	var ic: Icon
-	ic = _icon("clear", "clear", Rect2(hx, 20, 80, 80), C_TEXT, true)
-	ic.pressed.connect(_on_clear)
-	list.add_child(ic)
-	ic = _icon("shuffle", "shuffle", Rect2(hx - 90, 20, 80, 80), C_TEXT, true)
-	ic.pressed.connect(func(): playlist.shuffle = not playlist.shuffle; _dirty = true)
-	list.add_child(ic)
-	ic = _icon("repeat", "repeat", Rect2(hx - 180, 20, 80, 80), C_TEXT, true)
-	ic.pressed.connect(func(): playlist.repeat = (playlist.repeat + 1) % 3; _dirty = true)
-	list.add_child(ic)
-	ic = _icon("scroll_down", "down", Rect2(hx - 270, 20, 80, 80), C_TEXT, true)
-	ic.pressed.connect(func(): _page(1))
-	list.add_child(ic)
-	ic = _icon("scroll_up", "up", Rect2(hx - 360, 20, 80, 80), C_TEXT, true)
-	ic.pressed.connect(func(): _page(-1))
-	list.add_child(ic)
+	for d in [["scroll_up", "up"], ["scroll_down", "down"], ["repeat", "repeat"], ["shuffle", "shuffle"], ["clear", "clear"]]:
+		ic = _icon(d[0], d[1], C_TEXT, true)
+		head.add_child(ic)
+	_c.scroll_up.pressed.connect(func(): _page(-1))
+	_c.scroll_down.pressed.connect(func(): _page(1))
+	_c.repeat.pressed.connect(func(): playlist.repeat = (playlist.repeat + 1) % 3; _dirty = true)
+	_c.shuffle.pressed.connect(func(): playlist.shuffle = not playlist.shuffle; _dirty = true)
+	_c.clear.pressed.connect(_on_clear)
 	_scroll = ScrollContainer.new()
 	_scroll.name = "QueueScroll"
-	_scroll.position = Vector2(30, 120)
-	_scroll.size = Vector2(1940, 770)
+	_scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	_scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
 	_scroll.vertical_scroll_mode = ScrollContainer.SCROLL_MODE_SHOW_ALWAYS
-	var vb := _scroll.get_v_scroll_bar()
-	vb.custom_minimum_size.x = 36
-	vb.add_theme_stylebox_override("scroll", _sb(C_WELL, 18))
-	vb.add_theme_stylebox_override("scroll_focus", _sb(C_WELL, 18))
-	vb.add_theme_stylebox_override("grabber", _sb(C_ACCENT, 18))
-	vb.add_theme_stylebox_override("grabber_highlight", _sb(C_TEXT, 18))
-	vb.add_theme_stylebox_override("grabber_pressed", _sb(C_TEXT, 18))
-	list.add_child(_scroll)
+	_scroll.get_v_scroll_bar().custom_minimum_size.x = T.SP_6 # the engine's bar node has no theme item for its width
+	lv.add_child(_scroll)
+	var inset := MarginContainer.new() # air between the rows and the scroll bar
+	inset.theme_type_variation = "ListInset"
+	inset.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_scroll.add_child(inset)
 	_rows = VBoxContainer.new()
 	_rows.name = "QueueRows"
-	_rows.add_theme_constant_override("separation", 8)
+	_rows.theme_type_variation = "TightVBox"
 	_rows.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	_scroll.add_child(_rows)
-	_empty = _label("Nothing queued. Paste or type a link below.", 40, C_DIM, HORIZONTAL_ALIGNMENT_CENTER)
-	_empty.position = Vector2(300, 330)
-	_empty.size = Vector2(1400, 120)
-	_empty.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	inset.add_child(_rows)
+	_empty = _text("Nothing queued. Paste or type a link below.", "Hint", HORIZONTAL_ALIGNMENT_CENTER)
+	_empty.custom_minimum_size.y = 4 * T.H_ROW
 	_empty.clip_text = false
-	list.add_child(_empty)
+	_rows.add_child(_empty)
 	_c["empty"] = _empty
 
-	# ---- the bar ----
-	var bar := Panel.new()
+	# ---- the bar
+	var bar := PanelContainer.new()
 	bar.name = "Bar"
-	bar.position = BAR_RECT.position
-	bar.size = BAR_RECT.size
-	bar.add_theme_stylebox_override("panel", _sb(C_BODY, 30))
-	add_child(bar)
+	bar.theme_type_variation = "BarPanel"
+	layout.add_child(bar)
 	_c["bar"] = bar
-	ic = _icon("prev", "prev", Rect2(30, 20, 70, 70))
-	ic.pressed.connect(_on_prev)
-	bar.add_child(ic)
-	ic = _icon("play", "play", Rect2(110, 20, 70, 70), C_ACCENT)
-	ic.pressed.connect(_on_play_pause)
-	bar.add_child(ic)
-	ic = _icon("next", "next", Rect2(190, 20, 100, 70))
-	ic.pressed.connect(_on_next)
-	bar.add_child(ic)
-	var badge := _label("", 24, C_WELL_DEEP, HORIZONTAL_ALIGNMENT_CENTER)
+	var bv := VBoxContainer.new()
+	bv.theme_type_variation = "TightVBox"
+	bar.add_child(bv)
+	var brow := HBoxContainer.new()
+	brow.name = "BarRow"
+	bv.add_child(brow)
+	brow.add_child(_icon("prev", "prev"))
+	brow.add_child(_icon("play", "play", C_ACCENT))
+	var nx := _icon("next", "next", C_TEXT, false, T.H_BUTTON + T.SP_4)
+	brow.add_child(nx)
+	var badge := _text("", "Badge", HORIZONTAL_ALIGNMENT_CENTER)
 	badge.name = "NextCount"
-	badge.position = Vector2(252, 14)
-	badge.size = Vector2(40, 34)
-	badge.add_theme_stylebox_override("normal", _sb(C_TEXT, 8))
 	badge.visible = false
-	bar.add_child(badge)
+	badge.set_anchors_preset(Control.PRESET_TOP_RIGHT) # a corner badge over the button: anchored, not laid out
+	badge.grow_horizontal = Control.GROW_DIRECTION_BEGIN
+	nx.add_child(badge)
 	_c["next_count"] = badge
+	_c.prev.pressed.connect(_on_prev)
+	_c.play.pressed.connect(_on_play_pause)
+	nx.pressed.connect(_on_next)
 
-	# the URL / status / time well
-	var well := Panel.new()
+	# the URL / status / time well: the field fills it, the texts are laid over it
+	var well := PanelContainer.new()
 	well.name = "UrlWell"
-	well.position = Vector2(310, 20)
-	well.size = Vector2(1070, 70)
-	well.add_theme_stylebox_override("panel", _sb(C_WELL, 16))
-	well.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	bar.add_child(well)
+	well.theme_type_variation = "WellPanel"
+	well.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	well.custom_minimum_size.y = T.H_FIELD
+	brow.add_child(well)
+	_c["well"] = well
 	_url = LineEdit.new()
 	_url.name = "UrlInput"
-	_url.position = Vector2(310, 20)
-	_url.size = Vector2(1070, 70)
+	_url.theme_type_variation = "FieldIdle"
 	_url.placeholder_text = "Paste or type a link…"
-	_url.add_theme_font_size_override("font_size", 28)
-	_url.add_theme_color_override("font_color", C_ACCENT)
-	_url.add_theme_color_override("font_placeholder_color", C_DIM)
-	_url.add_theme_color_override("caret_color", C_TEXT)
-	for s in ["normal", "focus", "read_only"]:
-		_url.add_theme_stylebox_override(s, _sb(Color(0, 0, 0, 0), 16))
-	var pad := _url.get_theme_stylebox("normal") as StyleBoxFlat
-	for s in ["normal", "focus", "read_only"]:
-		var sb: StyleBoxFlat = _url.get_theme_stylebox(s)
-		sb.content_margin_left = 24
-		sb.content_margin_right = 24
-	_url.add_theme_stylebox_override("focus", _sb(Color(1, 1, 1, 0.06), 16, C_ACCENT, 3))
 	_url.clip_contents = true
 	_url.text_changed.connect(func(_t): _dirty = true)
 	_url.text_submitted.connect(_on_url_submitted)
 	_url.gui_input.connect(_url_gui_input)
-	bar.add_child(_url)
+	well.add_child(_url)
 	_c["url"] = _url
-	_status = _label("", 32, C_ACCENT, HORIZONTAL_ALIGNMENT_CENTER)
-	_status.position = Vector2(330, 20)
-	_status.size = Vector2(1030, 70)
-	bar.add_child(_status)
-	_title = _label("", 34, C_TEXT)
-	_title.position = Vector2(330, 20)
-	_title.size = Vector2(640, 70)
-	bar.add_child(_title)
-	_time = _label("", 34, C_TEXT, HORIZONTAL_ALIGNMENT_RIGHT)
-	_time.position = Vector2(990, 20)
-	_time.size = Vector2(370, 70)
-	bar.add_child(_time)
+	var over := MarginContainer.new()
+	over.theme_type_variation = "WellInset"
+	over.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	well.add_child(over)
+	var orow := HBoxContainer.new()
+	orow.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	over.add_child(orow)
+	_status = _text("", "Status", HORIZONTAL_ALIGNMENT_CENTER)
+	_status.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	orow.add_child(_status)
+	_title = _text("", "Title")
+	_title.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	orow.add_child(_title)
+	_time = _text("", "TimeText", HORIZONTAL_ALIGNMENT_RIGHT)
+	orow.add_child(_time)
 	_c["status"] = _status
 	_c["title"] = _title
 	_c["time"] = _time
 
-	ic = _icon("mute", "vol", Rect2(1410, 20, 70, 70), C_ACCENT)
-	ic.pressed.connect(_on_mute)
-	bar.add_child(ic)
+	brow.add_child(_icon("mute", "vol", C_ACCENT))
+	_c.mute.pressed.connect(_on_mute)
 	_vol = Bar.new()
 	_vol.name = "Volume"
 	_vol.kind = "volume"
-	_vol.position = Vector2(1490, 20)
-	_vol.size = Vector2(470, 70)
+	_vol.custom_minimum_size = Vector2(5 * T.H_BUTTON, T.H_BUTTON)
+	_vol.size_flags_vertical = Control.SIZE_SHRINK_CENTER
 	_vol.value = _vol_pct / 100.0
 	_vol.scrubbed.connect(_on_volume)
-	bar.add_child(_vol)
+	brow.add_child(_vol)
 	_c["volume"] = _vol
 	_seek = Bar.new()
 	_seek.name = "Seek"
 	_seek.kind = "seek"
-	_seek.position = Vector2(20, 100)
-	_seek.size = Vector2(1960, 44)
+	_seek.custom_minimum_size.y = T.H_SEEK
 	_seek.enabled = false
 	_seek.scrubbed.connect(_on_seek)
-	bar.add_child(_seek)
+	bv.add_child(_seek)
 	_c["seek"] = _seek
 
-	# ---- the confirm popup over the URL well ----
-	_popup = Panel.new()
+	# ---- the confirm popup: floats over the queue above the well (placed in _place_popup, not laid out)
+	_popup = PanelContainer.new()
 	_popup.name = "UrlPopup"
-	_popup.position = Vector2(310, 770)
-	_popup.size = Vector2(1070, 150)
-	_popup.add_theme_stylebox_override("panel", _sb(C_BODY, 30))
+	_popup.theme_type_variation = "PopupPanel"
 	_popup.visible = false
 	add_child(_popup)
 	_c["popup"] = _popup
-	var cap := _label("", 26, C_DIM, HORIZONTAL_ALIGNMENT_LEFT)
-	cap.position = Vector2(30, 6)
-	cap.size = Vector2(900, 36)
-	_popup.add_child(cap)
+	var pv := VBoxContainer.new()
+	pv.theme_type_variation = "TightVBox"
+	_popup.add_child(pv)
+	var cap := _text("", "Caption")
+	pv.add_child(cap)
 	_c["popup_caption"] = cap
-	var defs := [["popup_play", "play", "Play now", 30.0], ["popup_next", "playnext", "Play next", 300.0], ["popup_add", "enqueue", "Add to queue", 570.0]]
+	var prow := HBoxContainer.new()
+	pv.add_child(prow)
+	var defs := [["popup_play", "play", "Play now"], ["popup_next", "playnext", "Play next"], ["popup_add", "enqueue", "Add to queue"]]
 	for d in defs:
 		var b := Button.new()
 		b.name = d[0]
 		b.text = d[2]
-		b.position = Vector2(d[3], 46)
-		b.size = Vector2(250, 84)
+		b.theme_type_variation = "Choice"
 		b.focus_mode = Control.FOCUS_NONE
 		b.alignment = HORIZONTAL_ALIGNMENT_LEFT
-		b.add_theme_font_size_override("font_size", 28)
-		b.add_theme_color_override("font_color", C_WELL_DEEP)
-		b.add_theme_color_override("font_hover_color", C_WELL_DEEP)
-		b.add_theme_color_override("font_pressed_color", C_WELL_DEEP)
-		b.add_theme_stylebox_override("normal", _pad(_sb(C_ACCENT, 18), 84))
-		b.add_theme_stylebox_override("hover", _pad(_sb(Color("b4f0f2"), 18), 84))
-		b.add_theme_stylebox_override("pressed", _pad(_sb(Color("5fc4c8"), 18), 84))
-		b.add_theme_stylebox_override("focus", StyleBoxEmpty.new())
-		var gl := Icon.new()
+		b.custom_minimum_size.y = T.H_BUTTON
+		var gl := Icon.new() # the glyph sits in the button's left padding
 		gl.kind = d[1]
 		gl.tone = C_WELL_DEEP
-		gl.position = Vector2(14, 12)
-		gl.size = Vector2(60, 60)
+		gl.custom_minimum_size = Vector2(T.H_BUTTON - T.SP_4, T.H_BUTTON)
 		gl.mouse_filter = Control.MOUSE_FILTER_IGNORE
 		b.add_child(gl)
-		_popup.add_child(b)
+		prow.add_child(b)
 		_c[d[0]] = b
+	prow.add_child(_spacer())
+	prow.add_child(_icon("popup_close", "close"))
 	_c["popup_play"].pressed.connect(func(): _commit(0))
 	_c["popup_next"].pressed.connect(func(): _commit(1))
 	_c["popup_add"].pressed.connect(func(): _commit(2))
-	ic = _icon("popup_close", "close", Rect2(1010 - 50, 6, 70, 70), C_TEXT)
-	ic.pressed.connect(_clear_url)
-	_popup.add_child(ic)
+	_c["popup_close"].pressed.connect(_clear_url)
+
+
+## The popup stands just above the well, its left edge on the well's (the one place a position is computed).
+func _place_popup() -> void:
+	if _popup == null or not _popup.visible:
+		return
+	var w: Control = _c["well"]
+	var r := w.get_global_rect()
+	var mine := get_global_rect()
+	_popup.size = _popup.get_combined_minimum_size()
+	_popup.position = Vector2(r.position.x - mine.position.x, r.position.y - mine.position.y - T.SP_4 - _popup.size.y)
 
 
 func ctl(id: String) -> Control:
@@ -612,6 +579,7 @@ func _play_index(i: int) -> void:
 
 
 func _start(url: String) -> void:
+	starts += 1
 	_loaded_url = url
 	_loaded_at = Time.get_ticks_msec()
 	_loaded_token = -1
@@ -724,8 +692,9 @@ func _rebuild_rows() -> void:
 		return
 	var keep := _scroll.scroll_vertical
 	for c in _rows.get_children():
-		_rows.remove_child(c)
-		c.queue_free()
+		if c != _empty:
+			_rows.remove_child(c)
+			c.queue_free()
 	var n: int = playlist.size()
 	_empty.visible = n == 0
 	for i in n:
@@ -734,54 +703,42 @@ func _rebuild_rows() -> void:
 	_scroll.set_deferred("scroll_vertical", keep)
 
 
+## One queue row: the title pill (a Button whose look is its role: Row, RowCurrent or RowPlayed) and the per-entry buttons
+## at the right edge, in one HBox.
 func _make_row(i: int) -> Control:
 	var e: Dictionary = playlist.entries[i]
 	var playing: bool = i == playlist.current
 	var played: bool = playlist.current >= 0 and i < playlist.current
-	var row := Control.new()
+	var row := HBoxContainer.new()
 	row.name = "Row%d" % i
-	row.custom_minimum_size = Vector2(0, ROW_H)
-	row.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	var RW := 1900.0 # the row's width: the scroll area less its bar
-	var BTN := 88.0
-	var GAP := 8.0
-	var bx := RW - (4.0 * BTN + 3.0 * GAP)
 	var main := Button.new()
 	main.name = "RowMain"
+	main.theme_type_variation = "RowCurrent" if playing else ("RowPlayed" if played else "Row")
 	main.focus_mode = Control.FOCUS_NONE
 	main.alignment = HORIZONTAL_ALIGNMENT_LEFT
 	main.clip_text = true
 	main.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	main.text = "%s%d    %s" % ["▶ " if playing else "", i + 1, Playlist.title_for(e.url, e.title)]
-	main.add_theme_font_size_override("font_size", FONT)
-	var tc := C_TEXT if playing else (C_DIM if played else C_ACCENT)
-	for s in ["font_color", "font_hover_color", "font_pressed_color", "font_focus_color"]:
-		main.add_theme_color_override(s, tc)
-	var base := Color(0.53, 0.89, 0.9, 0.26) if playing else C_WELL
-	main.add_theme_stylebox_override("normal", _pad(_sb(base, 55, C_ACCENT if playing else Color(0, 0, 0, 0), 4 if playing else 0), 36))
-	main.add_theme_stylebox_override("hover", _pad(_sb(base.lightened(0.18), 55, C_ACCENT if playing else Color(0, 0, 0, 0), 4 if playing else 0), 36))
-	main.add_theme_stylebox_override("pressed", _pad(_sb(base.lightened(0.3), 55), 36))
-	main.add_theme_stylebox_override("focus", StyleBoxEmpty.new())
-	main.position = Vector2(0, 0)
-	main.size = Vector2(bx - 16.0, ROW_H)
+	main.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	main.custom_minimum_size.y = T.H_ROW
 	main.set_meta("index", i)
 	main.pressed.connect(func(): _play_index(_index_of(e.id)))
 	row.add_child(main)
 	_c["row%d" % i] = main
-	var cp := _icon("copy%d" % i, "copy", Rect2(bx, 11, BTN, BTN), C_TEXT, true)
+	var cp := _icon("copy%d" % i, "copy", C_TEXT, true)
 	cp.pressed.connect(func():
 		DisplayServer.clipboard_set(e.url)
 		_say("Link copied."))
 	row.add_child(cp)
-	var up := _icon("up%d" % i, "up", Rect2(bx + (BTN + GAP), 11, BTN, BTN), C_TEXT, true)
+	var up := _icon("up%d" % i, "up", C_TEXT, true)
 	up.disabled = i == 0
 	up.pressed.connect(func(): playlist.move(_index_of(e.id), -1))
 	row.add_child(up)
-	var dn := _icon("down%d" % i, "down", Rect2(bx + 2.0 * (BTN + GAP), 11, BTN, BTN), C_TEXT, true)
+	var dn := _icon("down%d" % i, "down", C_TEXT, true)
 	dn.disabled = i == playlist.size() - 1
 	dn.pressed.connect(func(): playlist.move(_index_of(e.id), 1))
 	row.add_child(dn)
-	var del := _icon("del%d" % i, "close", Rect2(bx + 3.0 * (BTN + GAP), 11, BTN, BTN), C_TEXT, true)
+	var del := _icon("del%d" % i, "close", C_TEXT, true)
 	del.pressed.connect(func(): playlist.remove(_index_of(e.id)))
 	row.add_child(del)
 	return row
@@ -808,6 +765,7 @@ func _process(_dt: float) -> void:
 	_adopt_token()
 	_detach_if_taken_over()
 	refresh()
+	_place_popup()
 
 
 ## Somebody else loaded something into the room: this queue no longer holds the playing entry.
@@ -846,7 +804,7 @@ func refresh() -> void:
 		mode = "loading"
 	elif rs == "error":
 		mode = "error"
-	elif dur <= 0.0:
+	elif dur <= 0.0 or Playlist.is_live_url(src):
 		mode = "live"
 	elif rs == "ended":
 		mode = "ended"
@@ -892,29 +850,29 @@ func refresh() -> void:
 	if mode in ["playing", "paused", "buffering", "ended", "live"] and not msg_on:
 		var cur := _current_title(src)
 		_title.text = cur
-		_title.add_theme_color_override("font_color", C_TEXT if mode != "paused" else C_DIM)
+		_title.theme_type_variation = "TitleDim" if mode == "paused" else "Title"
 		_title.visible = true
 		_time.visible = true
 		if mode == "live":
 			_time.text = "LIVE"
-			_time.add_theme_color_override("font_color", C_ERR)
+			_time.theme_type_variation = "TimeLive"
 		else:
 			_time.text = "%s | %s" % [fmt_time(pos), fmt_time(dur)]
-			_time.add_theme_color_override("font_color", C_TEXT)
+			_time.theme_type_variation = "TimeText"
 			if mode == "buffering":
 				_time.text = "Buffering… " + _time.text
 			elif mode == "ended":
 				_time.text = "Ended | " + fmt_time(dur)
 	else:
 		_status.text = ptxt
-		_status.add_theme_color_override("font_color", tone)
+		_status.theme_type_variation = "StatusErr" if tone == C_ERR else "Status"
 		_status.visible = not typing
 	# --- when typing the well shows the field, nothing over it
 	if typing:
 		_title.visible = false
 		_time.visible = false
 		_status.visible = false
-	_url.add_theme_color_override("font_color", C_ACCENT if typing else Color(0, 0, 0, 0))
+	_url.theme_type_variation = "Field" if typing else "FieldIdle" # idle: the text is drawn by the title/status labels, not the field
 	_url.placeholder_text = "" if _title.visible else "Paste or type a link…" # the title sits over the field's well
 	# --- buttons
 	var play: Icon = _c.play
@@ -928,7 +886,7 @@ func refresh() -> void:
 	var pend: int = playlist.pending_count()
 	badge.visible = pend > 0
 	badge.text = str(mini(pend, 99))
-	var seekable: bool = mode in ["playing", "paused", "buffering"] and dur > 0.0
+	var seekable: bool = mode in ["playing", "paused", "buffering"] and dur > 0.0 and not Playlist.is_live_url(src)
 	_seek.enabled = seekable
 	if mode == "loading":
 		_seek.set_value_external(1.0)

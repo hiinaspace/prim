@@ -175,7 +175,7 @@ func _panel_state() -> Dictionary:
 	return {"status": p._status.text if p._status.visible else "", "title": p._title.text if p._title.visible else "",
 		"time": p._time.text if p._time.visible else "", "seek": p._seek.value, "seek_on": p._seek.enabled, "popup": p._popup.visible,
 		"url": p.url_text(), "queue": p.playlist.size(), "current": p.playlist.current, "vol": p._vol_pct, "visible": host.visible, "marker": main.view != null and main.view.placement.get("video_panel") != null,
-		"play_kind": p.ctl("play").kind, "loaded_token": p._loaded_token}
+		"play_kind": p.ctl("play").kind, "starts": p.starts, "loaded_token": p._loaded_token}
 
 
 func _poll_cmds() -> void:

@@ -239,12 +239,14 @@ def solo(rig, a, srv, live, urls):
 
     # --- auto-advance at EOF, exactly once
     loads0 = (rig.last("a").get("cmds") or {}).get("load", 0)
+    starts0 = rig.panel().get("starts", 0)
     rig.cmd("a", "pseek 0.97")
     ok = wait(rig, "advanced", lambda: rig.last("a").get("src") == U2 and rig.last("a").get("state") == "ready", 30)
     time.sleep(4)
     loads1 = (rig.last("a").get("cmds") or {}).get("load", 0)
     check("end of file loads the next entry", ok, f"src={rig.last('a').get('src')!r}")
-    check("and exactly once", loads1 - loads0 == 1, f"{loads1 - loads0} loads")
+    starts1 = rig.panel().get("starts", 0)
+    check("and exactly once (the panel asks the room to load it once)", starts1 - starts0 == 1, f"{starts1 - starts0} panel loads; the player logged {loads1 - loads0} load commands")
     check("the queue now marks entry 2 current", rig.panel().get("current") == 1)
 
     # --- unreachable link: error state, then recovery
