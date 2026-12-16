@@ -30,7 +30,7 @@ def main():
     ap.add_argument("--eval", required=True)
     ap.add_argument("--corpus", default=str(common.CORPUS))
     ap.add_argument("--out", default=str(common.DEFAULT_CACHE / "matrix"))
-    ap.add_argument("--clips", default="")
+    ap.add_argument("--clips", default="", help="comma list of substrings of clip ids; empty = all")
     ap.add_argument("--conds", default="", help="comma list of substrings; empty = all")
     ap.add_argument("--ref", action="store_true", help="also run the Basis reference on each cell")
     ap.add_argument("--chunk", type=int, default=0, help="push chunk size in samples (0 = 10 ms)")
@@ -42,7 +42,7 @@ def main():
     noise = {p.stem: common.sf.read(str(p), dtype="float32")[0] for p in sorted(corpus.glob("demand-*.wav"))}
     streaming = ref_runner.Streaming(common.ROOT / "native/viseme-model/model.onnx") if a.ref else None
     wanted = [s for s in a.conds.split(",") if s]
-    clips = [c["id"] for c in common.spec()["clips"] if a.clips in c["id"]]
+    clips = [c["id"] for c in common.spec()["clips"] if not a.clips or any(t in c["id"] for t in a.clips.split(","))]
     rows = open(out / "results.jsonl", "w")
     with tempfile.TemporaryDirectory(dir=out) as tmp:
         for cid in clips:
