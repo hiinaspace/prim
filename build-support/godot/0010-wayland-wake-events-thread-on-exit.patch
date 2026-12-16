@@ -1,0 +1,147 @@
+Fix wayland event thread hanging on exit
+
+Upstream: godotengine/godot pull request #123946 ("Fix wayland event thread hanging on exit"), commit 7e3751fceacf014954faff395b32879ba59c1d98,
+author Jason Stenftenagel (GitHub: stenja). Fixes issue #123059. The diff below is the pull request's, unchanged. As of 2026-12-15 the pull
+request is open and unmerged (not in 4.8-stable or master); it applies to 4.7.2-stable and to 4.8-stable. Drop this patch when Prim moves to an
+engine that has the fix.
+
+Why Prim carries it: closing the window on Wayland sometimes leaves the process running. The main thread sits in
+DisplayServerWayland::~DisplayServerWayland -> WaylandThread::destroy -> Thread::wait_to_finish, joining the "Wayland Events" thread, which sits in
+poll(-1) in WaylandThread::_poll_events_thread: the wl_display_roundtrip that destroy() used to wake it is not guaranteed to produce an event on that
+thread's poll, so the thread never sees thread_done. (Prim's stacks: an idle compositor, software rendering, 5 of 30 quits.)
+
+What it does (upstream's commit message): "The call to wl_display_roundtrip meant to wake up the event thread is not guaranteed to generate a poll
+event and wake it up. This commit adds a wakeup pipe `destroy` can use to ensure the event thread wakes up and sees the thread_done signal."
+The thread now polls the display fd and a wakeup pipe; destroy() sets thread_done, writes one byte to the pipe, joins, then closes the pipe. It also
+drops the racy wl_display_roundtrip in destroy (the thread did not hold the data mutex there; the roundtrip later in destroy(), after the join, stays)
+and fixes two `revents | POLLIN` tests (always true) to `revents & POLLIN`. Linux/BSD Wayland only; no other platform's code is touched, so the
+Windows build applies it to the source tree but compiles none of it.
+Applies on top of 0001-0009 (touches only platform/linuxbsd/wayland).
+
+diff --git a/platform/linuxbsd/wayland/wayland_thread.cpp b/platform/linuxbsd/wayland/wayland_thread.cpp
+index 3ad1c48df840..76d75cc64e12 100644
+--- a/platform/linuxbsd/wayland/wayland_thread.cpp
++++ b/platform/linuxbsd/wayland/wayland_thread.cpp
+@@ -51,6 +51,8 @@
+ #include <sys/mman.h>
+ #include <unistd.h>
+ 
++#include <cstring>
++
+ // Fix the wl_array_for_each macro to work with C++. This is based on the
+ // original from `wayland-util.h` in the Wayland client library.
+ #undef wl_array_for_each
+@@ -3812,9 +3814,10 @@ void WaylandThread::_poll_events_thread(void *p_data) {
+ 	ERR_FAIL_NULL(data);
+ 	ERR_FAIL_NULL(data->wl_display);
+ 
+-	struct pollfd poll_fd = {};
+-	poll_fd.fd = wl_display_get_fd(data->wl_display);
+-	poll_fd.events = POLLIN;
++	struct pollfd poll_fds[2] = {
++		{ wl_display_get_fd(data->wl_display), POLLIN, 0 },
++		{ data->wakeup_fd, POLLIN, 0 },
++	};
+ 
+ 	while (true) {
+ 		// Empty the event queue while it's full.
+@@ -3844,15 +3847,16 @@ void WaylandThread::_poll_events_thread(void *p_data) {
+ 
+ 		wl_display_flush(data->wl_display);
+ 
+-		// Wait for the event file descriptor to have new data.
+-		poll(&poll_fd, 1, -1);
++		// Wait for the event file descriptor to have new data, or for `destroy()` to
++		// wake us up
++		poll(poll_fds, 2, -1);
+ 
+ 		if (data->thread_done.is_set()) {
+ 			wl_display_cancel_read(data->wl_display);
+ 			break;
+ 		}
+ 
+-		if (poll_fd.revents | POLLIN) {
++		if (poll_fds[0].revents & POLLIN) {
+ 			// Load the queues with fresh new data.
+ 			wl_display_read_events(data->wl_display);
+ 		} else {
+@@ -3860,6 +3864,11 @@ void WaylandThread::_poll_events_thread(void *p_data) {
+ 			wl_display_cancel_read(data->wl_display);
+ 		}
+ 
++		if (poll_fds[1].revents & POLLIN) {
++			uint8_t wake_up = 0;
++			[[maybe_unused]] ssize_t result = read(data->wakeup_fd, &wake_up, sizeof(wake_up));
++		}
++
+ 		// The docs advise to redispatch unconditionally and it looks like that if we
+ 		// don't do this we can't catch protocol errors, which is bad.
+ 		MutexLock mutex_lock(data->mutex);
+@@ -5677,6 +5686,12 @@ Error WaylandThread::init() {
+ 	// Update the cursor.
+ 	cursor_set_shape(DisplayServerEnums::CURSOR_ARROW);
+ 
++	// Create the wakeup pipe used by `destroy()` to reliably unblock the event thread
++	if (pipe2(wakeup_pipe, O_NONBLOCK) == -1) {
++		ERR_FAIL_V_MSG(ERR_CANT_CREATE, vformat("Can't create the Wayland events thread wakeup pipe: %s", strerror(errno)));
++	}
++	thread_data.wakeup_fd = wakeup_pipe[0];
++
+ 	events_thread.start(_poll_events_thread, &thread_data);
+ 
+ 	initialized = true;
+@@ -6095,7 +6110,7 @@ int WaylandThread::wait_events(int p_timeout_ms) {
+ 	// Wait for the event file descriptor to have new data.
+ 	poll(&poll_fd, 1, p_timeout_ms);
+ 
+-	if (poll_fd.revents | POLLIN) {
++	if (poll_fd.revents & POLLIN) {
+ 		// Load the queues with fresh new data.
+ 		wl_display_read_events(wl_display);
+ 	} else {
+@@ -6277,11 +6292,22 @@ void WaylandThread::destroy() {
+ 	if (wl_display && events_thread.is_started()) {
+ 		thread_data.thread_done.set();
+ 
+-		// By sending a roundtrip message we're unblocking the polling thread so that
+-		// it can realize that it's done and also handle every event that's left.
+-		wl_display_roundtrip(wl_display);
++		// Ensure the polling thread wakes up to see thread_done
++		if (wakeup_pipe[1] != -1) {
++			uint8_t wake_up = 1;
++			[[maybe_unused]] ssize_t result = write(wakeup_pipe[1], &wake_up, sizeof(wake_up));
++		}
+ 
+ 		events_thread.wait_to_finish();
++
++		if (wakeup_pipe[0] != -1) {
++			close(wakeup_pipe[0]);
++			wakeup_pipe[0] = -1;
++		}
++		if (wakeup_pipe[1] != -1) {
++			close(wakeup_pipe[1]);
++			wakeup_pipe[1] = -1;
++		}
+ 	}
+ 
+ 	if (!windows.is_empty()) {
+diff --git a/platform/linuxbsd/wayland/wayland_thread.h b/platform/linuxbsd/wayland/wayland_thread.h
+index 25f8e6777799..efe8504bacec 100644
+--- a/platform/linuxbsd/wayland/wayland_thread.h
++++ b/platform/linuxbsd/wayland/wayland_thread.h
+@@ -658,6 +658,7 @@ class WaylandThread {
+ 		Mutex mutex;
+ 
+ 		struct wl_display *wl_display = nullptr;
++		int wakeup_fd = -1;
+ 	};
+ 
+ 	// FIXME: Is this the right thing to do?
+@@ -665,6 +666,7 @@ class WaylandThread {
+ 
+ 	Thread events_thread;
+ 	ThreadData thread_data;
++	int wakeup_pipe[2] = { -1, -1 };
+ 
+ 	HashMap<DisplayServerEnums::WindowID, WindowState> windows;
+ 

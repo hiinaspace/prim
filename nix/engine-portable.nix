@@ -5,7 +5,7 @@
 # libgcc inside the binary). All other libraries are the copies Godot vendors (builtin_*). The result
 # needs only the glibc family of the host, at 2.34 or newer, and carries no store path.
 #
-# Same nine patches as default.nix, same Godot source as nixpkgs' godot_4 (4.7.2-stable), same
+# Same ten patches as default.nix, same Godot source as nixpkgs' godot_4 (4.7.2-stable), same
 # options otherwise (production, editor target, single precision, no debug symbols).
 { pkgs, sdk, extraFlags ? [ ] }:
 let
@@ -35,6 +35,7 @@ in pkgs.stdenvNoCC.mkDerivation {
     ../build-support/godot/0007-steamvr-vulkan-interop.patch
     ../build-support/godot/0008-camera-override-projection.patch
     ../build-support/godot/0009-frame-views-located.patch
+    ../build-support/godot/0010-wayland-wake-events-thread-on-exit.patch
   ];
   nativeBuildInputs = with pkgs; [ scons python3 pkg-config perl wayland-scanner ];
   sconsFlags = flags ++ extraFlags;
