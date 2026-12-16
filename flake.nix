@@ -86,7 +86,9 @@
         dbus.out nss_wrapper
         # The picture runs (tools/test-fit-shots.py, a windowed client in a private headless sway with
         # lavapipe, no GPU) and the libraries a portable engine dlopens; also in the cc-job pod image.
-        sway mesa fontconfig dejavu_fonts vulkan-loader wayland libxkbcommon alsa-lib udev ];
+        sway mesa fontconfig dejavu_fonts vulkan-loader wayland libxkbcommon alsa-lib udev
+        # Backtraces of an engine that will not quit (tools/test-quit-hang.py).
+        gdb ];
       buildInputs = with pkgs; [ opus openssl alsa-lib ];
       # Read by `cc-job run --flake` (the pod image carries no shellHook or env of the shell).
       passthru.ccJobEnv = {

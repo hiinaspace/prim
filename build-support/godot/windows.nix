@@ -26,6 +26,7 @@ in pkgs.stdenv.mkDerivation {
     ./0007-steamvr-vulkan-interop.patch
     ./0008-camera-override-projection.patch
     ./0009-frame-views-located.patch
+    ./0010-wayland-wake-events-thread-on-exit.patch
   ];
   nativeBuildInputs = [ pkgs.scons pkgs.pkg-config pkgs.python3 cc ];
   strictDeps = true;
