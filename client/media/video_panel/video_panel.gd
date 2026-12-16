@@ -267,6 +267,11 @@ func _sb(color: Color, radius: int, border := Color(0, 0, 0, 0), bw := 0) -> Sty
 	return s
 
 
+func _pad(sb: StyleBoxFlat, left: float) -> StyleBoxFlat:
+	sb.content_margin_left = left
+	return sb
+
+
 func _label(txt: String, size_px: int, color := C_TEXT, align := HORIZONTAL_ALIGNMENT_LEFT) -> Label:
 	var l := Label.new()
 	l.text = txt
@@ -466,7 +471,7 @@ func _build() -> void:
 	for d in defs:
 		var b := Button.new()
 		b.name = d[0]
-		b.text = "      " + d[2]
+		b.text = d[2]
 		b.position = Vector2(d[3], 46)
 		b.size = Vector2(250, 84)
 		b.focus_mode = Control.FOCUS_NONE
@@ -475,9 +480,9 @@ func _build() -> void:
 		b.add_theme_color_override("font_color", C_WELL_DEEP)
 		b.add_theme_color_override("font_hover_color", C_WELL_DEEP)
 		b.add_theme_color_override("font_pressed_color", C_WELL_DEEP)
-		b.add_theme_stylebox_override("normal", _sb(C_ACCENT, 18))
-		b.add_theme_stylebox_override("hover", _sb(Color("b4f0f2"), 18))
-		b.add_theme_stylebox_override("pressed", _sb(Color("5fc4c8"), 18))
+		b.add_theme_stylebox_override("normal", _pad(_sb(C_ACCENT, 18), 84))
+		b.add_theme_stylebox_override("hover", _pad(_sb(Color("b4f0f2"), 18), 84))
+		b.add_theme_stylebox_override("pressed", _pad(_sb(Color("5fc4c8"), 18), 84))
 		b.add_theme_stylebox_override("focus", StyleBoxEmpty.new())
 		var gl := Icon.new()
 		gl.kind = d[1]
@@ -726,21 +731,21 @@ func _make_row(i: int) -> Control:
 	main.add_theme_stylebox_override("pressed", _sb(base.lightened(0.3), 22))
 	main.add_theme_stylebox_override("focus", StyleBoxEmpty.new())
 	main.position = Vector2(0, 0)
-	main.size = Vector2(640, ROW_H)
+	main.size = Vector2(590, ROW_H)
 	main.set_meta("index", i)
 	main.pressed.connect(func(): _play_index(_index_of(e.id)))
 	row.add_child(main)
 	_c["row%d" % i] = main
-	var x := 650.0
-	var up := _icon("up%d" % i, "up", Rect2(x, 8, 84, 84), C_TEXT, true)
+	var x := 600.0
+	var up := _icon("up%d" % i, "up", Rect2(x, 10, 80, 80), C_TEXT, true)
 	up.disabled = i == 0
 	up.pressed.connect(func(): playlist.move(_index_of(e.id), -1))
 	row.add_child(up)
-	var dn := _icon("down%d" % i, "down", Rect2(x + 92, 8, 84, 84), C_TEXT, true)
+	var dn := _icon("down%d" % i, "down", Rect2(x + 88, 10, 80, 80), C_TEXT, true)
 	dn.disabled = i == playlist.size() - 1
 	dn.pressed.connect(func(): playlist.move(_index_of(e.id), 1))
 	row.add_child(dn)
-	var del := _icon("del%d" % i, "close", Rect2(x + 184, 8, 84, 84), C_TEXT, true)
+	var del := _icon("del%d" % i, "close", Rect2(x + 176, 10, 80, 80), C_TEXT, true)
 	del.pressed.connect(func(): playlist.remove(_index_of(e.id)))
 	row.add_child(del)
 	return row
@@ -869,6 +874,7 @@ func refresh() -> void:
 		_time.visible = false
 		_status.visible = false
 	_url.add_theme_color_override("font_color", C_ACCENT if typing else Color(0, 0, 0, 0))
+	_url.placeholder_text = "" if _title.visible else "Paste or type a link…" # the title sits over the field's well
 	# --- buttons
 	var play: Icon = _c.play
 	var can_play: bool = avail and (src != "" and rs != "loading" and rs != "error" and mode != "live" or playlist.size() > 0 and src == "")
