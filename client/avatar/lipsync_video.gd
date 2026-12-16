@@ -98,7 +98,7 @@ func _run() -> void:
 	var head: Vector3 = bone.call("Head")
 	var neck: Vector3 = bone.call("Neck")
 	var chest: Vector3 = bone.call("UpperChest") if sk.find_bone("UpperChest") >= 0 else bone.call("Chest")
-	var top := head.y * float(args.get("top", "1.16")) # the head bone's height scaled: hair bows and ears stay out of the measure
+	var top := head.y * float(args.get("top", "1.28")) # the head bone's height scaled: hair bows and ears stay out of the measure
 	var bottom := chest.y - 0.02
 	var mid := Vector3(head.x, (top + bottom) * 0.5, head.z + (head.y - neck.y) * 0.3)
 	var span := top - bottom
@@ -108,11 +108,11 @@ func _run() -> void:
 	cam.look_at(mid, Vector3.UP)
 	var label := Label.new()
 	label.text = str(args.get("caption", ""))
-	label.add_theme_font_size_override("font_size", 26)
+	label.add_theme_font_size_override("font_size", 24)
 	label.add_theme_color_override("font_color", Color(1, 1, 1))
 	label.add_theme_color_override("font_outline_color", Color(0, 0, 0))
 	label.add_theme_constant_override("outline_size", 6)
-	label.position = Vector2(24, 20)
+	label.position = Vector2(450, 24)
 	var layer := CanvasLayer.new()
 	layer.add_child(label)
 	root.add_child(layer)
