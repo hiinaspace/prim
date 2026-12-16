@@ -305,7 +305,8 @@ def pair(rig, a, srv, urls):
     rig.cmd("a", "ptext " + U2)
     time.sleep(0.5)
     rig.cmd("a", "pclick popup_add")
-    for u in (U1, U2):
+    U3 = U1.replace("v=1", "v=3") # B's queue differs from A's: only the starter's next entry may win
+    for u in (U1, U3):
         rig.cmd("b", "ptext " + u)
         time.sleep(0.5)
         rig.cmd("b", "pclick popup_add")
