@@ -5,16 +5,19 @@
 //! packets from a capture source, and renders everyone else's voice through the playout receiver and
 //! prim-hrtf onto an output. `prim voice` is a thin wrapper over [`run`].
 
+pub mod agc;
 pub mod audio;
 pub mod capture;
 pub mod client;
 pub mod clock;
 pub mod config;
 pub mod control;
+pub mod denoise;
 pub mod device;
 pub mod devstate;
 pub mod gains;
 pub mod hist;
+pub mod levellog;
 pub mod loopback;
 pub mod mixer;
 pub mod output;
@@ -29,6 +32,7 @@ pub mod signals;
 pub mod stats;
 pub mod testfault;
 pub mod tone;
+pub mod visemes;
 pub mod track;
 
 pub use client::Client;

@@ -72,6 +72,13 @@ impl Frontend {
         for x in &mut self.history[240..] {
             *x = self.pending.pop_front().unwrap();
         }
+        #[cfg(feature = "mutant-level-gate")]
+        {
+            let ms: f32 = self.history.iter().map(|x| x * x).sum::<f32>() / 400.0;
+            if 10.0 * ms.max(1e-10).log10() < -35.0 {
+                return Some([-100.0; 80]);
+            }
+        }
         self.buffer.fill(Complex::default());
         for (i, x) in self.history.iter().enumerate() {
             self.buffer[i].re = x * self.window[i];

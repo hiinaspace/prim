@@ -1,3 +1,5 @@
+> Update 2026-12: lip sync no longer uses ONNX Runtime or the `ort` crate. The ONNX Runtime sections below are the original plan, kept as history; inference is `crates/prim-viseme`.
+
 # Voice-driven visemes
 
 Research and implementation record, 2026-09-13. The initial implementation is now in the working tree. The status below supersedes the original design and acceptance checklist that follow.

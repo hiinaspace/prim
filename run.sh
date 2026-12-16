@@ -12,7 +12,7 @@ if [[ ${PRIM_LOCAL_DEV_SHELL:-} != 1 ]]; then
     exec nix develop "$prim_root" --command env PRIM_LOCAL_DEV_SHELL=1 bash "$prim_root/run.sh" "$@"
 fi
 for file in .local/godot/bin/godot .local/mpv/lib/libmpv.so.2 \
-    project/bin/linux/libprim_native.so project/bin/linux/libonnxruntime.so \
+    project/bin/linux/libprim_native.so \
     project/bin/linux/libmpv_zero.linux.template_debug.x86_64.so \
     project/addons/godot-steam-audio/bin/libphonon.so project/private_lobby.json \
     .local/dev-tools/yt-dlp .local/dev-tools/deno; do

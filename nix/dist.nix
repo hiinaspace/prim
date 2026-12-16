@@ -124,6 +124,7 @@ let
       ../tools/version_marker.py ../tools/check-no-nix.py ../tools/compat/prim-compat.c
       ../UNLICENSE ../LICENSES.md ../docs/LICENSING_PLAN.md
       ../native/viseme-model/LICENSE ../native/viseme-model/NOTICE.md ../native/viseme-model/THIRD_PARTY_NOTICES.md
+      ../crates/prim-voice/NOTICE-nnnoiseless.md
       ../client/addons/vrm/LICENSE ../client/addons/Godot-MToon-Shader/LICENSE ../client/addons/renik/LICENSE.txt
       ../dependencies/godot-libmpv-zero/LICENSE.md ../dependencies/godot-network-audio/LICENSE
     ];

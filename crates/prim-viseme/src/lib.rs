@@ -9,7 +9,39 @@
 //! Layout differs from the ONNX file in one way: caches are time-major (`[2*dilation][256]`,
 //! oldest row first) so the depthwise convolution and the shift are contiguous over channels.
 //! [`State::cache_ncl`] converts one back to the ONNX `[256][2*dilation]` layout.
+pub mod frontend;
 pub mod onnx;
+pub mod stream;
+
+/// How open the mouth is for one hop of weights, as `client/avatar/expressions.gd` mixes it before smoothing:
+/// closure from sil/PP, the vowel shapes (consonants as the table's vowel mixtures), summed deformation limited to 1,
+/// the largest shape. 0 closed, about 1 wide open.
+pub fn mouth_open(w: &[f32; VISEMES]) -> f32 {
+    const VOWELS: [usize; 5] = [10, 12, 14, 11, 13]; // aa ih ou ee oh
+    const MIX: [(usize, [f32; 5]); 8] = [
+        (2, [0.0, 0.30, 0.0, 0.0, 0.0]),
+        (3, [0.25, 0.15, 0.0, 0.0, 0.0]),
+        (4, [0.15, 0.35, 0.0, 0.0, 0.0]),
+        (5, [0.30, 0.15, 0.0, 0.0, 0.0]),
+        (6, [0.0, 0.55, 0.15, 0.0, 0.0]),
+        (7, [0.0, 0.45, 0.0, 0.0, 0.0]),
+        (8, [0.0, 0.25, 0.0, 0.0, 0.0]),
+        (9, [0.0, 0.15, 0.25, 0.0, 0.0]),
+    ];
+    let closure = w[0].max(w[1]);
+    let mut v = [0f32; 5];
+    for (k, &i) in VOWELS.iter().enumerate() {
+        v[k] += w[i] * (1.0 - closure);
+    }
+    for (i, mix) in MIX {
+        let t = w[i] * (1.0 - closure);
+        for k in 0..5 {
+            v[k] += t * mix[k];
+        }
+    }
+    let sum: f32 = v.iter().sum();
+    v.iter().cloned().fold(0.0, f32::max) / sum.max(1.0)
+}
 
 pub const CHANNELS: usize = 256;
 pub const HIDDEN: usize = 512;

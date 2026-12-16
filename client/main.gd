@@ -61,6 +61,7 @@ var world_sync # WorldSync (world/world_sync.gd): the room's current world
 var video # RoomVideo (media/room_video.gd): the screen's video, kept in step by prim-cowatch
 var video_panel # PanelHost (media/video_panel/panel_host.gd): the player panel in the room, when there is a screen
 var avatars # AvatarManager (avatar/avatar_manager.gd): remote members' heads and hands
+var mouth # Mouth (avatar/mouth.gd): the microphone's visemes on my avatar's face
 var local_body # LocalBody (avatar/local_body.gd): my own Alicia, its IK, the solved-body sender, tracking
 var publisher # PosePublisher (avatar/pose_publisher.gd): my head and hands, 20 Hz
 var listener_sender # ListenerSender (avatar/listener_sender.gd): my head to voice, every frame
@@ -174,6 +175,9 @@ func _ready() -> void:
 	local_body.setup(self, client, avatars, func(): return session.lifecycle == "open" and session.me != "")
 	if not args.has("drive"): # a driven stand-in keeps the spawn it was sized at (local_body.start_drive)
 		_place_at_spawn() # again: the desktop camera goes to the avatar's eye height, which is known only now
+	mouth = preload("res://avatar/mouth.gd").new()
+	add_child(mouth)
+	mouth.setup(local_body, sock)
 	avatar_picker = preload("res://avatar/avatar_picker.gd").new()
 	add_child(avatar_picker)
 	avatar_picker.setup(local_body)

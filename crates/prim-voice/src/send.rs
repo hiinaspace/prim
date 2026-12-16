@@ -2,7 +2,7 @@
 
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use room_core::rt::RtMsg;
 use room_core::voice::{voice_flags, VoiceEnvelope, CODEC_OPUS_48K_MONO};
@@ -51,6 +51,42 @@ pub fn envelope(p: &VoicePacket, incarnation: u32, sent_count: u64) -> VoiceEnve
 /// silent frame per pop and falls behind whenever a pop holds more than one frame. One
 /// poll per whole 20 ms frame in the pop (at the capture rate), plus two to work off any
 /// remainder.
+/// The sent voice's automatic gain (`agc.rs`), for the encoder loop: levels `pcm` in place when the
+/// audio settings have it on (and there are settings at all: library tests without them pass the samples
+/// untouched). With it off the analysis still runs (it feeds the level log) but the samples are not touched.
+/// `live`: the microphone is open, so frames count into the log window. The state is rebuilt when the
+/// capture rate changes.
+pub fn level_voice(audio: Option<&crate::audio::Audio>, state: &mut Option<(u32, crate::agc::Agc)>, rate: u32, live: bool, denoised: bool, pcm: &mut [f32]) {
+    let Some(a) = audio else {
+        *state = None;
+        return;
+    };
+    if state.as_ref().map(|s| s.0) != Some(rate) {
+        *state = Some((rate, crate::agc::Agc::new(rate)));
+    }
+    let agc = &mut state.as_mut().unwrap().1;
+    agc.set_apply(a.agc_enabled());
+    agc.set_counting(live);
+    agc.set_denoised(denoised);
+    agc.process(pcm);
+}
+
+/// The sent voice's noise suppression (`denoise.rs`), ahead of `level_voice`: denoises `pcm` in place when the audio
+/// settings have it on and the capture rate is 48 kHz. Off (or another rate) drops the state, so switching it on
+/// again starts a clean stream. The wiring is read every pass: the switch is live.
+pub fn denoise_voice(audio: Option<&crate::audio::Audio>, state: &mut Option<crate::denoise::Denoiser>, rate: u32, pcm: &mut [f32]) -> bool {
+    match audio {
+        Some(a) if a.denoise_enabled() && crate::denoise::Denoiser::supports(rate) => {
+            state.get_or_insert_with(crate::denoise::Denoiser::new).process(pcm);
+            true
+        }
+        _ => {
+            *state = None;
+            false
+        }
+    }
+}
+
 pub fn poll_budget(n: usize, rate: u32) -> usize {
     let frame = (rate as usize / 50).max(1);
     n / frame + 2
@@ -345,6 +381,15 @@ fn encoder_loop(sh: &Shared) {
     let mut gate_gain = if sh.ctl.mic_live.load(Ordering::SeqCst) { 1.0 } else { 0.0 };
     let mut counts = GateCounts::default();
     let fade = !sh.cfg.test_no_fade;
+    // Lip sync for the local avatar: the same samples the encoder is about to be given, only while
+    // the microphone is live (the mute gate's own decision), published for the window to read.
+    let mut agc: Option<(u32, crate::agc::Agc)> = None;
+    let mut denoiser: Option<crate::denoise::Denoiser> = None;
+    // A line of level numbers every few seconds while the microphone is live (stderr: voice.log).
+    let levels = crate::levellog::LevelLog::start(crate::levellog::PERIOD, |l| eprintln!("prim voice: {l}"));
+    let mut window_start = Instant::now();
+    let vis_windows = levels.windows.clone();
+    let mut visemes = sh.cfg.visemes_path.clone().map(|p| crate::visemes::VisemeSink::start_logged(p, Some(vis_windows)));
     while !sh.is_shutdown() {
         // The control version this pass will honour: read before the frame boundaries it
         // covers, so "seen" means "every frame from here on used the new target".
@@ -371,14 +416,40 @@ fn encoder_loop(sh: &Shared) {
                 gate_gain = old.gain;
             }
             sh.cap_ring.clear();
+            agc = None;
+            denoiser = None;
+            if let Some(v) = visemes.as_mut() {
+                v.reset();
+            }
             my_gen = g;
             sh.gen.ack.store(g, Ordering::SeqCst);
             sh.stats.bump("device_changes");
         }
+        if window_start.elapsed() >= crate::levellog::PERIOD {
+            window_start = Instant::now();
+            if let Some((_, a)) = agc.as_mut() {
+                let w = a.take_window();
+                let mut slot = levels.windows.agc.lock().unwrap_or_else(|e| e.into_inner());
+                *slot = w;
+            }
+        }
         let n = sh.cap_ring.pop(&mut tmp);
         if n > 0 {
+            // Before the loopback test and the viseme analyzer, so they take what the room is sent.
+            let rate = sh.gen.capture_rate.load(Ordering::SeqCst).max(8000);
+            let denoised = denoise_voice(sh.cfg.audio.as_deref(), &mut denoiser, rate, &mut tmp[..n]);
+            level_voice(sh.cfg.audio.as_deref(), &mut agc, rate, sh.ctl.mic_gate() && !sh.loopback.blocks_send(), denoised, &mut tmp[..n]);
             // The loopback test records what is about to be encoded (after the input gain).
             sh.loopback.feed(sh.gen.capture_rate.load(Ordering::SeqCst), &tmp[..n], mono_us());
+        }
+        if let Some(v) = visemes.as_mut() {
+            if sh.ctl.mic_gate() && !sh.loopback.blocks_send() {
+                if n > 0 {
+                    v.feed(sh.gen.capture_rate.load(Ordering::SeqCst).max(8000), &tmp[..n]);
+                }
+            } else {
+                v.reset();
+            }
         }
         if n == 0 && enc.is_none() {
             sh.ctl.enc_seen.store(ctl_version, Ordering::SeqCst);
@@ -724,6 +795,33 @@ mod tests {
         });
         assert!(pkts.iter().all(|p| p.payload.is_empty()), "nothing voiced left while muted");
         assert_eq!(gate.pending(), frame / 2);
+    }
+
+    #[test]
+    fn the_sent_voice_is_levelled_only_when_the_setting_is_on() {
+        use crate::audio::{Audio, Settings};
+        let rate = 48_000;
+        let tone = |db: f32, n: usize| -> Vec<f32> {
+            (0..n).map(|i| (i as f32 * 0.05).sin() * 10f32.powf(db / 20.0) * 1.414).collect()
+        };
+        let level = |x: &[f32]| 10.0 * (x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32).log10();
+        let on = Audio::new(&Settings::default());
+        let off = Audio::new(&Settings { agc: false, ..Default::default() });
+        let mut st = None;
+        let mut a = tone(-38.0, rate as usize * 3);
+        // A quiet room first (the gate needs a floor to compare with), then the voice.
+        let mut quiet = vec![0.0f32; rate as usize];
+        level_voice(Some(&on), &mut st, rate, true, false, &mut quiet);
+        level_voice(Some(&on), &mut st, rate, true, false, &mut a);
+        assert!(level(&a[a.len() - 4800..]) > -30.0, "levelled: {}", level(&a[a.len() - 4800..]));
+        let mut b = tone(-38.0, rate as usize * 3);
+        level_voice(Some(&off), &mut st, rate, true, false, &mut b);
+        assert!((level(&b) - level(&tone(-38.0, rate as usize * 3))).abs() < 0.01, "off: untouched");
+        let w = st.as_mut().unwrap().1.take_window();
+        assert!(w.frames > 0 && !w.applied, "off still analyses for the level log");
+        let mut c = tone(-38.0, 4800);
+        level_voice(None, &mut st, rate, true, false, &mut c);
+        assert_eq!(c, tone(-38.0, 4800), "no settings: untouched");
     }
 
     #[test]
