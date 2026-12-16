@@ -163,8 +163,7 @@ def main():
     (d / "run").mkdir(mode=0o700)
     (d / "home").mkdir()
     env = {k: v for k, v in os.environ.items() if not k.startswith(("PULSE_", "PIPEWIRE_", "XDG_RUNTIME_DIR", "DBUS_", "WAYLAND", "DISPLAY"))}
-    env.update(HOME=str(d / "home"), XDG_RUNTIME_DIR=str(d / "run"), XDG_CONFIG_HOME=str(d / "home/config"), XDG_STATE_HOME=str(d / "home/state"),
-               XDG_DATA_HOME=str(d / "home/data"), PULSE_SERVER=f"unix:{d}/pulse.sock")
+    env.update(HOME=str(d / "home"), XDG_RUNTIME_DIR=str(d / "run"), PULSE_SERVER=f"unix:{d}/pulse.sock")
     rate = 44100 if a.scenario == "rate44100" else 48000
     channels = 2 if a.scenario == "stereo" else 1
     procs = []
@@ -173,7 +172,7 @@ def main():
         pa, fifo = start_pulse(d, rate, channels, env)
         procs.append(pa)
         # An audio.json for this private HOME: the AGC on or off (the per-computer settings file, read live).
-        cfg = d / "home/config/prim"
+        cfg = d / "home/.config/prim"  # (setting XDG_*_HOME here makes the pulse server kick the voice client: "protocol error")
         cfg.mkdir(parents=True)
         (cfg / "audio.json").write_text(json.dumps({"agc": a.agc == "on"}))
         vis = d / "voice.visemes"
