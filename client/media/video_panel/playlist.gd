@@ -28,6 +28,9 @@ var pending_ops: Array = []
 ## The room's queue revision this view shows (0: not from a record).
 var record_rev := 0
 
+## Tests only: "keep_pending" never drops an unanswered edit, "merge" keeps rows the record no longer has.
+var fault := ""
+
 var _next_id := 1
 ## After the playing entry was removed: the index the next entry now sits at.
 var _resume := 0
@@ -54,6 +57,12 @@ func apply_record(v: Dictionary) -> bool:
 	var rep := int(v.get("repeat", 0))
 	var shuf := bool(v.get("shuffle", false))
 	var rev := int(v.get("rev", 0))
+	if fault == "keep_pending":
+		pend = pending_ops + pend
+	if fault == "merge":
+		for e in entries:
+			if not ents.any(func(x): return x.id == e.id):
+				ents.append(e)
 	var same := ents == entries and cur == current and rep == repeat and shuf == shuffle and pend == pending_ops
 	record_rev = rev
 	if same:
