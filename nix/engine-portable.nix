@@ -6,15 +6,18 @@
 # needs only the glibc family of the host, at 2.34 or newer, and carries no store path.
 #
 # Same ten patches as default.nix, same Godot source as nixpkgs' godot_4 (4.7.2-stable), same
-# options otherwise (production, editor target, single precision, no debug symbols).
-{ pkgs, sdk, extraFlags ? [ ] }:
+# options otherwise (production, single precision, no debug symbols). `target` is the scons target:
+# `template_release` is the runtime the package ships (no editor, no debug-only code, OS.is_debug_build()
+# is false); `editor` is the same engine with the editor, kept for tests that want one (the pack export
+# of the `content` layer uses the normal-toolchain `godot-prim` instead, see nix/dist.nix).
+{ pkgs, sdk, target ? "template_release", extraFlags ? [ ] }:
 let
   base = pkgs.godot_4;
   triple = sdk.triple;
   arch = "x86_64";
-  binary = "godot.linuxbsd.editor.${arch}";
+  binary = "godot.linuxbsd.${target}.${arch}";
   flags = [
-    "precision=single" "production=yes" "platform=linuxbsd" "target=editor" "debug_symbols=no"
+    "precision=single" "production=yes" "platform=linuxbsd" "target=${target}" "debug_symbols=no"
     "alsa=yes" "dbus=yes" "fontconfig=yes" "pulseaudio=yes" "speechd=yes" "touch=yes" "udev=yes" "wayland=yes" "x11=yes"
     "module_mono_enabled=no"
     "ccflags=-fno-strict-aliasing" "linkflags=-Wl,--build-id"
@@ -23,7 +26,7 @@ let
     "CC=${sdk}/bin/${triple}-gcc" "CXX=${sdk}/bin/${triple}-g++"
   ];
 in pkgs.stdenvNoCC.mkDerivation {
-  pname = "godot-prim-portable";
+  pname = "godot-prim-portable-${target}";
   inherit (base) version src;
   patches = [
     ../dependencies/godot-libmpv-zero/patches/godot/0001-enable-libplacebo-device-features.patch

@@ -1,7 +1,10 @@
 # Distribution outputs of the flake: the pieces of an installable Linux package as separate
 # derivations, so that a change touches only the pieces whose inputs it touches.
 #
-#   godot-prim   the patched Godot engine (build-support/godot)           inputs: patches only
+#   godot-prim   the patched Godot editor engine (build-support/godot)    inputs: patches only
+#                (dev build: exports the pack in `content`, runs the tests; not shipped)
+#   godot-prim-runtime  the shipped engine: the same patches, built as    inputs: patches, sdk, nothing else
+#                template_release with Godot's SDK (nix/engine-portable.nix); no editor, no debug hooks
 #   video        libmpv-zero extension + mpv                              inputs: dependencies/godot-libmpv-zero
 #   prim-native  libprim_native.so (the GDExtension)                      inputs: Rust sources
 #   prim         the `prim` multi-call binary                             inputs: Rust sources
@@ -69,20 +72,25 @@ let
       --expect hello-c --expect hello-cxx | tee $out/report.txt
   '';
 
-  # ---- the portable engine (nix/engine-portable.nix) and its gate: the editor binary asks the
+  # ---- the portable engine (nix/engine-portable.nix) and its gate: the runtime binary asks the
   # host for glibc 2.34 at most, depends on the glibc family only (every other library is dlopen'd),
   # carries no libstdc++ version tags and exports no libstdc++ symbol (the prebuilt Steam Audio library
   # loads the host's libstdc++.so.6, and a static copy exporting the same names would interpose on it).
-  godot-prim-portable = import ./engine-portable.nix { inherit pkgs; sdk = godot-sdk; };
-  # Same engine without link-time optimisation: a quick way (minutes, little memory) to see that the
+  # The shipped engine is the template_release build: package-prim.py copies it as engine/prim-engine. The
+  # editor is not in the package; the pack export (`content`) and the tests use `godot-prim` below.
+  godot-prim-runtime = import ./engine-portable.nix { inherit pkgs; sdk = godot-sdk; target = "template_release"; };
+  # The same SDK build as an editor: not shipped, for checking the editor against the same toolchain.
+  godot-prim-portable = import ./engine-portable.nix { inherit pkgs; sdk = godot-sdk; target = "editor"; };
+  # Same engines without link-time optimisation: a quick way (minutes, little memory) to see that the
   # SDK toolchain and the flags work, for iterating on a build host. Not shipped.
-  godot-prim-portable-nolto = import ./engine-portable.nix { inherit pkgs; sdk = godot-sdk; extraFlags = [ "lto=none" ]; };
-  engine-floor-check = pkgs.runCommand "godot-prim-portable-floor-check" { nativeBuildInputs = [ pkgs.python3 ]; } ''
+  godot-prim-runtime-nolto = import ./engine-portable.nix { inherit pkgs; sdk = godot-sdk; target = "template_release"; extraFlags = [ "lto=none" ]; };
+  godot-prim-portable-nolto = import ./engine-portable.nix { inherit pkgs; sdk = godot-sdk; target = "editor"; extraFlags = [ "lto=none" ]; };
+  engine-floor-check = pkgs.runCommand "godot-prim-runtime-floor-check" { nativeBuildInputs = [ pkgs.python3 ]; } ''
     mkdir -p tree $out
-    cp ${godot-prim-portable}/libexec/${godot-prim-portable.binary} tree/
+    cp ${godot-prim-runtime}/libexec/${godot-prim-runtime.binary} tree/
     python3 -I ${floorSrc}/tools/check-glibc-floor.py tree --floor ${glibcFloor} --glibcxx-floor 0 --cxxabi-floor 0 \
-      --allow-needed ${engineLibs} --expect ${godot-prim-portable.binary} | tee $out/report.txt
-    ${engineExportCheck "tree/${godot-prim-portable.binary}" "$out/report.txt"}
+      --allow-needed ${engineLibs} --expect ${godot-prim-runtime.binary} | tee $out/report.txt
+    ${engineExportCheck "tree/${godot-prim-runtime.binary}" "$out/report.txt"}
   '';
 
   # ---- sources
@@ -297,7 +305,7 @@ let
     '';
   };
 
-  release = { version ? "0.4.0-dev", sourceRev ? (self.rev or self.dirtyRev or "dirty"), shipPkgs ? pkgs, shipMpvPkgs ? mpvPkgs, portableEngine ? godot-prim-portable }: rec {
+  release = { version ? "0.4.0-dev", sourceRev ? (self.rev or self.dirtyRev or "dirty"), shipPkgs ? pkgs, shipMpvPkgs ? mpvPkgs, portableEngine ? godot-prim-runtime }: rec {
     dev = pieces { p = pkgs; mpv = mpvPkgs; inherit version; };
     ship = pieces { p = shipPkgs; mpv = shipMpvPkgs; inherit version; };
     inherit (dev) godot-prim video prim-native prim;
@@ -331,7 +339,7 @@ let
       mkdir rel
       ln -s ${ship.portable-prim}/bin/prim rel/prim
       ln -s ${ship.portable-prim-native}/lib/libprim_native.so rel/libprim_native.so
-      python3 -I ${toolsSrc}/tools/package-prim.py --layer binaries --release rel --engine ${portableEngine} --portable-engine \
+      python3 -I ${toolsSrc}/tools/package-prim.py --layer binaries --release rel --engine ${portableEngine} --engine-binary ${portableEngine.binary} --portable-engine \
         --compat-lib ${ship.compat}/lib/libprim-compat.so \
         --mpv ${ship.video}/mpv --video-ext ${ship.video}/bin --version ${version} --out "$TMPDIR/tree"
       cp -r "$TMPDIR/tree" $out
@@ -364,7 +372,7 @@ let
   default = release { };
 in {
   packages.${system} = {
-    inherit godot-sdk sdk-hello-check godot-prim-portable godot-prim-portable-nolto engine-floor-check;
+    inherit godot-sdk sdk-hello-check godot-prim-runtime godot-prim-runtime-nolto godot-prim-portable godot-prim-portable-nolto engine-floor-check;
     inherit (default) binaries-portable package-portable;
     inherit (default) godot-prim video prim prim-native content binaries package package-stamped portable-prim portable-prim-native portable-floor-check;
   };
