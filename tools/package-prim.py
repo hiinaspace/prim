@@ -262,6 +262,9 @@ def main() -> None:
                     help="binaries: everything but client/prim.pck and the source revision (the layer that does not change when only client/ does; tools/package-finish.py completes it)")
     ap.add_argument("--source-client-out", help="also leave the imported client source tree (extensions staged, sample avatar out) here, for tools/test-package.py --src-client; not part of the package")
     a = ap.parse_args()
+    if not a.pck and a.layer != "binaries" and "editor" not in a.engine_binary:
+        sys.exit(f"--engine-binary {a.engine_binary} cannot export the client pack (--export-pack needs the editor build): "
+                 "pass --pck (the flake's `content` output) or an engine with the editor binary")
     dest = safe_out(Path(a.out))
     for d in ("engine/lib", "engine/bin/linux", "client", "licenses"):
         (dest / d).mkdir(parents=True)

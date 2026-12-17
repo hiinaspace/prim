@@ -1,4 +1,5 @@
 extends Node3D
+const TestHook := preload("res://avatar/test_hook.gd")
 ## One remote member, drawn as Alicia. Two inputs, each its own stream (avatar_manager.gd feeds both):
 ##
 ##  * the head-and-hands live record (`member/<id>/pose`, 64 B, 20 Hz, always on): `push()`. It places
@@ -40,11 +41,11 @@ var seq_newest := -1
 var body_rx := 0
 var body_old := 0
 var failed := false
-var fault_keep_seq := OS.get_environment("PRIM_FAULT") == "keep-seq" # oracle fault: the baseline survives a gap
-var fault_nointerp := OS.get_environment("PRIM_FAULT") == "nointerp"
-var fault_mirror := OS.get_environment("PRIM_FAULT") == "mirror-x"
+var fault_keep_seq := TestHook.get_hook("PRIM_FAULT") == "keep-seq" # oracle fault: the baseline survives a gap
+var fault_nointerp := TestHook.get_hook("PRIM_FAULT") == "nointerp"
+var fault_mirror := TestHook.get_hook("PRIM_FAULT") == "mirror-x"
 ## PRIM_FAULT=stale-forever: a snapshot never expires (the fallback never happens).
-var fault_stale_forever := OS.get_environment("PRIM_FAULT") == "stale-forever"
+var fault_stale_forever := TestHook.get_hook("PRIM_FAULT") == "stale-forever"
 
 
 func setup(member_key: String, _color: Color) -> void:
@@ -74,7 +75,7 @@ func setup(member_key: String, _color: Color) -> void:
 	else:
 		body.name = "Body"
 		add_child(body)
-		body.mirror_lr = OS.get_environment("PRIM_FAULT") == "mirror-lr"
+		body.mirror_lr = TestHook.get_hook("PRIM_FAULT") == "mirror-lr"
 	visible = false
 
 
