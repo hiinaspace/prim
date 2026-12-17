@@ -344,3 +344,18 @@ friend-machine composition check. OpenVR Linux headset success and Windows
 cross-build success are separate from Windows headset, other controller profiles,
 and performance qualification. Deafen needs a friends/audio listening check in
 addition to assertions on the final output buses.
+
+## Video runtime: slim build and decode matrix (V1, 2026-12-17)
+
+The video runtime (libmpv and its ffmpeg) is built decode-only: `dependencies/godot-libmpv-zero/nix/ffmpeg-slim.nix`
+(no encoders except png/mjpeg for screenshots, no muxers or devices, no x264/x265/aom/vpx/svt wrappers) and
+`nix/mpv-slim-args.nix` (no windowing, audio backends, discs, curl, javascript, rubberband). The file header of
+each says what is kept and why. `mpv-full` in the same flake is the previous full build, for comparison.
+
+- Decode matrix (container x codec x subtitle x http/https/hls/dash over loopback; samples made with ffmpeg-full,
+  played by the runtime's mpv with `--vo=null --ao=null`):
+  `nix build dependencies/godot-libmpv-zero#checks.x86_64-linux.decode-matrix` (and `.decode-matrix-full` for the
+  baseline). Pass `--override-input nixpkgs <the root flake's nixpkgs>` to test what Prim ships.
+  Not covered: GPU rendering, hardware decode, yt-dlp pages, PGS/VobSub bitmap subtitles, tracker music.
+- `tools/check-video-layer.py`: assembles the binaries layer twice with two different `prim` binaries and checks the
+  video runtime files are byte-identical and that the Velopack delta is about the size of the change.
