@@ -50,11 +50,6 @@ impl Drop for Rig {
     }
 }
 
-fn free_port() -> u16 {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    l.local_addr().unwrap().port()
-}
-
 fn wait_for<T>(secs: u64, what: &str, mut f: impl FnMut() -> Option<T>) -> T {
     let end = Instant::now() + Duration::from_secs(secs);
     loop {
@@ -122,10 +117,11 @@ impl Rig {
             extra: vec![],
         };
         wait_for(15, "the session answers", || rig.client().status().ok());
-        let port = free_port();
         let args = vec![
             "--relay=none".to_string(),
-            format!("--bind=127.0.0.1:{port}"),
+            // Port 0: the daemon picks its own UDP port; nothing here needs to know it, so there is no
+            // pick-then-rebind window for another test to take the port in.
+            "--bind=127.0.0.1:0".to_string(),
             format!("--state-dir={}", rig.dir.path().join("room-state").display()),
         ];
         let st = rig
@@ -445,7 +441,7 @@ fn a_session_does_not_adopt_or_stop_a_daemon_it_did_not_start() {
     std::fs::create_dir_all(sock.parent().unwrap()).unwrap();
     let mut daemon = Command::new(PRIM)
         .args(["room", "found", "--relay=none"])
-        .arg(format!("--bind=127.0.0.1:{}", free_port()))
+        .arg("--bind=127.0.0.1:0")
         .arg(format!("--socket={}", sock.display()))
         .arg(format!("--state-dir={}", dir.path().join("room-state").display()))
         .env("XDG_STATE_HOME", dir.path().join("state"))

@@ -31,8 +31,12 @@ fn wait_for<T>(secs: u64, what: &str, mut f: impl FnMut() -> Option<T>) -> T {
     }
 }
 
+/// A port the daemon will bind and peers will dial, so it must be known in advance. The daemon
+/// binds UDP, so probe UDP (a TCP probe says nothing about who holds the UDP port). Another process
+/// could still take it between the probe and the daemon's bind; where a test does not need the
+/// number it passes port 0 instead.
 fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
 }
 
 /// The child dies with this test process, even when no destructor runs.

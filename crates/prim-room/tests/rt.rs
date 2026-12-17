@@ -325,6 +325,15 @@ async fn voice_flows_between_two_daemons() {
         "stamp is {} us old",
         now - received_at_mono_us
     );
+    // The in-process transport can deliver the datagram to B before A's sender thread has
+    // bumped its `enqueued` counter (the push comes first), so a single snapshot taken the moment
+    // B's client has the message may read 0. Wait for the counter, with a deadline; the exact
+    // equalities below are still asserted.
+    eventually!(
+        5,
+        "A counts the datagram it enqueued",
+        a.daemon.rt.as_ref().unwrap().snapshot().datagrams_enqueued >= 1
+    );
     let sa = a.daemon.rt.as_ref().unwrap().snapshot();
     let sb = b.daemon.rt.as_ref().unwrap().snapshot();
     assert_eq!(sa.sent, 1);

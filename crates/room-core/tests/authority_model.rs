@@ -554,7 +554,8 @@ fn check_props(recs: &[ARec]) -> Result<(), TestCaseError> {
 
 proptest! {
     #![proptest_config(ProptestConfig {
-        cases: 2000,
+        // 2000 by default; a quick CI tier on a dev branch sets `AM_CASES` lower.
+        cases: std::env::var("AM_CASES").ok().and_then(|v| v.parse().ok()).filter(|n| *n > 0).unwrap_or(2000),
         // Integration tests have no `src` for proptest's default to mirror, so name the
         // file: failures are saved here and the seeds in it run first.
         failure_persistence: Some(Box::new(proptest::test_runner::FileFailurePersistence::Direct(concat!(
