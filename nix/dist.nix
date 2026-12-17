@@ -189,6 +189,8 @@ let
       buildInputs = with p; [ opus openssl alsa-lib ];
       LIBCLANG_PATH = "${p.libclang.lib}/lib";
       cargoExtraArgs = "--locked";
+      # opus-sys links this static libopus instead of running CMake on the vendored copy (zigCommon inherits it).
+      OPUS_PREBUILT_DIR = "${p.opus}/lib";
       # (postUnpack: the one hook every phase sequence runs, the dependency-only build included)
       postUnpack = ''
         export RUSTFLAGS="$RUSTFLAGS --remap-path-prefix=$NIX_BUILD_TOP=/build"

@@ -38,6 +38,8 @@
       packages = with pkgs; [ cargo mingw.buildPackages.rustc pkg-config cmake ninja zstd
         (python3.withPackages (ps: [ ps.jinja2 ps.mako ])) mingw.stdenv.cc binutils ];
       WINPTHREADS_LIB = "${mingw.windows.pthreads}/lib";
+      # Static libopus 1.5.2 from nixpkgs for audiopus_sys (opus-sys' build.rs): no CMake build of the vendored copy.
+      OPUS_PREBUILT_DIR = "${mingw.opus}/lib";
     };
     devShells.x86_64-linux.aarch64 = pkgs.mkShell {
       packages = with pkgs; [ cargo arm.buildPackages.rustc arm.stdenv.cc pkg-config cmake ninja patchelf binutils arm.alsa-lib ];
@@ -66,6 +68,8 @@
       packages = with pkgs; [ cargo rustc zig cargo-zigbuild cmake ninja pkg-config python3 alsa-lib alsa-lib.dev binutils ];
       CMAKE_POLICY_VERSION_MINIMUM = "3.5";
       LIBOPUS_STATIC = "1";
+      # Static libopus 1.5.2 from nixpkgs for audiopus_sys (opus-sys' build.rs): no CMake build of the vendored copy.
+      OPUS_PREBUILT_DIR = "${pkgs.opus}/lib";
       # libasound is linked at build time only to be loaded from the host at run time; the store copy was
       # built against a newer glibc than the target, so the linker's shared-library undefined check must be off.
       RUSTFLAGS = "-C link-arg=-Wl,--allow-shlib-undefined";
@@ -93,12 +97,15 @@
       buildInputs = with pkgs; [ opus openssl alsa-lib ];
       # Read by `cc-job run --flake` (the pod image carries no shellHook or env of the shell).
       passthru.ccJobEnv = {
+        OPUS_PREBUILT_DIR = "${pkgs.opus}/lib";
         PRIM_MESA = "${pkgs.mesa}";
         FONTCONFIG_FILE = "${pkgs.makeFontsConf { fontDirectories = [ pkgs.dejavu_fonts ]; }}";
         LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath (with pkgs; [ stdenv.cc.cc.lib opus alsa-lib udev vulkan-loader
           wayland libxkbcommon fontconfig libGL ]);
       };
       LIBCLANG_PATH = "${pkgs.libclang.lib}/lib";
+      # Static libopus 1.5.2 from nixpkgs for audiopus_sys (opus-sys' build.rs): no CMake build of the vendored copy.
+      OPUS_PREBUILT_DIR = "${pkgs.opus}/lib";
       # winit and glow dlopen these at run time (`prim ui`); NixOS has no global
       # library path, so the shell provides them. /run/opengl-driver/lib is the
       # host GPU driver.
