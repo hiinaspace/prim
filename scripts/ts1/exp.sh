@@ -9,18 +9,18 @@ ms() { echo $(( ($(date +%s%N) - $1) / 1000000 )); }
 freeze() { find dependencies -type f -exec touch -d @946684800 {} + 2>/dev/null; }
 touch_ws() { find crates native tools -name '*.rs' -exec touch {} +; }
 find "$T/debug" -type f ! -writable -delete 2>/dev/null
-git checkout -q HEAD~1 && freeze
+git checkout -q 4635d6a && freeze
 rm -rf "$T/cargo-timings"; s=$(date +%s%N)
 cargo test --workspace --locked --no-run --timings 2> "$OUT/A.stderr"; echo "A rc=$?"; grep -E "^error" -A12 "$OUT/A.stderr" | head -30; echo "A unmerged frozen-deps warm build ms: $(ms $s)" | tee "$OUT/A-wall.txt"
 cp "$T"/cargo-timings/cargo-timing-*.html "$OUT/A-timing.html"
-git checkout -q - && freeze && touch_ws
+git checkout -q 4531313 && freeze && touch_ws
 rm -rf "$T/cargo-timings"; s=$(date +%s%N)
 cargo test --workspace --locked --no-run --timings 2> "$OUT/B.stderr"; echo "B rc=$?"; grep -E "^error" -A12 "$OUT/B.stderr" | head -30; echo "B merged frozen-deps warm build ms: $(ms $s)" | tee "$OUT/B-wall.txt"
 cp "$T"/cargo-timings/cargo-timing-*.html "$OUT/B-timing.html"
 s=$(date +%s%N)
 cargo nextest run --workspace --locked --profile ci --no-fail-fast > "$OUT/B-full-run.log" 2>&1; echo "B nextest ms: $(ms $s)" | tee "$OUT/B-nextest-wall.txt"
 if [ "${STEP_LLD:-0}" = 1 ]; then
-  git checkout -q HEAD~1
+  git checkout -q 4635d6a
   C=${COLD_DIR:-/tmp/ts1-cold}; rm -rf "$C"; s=$(date +%s%N)
   RUSTFLAGS='-C link-arg=-fuse-ld=lld' CARGO_TARGET_DIR=$C cargo test --workspace --locked --no-run --timings 2> "$OUT/C.stderr"; echo "C lld cold build ms: $(ms $s)" | tee "$OUT/C-wall.txt"
   cp "$C"/cargo-timings/cargo-timing-*.html "$OUT/C-timing.html"; rm -rf "$C"

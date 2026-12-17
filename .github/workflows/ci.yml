@@ -27,7 +27,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
-          fetch-depth: 3
+          fetch-depth: 0
       - name: cache space (before nix)
         run: |
           # /cache holds the nix store, cargo home and one cargo target dir shared by every branch.
