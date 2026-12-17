@@ -6,14 +6,11 @@
 // The realtime lane is `SOCK_SEQPACKET` on Linux; the Windows transport is round W2.
 #![cfg(unix)]
 
-#[macro_use]
-mod common;
-
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use common::*;
+use crate::common::*;
 use prim_room::daemon::Start;
 use prim_room::local::{b64, unb64, Event, Request, UpdateJson};
 use prim_room::rt::{mono_us, SeqSocket};

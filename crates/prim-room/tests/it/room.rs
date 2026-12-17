@@ -4,12 +4,9 @@
 //!
 //! These need a working `room_core::room::Room`.
 
-#[macro_use]
-mod common;
-
 use std::time::Duration;
 
-use common::*;
+use crate::common::*;
 use prim_room::daemon::Start;
 use prim_room::local::{Event, ReplyJson, Request, UpdateJson};
 

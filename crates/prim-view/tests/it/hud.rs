@@ -2,8 +2,7 @@
 //! never when unmuted (except for the moment after a change of mute), and not by a breath.
 //! Time here is the host's tick clock at 100 ms, the level a fresh reading each tick (20 Hz in life).
 
-mod common;
-use common::*;
+use crate::common::*;
 use prim_view::dump::hud_line;
 use prim_view::rules::*;
 use prim_view::*;

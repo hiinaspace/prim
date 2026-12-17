@@ -2,8 +2,7 @@
 //! works, the meter's lease, the session's own phase. Each is red without its rule
 //! (tools/ui-mockup/red-check.sh builds the mutant and requires the failure).
 
-mod common;
-use common::*;
+use crate::common::*;
 use prim_view::layout::*;
 use prim_view::*;
 

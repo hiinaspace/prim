@@ -1,8 +1,7 @@
 //! Parity against ONNX Runtime, layer by layer and end to end. Needs the reference that
 //! `tools/test-viseme-rust.py` builds (ORT is a test-only tool: this crate never links it).
 //! Run: `tools/test-viseme-rust.py` (sets PRIM_VISEME_ORACLE_DIR and runs these with --ignored).
-mod common;
-use common::safetensors;
+use crate::common::safetensors;
 use prim_viseme::{Model, State, Tap, DILATIONS};
 use std::{collections::BTreeMap, path::PathBuf};
 
@@ -42,7 +41,7 @@ fn per_layer_parity_first_steps() {
     let tr = std::fs::read(dir().join("trace.safetensors")).unwrap();
     let tr = safetensors::parse(&tr).unwrap();
     let (_, mel) = o.any_f32("speech_mel").unwrap();
-    let model = Model::load(&common::model_path()).unwrap();
+    let model = Model::load(&crate::common::model_path()).unwrap();
     let mut st = State::new();
     let mut worst: BTreeMap<String, f32> = BTreeMap::new();
     for n in 0..8 {
@@ -85,7 +84,7 @@ fn end_to_end(mel: &str, logits: &str) -> f32 {
     let o = safetensors::parse(&o).unwrap();
     let (_, mel) = o.any_f32(mel).unwrap();
     let (_, want) = o.any_f32(logits).unwrap();
-    let model = Model::load(&common::model_path()).unwrap();
+    let model = Model::load(&crate::common::model_path()).unwrap();
     let mut st = State::new();
     let mut worst = 0.0f32;
     let mut at = 0;

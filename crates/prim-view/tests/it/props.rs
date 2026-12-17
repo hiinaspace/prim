@@ -1,8 +1,7 @@
 //! Properties over random event sequences: owner reports change, time passes, answers arrive
 //! (stale ones too), the person clicks, drags and picks.
 
-mod common;
-use common::*;
+use crate::common::*;
 use prim_view::*;
 use proptest::prelude::*;
 use std::collections::BTreeMap;

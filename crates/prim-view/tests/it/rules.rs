@@ -1,8 +1,7 @@
 //! One test per rule from VOICE.md "Known limits". Each is red when its mutant feature is on
 //! (tools/ui-mockup/red-check.sh runs that and requires the failure).
 
-mod common;
-use common::*;
+use crate::common::*;
 use prim_view::*;
 
 fn mic_intents(v: &[Intent]) -> Vec<(u64, bool)> {
