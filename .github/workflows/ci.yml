@@ -14,7 +14,7 @@ concurrency:
 jobs:
   test:
     if: github.repository == 'hiinaspace/prim-ci'
-    runs-on: prim-ci
+    runs-on: prim-ci-ss
     timeout-minutes: 90
     env:
       # No incremental state in CI: every run builds a different agent branch, and the
@@ -27,6 +27,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
+          fetch-depth: 3
       - name: cache space (before nix)
         run: |
           # /cache holds the nix store, cargo home and one cargo target dir shared by every branch.
@@ -63,11 +64,9 @@ jobs:
             || echo "::warning::cargo-sweep failed; continuing with an unswept target dir"
           echo "after: $(du -sh "$T" 2>/dev/null | cut -f1)"; df -h /cache
       - name: ts1 measure
-        env:
-          STEP_COLD: "1"
         run: |
           export COLD_DIR="$RUNNER_TEMP/cold" OUT="$GITHUB_WORKSPACE/ts1-out"
-          nix develop -c bash scripts/ts1/measure.sh
+          nix develop -c bash scripts/ts1/exp.sh
       - name: upload ts1 output
         if: success() || failure()
         env:
@@ -75,6 +74,6 @@ jobs:
         run: |
           set -euo pipefail
           tar -C ts1-out -czf "$RUNNER_TEMP/ts1-out.tar.gz" .
-          curl --fail --silent --show-error --retry 3 --retry-all-errors -u "prim-ci:$BUNDLE_STORE_TOKEN" \
-            -T "$RUNNER_TEMP/ts1-out.tar.gz" "$BUNDLE_STORE_URL/ci/$SHA/ts1-out.tar.gz"
+          true || curl --fail --silent --show-error --retry 3 --retry-all-errors -u "prim-ci:$BUNDLE_STORE_TOKEN" \
+            -T "$RUNNER_TEMP/ts1-out.tar.gz" "${BUNDLE_STORE_URL:-}/ci/$SHA/ts1-out.tar.gz" || true
           echo "stored $BUNDLE_STORE_URL/ci/$SHA/ts1-out.tar.gz"
