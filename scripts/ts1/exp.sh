@@ -8,6 +8,7 @@ OUT=${OUT:-ts1-out}; mkdir -p "$OUT"; T=${CARGO_TARGET_DIR:?}
 ms() { echo $(( ($(date +%s%N) - $1) / 1000000 )); }
 freeze() { find dependencies -type f -exec touch -d @946684800 {} + 2>/dev/null; }
 touch_ws() { find crates native tools -name '*.rs' -exec touch {} +; }
+find "$T/debug" -type f ! -writable -delete 2>/dev/null
 git checkout -q HEAD~1 && freeze
 rm -rf "$T/cargo-timings"; s=$(date +%s%N)
 cargo test --workspace --locked --no-run --timings 2> "$OUT/A.stderr"; echo "A rc=$?"; grep -E "^error" -A12 "$OUT/A.stderr" | head -30; echo "A unmerged frozen-deps warm build ms: $(ms $s)" | tee "$OUT/A-wall.txt"
