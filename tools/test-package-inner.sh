@@ -35,6 +35,16 @@ echo "== host check and help"; "$P" play --help 2>&1 | head -2
 
 case ${CASE:-pair} in
 pair)
+    # the shipped engine is a release build: OS.is_debug_build() is false and a test/fault switch in the environment is
+    # ignored (client/avatar/test_hook.gd). The script prints one line the driver checks.
+    cat >"$OUT/hooks.gd" <<'GD'
+extends SceneTree
+func _init():
+	var th = load("res://avatar/test_hook.gd")
+	print("HOOKS engine_debug=", OS.is_debug_build(), " native_debug=", th.native_debug(), " fault=[", th.get_hook("PRIM_FAULT"), "] raw=[", OS.get_environment("PRIM_FAULT"), "]")
+	quit()
+GD
+    log "$(PRIM_FAULT=nomove /opt/prim/engine/prim-engine --headless --xr-mode off --main-pack /opt/prim/client/prim.pck -s "$OUT/hooks.gd" 2>&1 | grep '^HOOKS ' | head -1)"
     # voice stays ON, against ALSA's null device (silence in, nothing out): no real microphone or speaker is opened
     printf 'pcm.!default { type null }\nctl.!default { type hw card 0 }\n' >"$HOME/.asoundrc"
     # a: cold start, no session. The menu opens by itself; its own "Host a room" button makes the room.

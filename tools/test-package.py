@@ -157,6 +157,10 @@ def run_case(a, case: str, install: Path, rootfs: Path) -> bool:
                     name = "sees a walking (last 3 s)"
                 r.check(c["pass"], f"{n}: {name}")
         r.check("leftover supervisor/room/voice processes: 0" in steps_txt, "nothing left running after the windows closed or were killed")
+        hooks = re.search(r"^HOOKS engine_debug=(\w+) native_debug=(\w+) fault=\[(.*?)\] raw=\[(.*?)\]", steps_txt, re.M)
+        r.check(bool(hooks) and hooks.group(3) == "" and hooks.group(4) == "nomove", "a PRIM_FAULT value in the environment is ignored (test hooks off)")
+        if a.release_engine:
+            r.check(bool(hooks) and hooks.group(1) == "false", "the engine is a release build (OS.is_debug_build() is false)")
     if case == "menu":
         try:
             pack = json.loads((out / "menu-pack.json").read_text())
@@ -189,6 +193,7 @@ def main() -> int:
     ap.add_argument("--src-client", help="the client source tree with the extension libraries staged (package-prim.py --source-client-out)")
     ap.add_argument("--out", help="keep logs and reports here")
     ap.add_argument("--timeout", type=int, default=420)
+    ap.add_argument("--release-engine", action="store_true", help="also require the engine to be a release build (the portable package ships one)")
     a = ap.parse_args()
     install, rootfs = Path(a.install).resolve(), Path(a.rootfs).resolve()
     if (rootfs / "nix").exists():
