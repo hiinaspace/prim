@@ -718,9 +718,12 @@ async fn listener_poses_are_forwarded_at_once_and_replaced_not_queued() {
     let voice = acquire(rt_path(&a), Role::Voice, 5, LM).await;
     let track = acquire(rt_path(&a), Role::TrackingSource, 0, 0).await;
 
-    // 90 Hz: each pose reaches the voice client within a few ms.
+    // Each pose reaches the voice client within a few ms. 1000 samples, so p99 is a real percentile (ten
+    // samples above the bound fail it, not one outlier); paced at 1 ms, each pose is read before the next
+    // is sent, so there is never a backlog to hide behind.
+    const SAMPLES: u32 = 1000;
     let mut lat = Vec::new();
-    for seq in 0..90u32 {
+    for seq in 0..SAMPLES {
         let src = mono_us();
         track
             .sock
@@ -744,7 +747,7 @@ async fn listener_poses_are_forwarded_at_once_and_replaced_not_queued() {
         assert_eq!((source_mono_us, s, pose), (src, seq, POSE));
         assert!(forwarded_mono_us >= src);
         lat.push(mono_us() - src);
-        tokio::time::sleep(Duration::from_micros(11_111)).await;
+        tokio::time::sleep(Duration::from_millis(1)).await;
     }
     lat.sort_unstable();
     let p99 = lat[lat.len() * 99 / 100];
@@ -755,7 +758,7 @@ async fn listener_poses_are_forwarded_at_once_and_replaced_not_queued() {
     );
     assert!(p99 < 5_000, "p99 {p99} us");
     let h = shared.snapshot().pose_hop;
-    assert_eq!(h.count, 90);
+    assert_eq!(h.count, SAMPLES as u64);
     assert!(h.p99_us < 5_000);
 
     // A stalled reader gets the newest pose, never a backlog.
