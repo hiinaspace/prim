@@ -77,6 +77,27 @@ let
   # Same engine without link-time optimisation: a quick way (minutes, little memory) to see that the
   # SDK toolchain and the flags work, for iterating on a build host. Not shipped.
   godot-prim-portable-nolto = import ./engine-portable.nix { inherit pkgs; sdk = godot-sdk; extraFlags = [ "lto=none" ]; };
+  # SZ1 (size measurement only, not shipped): the same engine as a template_release build, and the same
+  # with a build profile (classes prim never mentions) and the modules prim does not use turned off.
+  sz1-tpl = o: godot-prim-portable.overrideAttrs (old: {
+    pname = "godot-prim-portable-${o.name}";
+    sconsFlags = old.sconsFlags ++ [ "target=template_release" ] ++ o.flags;
+    installPhase = ''
+      mkdir -p $out/libexec
+      cp bin/godot.linuxbsd.template_release.x86_64 $out/libexec/
+    '';
+    passthru = { binary = "godot.linuxbsd.template_release.x86_64"; };
+  });
+  sz1-profile = pkgs.writeText "sz1-build-profile.json" (builtins.toJSON {
+    type = "feature_profile";
+    disabled_classes = builtins.fromJSON (builtins.readFile ./sz1-disabled-classes.json);
+  });
+  sz1-modules = map (m: "module_${m}_enabled=no") [ "csg" "enet" "gridmap" "interactive_music" "jsonrpc" "mobile_vr" "multiplayer"
+    "navigation_2d" "navigation_3d" "upnp" "visual_shader" "webrtc" "websocket" "webxr" "theora" "camera" "godot_physics_2d"
+    "ogg" "vorbis" "mp3" ];
+  godot-sz1-release = sz1-tpl { name = "sz1-release"; flags = [ ]; };
+  godot-sz1-profile = sz1-tpl { name = "sz1-profile"; flags = [ "build_profile=${sz1-profile}" ]; };
+  godot-sz1-trim = sz1-tpl { name = "sz1-trim"; flags = [ "build_profile=${sz1-profile}" ] ++ sz1-modules; };
   engine-floor-check = pkgs.runCommand "godot-prim-portable-floor-check" { nativeBuildInputs = [ pkgs.python3 ]; } ''
     mkdir -p tree $out
     cp ${godot-prim-portable}/libexec/${godot-prim-portable.binary} tree/
@@ -364,6 +385,7 @@ in {
   packages.${system} = {
     inherit godot-sdk sdk-hello-check godot-prim-portable godot-prim-portable-nolto engine-floor-check;
     inherit (default) binaries-portable package-portable;
+    inherit godot-sz1-release godot-sz1-profile godot-sz1-trim;
     inherit (default) godot-prim video prim prim-native content binaries package package-stamped portable-prim portable-prim-native portable-floor-check;
   };
   lib.${system}.release = release;
