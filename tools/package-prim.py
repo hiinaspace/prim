@@ -175,7 +175,14 @@ def weaken_new_versions(p: Path, floor: tuple[int, int]) -> list[str]:
 
 
 FLOOR = (2, 39)  # what we promise hosts; ubuntu 24.04
-SHIMMED = {"__inet_pton_chk"}  # not in older glibc at all: tools/compat/prim-compat.c provides it
+# Not in glibc 2.39 at all (added by 2.42/2.43): tools/compat/prim-compat.c provides each, and a library that
+# needs one gets the shim as a dependency. Every other symbol compat() lowers must exist in glibc 2.39.
+SHIMMED = {"__inet_pton_chk", "free_sized", "free_aligned_sized", "memset_explicit", "__memset_explicit_chk"}
+GLIBC_FLOOR_SYMBOLS = ROOT / "tools/data/glibc-2.39-symbols.txt"  # names glibc 2.39 (FLOOR) exports
+
+
+def floor_symbols() -> set[str]:
+    return {l for l in GLIBC_FLOOR_SYMBOLS.read_text().split("\n") if l and not l.startswith("#")}
 
 
 def too_new(p: Path) -> list[str]:
@@ -188,10 +195,26 @@ def too_new(p: Path) -> list[str]:
     return names
 
 
+def check_shim(shim: Path) -> None:
+    """The shim must define every name in SHIMMED (or lowering would bind the symbol to nothing)."""
+    txt = subprocess.run(["objdump", "-T", str(shim)], text=True, capture_output=True).stdout
+    defined = {l.split()[-1] for l in txt.splitlines() if l[:1].isdigit() and "*UND*" not in l}
+    missing = sorted(SHIMMED - defined)
+    if missing:
+        sys.exit(f"{shim} does not define {', '.join(missing)}: tools/compat/prim-compat.c and SHIMMED disagree")
+
+
 def compat(p: Path, shim: str) -> list[str]:
-    """Lower a library's glibc floor: bind the too-new symbol versions to whatever the host has."""
+    """Lower a library's glibc floor: bind the too-new symbol versions to whatever the host has.
+    Dropping the version only works if a glibc at FLOOR has the symbol: otherwise the library loads on
+    the build host and fails on Ubuntu 24.04 with `undefined symbol`. So a symbol is lowered only when it
+    is shimmed or exists in glibc FLOOR; any other is a build error (add it to tools/compat/prim-compat.c)."""
     done = []
+    known = floor_symbols()
     for name in too_new(p):
+        if name not in SHIMMED and name not in known:
+            sys.exit(f"{p.name}: needs {name} from a glibc newer than {FLOOR[0]}.{FLOOR[1]}, which the oldest host does not have: "
+                     f"provide it in tools/compat/prim-compat.c and add it to SHIMMED in tools/package-prim.py")
         p.chmod(p.stat().st_mode | 0o200)  # copied out of the nix store: read-only
         run("patchelf", "--clear-symbol-version", name, p)
         if name in SHIMMED:
@@ -309,6 +332,7 @@ def main() -> None:
     else:
         shim = scratch / "libprim-compat.so"
         run("cc", "-shared", "-fPIC", "-O2", "-o", shim, ROOT / "tools/compat/prim-compat.c")
+    check_shim(shim)
     shutil.copy2(shim, dest / "engine/lib/libprim-compat.so")
     for f in dest.rglob("*"):  # everything staged was copied out of the nix store (read-only); the rewrites below need to write
         if f.is_file() and not f.is_symlink():

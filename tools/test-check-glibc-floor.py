@@ -438,6 +438,113 @@ class LoaderWalk(Fixtures):
         self.assertEqual(i.defined, ["main", "x"])
 
 
+SYMBOLS = Path(__file__).resolve().parent / "data" / "glibc-2.39-symbols.txt"
+
+
+class LoweredSymbols(Fixtures):
+    """The bug that shipped: libglib.so carried `free_aligned_sized` with no version (a glibc 2.43 symbol whose tag a
+    packer removed), so every version-need check passed and Ubuntu 24.04's loader said `undefined symbol`."""
+
+    LIBC = [("libc.so.6", [("GLIBC_2.34", False)])]
+
+    def run_tree(self, *extra):
+        return run(self.dir, "--floor", "2.39", "--glibc-symbols", str(SYMBOLS), "--allow-needed", "libc.so.6", "--tree-needed-ok", *extra)
+
+    def test_the_version_check_alone_misses_it(self):
+        self.write("bin/libglib.so", build_elf(self.LIBC, [("free_aligned_sized", None)], dt_needed=["libc.so.6"]))
+        self.assertEqual(run(self.dir, "--floor", "2.39", "--allow-needed", "libc.so.6").returncode, 0)
+
+    def test_a_lowered_symbol_glibc_at_the_floor_lacks_fails(self):
+        self.write("bin/libglib.so", build_elf(self.LIBC, [("free_aligned_sized", None), ("memcpy", "GLIBC_2.34")], dt_needed=["libc.so.6"]))
+        r = self.run_tree()
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("libglib.so", r.stdout)
+        self.assertIn("free_aligned_sized", r.stdout)
+        self.assertNotIn("memcpy", r.stdout)
+
+    def test_it_passes_when_a_file_of_the_tree_defines_the_symbol(self):
+        self.write("bin/libglib.so", build_elf(self.LIBC, [("free_aligned_sized", None)], dt_needed=["libc.so.6", "libprim-compat.so"]))
+        self.write("lib/libprim-compat.so", build_elf(self.LIBC, defined=["free_aligned_sized"], dt_needed=["libc.so.6"]))
+        r = self.run_tree()
+        self.assertEqual(r.returncode, 0, r.stdout)
+
+    def test_a_definition_in_a_file_the_library_does_not_depend_on_does_not_count(self):
+        self.write("bin/libglib.so", build_elf(self.LIBC, [("free_aligned_sized", None)], dt_needed=["libc.so.6"]))
+        self.write("lib/libprim-compat.so", build_elf(self.LIBC, defined=["free_aligned_sized"], dt_needed=["libc.so.6"]))
+        r = self.run_tree()
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("free_aligned_sized", r.stdout)
+
+    def test_a_definition_reached_through_a_dependency_counts(self):
+        self.write("bin/libglib.so", build_elf(self.LIBC, [("free_aligned_sized", None)], dt_needed=["libc.so.6", "libmid.so"]))
+        self.write("bin/libmid.so", build_elf(self.LIBC, dt_needed=["libc.so.6", "libprim-compat.so"]))
+        self.write("lib/libprim-compat.so", build_elf(self.LIBC, defined=["free_aligned_sized"], dt_needed=["libc.so.6"]))
+        self.assertEqual(self.run_tree().returncode, 0)
+
+    def test_it_passes_for_a_symbol_glibc_at_the_floor_exports(self):
+        self.write("bin/liba.so", build_elf(self.LIBC, [("strlcpy", None), ("inet_pton", None)], dt_needed=["libc.so.6"]))
+        self.assertEqual(self.run_tree().returncode, 0)
+
+    def test_an_unknown_symbol_is_left_to_a_host_library_the_file_names(self):
+        self.write("bin/libmpv.so", build_elf(self.LIBC, [("vkCreateInstance", None)], dt_needed=["libc.so.6", "libvulkan.so.1"]))
+        self.assertEqual(self.run_tree("--allow-needed", "libc.so.6,libvulkan.so.1").returncode, 0)
+        self.write("bin/libmpv.so", build_elf(self.LIBC, [("vkCreateInstance", None)], dt_needed=["libc.so.6"]))
+        r = self.run_tree()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("vkCreateInstance", r.stdout)
+
+    def test_a_bundled_library_defines_what_its_neighbour_needs(self):
+        self.write("bin/libass.so", build_elf(self.LIBC, [("hb_buffer_create", None)], dt_needed=["libc.so.6", "libharfbuzz.so.0"]))
+        self.assertEqual(self.run_tree().returncode, 1, "a library that is neither bundled nor allowed is a finding")
+        self.write("bin/libharfbuzz.so.0", build_elf(self.LIBC, defined=["hb_buffer_create"], dt_needed=["libc.so.6"]))
+        self.assertEqual(self.run_tree().returncode, 0)
+
+    def test_an_unreadable_manifest_is_a_usage_error(self):
+        self.write("a.so", build_elf(self.LIBC, dt_needed=["libc.so.6"]))
+        small = self.dir / "small.txt"
+        small.write_text("memcpy\n")
+        self.assertEqual(run(self.dir, "--floor", "2.39", "--glibc-symbols", str(small)).returncode, 2)
+        self.assertEqual(run(self.dir, "--floor", "2.39", "--glibc-symbols", str(self.dir / "missing")).returncode, 2)
+
+
+class Scope(Fixtures):
+    def test_only_files_under_scope_are_reported_but_all_resolve(self):
+        self.write("video/a.so", build_elf([("libc.so.6", [("GLIBC_2.34", False)])], dt_needed=["libc.so.6"]))
+        self.write("other/b.so", build_elf([("libc.so.6", [("GLIBC_2.38", False)])], dt_needed=["libc.so.6"]))
+        self.assertEqual(run(self.dir, "--floor", "2.34", "--scope", "video").returncode, 0)
+        self.assertEqual(run(self.dir, "--floor", "2.34", "--scope", "other").returncode, 1)
+
+    def test_a_scope_with_no_elf_file_fails(self):
+        self.write("video/a.so", build_elf([("libc.so.6", [("GLIBC_2.34", False)])], dt_needed=["libc.so.6"]))
+        (self.dir / "empty").mkdir()
+        r = run(self.dir, "--floor", "2.34", "--scope", "empty")
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("holds no ELF file", r.stdout)
+
+    def test_a_scope_outside_the_tree_fails(self):
+        self.write("a.so", build_elf([("libc.so.6", [("GLIBC_2.34", False)])], dt_needed=["libc.so.6"]))
+        self.assertEqual(run(self.dir, "--floor", "2.34", "--scope", "../x").returncode, 1)
+
+
+class WeakMarkers(Fixtures):
+    def test_a_weak_marker_nothing_is_bound_to_passes_only_with_the_flag(self):
+        self.write("a.so", build_elf([("libc.so.6", [("GLIBC_2.34", False), ("GLIBC_2.44", True)])], [("memcpy", "GLIBC_2.34")], dt_needed=["libc.so.6"]))
+        self.assertEqual(run(self.dir, "--floor", "2.39").returncode, 1)
+        self.assertEqual(run(self.dir, "--floor", "2.39", "--weak-markers-ok").returncode, 0)
+
+    def test_a_weak_requirement_with_a_symbol_bound_to_it_still_fails(self):
+        self.write("a.so", build_elf([("libc.so.6", [("GLIBC_2.34", False), ("GLIBC_2.43", True)])], [("free_sized", "GLIBC_2.43")], dt_needed=["libc.so.6"]))
+        r = run(self.dir, "--floor", "2.39", "--weak-markers-ok")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("free_sized", r.stdout)
+
+    def test_gnu2_tls_abi_tag_counts_as_a_new_requirement(self):
+        self.write("a.so", build_elf([("libc.so.6", [("GLIBC_2.34", False), ("GLIBC_ABI_GNU2_TLS", False)])], dt_needed=["libc.so.6"]))
+        r = run(self.dir, "--floor", "2.39")
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertNotIn("not one this checker understands", r.stdout)
+
+
 OK2 = [("libc.so.6", [("GLIBC_2.34", False)])]
 
 

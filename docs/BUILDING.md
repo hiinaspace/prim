@@ -226,9 +226,22 @@ Rust binaries (`prim`, `engine/libprim_native.so`) are linked with zig against g
 built with Godot's glibc 2.34 SDK (`nix/sdk.nix`, `nix/engine-portable.nix`). `tools/check-glibc-floor.py` reads
 each file the way the loader does and fails on a glibc version above 2.34, a library outside the lists below, or
 a file it cannot read; the package derivation runs it on the finished tree
-(`tools/check-portable-package.py`), so a package cannot exist without having passed. The video runtime in the
-same tree still asks for glibc 2.38 or newer and is held to its own floor in a later round. The SDK targets
-x86-64-v2 (every CPU of the last fifteen years), which the checker does not test.
+(`tools/check-portable-package.py`), so a package cannot exist without having passed.
+
+The video runtime in the same tree (every ELF file under `engine/bin/linux`, `engine/lib` and the GDExtension
+`engine/libmpv_zero.linux.*.so`) is built with the shipping nixpkgs' much newer glibc and is held to its own floor,
+2.39 (Ubuntu 24.04): `tools/package-prim.py` removes the version tag of each symbol newer than that
+(`compat()`), which lets the file load only if the host has the symbol. Three glibc 2.43 symbols (`free_sized`,
+`free_aligned_sized`, `__memset_explicit_chk`, and `memset_explicit` beside it) are not on glibc 2.39, so
+`tools/compat/prim-compat.c` provides them and the library that needs one depends on `libprim-compat.so`; any other
+symbol the floor glibc lacks stops the build (`tools/data/glibc-2.39-symbols.txt` lists what 2.39 exports). The gate on
+the finished tree (`check-portable-package.py --video-floor`) fails on a glibc version need above the floor (a weak-tagged
+marker nothing is bound to is the packer's doing and passes), on a dependency that is neither bundled, glibc nor one of
+`videoHostLibs` in `nix/dist.nix` (libvulkan, libdrm, libfontconfig), on any unversioned undefined symbol that no bundled
+library the file depends on defines, glibc 2.39 does not export and no host library could supply, and on any ELF file of the
+package that no run covered. `tools/test-video-load.py`, run inside an Ubuntu 24.04 userland, loads `libmpv.so.2` and plays a short
+file with `vo=null`: a pass on the build host proves nothing, it must be the old glibc. Before this the floor
+gate never looked at the video files, and libglib's unresolved `free_aligned_sized` shipped. x86-64-v2 (every CPU of the last fifteen years), which the checker does not test.
 
 What the package assumes the host supplies, and what happens when it does not. The lists live in
 `nix/dist.nix` (`glibcLibs`, `hostLibs`, `engineLibs`); the Rust files and the engine differ only in ALSA.

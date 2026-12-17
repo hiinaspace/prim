@@ -34,6 +34,13 @@ let
   glibcLibs = "libc.so.6,libm.so.6,libdl.so.2,libpthread.so.0,librt.so.1,ld-linux-x86-64.so.2";
   engineLibs = glibcLibs;
   hostLibs = "${glibcLibs},libasound.so.2";
+  # The video runtime's own floor: Ubuntu 24.04, glibc 2.39 (tools/package-prim.py FLOOR; the oldest host it is
+  # tested on). It is built with the shipping nixpkgs' newer glibc, so what is held to the floor is the finished
+  # tree: version needs, and the names of the symbols the packer lowered (tools/data/glibc-2.39-symbols.txt).
+  # Host libraries it expects besides the glibc family: the Vulkan loader (libmpv, libplacebo, libavcodec), libdrm
+  # (libavutil, libva-drm) and fontconfig (libass).
+  videoFloor = "2.39";
+  videoHostLibs = "libvulkan.so.1,libdrm.so.2,libfontconfig.so.1";
   # The engine's other shipped property, used by the standalone gate and by package-portable on the packaged
   # binary: no exported libstdc++/cxxabi symbol (they would interpose on the host libstdc++).
   # The check reads the dynamic symbols with the same fail-closed reader as the floor gate (not nm: an empty nm
@@ -142,7 +149,7 @@ let
   toolsSrc = fs.toSource {
     root = ./..;
     fileset = fs.unions [
-      ../tools/package-prim.py ../tools/client_pack.py ../tools/stage-video.py
+      ../tools/package-prim.py ../tools/client_pack.py ../tools/stage-video.py ../tools/data/glibc-2.39-symbols.txt
       ../tools/version_marker.py ../tools/check-no-nix.py ../tools/compat/prim-compat.c
       ../UNLICENSE ../LICENSES.md ../docs/LICENSING_PLAN.md
       ../native/viseme-model/LICENSE ../native/viseme-model/NOTICE.md ../native/viseme-model/THIRD_PARTY_NOTICES.md
@@ -153,7 +160,7 @@ let
   };
   # The last step (pack, revision, check-no-nix) has its own tools: editing them leaves `binaries` alone.
   floorSrc = fs.toSource { root = ./..; fileset = ../tools/check-glibc-floor.py; };
-  portableFloorSrc = fs.toSource { root = ./..; fileset = fs.unions [ ../tools/check-glibc-floor.py ../tools/check-portable-package.py ]; };
+  portableFloorSrc = fs.toSource { root = ./..; fileset = fs.unions [ ../tools/check-glibc-floor.py ../tools/check-portable-package.py ../tools/data/glibc-2.39-symbols.txt ]; };
   stampSrc = fs.toSource { root = ./..; fileset = ../tools/package-stamp.py; };
   finishSrc = fs.toSource { root = ./..; fileset = fs.unions [ ../tools/package-finish.py ../tools/check-no-nix.py ]; };
 
@@ -361,13 +368,14 @@ let
     # The floor is checked on what ships: the Rust binaries and the engine as they sit in the finished package
     # (after the interpreter and RUNPATH were rewritten), so a package cannot exist without having passed, and
     # a `portableEngine` override is checked in place of the default. The video runtime in the same tree is held
-    # to its own floor in a later round, which is why only these three files are in scope.
+    # to its own floor (videoFloor), and every ELF file in the package must be covered by one of the runs.
     package-portable = pkgs.runCommand "prim-linux-portable-${version}" {
       nativeBuildInputs = with pkgs; [ python3 binutils patchelf glibc.bin ];
     } ''
       python3 -I -c 'from compression import zstd'
       python3 -I ${finishSrc}/tools/package-finish.py ${binaries-portable} $out --pck ${content}/prim.pck
-      python3 -I ${portableFloorSrc}/tools/check-portable-package.py $out --floor ${glibcFloor} --host-libs ${hostLibs} --engine-libs ${engineLibs}  # floor, host libraries and engine exports, on the finished tree
+      python3 -I ${portableFloorSrc}/tools/check-portable-package.py $out --floor ${glibcFloor} --host-libs ${hostLibs} --engine-libs ${engineLibs} \
+        --video-floor ${videoFloor} --video-host-libs ${videoHostLibs} --glibc-symbols ${portableFloorSrc}/tools/data/glibc-2.39-symbols.txt  # floor, host libraries and engine exports, on the finished tree; the video runtime to its own floor
     '';
 
     # check-no-nix must be able to decode every packed member: this python has compression.zstd.

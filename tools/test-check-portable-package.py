@@ -106,5 +106,80 @@ class Package(unittest.TestCase):
             out.cleanup()
 
 
+SYMBOLS = HERE / "data" / "glibc-2.39-symbols.txt"
+VIDEO_HOST = "libvulkan.so.1,libdrm.so.2,libfontconfig.so.1"
+V_OK = [("libc.so.6", [("GLIBC_2.34", False), ("GLIBC_2.44", True)])]  # a weak marker nothing is bound to: what the packer leaves
+
+
+class VideoRuntime(Package):
+    """The video runtime sits in the same tree and is held to its own floor, on the assembled package."""
+
+    def setUp(self):
+        super().setUp()
+        self.put("engine/bin/linux/libmpv.so.2", V_OK, ["libc.so.6", "libvulkan.so.1", "libglib-2.0.so.0"])
+        self.put("engine/bin/linux/libglib-2.0.so.0", V_OK, ["libc.so.6", "libprim-compat.so"])
+        self.put("engine/lib/libprim-compat.so", OK, ["libc.so.6"], defined=("free_aligned_sized", "free_sized"))
+        self.put("engine/libmpv_zero.linux.template_debug.x86_64.so", OK, ["libc.so.6"])
+
+    def vrun(self, *extra):
+        return run(self.dir, "--video-floor", "2.39", "--video-host-libs", VIDEO_HOST, "--glibc-symbols", str(SYMBOLS), *extra)
+
+    def put_plain(self, name, plain, dt):
+        p = self.dir / name
+        p.write_bytes(build_elf(V_OK, undefined=[(n, None) for n in plain], dt_needed=dt, defined=("g_free",)))
+
+    def test_a_good_video_runtime_passes(self):
+        r = self.vrun()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_the_ubuntu_24_04_failure_is_caught(self):
+        """libglib asks for free_aligned_sized with no version tag and nothing in the package provides it."""
+        self.put_plain("engine/bin/linux/libglib-2.0.so.0", ["free_aligned_sized", "free_sized"], ["libc.so.6"])
+        r = self.vrun()
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("libglib-2.0.so.0", r.stdout)
+        self.assertIn("free_aligned_sized", r.stdout)
+
+    def test_the_same_file_passes_when_the_shim_is_in_the_package(self):
+        self.put_plain("engine/bin/linux/libglib-2.0.so.0", ["free_aligned_sized", "free_sized"], ["libc.so.6", "libprim-compat.so"])
+        self.assertEqual(self.vrun().returncode, 0)
+
+    def test_a_video_library_over_the_video_floor_fails(self):
+        self.put("engine/bin/linux/libmpv.so.2", [("libc.so.6", [("GLIBC_2.43", False)])], ["libc.so.6"])
+        r = self.vrun()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("libmpv.so.2", r.stdout)
+
+    def test_a_weak_requirement_with_a_symbol_bound_to_it_fails(self):
+        p = self.dir / "engine/bin/linux/libmpv.so.2"
+        p.write_bytes(build_elf([("libc.so.6", [("GLIBC_2.34", False), ("GLIBC_2.43", True)])], undefined=[("free_sized", "GLIBC_2.43")], dt_needed=["libc.so.6"]))
+        self.assertEqual(self.vrun().returncode, 1)
+
+    def test_a_library_outside_the_host_list_fails(self):
+        self.put("engine/bin/linux/libmpv.so.2", V_OK, ["libc.so.6", "libpulse.so.0"])
+        r = self.vrun()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("libpulse.so.0", r.stdout)
+
+    def test_an_elf_file_nothing_checks_fails(self):
+        self.put("client/stray.so", OK, ["libc.so.6"])
+        r = self.vrun()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("client/stray.so: an ELF file no floor check covers", r.stdout)
+
+    def test_a_missing_extension_fails(self):
+        (self.dir / "engine/libmpv_zero.linux.template_debug.x86_64.so").unlink()
+        r = self.vrun()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("extension is missing", r.stdout)
+
+    def test_an_empty_video_directory_fails(self):
+        for f in (self.dir / "engine/bin/linux").iterdir():
+            f.unlink()
+        r = self.vrun()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("holds no ELF file", r.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()

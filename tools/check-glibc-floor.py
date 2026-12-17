@@ -21,7 +21,11 @@ dynamic section that was checked, so a gate cannot pass because the file it is a
 A requirement above its floor is a finding. That includes a requirement marked WEAK in .gnu.version_r:
 a weak tag lets an old loader start the program but the symbol then fails at first use, so it is
 flagged "weak" and still fails unless --allow-weak is given (it stays listed either way).
-GLIBC_ABI_DT_RELR (what `-z pack-relative-relocs` asks of the loader) counts as GLIBC 2.36.
+GLIBC_ABI_DT_RELR (what `-z pack-relative-relocs` asks of the loader) counts as GLIBC 2.36, GLIBC_ABI_GNU2_TLS as 2.42.
+--weak-markers-ok relaxes the weak rule for a packer that tags version requirements above the floor weak after it
+removed the symbols that really needed them (tools/package-prim.py): a weak requirement no undefined symbol is bound
+to passes, one that still has symbols is a finding.
+--tree-needed-ok adds the bundled libraries (names of files or links in DIR) to what a file may depend on.
 --allow-needed takes comma-separated sonames or fnmatch patterns (libc.so.6,libasound.so.2,libstdc++.so.*):
 any other library a file depends on (DT_NEEDED, or the file name of one of its version needs; an absolute
 path such as a /nix/store one never matches a bare name) is a finding. This is the host-library allowlist.
@@ -30,6 +34,16 @@ GLIBCXX and CXXABI are enforced only when their floor option is given; they are 
 Scope: the gate guards against accidents of our own toolchain, not against hand-crafted hostile ELF files.
 Inconsistent mappings (PT_DYNAMIC p_offset disagreeing with p_vaddr, overlapping PT_LOADs) are out of scope; the
 file is read through its PT_LOAD segments by virtual address, as for a consistently laid-out file.
+
+--glibc-symbols FILE (one name per line, `#` comments) adds the check a version tag cannot give. A glibc symbol newer
+than the floor that a packer "lowered" (version tag removed so the file loads anywhere) is an undefined symbol with
+no version, and it fails at run time on a host whose glibc lacks it ("undefined symbol: free_aligned_sized"). Each
+non-weak undefined symbol without a version must then be defined by a bundled library the file depends on (directly or
+through others; a shim counts only for files that name it), be in FILE
+(what glibc at the floor exports), or belong to a file that depends on a library outside the tree and outside the
+glibc family (the host library, such as libvulkan or libdrm, is where it comes from); anything else is a finding.
+--scope PATH (repeatable) limits which files are reported on to those under PATH while resolution still sees all of
+DIR; a scope that holds no ELF file is a finding. Together they let one run hold the video runtime to its floor.
 
 Exit 0 clean, 1 on a finding or an unreadable ELF, 2 on a usage problem or when DIR holds no ELF file.
 What is not covered is printed at the end: dlopen()ed libraries, whose names are not in the file at all.
@@ -50,7 +64,7 @@ DT_NULL, DT_NEEDED, DT_HASH, DT_STRTAB, DT_SYMTAB, DT_STRSZ = 0, 1, 4, 5, 6, 10
 DT_VERNEED, DT_VERNEEDNUM, DT_VERSYM, DT_GNU_HASH = 0x6FFFFFFE, 0x6FFFFFFF, 0x6FFFFFF0, 0x6FFFFEF5
 VER_FLG_WEAK = 2
 FAMILY = re.compile(r"^(GLIBCXX|GLIBC|CXXABI|GCC)_(\d+(?:\.\d+)*)$")
-ABI_TAGS = {"GLIBC_ABI_DT_RELR": ("GLIBC", (2, 36))}
+ABI_TAGS = {"GLIBC_ABI_DT_RELR": ("GLIBC", (2, 36)), "GLIBC_ABI_GNU2_TLS": ("GLIBC", (2, 42))}
 # A version name from these libraries that is not in a family we understand (GLIBC_PRIVATE, a new tag) is an error,
 # not something to skip: the loader enforces it either way. Other libraries (ALSA_0.9, ...) use their own names.
 GLIBC_FILES = re.compile(r"^(libc\.so\.\d+|libm\.so\.\d+|libdl\.so\.\d+|libpthread\.so\.\d+|librt\.so\.\d+|libutil\.so\.\d+|libresolv\.so\.\d+|ld-linux.*\.so\.\d+)$")
@@ -67,6 +81,7 @@ class Info:
     symbols: dict = field(default_factory=dict)   # (family, version) -> [undefined symbol names]
     libs: set = field(default_factory=set)        # sonames the file depends on (DT_NEEDED, and the file names of its version needs)
     other: list = field(default_factory=list)     # version names of non-glibc libraries (listed, not enforced)
+    plain: list = field(default_factory=list)     # non-weak undefined symbols with no version tag (a lowered glibc symbol looks like this)
     defined: list = None                          # names of the defined dynamic symbols (None: the symbol table could not be sized)
     dynamic: bool = False                         # the file has a PT_DYNAMIC that was read to the end
     error: str = ""
@@ -264,14 +279,16 @@ def _analyze64(fh, head, info: Info) -> Info:
         vs = read_at(tags[DT_VERSYM], nsyms * 2) if DT_VERSYM in tags else None
         info.defined = []
         for i in range(1, nsyms):
-            name_off, _i, _o, shndx, _v, _s = struct.unpack_from("<IBBHQQ", syms, i * 24)
+            name_off, st_info, _o, shndx, _v, _s = struct.unpack_from("<IBBHQQ", syms, i * 24)
             if shndx != 0:
                 info.defined.append(cstr(name_off))
                 continue
-            if vs is None:
-                continue
-            idx = struct.unpack_from("<H", vs, 2 * i)[0] & 0x7FFF
+            idx = (struct.unpack_from("<H", vs, 2 * i)[0] & 0x7FFF) if vs is not None else 1
             if idx <= 1:
+                if st_info >> 4 != 2 and st_info & 0xF != 3:  # not weak, not a section symbol
+                    info.plain.append(cstr(name_off))
+                continue
+            if vs is None:
                 continue
             if idx not in all_index:
                 raise ValueError(f"undefined symbol {cstr(name_off)} has version index {idx}, which no version record defines")
@@ -309,11 +326,19 @@ def main(argv=None) -> int:
     ap.add_argument("--glibcxx-floor", help="enforce GLIBCXX, e.g. 3.4.28 (omit to only report)")
     ap.add_argument("--cxxabi-floor", help="enforce CXXABI, e.g. 1.3.12 (omit to only report)")
     ap.add_argument("--allow-needed", help="comma-separated sonames/patterns a file may depend on; anything else is a finding")
+    ap.add_argument("--tree-needed-ok", action="store_true",
+                    help="with --allow-needed, a library that is itself a file or link of DIR (a bundled one) is allowed too")
     ap.add_argument("--allow-weak", action="store_true", help="do not fail on weak-tagged requirements above the floor")
+    ap.add_argument("--weak-markers-ok", action="store_true",
+                    help="a weak-tagged requirement above the floor passes when no undefined symbol is bound to it (a version marker an "
+                         "older loader skips); one that still binds a symbol fails")
     ap.add_argument("--expect", action="append", default=[], metavar="NAME",
                     help="a file (path inside DIR) that must exist, be a regular file inside the tree and be an ELF file that was read completely; repeatable")
     ap.add_argument("--only-expected", action="store_true",
                     help="check only the --expect files (the rest of DIR, such as bundled libraries held to another floor, is out of scope)")
+    ap.add_argument("--glibc-symbols", metavar="FILE", help="names glibc at the floor exports; enables the check of unversioned undefined symbols")
+    ap.add_argument("--scope", action="append", default=[], metavar="PATH",
+                    help="only files under PATH (inside DIR) are reported on; symbols are still resolved against all of DIR; repeatable")
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--quiet", action="store_true", help="print findings only")
     a = ap.parse_args(argv)
@@ -351,6 +376,49 @@ def main(argv=None) -> int:
         return 2
 
     findings, rows = [], []
+    glibc_names = None
+    if a.glibc_symbols:
+        try:
+            glibc_names = {l.strip() for l in Path(a.glibc_symbols).read_text().splitlines() if l.strip() and not l.startswith("#")}
+        except OSError as e:
+            print(f"--glibc-symbols: {e}", file=sys.stderr)
+            return 2
+        if len(glibc_names) < 1000:
+            print(f"--glibc-symbols {a.glibc_symbols}: only {len(glibc_names)} names, which cannot be a glibc export list", file=sys.stderr)
+            return 2
+    tree_names = {n for _d, dirs, names in os.walk(root, followlinks=False) for n in dirs + names}
+    # A symbol is only resolved by what the loader puts in the file's own scope: the bundled libraries it names
+    # (DT_NEEDED), transitively. A definition elsewhere in the tree (a shim nothing depends on) does not count.
+    by_real = {str(root.resolve() / i.path): i for i in infos}
+    by_name = {}
+    for dirpath, dirs, names in os.walk(root, followlinks=False):
+        for n in dirs + names:
+            hit = by_real.get(os.path.realpath(Path(dirpath) / n))
+            if hit is not None:
+                by_name.setdefault(n, hit)
+
+    def scope_defined(info):
+        seen, todo, out = set(), [info], set()
+        while todo:
+            cur = todo.pop()
+            if id(cur) in seen:
+                continue
+            seen.add(id(cur))
+            out.update(cur.defined or ())
+            todo.extend(by_name[l] for l in cur.libs if l in by_name)
+        return out
+    reported = infos
+    if a.scope:
+        reported = []
+        for sc in a.scope:
+            sp = os.path.realpath(root / sc)
+            if not (sp == str(root.resolve()) or sp.startswith(str(root.resolve()) + os.sep)):
+                findings.append(f"--scope {sc}: outside the tree")
+                continue
+            hits = [i for i in infos if str(root.resolve() / i.path) == sp or str(root.resolve() / i.path).startswith(sp + os.sep)]
+            if not hits:
+                findings.append(f"--scope {sc}: holds no ELF file, so nothing was checked there (a gate that looks at nothing proves nothing)")
+            reported += [i for i in hits if i not in reported]
     for p in outside:
         findings.append(f"{p.relative_to(root)}: a symbolic link that leaves the tree (what it points at ships unchecked)")
     base = root.resolve()
@@ -372,7 +440,7 @@ def main(argv=None) -> int:
                 findings.append(f"{name}: expected file could not be checked ({hit.error})")
             elif not hit.dynamic:
                 findings.append(f"{name}: expected file has no dynamic section, so there is nothing to check")
-    for info in infos:
+    for info in reported:
         row = {"path": str(info.path), "max": {k: fmt(v) for k, v in sorted(info.max.items())}}
         if info.error:
             row["error"] = info.error
@@ -385,14 +453,29 @@ def main(argv=None) -> int:
             weak = (fam, ver) in info.weak
             if weak and a.allow_weak:
                 continue
+            if weak and a.weak_markers_ok and not info.symbols.get((fam, ver)):
+                continue
             bad.append({"family": fam, "version": fmt(ver), "name": sorted(names)[0], "weak": weak,
                         "symbols": sorted(set(info.symbols.get((fam, ver), [])))})
         if allow is not None:
-            extra = sorted(l for l in info.libs if not any(fnmatch.fnmatchcase(l, pat) for pat in allow))
+            extra = sorted(l for l in info.libs if not any(fnmatch.fnmatchcase(l, pat) for pat in allow)
+                           and not (a.tree_needed_ok and l in tree_names))
             if extra:
                 row["not_allowed_needed"] = extra
                 for l in extra:
                     findings.append(f"{info.path}: depends on {l}, which is not in the allowed host-library list")
+        if glibc_names is not None and info.dynamic:
+            if info.defined is None:
+                findings.append(f"{info.path}: its symbol table could not be sized, so its undefined symbols were not resolved")
+            host_libs = [l for l in info.libs if not GLIBC_FILES.match(l) and l not in tree_names]  # may be where an unresolved symbol comes from
+            provided = scope_defined(info) if info.plain else ()
+            unresolved = sorted({n for n in info.plain if n not in provided and n not in glibc_names})
+            if unresolved and not host_libs:
+                row["unresolved"] = unresolved
+                findings.append(f"{info.path}: {len(unresolved)} undefined symbol(s) with no version that no library it depends on defines and glibc {a.floor} does not export "
+                                f"(a glibc symbol newer than the floor, lowered; fails at run time with 'undefined symbol'): {', '.join(unresolved[:8])}" + (" ..." if len(unresolved) > 8 else ""))
+            elif unresolved:
+                row["from_host_libs"] = {"libs": sorted(host_libs), "symbols": len(unresolved)}
         weak_all = sorted(f"{f}_{fmt(v)}" for f, v in info.weak if f in floors and v > floors[f])
         if weak_all:
             row["weak"] = weak_all
@@ -418,10 +501,10 @@ def main(argv=None) -> int:
     for f in findings:
         print("FAIL " + f)
     overall = {}
-    for i in infos:
+    for i in reported:
         for k, v in i.max.items():
             overall[k] = max(overall.get(k, ()), v)
-    print(f"{len(infos)} ELF files; highest " + (", ".join(f"{k} {fmt(v)}" for k, v in sorted(overall.items())) or "none")
+    print(f"{len(reported)} ELF files; highest " + (", ".join(f"{k} {fmt(v)}" for k, v in sorted(overall.items())) or "none")
           + f"; floor GLIBC {a.floor}: " + ("PASS" if ok else f"FAIL ({len(findings)} findings)"))
     print("Not covered: libraries opened with dlopen() at run time (their names are not in the file)"
           + ".")
