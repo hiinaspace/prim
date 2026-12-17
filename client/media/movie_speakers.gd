@@ -1,4 +1,5 @@
 extends Node
+const TestHook := preload("res://avatar/test_hook.gd")
 ## The film's sound from the two speakers marked in the theater world (round M1).
 ##
 ## `PrimMovieSpeakers` (native, Rust) is a node libmpv-zero's `MPVPlayer` drives as its stereo
@@ -44,7 +45,7 @@ func setup(p, out: Node) -> void:
 	speakers = ClassDB.instantiate("PrimMovieSpeakers")
 	speakers.name = "PrimMovieSpeakers"
 	add_child(speakers)
-	var fault := OS.get_environment("PRIM_MOVIE_FAULT")
+	var fault := TestHook.get_hook("PRIM_MOVIE_FAULT")
 	if fault != "":
 		speakers.set_fault(fault)
 		print("movie-speakers: fault %s" % fault)

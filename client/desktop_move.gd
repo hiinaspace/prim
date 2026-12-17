@@ -1,4 +1,5 @@
 extends Node
+const TestHook := preload("res://avatar/test_hook.gd")
 ## Desktop movement for the flat-screen view: WASD or arrows walk on the floor, Q/E or
 ## Space/C go down/up, Shift is faster. Hold the right mouse button and drag to look; the
 ## left button stays free for the menu. Keys are ignored while a text field has focus.
@@ -17,7 +18,7 @@ var pitch := 0.0
 var _looking := false
 var _walk_left := 0.0
 var _walk_t := 0.0
-var disabled := OS.get_environment("PRIM_FAULT") == "nomove"
+var disabled := TestHook.get_hook("PRIM_FAULT") == "nomove"
 
 
 func setup(cam: Camera3D) -> void:

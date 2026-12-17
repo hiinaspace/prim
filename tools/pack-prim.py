@@ -21,7 +21,7 @@ CHANNEL = "beta-linux"
 
 
 MARKER = ".pack-prim-feed"
-OURS = re.compile(r"^(PrimBeta-[^/]+-(full|delta)\.nupkg|releases\.beta-linux\.json|RELEASES-beta-linux|assets\.beta-linux\.json|PrimBeta-linux\.AppImage|PrimBeta-beta-linux-Portable\.zip|\.pack-prim-feed)$")
+OURS = re.compile(r"^(PrimBeta-[^/]+-(full|delta)\.nupkg|releases\.beta-linux\.json|RELEASES-beta-linux|assets\.beta-linux\.json|PrimBeta-(beta-)?linux\.AppImage|PrimBeta-beta-linux-Portable\.zip|\.pack-prim-feed)$")
 
 
 def main() -> None:

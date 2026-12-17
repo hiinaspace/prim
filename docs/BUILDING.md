@@ -243,6 +243,30 @@ What the package assumes the host supplies, and what happens when it does not. T
 The Rust files may link ALSA and the engine may not, because ALSA is a link-time dependency of the voice crate
 only; one list per file class keeps a new link on either side a finding.
 
+## Which engine is which (shipped runtime, editor, debug)
+
+The package ships a `template_release` engine, not the editor (round G1). Three engines exist in the flake and each
+has one job:
+
+| engine | flake output | what it is | used for |
+|---|---|---|---|
+| shipped runtime | `godot-prim-runtime` | the ten patches, Godot's glibc 2.34 SDK, `template_release`, `production=yes`; no editor, `OS.is_debug_build()` is false | `engine/prim-engine` in `package-portable` (and any later shipped package); `engine-floor-check` |
+| dev editor | `godot-prim` | the same patches built with nixpkgs' toolchain as the editor | the pack export in `content` (`--import`, `--export-pack` need an editor), every test and probe (prim-try bundles, Godot press tests, `tools/test-*.py`, XR probes), `./run.sh` |
+| SDK editor | `godot-prim-portable` | the runtime's SDK build with `target=editor` | not shipped, kept to compare the editor against the same toolchain |
+
+`tools/package-prim.py --engine STORE --engine-binary NAME` ships `STORE/libexec/NAME` as `engine/prim-engine`
+(the flake passes the runtime's `passthru.binary`); without `--pck` it still needs an editor binary to export the
+pack and refuses a runtime. The tests and probes keep the dev editor and the debug native library on purpose: the
+test and fault switches (`PRIM_FAULT`, `PRIM_MOVIE_FAULT`, `PRIM_AVATAR_LOSS`, `PRIM_AVATAR_REMOTE`; all read through
+`client/avatar/test_hook.gd`) are live only when both `OS.is_debug_build()` and the native library's
+`PrimRt.is_debug_build()` are true, so they are off in the shipped package for two independent reasons.
+The runtime keeps the command-line path overrides (`--main-pack`, `--path`, `--scene`, `-s`) that export templates drop by
+default, with `disable_path_overrides=no` in `nix/engine-portable.nix`: `prim play` starts the engine with `--main-pack`
+and the package tests use `--path`. Dropping that option (ship the pack as `prim-engine.pck` beside the binary instead)
+is a possible later hardening; it needs `prim play` and the tests changed together.
+The video extension is built `template_debug` only (godot-cpp); `stage-video.py`'s `.gdextension` lists that one file
+for the release feature as well, as the OpenVR overlay extension does.
+
 ## aarch64 cross-build (Steam Frame)
 
 `nix develop .#aarch64` targets `aarch64-unknown-linux-gnu` by default

@@ -6,7 +6,8 @@
 
 Layout of OUT (this is what Velopack packs; `prim` is the main exe):
   prim                          release build, multi-call (`prim play` starts the client)
-  engine/prim-engine            the patched Godot editor-build binary (it runs a .pck with --main-pack)
+  engine/prim-engine            the patched Godot binary (it runs a .pck with --main-pack): the template_release
+                                runtime in a portable package, the editor build only for the unflagged dev packages
   engine/lib/                   the shared libraries the engine brings (flat; RUNPATH $ORIGIN)
   engine/libprim_native.so      the GDExtension (found beside the engine; its res:// path is a fallback)
   engine/libmpv_zero.*.so       the video extension; engine/bin/linux/ holds libmpv and what only it needs
@@ -253,12 +254,17 @@ def main() -> None:
     ap.add_argument("--keep-scratch", action="store_true")
     ap.add_argument("--compat-lib", help="a prebuilt libprim-compat.so (tools/compat/prim-compat.c); default: compile it with the host cc")
     ap.add_argument("--pck", help="use this prebuilt client pack (the flake's `content` output) instead of exporting one")
+    ap.add_argument("--engine-binary", default="godot.linuxbsd.editor.x86_64",
+                    help="file name under ENGINE/libexec to ship as engine/prim-engine (the flake passes the runtime build's passthru.binary)")
     ap.add_argument("--portable-engine", action="store_true",
                     help="the engine is the SDK build (nix/engine-portable.nix): it dlopens libvulkan.so.1 by name, so it must hold no vulkan-loader store path to rewrite")
     ap.add_argument("--layer", choices=["all", "binaries"], default="all",
                     help="binaries: everything but client/prim.pck and the source revision (the layer that does not change when only client/ does; tools/package-finish.py completes it)")
     ap.add_argument("--source-client-out", help="also leave the imported client source tree (extensions staged, sample avatar out) here, for tools/test-package.py --src-client; not part of the package")
     a = ap.parse_args()
+    if not a.pck and a.layer != "binaries" and "editor" not in a.engine_binary:
+        sys.exit(f"--engine-binary {a.engine_binary} cannot export the client pack (--export-pack needs the editor build): "
+                 "pass --pck (the flake's `content` output) or an engine with the editor binary")
     dest = safe_out(Path(a.out))
     for d in ("engine/lib", "engine/bin/linux", "client", "licenses"):
         (dest / d).mkdir(parents=True)
@@ -270,8 +276,8 @@ def main() -> None:
     fix(dest / "prim", None, interp=True)
 
     # --- engine and its libraries
-    eng_real = (Path(a.engine) / "libexec").glob("godot.linuxbsd.editor.x86_64")
-    eng_real = next(eng_real, None) or sys.exit(f"no editor binary under {a.engine}/libexec")
+    eng_real = Path(a.engine) / "libexec" / a.engine_binary
+    eng_real.is_file() or sys.exit(f"no engine binary {a.engine_binary} under {a.engine}/libexec")
     native_real = rel / "libprim_native.so"
     shutil.copy2(eng_real, dest / "engine/prim-engine")
     shutil.copy2(native_real, dest / "engine/libprim_native.so")
