@@ -27,6 +27,7 @@ def main() -> int:
     ap.add_argument("libmpv")
     ap.add_argument("file", nargs="?")
     ap.add_argument("--expect-glibc", metavar="MAJOR.MINOR", help="fail when the glibc of this process is newer (it would not reproduce the old host)")
+    ap.add_argument("--opt", action="append", default=[], metavar="KEY=VALUE", help="an extra mpv option (for an https test: tls-verify=no)")
     ap.add_argument("--load-only", action="store_true", help="stop after mpv_create + mpv_initialize")
     a = ap.parse_args()
     libc = ctypes.CDLL("libc.so.6")
@@ -56,6 +57,12 @@ def main() -> int:
         print("FAIL mpv_create returned NULL")
         return 1
     for k, v in (("vo", "null"), ("ao", "null"), ("hwdec", "no"), ("config", "no"), ("terminal", "no"), ("ytdl", "no"), ("load-scripts", "no")):
+        rc = mpv.mpv_set_option_string(ctx, k.encode(), v.encode())
+        if rc < 0:
+            print(f"FAIL option {k}={v}: error {rc}")
+            return 1
+    for kv in a.opt:
+        k, _, v = kv.partition("=")
         rc = mpv.mpv_set_option_string(ctx, k.encode(), v.encode())
         if rc < 0:
             print(f"FAIL option {k}={v}: error {rc}")
