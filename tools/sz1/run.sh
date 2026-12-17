@@ -7,6 +7,8 @@ export HOME=/w/home; mkdir -p $HOME /w/out
 export CARGO_TARGET_DIR=/w/t/$MODE CARGO_INCREMENTAL=0 CMAKE_POLICY_VERSION_MINIMUM=3.5 LIBOPUS_STATIC=1
 case $MODE in
   v0) ;;
+  fft) ;;  # run on branch claude/sz1-fft: the v0 profile, plus the prim-viseme tests
+  v0nobloat) ;;
   thin) export CARGO_PROFILE_RELEASE_LTO=thin ;;
   fat) export CARGO_PROFILE_RELEASE_LTO=fat ;;
   cgu1) export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 ;;
@@ -20,6 +22,7 @@ rustc -V; cargo -V; which strip zstd xz || true
 cargo fetch --locked 2>&1 | tail -1
 S=$(date +%s)
 cargo build --release --locked -p prim -p prim_native 2>&1 | tail -5
+if [ "$MODE" = fft ]; then cargo test --release --locked -p prim-viseme 2>&1 | tail -40 | tee /w/out/viseme-tests.txt; fi
 echo "BUILD_SECONDS $MODE $(( $(date +%s) - S ))"
 R=$CARGO_TARGET_DIR/release
 O=/w/out/$MODE; mkdir -p $O
@@ -36,7 +39,7 @@ for f in prim libprim_native.so; do
 done
 # keep only the stripped copy for fetch (unstripped of v0 is needed for local per-crate analysis)
 if [ "$MODE" != v0 ]; then rm -f $O/*.unstripped $O/*.sd $O/*.sa; fi
-if [ "$MODE" = v0 ]; then
+if [ "$MODE" = v0 ] || [ "$MODE" = fft ]; then
   cargo install cargo-bloat --locked 2>&1 | tail -2
   export PATH=$CARGO_HOME/bin:$HOME/.cargo/bin:$PATH
   cargo bloat --release -p prim --crates -n 60 > /w/out/bloat-prim-crates.txt 2>&1
