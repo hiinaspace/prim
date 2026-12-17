@@ -10,11 +10,11 @@ freeze() { find dependencies -type f -exec touch -d @946684800 {} + 2>/dev/null;
 touch_ws() { find crates native tools -name '*.rs' -exec touch {} +; }
 git checkout -q HEAD~1 && freeze
 rm -rf "$T/cargo-timings"; s=$(date +%s%N)
-cargo test --workspace --locked --no-run --timings 2> "$OUT/A.stderr"; echo "A unmerged frozen-deps warm build ms: $(ms $s)" | tee "$OUT/A-wall.txt"
+cargo test --workspace --locked --no-run --timings 2> "$OUT/A.stderr"; echo "A rc=$?"; grep -E "^error" -A12 "$OUT/A.stderr" | head -30; echo "A unmerged frozen-deps warm build ms: $(ms $s)" | tee "$OUT/A-wall.txt"
 cp "$T"/cargo-timings/cargo-timing-*.html "$OUT/A-timing.html"
 git checkout -q - && freeze && touch_ws
 rm -rf "$T/cargo-timings"; s=$(date +%s%N)
-cargo test --workspace --locked --no-run --timings 2> "$OUT/B.stderr"; echo "B merged frozen-deps warm build ms: $(ms $s)" | tee "$OUT/B-wall.txt"
+cargo test --workspace --locked --no-run --timings 2> "$OUT/B.stderr"; echo "B rc=$?"; grep -E "^error" -A12 "$OUT/B.stderr" | head -30; echo "B merged frozen-deps warm build ms: $(ms $s)" | tee "$OUT/B-wall.txt"
 cp "$T"/cargo-timings/cargo-timing-*.html "$OUT/B-timing.html"
 s=$(date +%s%N)
 cargo nextest run --workspace --locked --profile ci --no-fail-fast > "$OUT/B-full-run.log" 2>&1; echo "B nextest ms: $(ms $s)" | tee "$OUT/B-nextest-wall.txt"
