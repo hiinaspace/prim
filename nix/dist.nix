@@ -85,6 +85,18 @@ let
   # SDK toolchain and the flags work, for iterating on a build host. Not shipped.
   godot-prim-runtime-nolto = import ./engine-portable.nix { inherit pkgs; sdk = godot-sdk; target = "template_release"; extraFlags = [ "lto=none" ]; };
   godot-prim-portable-nolto = import ./engine-portable.nix { inherit pkgs; sdk = godot-sdk; target = "editor"; extraFlags = [ "lto=none" ]; };
+  # A smaller runtime (SZ1's build profile and module list; not the shipped one until a boot and a room join
+  # have passed on it): the classes the client never mentions and the modules it does not use are left out.
+  # A class created only by name from a resource would be missing, which is why it is a separate output.
+  trimProfile = pkgs.writeText "godot-trim-build-profile.json" (builtins.toJSON {
+    type = "feature_profile";
+    disabled_classes = builtins.fromJSON (builtins.readFile ./godot-trim-classes.json);
+  });
+  trimModules = map (m: "module_${m}_enabled=no") [ "csg" "enet" "gridmap" "interactive_music" "jsonrpc" "mobile_vr" "multiplayer"
+    "navigation_2d" "navigation_3d" "upnp" "visual_shader" "webrtc" "websocket" "webxr" "theora" "camera" "godot_physics_2d"
+    "ogg" "vorbis" "mp3" ];
+  godot-prim-runtime-trim = (import ./engine-portable.nix { inherit pkgs; sdk = godot-sdk; target = "template_release";
+    extraFlags = [ "build_profile=${trimProfile}" ] ++ trimModules; }).overrideAttrs (old: { pname = "godot-prim-runtime-trim"; });
   engine-floor-check = pkgs.runCommand "godot-prim-runtime-floor-check" { nativeBuildInputs = [ pkgs.python3 ]; } ''
     mkdir -p tree $out
     cp ${godot-prim-runtime}/libexec/${godot-prim-runtime.binary} tree/
@@ -372,7 +384,7 @@ let
   default = release { };
 in {
   packages.${system} = {
-    inherit godot-sdk sdk-hello-check godot-prim-runtime godot-prim-runtime-nolto godot-prim-portable godot-prim-portable-nolto engine-floor-check;
+    inherit godot-sdk sdk-hello-check godot-prim-runtime godot-prim-runtime-trim godot-prim-runtime-nolto godot-prim-portable godot-prim-portable-nolto engine-floor-check;
     inherit (default) binaries-portable package-portable;
     inherit (default) godot-prim video prim prim-native content binaries package package-stamped portable-prim portable-prim-native portable-floor-check;
   };
