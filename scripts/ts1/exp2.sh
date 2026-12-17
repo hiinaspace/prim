@@ -3,7 +3,7 @@
 set -uo pipefail
 OUT=${OUT:-ts1-out}; mkdir -p "$OUT"; T=${CARGO_TARGET_DIR:?}
 ms() { echo $(( ($(date +%s%N) - $1) / 1000000 )); }
-cargo test --workspace --locked --no-run 2> "$OUT/build.stderr"
+nproc > "$OUT/nproc.txt"; cargo test --workspace --locked --no-run 2> "$OUT/build.stderr"
 SENS='test(=rt_delay_stays_small_while_the_core_is_flooded) | test(=listener_poses_are_forwarded_at_once_and_replaced_not_queued) | test(=listener_age_is_stamped_per_block_from_the_source_time) | test(=two_talkers_render_non_silent_stereo_placed_on_their_seats_at_the_matched_level) | (binary_id(prim::audio) & test(=loopback_goes_through_opus)) | (binary_id(prim::watch) & test(=hidden_half_second_offset_is_corrected))'
 cp .config/nextest.toml "$OUT/nextest-base.toml"
 for v in 14:7 14:4; do

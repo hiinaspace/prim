@@ -14,7 +14,7 @@ concurrency:
 jobs:
   test:
     if: github.repository == 'hiinaspace/prim-ci'
-    runs-on: prim-ci
+    runs-on: prim-ci-ss
     timeout-minutes: 90
     env:
       # No incremental state in CI: every run builds a different agent branch, and the
