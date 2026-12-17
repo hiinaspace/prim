@@ -85,9 +85,11 @@ let
   # SDK toolchain and the flags work, for iterating on a build host. Not shipped.
   godot-prim-runtime-nolto = import ./engine-portable.nix { inherit pkgs; sdk = godot-sdk; target = "template_release"; extraFlags = [ "lto=none" ]; };
   godot-prim-portable-nolto = import ./engine-portable.nix { inherit pkgs; sdk = godot-sdk; target = "editor"; extraFlags = [ "lto=none" ]; };
-  # A smaller runtime (SZ1's build profile and module list; not the shipped one until a boot and a room join
-  # have passed on it): the classes the client never mentions and the modules it does not use are left out.
-  # A class created only by name from a resource would be missing, which is why it is a separate output.
+  # A smaller runtime (SZ1's build profile and module list): the classes the client never mentions and the modules
+  # it does not use are left out. Built in round G1: 61.5 MB against 72.9 MB, but it does NOT boot: libprim_native
+  # (godot-rust) binds methods of classes the profile removed ("Failed to load class method AnimatableBody2D::
+  # set_sync_to_physics"), the GDExtension does not load and main.gd fails to parse. Kept as a separate, unshipped
+  # output for the day the Rust bindings are pruned to the same class list.
   trimProfile = pkgs.writeText "godot-trim-build-profile.json" (builtins.toJSON {
     type = "feature_profile";
     disabled_classes = builtins.fromJSON (builtins.readFile ./godot-trim-classes.json);
