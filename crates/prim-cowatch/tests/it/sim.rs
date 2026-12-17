@@ -1,6 +1,5 @@
 //! Scenario oracles on the real `room_core` simulator. Bounds are stated where asserted.
-mod common;
-use common::*;
+use crate::common::*;
 use prim_cowatch::*;
 
 /// Steady-state agreement bound between any two ready players, seconds. The seek

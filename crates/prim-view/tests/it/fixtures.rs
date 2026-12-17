@@ -1,8 +1,7 @@
 //! Replay recorded owner-report sequences (fixtures/*.json) through `view` and check the
 //! panel's invariants at every frame, and that each recording passes through the phases it claims.
 
-mod common;
-use common::*;
+use crate::common::*;
 use prim_view::*;
 use serde::Deserialize;
 

@@ -1,5 +1,4 @@
 //! The ONNX initializer reader: real file, hand-built protobuf, and hostile input.
-mod common;
 use prim_viseme::onnx;
 
 fn varint(mut v: u64, out: &mut Vec<u8>) {
@@ -51,7 +50,7 @@ fn f32s(v: &[f32]) -> Vec<u8> {
 
 #[test]
 fn reads_the_shipped_model() {
-    let bytes = std::fs::read(common::model_path()).unwrap();
+    let bytes = std::fs::read(crate::common::model_path()).unwrap();
     let t = onnx::parse(&bytes).unwrap();
     assert_eq!(t.names().count(), 88);
     let mean = t.f32("m.cmvn.mean", &[80]).unwrap();
@@ -136,7 +135,7 @@ fn rejects_unexpected_tensors() {
 
 #[test]
 fn hostile_bytes_never_panic() {
-    let bytes = std::fs::read(common::model_path()).unwrap();
+    let bytes = std::fs::read(crate::common::model_path()).unwrap();
     // every truncation of the head of the file, plus a few byte-flipped copies
     for n in (0..4096).chain([bytes.len() / 2, bytes.len() - 1]) {
         let _ = onnx::parse(&bytes[..n]);

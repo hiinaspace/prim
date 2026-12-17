@@ -1,7 +1,6 @@
 //! Regression and mutant checks against a small fixture made once by ONNX Runtime
 //! (`tools/viseme-oracle.py golden`), so they run with no ORT installed.
-mod common;
-use common::safetensors;
+use crate::common::safetensors;
 use prim_viseme::{Model, State};
 
 fn max_err() -> f32 {
@@ -13,7 +12,7 @@ fn max_err() -> f32 {
     let t = safetensors::parse(&bytes).unwrap();
     let (_, mel) = t.any_f32("mel").unwrap();
     let (_, logits) = t.any_f32("logits").unwrap();
-    let model = Model::load(&common::model_path()).unwrap();
+    let model = Model::load(&crate::common::model_path()).unwrap();
     let mut st = State::new();
     let mut worst = 0.0f32;
     for (m, want) in mel.chunks_exact(80).zip(logits.chunks_exact(15)) {

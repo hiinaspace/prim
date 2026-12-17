@@ -4,8 +4,7 @@
 //! `clip` (a long name is cut, the full one stays in the options) and `adopt_hold` (voice's
 //! report does not drag a slider back while it is being moved).
 
-mod common;
-use common::*;
+use crate::common::*;
 use prim_view::curve::{cdb_to_percent, percent_to_cdb};
 use prim_view::*;
 
