@@ -27,6 +27,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
+          fetch-depth: 3
       - name: cache space (before nix)
         run: |
           # /cache holds the nix store, cargo home and one cargo target dir shared by every branch.
@@ -63,11 +64,9 @@ jobs:
             || echo "::warning::cargo-sweep failed; continuing with an unswept target dir"
           echo "after: $(du -sh "$T" 2>/dev/null | cut -f1)"; df -h /cache
       - name: ts1 measure
-        env:
-          STEP_COLD: "1"
         run: |
           export COLD_DIR="$RUNNER_TEMP/cold" OUT="$GITHUB_WORKSPACE/ts1-out"
-          nix develop -c bash scripts/ts1/measure.sh
+          nix develop -c bash scripts/ts1/exp.sh
       - name: upload ts1 output
         if: success() || failure()
         env:
