@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # SZ1: release size of prim and libprim_native.so under one profile variant. Run inside a cc-job pod (source in /w).
 #   bash tools/sz1/run.sh MODE   (v0 thin fat cgu1 fatcgu1 fatcgu1abort fatcgu1abort_s)
-set -uo pipefail
+set -o pipefail
 MODE=$1
 export HOME=/w/home; mkdir -p $HOME /w/out
 export CARGO_TARGET_DIR=/w/t/$MODE CARGO_INCREMENTAL=0 CMAKE_POLICY_VERSION_MINIMUM=3.5 LIBOPUS_STATIC=1
 case $MODE in
   v0) ;;
   fft) ;;  # run on branch claude/sz1-fft: the v0 profile, plus the prim-viseme tests
-  v0nobloat) ;;
+  v0b) ;;
   thin) export CARGO_PROFILE_RELEASE_LTO=thin ;;
   fat) export CARGO_PROFILE_RELEASE_LTO=fat ;;
   cgu1) export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 ;;
@@ -38,10 +38,10 @@ for f in prim libprim_native.so; do
   readelf -SW $R/$f | awk '/^ *\[ *[0-9]+\]/ {print}' > $O/$f.sections.txt
 done
 # keep only the stripped copy for fetch (unstripped of v0 is needed for local per-crate analysis)
-if [ "$MODE" != v0 ]; then rm -f $O/*.unstripped $O/*.sd $O/*.sa; fi
-if [ "$MODE" = v0 ] || [ "$MODE" = fft ]; then
+if [ "$MODE" != v0b ]; then rm -f $O/*.unstripped $O/*.sd $O/*.sa; fi
+if [ "$MODE" = v0b ]; then
   cargo install cargo-bloat --locked 2>&1 | tail -2
-  export PATH=$CARGO_HOME/bin:$HOME/.cargo/bin:$PATH
+  export PATH=$HOME/.cargo/bin:$PATH
   cargo bloat --release -p prim --crates -n 60 > /w/out/bloat-prim-crates.txt 2>&1
   cargo bloat --release -p prim_native --crates -n 60 > /w/out/bloat-native-crates.txt 2>&1
   cargo bloat --release -p prim --filter rustfft -n 25 > /w/out/bloat-prim-rustfft-fns.txt 2>&1
