@@ -260,6 +260,10 @@ pack and refuses a runtime. The tests and probes keep the dev editor and the deb
 test and fault switches (`PRIM_FAULT`, `PRIM_MOVIE_FAULT`, `PRIM_AVATAR_LOSS`, `PRIM_AVATAR_REMOTE`; all read through
 `client/avatar/test_hook.gd`) are live only when both `OS.is_debug_build()` and the native library's
 `PrimRt.is_debug_build()` are true, so they are off in the shipped package for two independent reasons.
+The runtime keeps the command-line path overrides (`--main-pack`, `--path`, `--scene`, `-s`) that export templates drop by
+default, with `disable_path_overrides=no` in `nix/engine-portable.nix`: `prim play` starts the engine with `--main-pack`
+and the package tests use `--path`. Dropping that option (ship the pack as `prim-engine.pck` beside the binary instead)
+is a possible later hardening; it needs `prim play` and the tests changed together.
 The video extension is built `template_debug` only (godot-cpp); `stage-video.py`'s `.gdextension` lists that one file
 for the release feature as well, as the OpenVR overlay extension does.
 
