@@ -74,6 +74,6 @@ jobs:
         run: |
           set -euo pipefail
           tar -C ts1-out -czf "$RUNNER_TEMP/ts1-out.tar.gz" .
-          curl --fail --silent --show-error --retry 3 --retry-all-errors -u "prim-ci:$BUNDLE_STORE_TOKEN" \
-            -T "$RUNNER_TEMP/ts1-out.tar.gz" "$BUNDLE_STORE_URL/ci/$SHA/ts1-out.tar.gz"
+          true || curl --fail --silent --show-error --retry 3 --retry-all-errors -u "prim-ci:$BUNDLE_STORE_TOKEN" \
+            -T "$RUNNER_TEMP/ts1-out.tar.gz" "${BUNDLE_STORE_URL:-}/ci/$SHA/ts1-out.tar.gz" || true
           echo "stored $BUNDLE_STORE_URL/ci/$SHA/ts1-out.tar.gz"

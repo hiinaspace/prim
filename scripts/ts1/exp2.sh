@@ -38,3 +38,8 @@ for pass in 1; do
   run "t14r7-seeds5-p$pass" cargo nextest run --workspace --locked --config-file .config/ts1-14-7.toml --profile x --no-fail-fast
   run "t7-seeds5-p$pass"    cargo nextest run --workspace --locked --profile ci --no-fail-fast
 done
+echo "=== walls"; cat "$OUT/walls.txt"
+for f in "$OUT"/run-*.log; do echo "=== $f"; head -5 "$f"; grep -E "Summary|FAIL \[|SIGABRT|TIMEOUT" "$f" | head -12; done
+echo "=== nproc $(cat "$OUT/nproc.txt")"
+# per-test times of the 14/4 run, for the report
+grep -E "^\s+(PASS|FAIL) " "$OUT/run-t14r4-p1.log" | sed 's/^ *//' | sort -t'[' -k2 -rn | head -50
