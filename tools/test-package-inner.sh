@@ -38,14 +38,14 @@ pair)
     # voice stays ON, against ALSA's null device (silence in, nothing out): no real microphone or speaker is opened
     printf 'pcm.!default { type null }\nctl.!default { type hw card 0 }\n' >"$HOME/.asoundrc"
     # a: cold start, no session. The menu opens by itself; its own "Host a room" button makes the room.
-    "$P" play --profile a "${HEAD[@]}" --no-update -- --menu-test "$OUT/menu-a.json" --menu-host --menu-keep --no-publish >"$OUT/win-a1.log" 2>&1 &
+    "$P" play --profile a "${HEAD[@]}" --no-update -- --ensure-session --menu-test "$OUT/menu-a.json" --menu-host --menu-keep --no-publish >"$OUT/win-a1.log" 2>&1 &
     A1=$!
     waitfor 60 have_json "$OUT/menu-a.json" || { log "FAIL a: the menu test wrote nothing"; tail -5 "$OUT/win-a1.log"; exit 3; }
     waitfor 20 open_room a || { log "FAIL a: no open room after the menu's Host button"; exit 3; }
     log "a hosted through the menu"
     tok=$(ctl a invite)
     case $tok in prim1*) ;; *) log "FAIL no invite: $tok"; exit 3;; esac
-    "$P" play --profile b "${HEAD[@]}" --no-update -- --menu-test "$OUT/menu-b.json" --menu-keep --no-publish >"$OUT/win-b1.log" 2>&1 &
+    "$P" play --profile b "${HEAD[@]}" --no-update -- --ensure-session --menu-test "$OUT/menu-b.json" --menu-keep --no-publish >"$OUT/win-b1.log" 2>&1 &
     B1=$!
     waitfor 60 have_json "$OUT/menu-b.json" || { log "FAIL b: the menu test wrote nothing"; exit 3; }
     ctl b session join "$tok" >"$OUT/join.txt" 2>&1 || { log "FAIL join"; cat "$OUT/join.txt"; exit 3; }
@@ -79,14 +79,14 @@ pair)
 menu)
     SRC=/opt/src-client
     mkdir -p "$XDG_RUNTIME_DIR/prim/profiles/s" "$HOME/.local/state/prim/profiles/s/state"; chmod 700 "$XDG_RUNTIME_DIR/prim/profiles/s"
-    "$P" play --profile m --no-update -- --menu-test "$OUT/menu-pack.json" --menu-host --screenshot "$OUT/pack.png" >"$OUT/menu-pack.log" 2>&1
+    "$P" play --profile m --no-update -- --ensure-session --menu-test "$OUT/menu-pack.json" --menu-host --screenshot "$OUT/pack.png" >"$OUT/menu-pack.log" 2>&1
     log "pack run exit $?"
     sleep 2
     log "leftover after pack run: $(leftovers)"
     if [[ -d $SRC ]]; then
         env PRIM_BIN="$P" PRIM_SOCKET="$XDG_RUNTIME_DIR/prim/profiles/s/room.sock" XDG_STATE_HOME="$HOME/.local/state/prim/profiles/s/state" \
             PRIM_AUDIO_SETTINGS="$HOME/.local/state/prim/profiles/s/audio.json" PRIM_NAME="sandbox-m" PRIM_CLOSE_KEEPS_SESSION=1 \
-            /opt/prim/engine/prim-engine --path "$SRC" -- --desktop --menu-test "$OUT/menu-src.json" --menu-host >"$OUT/menu-src.log" 2>&1
+            /opt/prim/engine/prim-engine --path "$SRC" -- --desktop --ensure-session --menu-test "$OUT/menu-src.json" --menu-host >"$OUT/menu-src.log" 2>&1
         log "source run exit $?"
         "$P" ctl --socket "$XDG_RUNTIME_DIR/prim/profiles/s/room.sock" session quit >/dev/null 2>&1
     fi
