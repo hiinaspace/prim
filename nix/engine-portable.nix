@@ -22,6 +22,10 @@ let
     "module_mono_enabled=no"
     "ccflags=-fno-strict-aliasing" "linkflags=-Wl,--build-id"
     "use_sowrap=yes" "use_static_cpp=yes"
+    # export templates refuse --main-pack, --path, --scene and -s by default (disable_path_overrides=yes); `prim play`
+    # starts the engine with --main-pack, and the package tests with --path, so the shipped runtime keeps them as the
+    # editor build always had (a template built this way still has no editor and OS.is_debug_build() false)
+    "disable_path_overrides=no"
     "redirect_build_objects=no"
     "CC=${sdk}/bin/${triple}-gcc" "CXX=${sdk}/bin/${triple}-g++"
   ];
