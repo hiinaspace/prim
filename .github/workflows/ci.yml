@@ -1,0 +1,80 @@
+# Runs only on the private prim-ci mirror's self-hosted runners (ARC scale set
+# `prim-ci` in the home cluster). Never add self-hosted jobs to the public prim
+# repo. Agents push ci/* branches here; see the cc-jobs skill.
+name: ci
+on:
+  push:
+    branches: ["ci/**"]
+  workflow_dispatch:
+# A newer push to the same ci/ branch replaces the run in progress: one runner, and only
+# the latest commit's result is wanted.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  test:
+    if: github.repository == 'hiinaspace/prim-ci'
+    runs-on: prim-ci
+    timeout-minutes: 90
+    env:
+      # No incremental state in CI: every run builds a different agent branch, and the
+      # state grew to 19 GB of the 40 GB cache volume.
+      CARGO_INCREMENTAL: "0"
+      # Our own crates keep function names and file:line for backtraces but not variable info;
+      # dependencies already build without debug info. Keep in step with try.yml (same target dir).
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: cache space (before nix)
+        run: |
+          # /cache holds the nix store, cargo home and one cargo target dir shared by every branch.
+          # Drop dead incremental state; wipe the target dir (one cold build) only as a last resort above 90%.
+          T="${CARGO_TARGET_DIR:?}"
+          df -h /cache; du -sh "$T" 2>/dev/null || true
+          rm -rf "$T"/debug/incremental "$T"/release/incremental
+          used=$(df --output=pcent /cache | tail -1 | tr -dc 0-9)
+          if [ "$used" -gt 90 ]; then echo "cache volume ${used}% used: wiping the target dir"; rm -rf "$T"; df -h /cache; fi
+      - name: toolchain (nix develop)
+        run: time nix develop -c true
+      - name: cache space (age-based sweep)
+        run: |
+          # cargo-sweep reads the atime of each unit's fingerprint files (cargo reads them on every build;
+          # /cache is mounted relatime, so up to a day stale) and removes every artifact of units unused for
+          # 3 days. Only when the volume is still over 80% does it also evict least-recently-used units until
+          # the volume would be at 65% (a cap that always applies would evict units the next run needs).
+          T="${CARGO_TARGET_DIR:?}"
+          echo "before: $(du -sh "$T" 2>/dev/null | cut -f1) in $T"
+          cat > "$RUNNER_TEMP/sweep.sh" <<'EOS'
+          set -e
+          pct() { df --output=pcent /cache | tail -1 | tr -dc 0-9; }
+          cargo-sweep sweep --time 3 .
+          used=$(pct)
+          if [ "$used" -gt 80 ]; then
+            vol=$(df -BM --output=size /cache | tail -1 | tr -dc 0-9)
+            cur=$(du -sm "$CARGO_TARGET_DIR" | cut -f1)
+            cap=$(( cur - (used - 65) * vol / 100 ))
+            echo "volume ${used}% used: evicting least recently used units down to ${cap} MB of target"
+            if [ "$cap" -gt 2000 ]; then cargo-sweep sweep --maxsize "$cap" .; fi
+          fi
+          EOS
+          nix develop -c nix shell nixpkgs#cargo-sweep -c bash "$RUNNER_TEMP/sweep.sh" \
+            || echo "::warning::cargo-sweep failed; continuing with an unswept target dir"
+          echo "after: $(du -sh "$T" 2>/dev/null | cut -f1)"; df -h /cache
+      - name: ts1 measure
+        env:
+          STEP_COLD: "1"
+        run: |
+          export COLD_DIR="$RUNNER_TEMP/cold" OUT="$GITHUB_WORKSPACE/ts1-out"
+          nix develop -c bash scripts/ts1/measure.sh
+      - name: upload ts1 output
+        if: success() || failure()
+        env:
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          tar -C ts1-out -czf "$RUNNER_TEMP/ts1-out.tar.gz" .
+          curl --fail --silent --show-error --retry 3 --retry-all-errors -u "prim-ci:$BUNDLE_STORE_TOKEN" \
+            -T "$RUNNER_TEMP/ts1-out.tar.gz" "$BUNDLE_STORE_URL/ci/$SHA/ts1-out.tar.gz"
+          echo "stored $BUNDLE_STORE_URL/ci/$SHA/ts1-out.tar.gz"
