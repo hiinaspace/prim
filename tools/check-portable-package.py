@@ -94,7 +94,7 @@ def video_check(pkg: Path, a, mod) -> int:
         return 1
     glibc_family = "libc.so.6,libm.so.6,libdl.so.2,libpthread.so.0,librt.so.1,ld-linux-x86-64.so.2"
     scopes = ["bin/linux", "lib"] + ext
-    args = [str(engine), "--floor", a.video_floor, "--glibcxx-floor", "0", "--cxxabi-floor", "0",
+    args = [str(engine), "--floor", a.video_floor,  # GLIBCXX/CXXABI are met by the bundled libstdc++: reported, not enforced
             "--allow-needed", glibc_family + ("," + a.video_host_libs if a.video_host_libs else ""), "--tree-needed-ok",
             "--weak-markers-ok", "--glibc-symbols", a.glibc_symbols, "--quiet"]
     for sc in scopes:
