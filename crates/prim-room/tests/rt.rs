@@ -719,7 +719,7 @@ async fn listener_poses_are_forwarded_at_once_and_replaced_not_queued() {
     let track = acquire(rt_path(&a), Role::TrackingSource, 0, 0).await;
 
     // Each pose reaches the voice client within a few ms. 1000 samples, so p99 is a real percentile (ten
-    // samples above the bound fail it, not one outlier); paced at 1 ms, each pose is read before the next
+    // samples above the bound fail it, not one outlier); paced at 0.5 ms, each pose is read before the next
     // is sent, so there is never a backlog to hide behind.
     const SAMPLES: u32 = 1000;
     let mut lat = Vec::new();
@@ -747,7 +747,11 @@ async fn listener_poses_are_forwarded_at_once_and_replaced_not_queued() {
         assert_eq!((source_mono_us, s, pose), (src, seq, POSE));
         assert!(forwarded_mono_us >= src);
         lat.push(mono_us() - src);
-        tokio::time::sleep(Duration::from_millis(1)).await;
+        // The voice client sends nothing else, and its lease (LEASE_TTL_MS, 2 s) is renewed by any message.
+        if seq % 50 == 49 {
+            voice.sock.send_msg(&RtMsg::Keepalive).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_micros(500)).await;
     }
     lat.sort_unstable();
     let p99 = lat[lat.len() * 99 / 100];
