@@ -66,6 +66,7 @@ def main(argv=None) -> int:
     ap.add_argument("--video-floor", help="glibc floor for the video runtime (engine/bin/linux, engine/lib, the GDExtension)")
     ap.add_argument("--video-host-libs", help="comma-separated host libraries the video runtime may depend on besides the glibc family and what is bundled")
     ap.add_argument("--glibc-symbols", help="names glibc at the video floor exports (tools/data/glibc-2.39-symbols.txt)")
+    ap.add_argument("--host-symbols", help="names the video runtime's host libraries export on the oldest host (tools/data/ubuntu-24.04-host-symbols.txt)")
     ap.add_argument("--export-check", metavar="FILE", help="only check that FILE exports no libstdc++/cxxabi symbols")
     a = ap.parse_args(argv)
     mod = load_checker()
@@ -97,6 +98,8 @@ def video_check(pkg: Path, a, mod) -> int:
     args = [str(engine), "--floor", a.video_floor,  # GLIBCXX/CXXABI are met by the bundled libstdc++: reported, not enforced
             "--allow-needed", glibc_family + ("," + a.video_host_libs if a.video_host_libs else ""), "--tree-needed-ok",
             "--weak-markers-ok", "--glibc-symbols", a.glibc_symbols, "--quiet"]
+    if a.host_symbols:
+        args += ["--host-symbols", a.host_symbols]
     for sc in scopes:
         args += ["--scope", sc]
     rc = mod.main(args)

@@ -493,6 +493,19 @@ class LoweredSymbols(Fixtures):
         self.assertEqual(r.returncode, 1)
         self.assertIn("vkCreateInstance", r.stdout)
 
+    def test_a_symbol_left_to_a_host_library_must_be_one_it_exports_on_the_oldest_host(self):
+        """libass built against fontconfig 2.17 asked for FcConfigSetDefaultSubstitute; Ubuntu 24.04 has 2.15."""
+        host = SYMBOLS.parent / "ubuntu-24.04-host-symbols.txt"
+        allow = "libc.so.6,libfontconfig.so.1"
+        self.write("bin/libass.so", build_elf(self.LIBC, [("FcDefaultSubstitute", None), ("FcInit", None)], dt_needed=["libc.so.6", "libfontconfig.so.1"]))
+        self.assertEqual(self.run_tree("--allow-needed", allow, "--host-symbols", str(host)).returncode, 0)
+        self.write("bin/libass.so", build_elf(self.LIBC, [("FcDefaultSubstitute", None), ("FcConfigSetDefaultSubstitute", None)], dt_needed=["libc.so.6", "libfontconfig.so.1"]))
+        r = self.run_tree("--allow-needed", allow, "--host-symbols", str(host))
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("FcConfigSetDefaultSubstitute", r.stdout)
+        self.assertNotIn("FcDefaultSubstitute,", r.stdout)
+        self.assertEqual(self.run_tree("--allow-needed", allow).returncode, 0, "without the list a host library is trusted")
+
     def test_a_bundled_library_defines_what_its_neighbour_needs(self):
         self.write("bin/libass.so", build_elf(self.LIBC, [("hb_buffer_create", None)], dt_needed=["libc.so.6", "libharfbuzz.so.0"]))
         self.assertEqual(self.run_tree().returncode, 1, "a library that is neither bundled nor allowed is a finding")

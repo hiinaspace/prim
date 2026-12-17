@@ -42,6 +42,7 @@ non-weak undefined symbol without a version must then be defined by a bundled li
 through others; a shim counts only for files that name it), be in FILE
 (what glibc at the floor exports), or belong to a file that depends on a library outside the tree and outside the
 glibc family (the host library, such as libvulkan or libdrm, is where it comes from); anything else is a finding.
+--host-symbols FILE then holds what is left to host libraries to the names those libraries export on the oldest host.
 --scope PATH (repeatable) limits which files are reported on to those under PATH while resolution still sees all of
 DIR; a scope that holds no ELF file is a finding. Together they let one run hold the video runtime to its floor.
 
@@ -337,6 +338,8 @@ def main(argv=None) -> int:
     ap.add_argument("--only-expected", action="store_true",
                     help="check only the --expect files (the rest of DIR, such as bundled libraries held to another floor, is out of scope)")
     ap.add_argument("--glibc-symbols", metavar="FILE", help="names glibc at the floor exports; enables the check of unversioned undefined symbols")
+    ap.add_argument("--host-symbols", metavar="FILE",
+                    help="with --glibc-symbols: names the host libraries export on the oldest host; a symbol left to a host library must be listed")
     ap.add_argument("--scope", action="append", default=[], metavar="PATH",
                     help="only files under PATH (inside DIR) are reported on; symbols are still resolved against all of DIR; repeatable")
     ap.add_argument("--json", action="store_true")
@@ -385,6 +388,19 @@ def main(argv=None) -> int:
             return 2
         if len(glibc_names) < 1000:
             print(f"--glibc-symbols {a.glibc_symbols}: only {len(glibc_names)} names, which cannot be a glibc export list", file=sys.stderr)
+            return 2
+    host_names = None
+    if a.host_symbols:
+        if glibc_names is None:
+            print("--host-symbols needs --glibc-symbols", file=sys.stderr)
+            return 2
+        try:
+            host_names = {l.strip() for l in Path(a.host_symbols).read_text().splitlines() if l.strip() and not l.startswith("#")}
+        except OSError as e:
+            print(f"--host-symbols: {e}", file=sys.stderr)
+            return 2
+        if len(host_names) < 100:
+            print(f"--host-symbols {a.host_symbols}: only {len(host_names)} names, which cannot be a host library export list", file=sys.stderr)
             return 2
     tree_names = {n for _d, dirs, names in os.walk(root, followlinks=False) for n in dirs + names}
     # A symbol is only resolved by what the loader puts in the file's own scope: the bundled libraries it names
@@ -474,6 +490,12 @@ def main(argv=None) -> int:
                 row["unresolved"] = unresolved
                 findings.append(f"{info.path}: {len(unresolved)} undefined symbol(s) with no version that no library it depends on defines and glibc {a.floor} does not export "
                                 f"(a glibc symbol newer than the floor, lowered; fails at run time with 'undefined symbol'): {', '.join(unresolved[:8])}" + (" ..." if len(unresolved) > 8 else ""))
+            elif unresolved and host_names is not None:
+                missing = [n for n in unresolved if n not in host_names]
+                row["from_host_libs"] = {"libs": sorted(host_libs), "symbols": len(unresolved)}
+                if missing:
+                    findings.append(f"{info.path}: {len(missing)} undefined symbol(s) left to the host libraries ({', '.join(sorted(host_libs))}) "
+                                    f"that the reference host does not export (loading fails with 'undefined symbol' there): {', '.join(missing[:8])}" + (" ..." if len(missing) > 8 else ""))
             elif unresolved:
                 row["from_host_libs"] = {"libs": sorted(host_libs), "symbols": len(unresolved)}
         weak_all = sorted(f"{f}_{fmt(v)}" for f, v in info.weak if f in floors and v > floors[f])

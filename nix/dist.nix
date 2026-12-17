@@ -160,7 +160,7 @@ let
   };
   # The last step (pack, revision, check-no-nix) has its own tools: editing them leaves `binaries` alone.
   floorSrc = fs.toSource { root = ./..; fileset = ../tools/check-glibc-floor.py; };
-  portableFloorSrc = fs.toSource { root = ./..; fileset = fs.unions [ ../tools/check-glibc-floor.py ../tools/check-portable-package.py ../tools/data/glibc-2.39-symbols.txt ]; };
+  portableFloorSrc = fs.toSource { root = ./..; fileset = fs.unions [ ../tools/check-glibc-floor.py ../tools/check-portable-package.py ../tools/data/glibc-2.39-symbols.txt ../tools/data/ubuntu-24.04-host-symbols.txt ]; };
   stampSrc = fs.toSource { root = ./..; fileset = ../tools/package-stamp.py; };
   finishSrc = fs.toSource { root = ./..; fileset = fs.unions [ ../tools/package-finish.py ../tools/check-no-nix.py ]; };
 
@@ -375,7 +375,8 @@ let
       python3 -I -c 'from compression import zstd'
       python3 -I ${finishSrc}/tools/package-finish.py ${binaries-portable} $out --pck ${content}/prim.pck
       python3 -I ${portableFloorSrc}/tools/check-portable-package.py $out --floor ${glibcFloor} --host-libs ${hostLibs} --engine-libs ${engineLibs} \
-        --video-floor ${videoFloor} --video-host-libs ${videoHostLibs} --glibc-symbols ${portableFloorSrc}/tools/data/glibc-2.39-symbols.txt  # floor, host libraries and engine exports, on the finished tree; the video runtime to its own floor
+        --video-floor ${videoFloor} --video-host-libs ${videoHostLibs} --glibc-symbols ${portableFloorSrc}/tools/data/glibc-2.39-symbols.txt \
+        --host-symbols ${portableFloorSrc}/tools/data/ubuntu-24.04-host-symbols.txt  # floor, host libraries and engine exports, on the finished tree; the video runtime to its own floor
     '';
 
     # check-no-nix must be able to decode every packed member: this python has compression.zstd.

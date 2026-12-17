@@ -237,7 +237,7 @@ The video runtime in the same tree (every ELF file under `engine/bin/linux`, `en
 symbol the floor glibc lacks stops the build (`tools/data/glibc-2.39-symbols.txt` lists what 2.39 exports). The gate on
 the finished tree (`check-portable-package.py --video-floor`) fails on a glibc version need above the floor (a weak-tagged
 marker nothing is bound to is the packer's doing and passes), on a dependency that is neither bundled, glibc nor one of
-`videoHostLibs` in `nix/dist.nix` (libvulkan, libdrm, libfontconfig), on any unversioned undefined symbol that no bundled
+`videoHostLibs` in `nix/dist.nix` (libvulkan, libdrm, libfontconfig), on a symbol left to those that Ubuntu 24.04 does not export (`tools/data/ubuntu-24.04-host-symbols.txt`; libass once asked for a fontconfig 2.17 function), on any unversioned undefined symbol that no bundled
 library the file depends on defines, glibc 2.39 does not export and no host library could supply, and on any ELF file of the
 package that no run covered. `tools/test-video-load.py`, run inside an Ubuntu 24.04 userland, loads `libmpv.so.2` and plays a short
 file with `vo=null`: a pass on the build host proves nothing, it must be the old glibc. Before this the floor
