@@ -17,6 +17,5 @@ mutant-level-gate = []
 
 [dependencies]
 serde_json = "1"
-rustfft = "6.4"
 
 [dev-dependencies]

@@ -1,8 +1,63 @@
 // SPDX-License-Identifier: Apache-2.0
 // Adapted from Basis OpenLipSync; see native/viseme-model/NOTICE.md.
 //! OpenLipSync's paired raw-dB HTK mel frontend. See native/viseme-model/NOTICE.md.
-use rustfft::{num_complex::Complex, Fft, FftPlanner};
-use std::{collections::VecDeque, f64::consts::PI, sync::Arc};
+use std::{collections::VecDeque, f64::consts::PI};
+
+#[derive(Clone, Copy, Default)]
+struct Complex {
+    re: f32,
+    im: f32,
+}
+impl Complex {
+    fn norm_sqr(self) -> f32 {
+        self.re * self.re + self.im * self.im
+    }
+}
+
+/// In-place forward FFT of exactly 1024 points (radix-2, decimation in time). The frontend only ever
+/// needs this one size, so a planner with every SIMD and mixed-radix algorithm is dead weight (about
+/// 10 MB of code in `prim`).
+struct Fft1024 {
+    twiddle: Vec<Complex>,
+    rev: Vec<u16>,
+}
+const N: usize = 1024;
+impl Fft1024 {
+    fn new() -> Self {
+        let twiddle = (0..N / 2)
+            .map(|k| {
+                let a = -2.0 * PI * k as f64 / N as f64;
+                Complex { re: a.cos() as f32, im: a.sin() as f32 }
+            })
+            .collect();
+        let rev = (0..N as u32).map(|i| (i.reverse_bits() >> (32 - 10)) as u16).collect();
+        Self { twiddle, rev }
+    }
+    fn process(&self, x: &mut [Complex]) {
+        assert_eq!(x.len(), N);
+        for i in 0..N {
+            let j = self.rev[i] as usize;
+            if i < j {
+                x.swap(i, j);
+            }
+        }
+        let mut half = 1;
+        while half < N {
+            let step = N / (2 * half);
+            for start in (0..N).step_by(2 * half) {
+                for k in 0..half {
+                    let w = self.twiddle[k * step];
+                    let a = x[start + k];
+                    let b = x[start + k + half];
+                    let t = Complex { re: b.re * w.re - b.im * w.im, im: b.re * w.im + b.im * w.re };
+                    x[start + k] = Complex { re: a.re + t.re, im: a.im + t.im };
+                    x[start + k + half] = Complex { re: a.re - t.re, im: a.im - t.im };
+                }
+            }
+            half *= 2;
+        }
+    }
+}
 
 pub struct Frontend {
     resampler: Resampler,
@@ -10,13 +65,12 @@ pub struct Frontend {
     history: [f32; 400],
     window: [f32; 400],
     filters: Vec<Vec<(usize, f32)>>,
-    fft: Arc<dyn Fft<f32>>,
-    buffer: Vec<Complex<f32>>,
-    scratch: Vec<Complex<f32>>,
+    fft: Fft1024,
+    buffer: Vec<Complex>,
 }
 impl Frontend {
     pub fn new(rate: u32) -> Self {
-        let fft = FftPlanner::new().plan_fft_forward(1024);
+        let fft = Fft1024::new();
         let hz_mel = |f: f32| 2595.0 * (1.0 + f / 700.0).log10();
         let lo = hz_mel(50.0);
         let hi = hz_mel(8000.0);
@@ -51,8 +105,7 @@ impl Frontend {
                 0.5 * (1.0 - (2.0 * std::f32::consts::PI * i as f32 / 399.0).cos())
             }),
             filters,
-            buffer: vec![Complex::default(); 1024],
-            scratch: vec![Complex::default(); fft.get_inplace_scratch_len()],
+            buffer: vec![Complex::default(); N],
             fft,
         }
     }
@@ -83,8 +136,7 @@ impl Frontend {
         for (i, x) in self.history.iter().enumerate() {
             self.buffer[i].re = x * self.window[i];
         }
-        self.fft
-            .process_with_scratch(&mut self.buffer, &mut self.scratch);
+        self.fft.process(&mut self.buffer);
         Some(std::array::from_fn(|m| {
             let power: f32 = self.filters[m]
                 .iter()
