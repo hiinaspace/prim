@@ -54,9 +54,9 @@ var trackers := {}
 var scripted := {} # side -> {pose name -> origin-local Transform3D}
 var lost := {"left": false, "right": false} # the runtime has lost this controller
 var origin_tf := Transform3D(Basis(Vector3.UP, deg_to_rad(30.0)), Vector3(0.5, 0.0, -1.0))
-const PROFILES := {"index": "/interaction_profiles/valve/index_controller", "touch": "/interaction_profiles/oculus/touch_controller", "generic": "/interaction_profiles/htc/vive_controller", "none": ""}
+const PROFILES := {"index": "/interaction_profiles/valve/index_controller", "touch": "/interaction_profiles/oculus/touch_controller", "generic": "/interaction_profiles/htc/vive_controller", "frame": "/interaction_profiles/valve/frame_controller_valve", "none": ""}
 ## How far ahead of the palm the controller's aim pose sits, by profile family: restated here (cm), the table's own numbers
-const AIM_AHEAD_CM := {"index": 5.0, "touch": 7.0, "generic": 6.0, "none": 6.0}
+const AIM_AHEAD_CM := {"index": 5.0, "touch": 7.0, "generic": 6.0, "frame": 6.0, "none": 6.0}
 var profile_of := {"left": "index", "right": "touch"} # side -> family the scripted tracker reports
 
 
@@ -353,6 +353,28 @@ func _offset_checks(report: Dictionary) -> void:
 	_check("idle: a profile that changes is noticed by the signal (the cache is recomputed then, and only then)", wf.refreshes > refr0 and wf.profile_of("left") == PROFILES["touch"] and wf.profile_of("right") == PROFILES["index"], {"refreshes": wf.refreshes - refr0})
 	_set_profiles("index", "touch")
 	await _frames(2)
+
+	# the Steam Frame controller's shipped start values (VRChat probe 2026-12-16: tools/test-fit-vrc-defaults.py pins the numbers): on the
+	# grip source the wrist is 1.25 cm further along the fingers and 3.5 cm onto the back of the hand than the plain grip mapping, in real cm
+	# (k x as far in avatar space); that must reach the body, so the idle shortcut must be off for it; Index and Touch stay plain
+	_set_profiles("frame", "frame")
+	fit.set_source("grip")
+	await _frames(40)
+	var fr_ok := not wf.idle and wf.active and wf.source == "grip"
+	var fr_detail := {"idle": wf.idle, "active": wf.active, "src": wf.source}
+	for side in ["left", "right"]:
+		var plain: Transform3D = Body.wrist_of(_grip_world(side), side == "left", wf.scale_k)
+		var moved: Vector3 = _target(side).origin - plain.origin
+		var gb: Basis = _grip_world(side).basis
+		var local: Vector3 = gb.inverse() * moved # grip frame: +Y toward the wrist, -Y fingers, +X the left palm normal
+		var sx := 1.0 if side == "left" else -1.0
+		var want := Vector3(sx * -0.035, -0.0125, 0.0) * wf.scale_k
+		fr_ok = fr_ok and local.distance_to(want) < 0.001 * maxf(wf.scale_k, 0.25)
+		fr_detail[side] = {"local_cm": local * 100.0, "want_cm": want * 100.0}
+	_check("frame: the Steam Frame controller's grip start values (along +1.25, out -3.5 cm) reach the wrist target, and the idle shortcut is off", fr_ok, fr_detail)
+	_set_profiles("index", "touch")
+	await _frames(2)
+	_check("frame: Index and Touch grip stay idle with nothing set", wf.idle, {})
 
 	# every profile, every source: the wrist is the ideal hand's, the drawn palm and fingers point where the controller's do
 	var sweep := {}
