@@ -65,6 +65,8 @@ pub struct ArbFaults {
     pub no_complete: bool,
     /// Apply a request id however often it arrives.
     pub no_dedupe: bool,
+    /// Apply queue edits without the entry and record-size limits.
+    pub no_cap: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -688,7 +690,7 @@ impl Arbiter {
             }
         }
         let mut q = base;
-        match q.apply(&op) {
+        match q.apply_with(&op, !self.cfg.faults.no_cap) {
             Err(why) => {
                 let status = QueueStatus::Refused(why);
                 self.qseen.insert(from, (req_id, status, q.rev, 0));
