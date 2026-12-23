@@ -560,6 +560,12 @@ impl Cowatch {
     }
 
     /// The room's coordinator, while it is live: where requests go.
+    /// The id of the playback request waiting for an answer (tests forge replies to it).
+    #[doc(hidden)]
+    pub fn pending_request_id(&self) -> Option<u32> {
+        self.pending.as_ref().map(|p| p.req_id)
+    }
+
     pub fn auth(&self) -> Option<Auth> {
         let c = self.coord?;
         (c.state == CoordState::Live).then_some(Auth { key: AuthKey { generation: c.generation, term: c.term, holder: c.holder } })

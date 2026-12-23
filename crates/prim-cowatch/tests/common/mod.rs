@@ -230,6 +230,8 @@ pub struct World {
     pub action_log: Vec<String>,
     /// Nodes whose arbiter's queue writes the daemon refuses, while set.
     pub refuse_queue: BTreeSet<usize>,
+    /// Nodes whose arbiter's messages (its replies) are lost on the way, while set.
+    pub drop_arb_sends: BTreeSet<usize>,
     pub sim: Sim,
     pub nodes: Vec<Option<Node>>,
     pub arbs: Vec<Option<Arb>>,
@@ -335,6 +337,7 @@ impl World {
             shared_queue: true,
             action_log: Vec::new(),
             refuse_queue: Default::default(),
+            drop_arb_sends: Default::default(),
             sim,
             nodes: (0..n).map(|_| None).collect(),
             arbs: (0..n).map(|_| None).collect(),
@@ -402,8 +405,11 @@ impl World {
 
     /// Start a player on daemon `i`.
     pub fn start(&mut self, i: usize, duration: f64, ppm: f64, off_us: i64, media_ppm: f64) {
-        self.ensure_arbiters();
+        // The host clock is the node's, shared with its arbiter: set it before that arbiter starts.
+        // (Starting a player on a node whose arbiter already runs moves that host's clock: tests
+        // that care preset `clocks`.)
         self.clocks[i] = (ppm, off_us);
+        self.ensure_arbiters();
         let now = self.sim.now_us;
         let me = self.sim.key(i).0;
         let mut cfg = prim_cowatch::Config::new(me, 1_800_000_000_000 + now / 1000);
@@ -546,6 +552,9 @@ impl World {
                 }
                 Action::Send { to, payload, .. } => {
                     self.action_log.push(format!("asend:{}", payload[0] & 15));
+                    if self.drop_arb_sends.contains(&i) {
+                        continue;
+                    }
                     let to = match to {
                         Dest::Coordinator => To::Coordinator,
                         Dest::Member(k) => To::Member(RKey(k)),
@@ -789,6 +798,15 @@ impl World {
     /// A write straight to the daemon as member `i`, bypassing its machine (a buggy or hostile peer).
     pub fn raw_write(&mut self, i: usize, scope: WriteScope, name: &str, value: Vec<u8>) {
         assert!(self.write(i, scope, name, value), "the daemon refused the raw write");
+    }
+
+    /// A message straight from daemon `i`, bypassing its machines (a buggy or hostile peer).
+    pub fn raw_send(&mut self, i: usize, to: Dest, channel: u16, payload: Vec<u8>) {
+        let to = match to {
+            Dest::Coordinator => To::Coordinator,
+            Dest::Member(k) => To::Member(RKey(k)),
+        };
+        let _ = self.sim.request(i, |req| LocalCommand::Send { req, to, channel, reliable: true, payload });
     }
 
     /// Hand node `i`'s arbiter an event directly.

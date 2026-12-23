@@ -46,6 +46,10 @@ impl Cowatch {
                 self.q.newer = false;
                 self.q.room = Some((writer, version, q));
             }
+            Err(DecodeError::Version) if value.first().is_some_and(|v| *v < crate::queue::QVER) => {
+                self.q.room = None;
+                self.q.newer = false;
+            }
             Err(DecodeError::Version) => self.q.newer = true,
             Err(_) => {}
         }

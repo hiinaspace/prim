@@ -27,7 +27,7 @@ pub const ID_LIMIT: u32 = 0x8000_0000;
 pub const MAX_ACKS: usize = 12;
 
 /// Version 2 (2026-12-23): `cur_film` (u64, the playback record's film id) replaces `cur_rev`.
-const QVER: u8 = 2;
+pub const QVER: u8 = 2;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {

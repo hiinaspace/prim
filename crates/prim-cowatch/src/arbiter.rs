@@ -55,7 +55,7 @@ pub enum ArbEvent {
 pub struct ArbFaults {
     /// Advance on any end report, whatever film it names and wherever the room's timeline is.
     pub advance_any_end: bool,
-    /// At a takeover, start from an empty queue and no film.
+    /// At a takeover, write an empty queue and no film over the room's.
     pub fresh_on_takeover: bool,
     /// Answer `Applied` as soon as a change is applied, before the daemon took the write.
     pub reply_before_write: bool,
@@ -65,6 +65,8 @@ pub struct ArbFaults {
     pub no_complete: bool,
     /// Apply a request id however often it arrives.
     pub no_dedupe: bool,
+    /// Apply queue edits without the entry and record-size limits.
+    pub no_cap: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -203,6 +205,12 @@ impl Arbiter {
                         self.queue = Some((writer, version, q));
                     }
                 }
+                // A record of an older version (a room upgraded under it) is replaced at the next
+                // edit; only a newer one is left alone.
+                Err(DecodeError::Version) if value.first().is_some_and(|v| *v < QVER) => {
+                    self.queue = None;
+                    self.queue_newer = false;
+                }
                 Err(DecodeError::Version) => self.queue_newer = true,
                 Err(_) => {}
             },
@@ -319,8 +327,12 @@ impl Arbiter {
     /// and queue under our epoch. Returns false while it waits for a clock to the old writer.
     fn takeover(&mut self, now_us: u64, key: AuthKey, out: &mut Vec<Action>) -> bool {
         if self.cfg.faults.fresh_on_takeover {
-            self.queue = None;
-            self.playback = None;
+            // The fault: start the room over (an empty queue, no film) instead of continuing it.
+            self.adopt_since = None;
+            self.anchored = Some(key);
+            self.write_queue(QueueRec::default(), None, out);
+            self.write_playback(now_us, blank(SourceKind::None, &[], now_us), 0.0, true, 0, None, out);
+            return true;
         }
         // The film: projected through our estimate of the old writer's clock. Without one after
         // 3 s, hold it at the record's position, paused (better than a jump).
@@ -341,7 +353,18 @@ impl Arbiter {
         self.adopt_since = None;
         self.anchored = Some(key);
         if !self.queue_newer {
-            if let Some((_, _, q)) = self.queue.clone() {
+            if let Some((_, qv, mut q)) = self.queue.clone() {
+                // Decide "a film from outside the queue came after its entry" now, from the versions
+                // we inherited: once both records are rewritten under our epoch their order is ours,
+                // not the predecessor's. (A queue newer than the playback is a half-done advance:
+                // `maintain` completes it in this pass.)
+                let outside = self.cfg.shared_queue
+                    && q.current().is_some()
+                    && self.playback.as_ref().is_some_and(|(_, pv, i)| i.film != q.cur_film && i.film != 0 && *pv > qv);
+                if outside {
+                    q.cur = 0;
+                    q.cur_film = 0;
+                }
                 self.write_queue(q, None, out);
             }
         }
@@ -410,7 +433,7 @@ impl Arbiter {
         let reports: Vec<&Seen> = self
             .seen
             .iter()
-            .filter(|(k, s)| s.film == rec.film && s.state == SeenState::Ended && self.present(k))
+            .filter(|(k, s)| (s.film == rec.film || self.cfg.faults.advance_any_end) && s.state == SeenState::Ended && self.present(k))
             .map(|(_, s)| s)
             .collect();
         if reports.is_empty() {
@@ -688,7 +711,7 @@ impl Arbiter {
             }
         }
         let mut q = base;
-        match q.apply(&op) {
+        match q.apply_with(&op, !self.cfg.faults.no_cap) {
             Err(why) => {
                 let status = QueueStatus::Refused(why);
                 self.qseen.insert(from, (req_id, status, q.rev, 0));

@@ -25,6 +25,38 @@ Room window: the "Watch together (mpv)" row has a link/file entry and starts and
   match none are the person's and become `UserCommand`s.
 - `lib.rs`: the host loop. `prim-client` events in (state updates, messages on channel
   101, datagrams on 102, results), `Cowatch` actions out. A report and `Tick` every 100 ms.
+- `arbiter.rs`: the host of `prim_cowatch::arbiter::Arbiter` (below), as a thread of `prim
+  session` and `prim watch`, or as `prim cowatch-arbiter [--socket PATH]` for a bare daemon.
+
+## Who writes the film (2026-12-23)
+
+S's decision: the coordinator is always the only writer. The **arbiter** runs wherever a daemon
+runs, player or not, and acts while its daemon holds the coordinator claim. It alone writes
+`room/playback` and `room/queue`; players never write room state. One arbiter per daemon: a
+lock file beside the socket (`<socket>.arbiter.lock`) keeps the session's, a watcher's and
+`prim cowatch-arbiter` from doubling up (the others wait). `PRIM_COWATCH_ARBITER=0` keeps a
+process from offering one.
+
+- **Takeover.** A new coordinator's arbiter projects the film's position through its clock
+  estimate of the old writer (or holds it paused after 3 s without one) and rewrites both
+  records under its own epoch, keeping the film id. The room key is fenced by (generation,
+  term) and survives the handoff, so it continues from the greatest record; nothing older can
+  win (`docs/room/CONTRACTS.md`, "Competing claims").
+- **Requests** (load, pause, seek, queue edits) go to the coordinator on channel 103
+  (`CH_ARBITER`), bound to its (generation, term, holder). A pending request is re-sent at once
+  when the coordinator changes, with the same id (the new arbiter dedupes it from the record's
+  acks). The arbiter answers `Applied` only after the daemon took the write; a reply counts only
+  from the coordinator. `NoChannel` means the coordinator runs no arbiter: the client says "no
+  one is running the queue".
+- **End of film.** Each player writes `member/<me>/cowseen` (wire `Seen`: the film id, the
+  record versions it applied, Loading/Showing/Ended/Failed). The arbiter advances the queue once
+  per film id, when a present member reports Ended for the playing film and the room's projected
+  position is within 4 s of its length, or when every present player on it has failed.
+- **Visible divergence.** Every client compares the others' `cowseen` with its own film and
+  the member states, and its view says who sees a different film, who is unreachable, and
+  whether the room has a coordinator and an arbiter (`View::sync`). The panel shows it in place
+  of the title. During a split each side shows the other side as unreachable; it clears after
+  the heal. Oracles: `crates/prim-cowatch/tests/faults.rs`.
 
 Things the mpv event model forced (all in the adapter; `prim-cowatch` needed no change):
 
@@ -57,19 +89,15 @@ A host drives `prim_cowatch::Cowatch` and must follow these rules.
    *running* machine, from any member. Do not restart the player process for it. `prim watch`
    does this when the person loads something in mpv itself (drag and drop, `loadfile`): it
    sees mpv's `path` change to something it did not load and issues the `Load`.
-2. **Send `Event::Synced` after the first snapshot of all three subscriptions**
-   (`room/playback`, `member/*/playback`, `member/*/cowatch`; i.e. after the last
-   `SnapshotDone`). Until then the machine holds user commands (at most 32; released after
-   `Config::sync_wait_ms`, 3 s, if the host never says). A host may issue `Load` right after
+2. **Send `Event::Synced` after the first snapshot of every subscription**
+   (`room/playback`, `room/queue`, `member/*/cowseen`; i.e. after the last `SnapshotDone`).
+   Until then the machine holds user commands. A host may issue `Load` right after
    `Cowatch::new`, as `prim watch URL` does; it just waits for `Synced`.
-3. **Why:** a restarted process has the same member key as the run before it, and that run's
-   records (`room/playback` if it coordinated, `member/<me>/playback`) are still in the room
-   until the snapshot arrives. A `Load` applied against an empty view wrote revision 1; the
-   old run's higher revision then arrived, counted as newer, and the old URL played again
-   (S's "entering a new URL just opened the previous one"). Defence in depth: if a record by
-   our own key with a revision this process never wrote displaces ours anyway, the machine
-   writes our latest again above it; and request ids start from the start time so the
-   authority's dedupe cannot swallow a restarted guest's first request.
+3. **Why:** a restarted process has the same member key as the run before it, and the room's
+   records are not in its view until the snapshot arrives. Players no longer write the room's
+   film (the arbiter does), so a restart cannot bring an old URL back; the rule stays so the
+   first request is made against the room's film. Request ids start from the start time so
+   the arbiter's dedupe cannot swallow a restarted guest's first request.
 4. **Do not feed player reports for a source the machine did not load.** After the person
    loads something in the player, report `Loading` (or nothing) until the machine's
    `PlayerCmd::Load` for it comes back, or the machine seeks the new file to the old place.
@@ -78,6 +106,6 @@ A host drives `prim_cowatch::Cowatch` and must follow these rules.
 ## Known limits
 
 - Pressing play after the end does nothing: mpv re-pauses at the end of the file.
-- Two members with no route to each other each act as leader if the coordinator runs no
-  player (seen in a test with no discovery; real rooms have routes).
+- A daemon with no session, no watcher and no `prim cowatch-arbiter` has no arbiter: while it
+  is the coordinator nobody orders the film, and the clients say so.
 - YouTube needs a working yt-dlp for the machine's network; not verified end to end here.

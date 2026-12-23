@@ -956,7 +956,8 @@ func refresh() -> void:
 	if rs == "buffering" and mode == "playing":
 		mode = "buffering"
 	var msg_on := Time.get_ticks_msec() < _msg_until
-	var sig := "%s|%s|%s|%d|%d|%d|%s|%s|%d|%d|%d|%d|%s|%s" % [mode, src, rs, int(pos), int(dur), playlist.current, typing, msg_on, int(_vol_pct), playlist.repeat, int(playlist.shuffle), playlist.pending_count(), _url.text, str(video.status_text) if video != null else ""]
+	var out_of_sync: String = video.sync_text() if avail and video.has_method("sync_text") else ""
+	var sig := "%s|%s|%s|%d|%d|%d|%s|%s|%d|%d|%d|%d|%s|%s|%s" % [mode, src, rs, int(pos), int(dur), playlist.current, typing, msg_on, int(_vol_pct), playlist.repeat, int(playlist.shuffle), playlist.pending_count(), _url.text, str(video.status_text) if video != null else "", out_of_sync]
 	if mode in ["playing", "paused", "buffering"] and dur > 0.0:
 		_seek.set_value_external(clampf(pos / dur, 0.0, 1.0))
 	if sig == _sig:
@@ -988,10 +989,14 @@ func refresh() -> void:
 	if msg_on:
 		ptxt = _msg
 		tone = C_ACCENT
+	elif out_of_sync != "":
+		# Plain first version (a taste call for S): the warning takes the title's place, in the error tone.
+		ptxt = out_of_sync
+		tone = C_ERR
 	if mode in ["playing", "paused", "buffering", "ended", "live"] and not msg_on:
-		var cur := _current_title(src)
+		var cur := _current_title(src) if out_of_sync == "" else out_of_sync
 		_title.text = cur
-		_title.theme_type_variation = "TitleDim" if mode == "paused" else "Title"
+		_title.theme_type_variation = ("TitleDim" if mode == "paused" else "Title") if out_of_sync == "" else "StatusErr"
 		_title.visible = true
 		_time.visible = true
 		if mode == "live":

@@ -101,6 +101,14 @@ pub fn run(args: &dyn Flags) -> Result<ExitCode> {
         std::process::exit(0);
     });
 
+    // The room's film is written by the coordinator's arbiter. `prim session` runs one beside its
+    // daemon; a bare `prim room` has none, so a watcher offers one too. The lock beside the socket
+    // keeps it to one per daemon: this thread waits while another holds it, and its lock goes
+    // with the process.
+    if std::env::var("PRIM_COWATCH_ARBITER").as_deref() != Ok("0") {
+        arbiter::spawn(socket.clone(), std::sync::Arc::new(AtomicBool::new(false)));
+    }
+
     let client = Client::start(LocalTransport::new(&socket));
     let t0 = Instant::now();
     loop {
