@@ -32,10 +32,11 @@ gives them back.
   (and plays when nothing is playing). In the headset Enter on the keyboard only fills the field; the buttons choose.
 - When nothing is playing, a new link plays at once whichever button.
 - Click an entry to play it. Per entry: move up, move down, remove. Header: repeat (off, all, one), shuffle, clear, page up and down.
-- At end of file the room moves to the next entry, once, for everyone: the playback authority advances the room's queue. (With
+- At end of file the room moves to the next entry, once, for everyone: the coordinator's arbiter advances the room's queue on the members' end reports (`docs/room/WATCH.md`, "Who writes the film"). (With
   a local list, only the client that loaded the ended entry advances.) If a film is loaded that is not the playing entry, the
   queue stops claiming it.
-- The room's shared queue is off unless `PRIM_SHARED_QUEUE=1` (see VIDEO_QUEUE.md, "The switch"); the panel's own list is the default and only the client that loaded the film advances it.
+- The room's shared queue is on by default since 2026-12-23 (`PRIM_SHARED_QUEUE=0` turns it off; see VIDEO_QUEUE.md, "The switch"). With it off the panel keeps its own list and only the client that loaded the film advances it.
+- When members see different films, or nobody runs the room's film, the warning ("2 people see a different film", "No one is running the queue") takes the title's place (`room_video.gd` `sync_text`). Plain first version; its look is S's call.
 - Limits: 50 entries and 4096 bytes (worst case, see VIDEO_QUEUE.md) in the room's queue (a refusal is shown in the panel); the local list stops at the same 50. Titles come from the
   file name or YouTube id.
 

@@ -1,7 +1,10 @@
 //! Outside check 1 of the shared queue (`reports/prim-architecture-2026-11/tactical/video-queue-check1.md`):
-//! one test per finding, written to be red on 308d914 and green on the fix. Each names its finding.
+//! one test per finding, first written red on 308d914 and green on the fix, ported (2026-12-23) to the
+//! coordinator-only design: the coordinator's arbiter ([`Arbiter`]) is the only writer of `room/queue` and
+//! `room/playback`, members follow ([`Cowatch`]). Each test names its finding.
 mod common;
 use common::*;
+use prim_cowatch::arbiter::*;
 use prim_cowatch::queue::*;
 use prim_cowatch::wire::*;
 use prim_cowatch::*;
@@ -33,29 +36,75 @@ fn qrec(rev: u32, urls: &[u32]) -> QueueRec {
     q
 }
 
-fn qev(room: bool, who: u8, q: &QueueRec) -> Event {
-    Event::Queue { room, writer: k(who), value: q.encode() }
+fn v(term: u32, seq: u64) -> Ver {
+    Ver { generation: 1, term, seq }
 }
 
-fn cap(who: u8, since: u64) -> Event {
-    Event::Cap { writer: k(who), value: Cap { since_ms: since }.encode() }
-}
-
-fn qcap(who: u8) -> Event {
-    Event::QueueCap { writer: k(who), value: vec![1] }
+fn cview(term: u32, who: u8, state: CoordState) -> CoordView {
+    CoordView { generation: 1, term, holder: k(who), state }
 }
 
 fn coord(term: u32, who: u8, state: CoordState) -> Event {
-    Event::Coordinator(Some(CoordView { generation: 1, term, holder: k(who), state }))
+    Event::Coordinator(Some(cview(term, who, state)))
+}
+
+fn acoord(term: u32, who: u8, state: CoordState) -> ArbEvent {
+    ArbEvent::Coordinator(Some(cview(term, who, state)))
+}
+
+fn qev(who: u8, ver: Ver, q: &QueueRec) -> Event {
+    Event::Queue { writer: k(who), version: ver, value: q.encode() }
+}
+
+fn aqueue(who: u8, ver: Ver, q: &QueueRec) -> ArbEvent {
+    ArbEvent::Queue { writer: k(who), version: ver, value: q.encode() }
+}
+
+fn film(n: u32, id: u64, pos_ms: u64, ref_us: u64, dur_ms: u64) -> Intent {
+    Intent {
+        rev: n,
+        paused: false,
+        live: false,
+        rate_milli: 1000,
+        position_ms: pos_ms,
+        ref_us,
+        duration_ms: dur_ms,
+        kind: SourceKind::Url,
+        source: link(n),
+        film: id,
+        acks: Vec::new(),
+    }
+}
+
+fn pev(who: u8, ver: Ver, i: &Intent) -> Event {
+    Event::Playback { writer: k(who), version: ver, value: i.encode() }
+}
+
+fn apev(who: u8, ver: Ver, i: &Intent) -> ArbEvent {
+    ArbEvent::Playback { writer: k(who), version: ver, value: i.encode() }
+}
+
+fn seen(who: u8, film: u64, state: SeenState, dur_ms: u64) -> ArbEvent {
+    ArbEvent::Seen { writer: k(who), value: Seen { film, playback: Ver::default(), queue: Ver::default(), state, duration_ms: dur_ms }.encode() }
 }
 
 fn machine(me: u8, since: u64, faults: Faults) -> Cowatch {
     let mut cfg = Config::new(k(me), since);
     cfg.faults = faults;
-    cfg.shared_queue = true;
     let mut m = Cowatch::new(cfg, 0).0;
     m.handle(0, Event::Synced);
     m
+}
+
+/// A's arbiter, holding the claim (generation 1, term 0), synced.
+fn arb(faults: ArbFaults) -> Arbiter {
+    let mut cfg = ArbConfig::new(k(A), 1_000);
+    cfg.faults = faults;
+    let mut a = Arbiter::new(cfg);
+    a.handle(0, acoord(0, A, CoordState::Live));
+    a.handle(0, ArbEvent::Synced);
+    assert!(a.acting().is_some());
+    a
 }
 
 /// The queue records written in `acts`, decoded, newest last.
@@ -68,10 +117,19 @@ fn queue_writes(acts: &[Action]) -> Vec<QueueRec> {
         .collect()
 }
 
+fn playback_writes(acts: &[Action]) -> Vec<Intent> {
+    acts.iter()
+        .filter_map(|a| match a {
+            Action::Write { scope: WriteScope::Room, name, value, .. } if *name == NAME_PLAYBACK => Intent::decode(value).ok(),
+            _ => None,
+        })
+        .collect()
+}
+
 fn write_tokens(acts: &[Action]) -> Vec<u64> {
     acts.iter()
         .filter_map(|a| match a {
-            Action::Write { token, name, value, .. } if *name == NAME_QUEUE && !value.is_empty() => Some(*token),
+            Action::Write { token, .. } => Some(*token),
             _ => None,
         })
         .collect()
@@ -95,167 +153,284 @@ fn loads(acts: &[Action]) -> Vec<Vec<u8>> {
         .collect()
 }
 
+fn load_token(acts: &[Action]) -> Option<u32> {
+    acts.iter().find_map(|a| if let Action::Player(PlayerCmd::Load { token, .. }) = a { Some(*token) } else { None })
+}
+
 fn notice_named(acts: &[Action], name: &str) -> bool {
     acts.iter().any(|a| matches!(a, Action::Notice(n) if format!("{n:?}").contains(name)))
 }
 
-fn auth_key(m: &Cowatch) -> AuthKey {
-    m.view(0).authority.expect("an authority").key
+fn qrequest(a: &mut Arbiter, now: u64, from: u8, req_id: u32, op: QueueOp) -> Vec<Action> {
+    let key = a.acting().expect("acting");
+    a.handle(now, ArbEvent::Message { from: k(from), payload: Control::QueueRequest { req_id, key, op }.encode() })
 }
 
-fn request(m: &mut Cowatch, now: u64, from: u8, req_id: u32, op: QueueOp) -> Vec<Action> {
-    let key = auth_key(m);
-    m.handle(now, Event::Message { from: k(from), payload: Control::QueueRequest { req_id, key, op }.encode() })
+fn prequest(a: &mut Arbiter, now: u64, from: u8, req_id: u32, body: Body) -> Vec<Action> {
+    let key = a.acting().expect("acting");
+    a.handle(now, ArbEvent::Message { from: k(from), payload: Control::Request { req_id, key, body }.encode() })
 }
 
-/// Feed every queue write in `acts` back as taken, and keep going with what that produces.
-fn accept_all(m: &mut Cowatch, now: u64, acts: Vec<Action>) -> Vec<QueueRec> {
-    let mut all = queue_writes(&acts);
-    let mut todo = write_tokens(&acts);
-    while let Some(t) = todo.pop() {
-        let more = m.handle(now, Event::WriteResult { token: t, ok: true });
-        all.extend(queue_writes(&more));
-        todo.extend(write_tokens(&more));
+/// Tell the arbiter the daemon took every write in `acts` and what that produces; returns it all.
+fn commit(a: &mut Arbiter, now: u64, acts: Vec<Action>) -> Vec<Action> {
+    let mut all = acts;
+    let mut i = 0;
+    while i < all.len() {
+        if let Action::Write { token, .. } = all[i] {
+            let more = a.handle(now, ArbEvent::WriteResult { token, ok: true });
+            all.extend(more);
+        }
+        i += 1;
     }
     all
+}
+
+fn qstatus(acts: &[Action]) -> Vec<(u32, QueueStatus)> {
+    sends(acts)
+        .into_iter()
+        .filter_map(|c| match c {
+            Control::QueueReply { req_id, status, .. } => Some((req_id, status)),
+            _ => None,
+        })
+        .collect()
 }
 
 // =============================================================================================
 // Finding 1: whose record counts
 // =============================================================================================
 
-fn follower_with_forged(forged_rev: u32) -> Cowatch {
-    let mut b = machine(B, 5, Faults::default());
-    b.handle(0, cap(A, 1));
-    b.handle(0, cap(B, 5));
-    b.handle(0, qcap(A));
-    b.handle(0, qev(false, A, &qrec(5, &[1])));
-    let mut forged = qrec(forged_rev, &[9, 9, 9]);
-    forged.acks.push((k(B), 0x7FFF_FFFF));
-    b.handle(S, qev(false, X, &forged));
-    b
-}
-
 #[test]
-fn f1_a_record_from_a_member_that_is_not_the_authority_is_not_the_queue() {
-    let b = follower_with_forged(6);
-    let v = b.queue_view().unwrap();
-    assert_eq!((v.rev, v.entries.len()), (5, 1), "a stranger's record replaced the room's queue");
-}
-
-#[test]
-fn f1_forged_acks_do_not_swallow_a_members_later_requests() {
-    let mut a = machine(A, 1, Faults::default());
-    a.handle(0, cap(A, 1));
-    a.handle(0, cap(B, 5));
-    let mut forged = qrec(6, &[9]);
-    forged.acks.push((k(B), 0x7FFF_FFFF));
-    a.handle(S, qev(false, X, &forged));
-    let acts = request(&mut a, 2 * S, B, 3, add_op(2));
-    let w = queue_writes(&acts);
-    assert_eq!(w.len(), 1, "the request was answered without being applied");
-    assert_eq!(w[0].entries.len(), 1);
-    assert_eq!(w[0].entries[0].source, link(2));
-    assert_eq!(w[0].last_applied(&k(B)), Some(3));
-}
-
-#[test]
-fn f1_a_forged_revision_at_the_ceiling_does_not_freeze_the_authority() {
-    let mut a = machine(A, 1, Faults::default());
-    a.handle(0, cap(A, 1));
-    a.handle(0, cap(B, 5));
-    a.handle(S, qev(false, X, &qrec(0x7FFF_FFFF, &[9])));
-    let acts = request(&mut a, 2 * S, B, 3, add_op(2));
-    let w = queue_writes(&acts);
-    assert_eq!(w.len(), 1);
-    assert!(w[0].rev < HARD_LIMIT, "the authority wrote revision {:#x}, which every member drops", w[0].rev);
-}
-
-#[test]
-fn f1_a_forged_record_is_not_laundered_into_the_rooms_queue_by_the_authority() {
-    // The authority's takeover pass copies the effective queue into its own scope.
-    let mut a = machine(A, 1, Faults::default());
-    a.handle(0, cap(A, 1));
-    let acts = a.handle(S, qev(false, X, &qrec(6, &[9, 9])));
-    let mut seen = queue_writes(&acts);
-    for t in 2..6 {
-        seen.extend(queue_writes(&a.handle(t * S, Event::Tick)));
+fn f1_a_strangers_queue_record_is_not_the_rooms_queue_and_its_acks_swallow_nothing() {
+    // Before: a member-scope record from someone who was not the authority could replace the queue,
+    // be copied into the room by the authority, and carry acks that made the authority drop a
+    // member's later edits. Now `room/queue` is the only queue, the daemon takes a room write only
+    // from the coordinator, and nothing reads a member-scope queue.
+    let mut w = room_of(3, 120.0, 0);
+    let auth = (0..3).find(|&i| w.n(i).m.is_authority()).expect("a coordinator");
+    let (one, two) = ((auth + 1) % 3, (auth + 2) % 3);
+    w.command(one, add_cmd(1));
+    w.run(2_000);
+    let before: Vec<_> = (0..3).map(|i| w.n(i).m.queue_view().map(|v| (v.rev, v.entries.len()))).collect();
+    assert!(before.iter().all(|v| *v == before[0] && v.is_some_and(|x| x.1 == 1)), "{before:?}");
+    let mut forged = qrec(0x7FFF_FFFF, &[9, 9, 9]);
+    for i in 0..3 {
+        forged.acks.push((w.sim.key(i).0, 0x7FFF_FFFF));
     }
-    assert!(seen.iter().all(|q| q.entries.is_empty()), "the authority wrote the stranger's list into the room");
+    w.raw_write(two, WriteScope::Member, NAME_QUEUE, forged.encode());
+    assert!(!w.try_raw_write(two, WriteScope::Room, NAME_QUEUE, forged.encode()), "the daemon took a room write from a member that is not the coordinator");
+    w.run(3_000);
+    let after: Vec<_> = (0..3).map(|i| w.n(i).m.queue_view().map(|v| (v.rev, v.entries.len()))).collect();
+    assert_eq!(after, before, "a stranger's record changed the room's queue");
+    // A later edit of the member the forged acks name lands.
+    w.command(two, add_cmd(2));
+    w.run(2_000);
+    for i in 0..3 {
+        let v = w.n(i).m.queue_view().unwrap();
+        let srcs: Vec<_> = v.entries.iter().map(|e| e.source.clone()).collect();
+        assert_eq!(srcs, vec![link(1), link(2)], "member {i}");
+    }
+}
+
+#[test]
+fn f1_a_revision_at_the_ceiling_does_not_freeze_the_arbiter() {
+    for top in [0x7FFF_FFFF, u32::MAX] {
+        let mut a = arb(ArbFaults::default());
+        let mut acts = a.handle(S, aqueue(A, v(0, 3), &qrec(top, &[9])));
+        acts.extend(qrequest(&mut a, 2 * S, B, 3, add_op(2)));
+        let w = queue_writes(&acts);
+        assert!(!w.is_empty());
+        let last = w.last().unwrap();
+        assert_eq!(last.entries.len(), 2, "rev {top:#x}");
+        assert!(w.iter().all(|q| q.rev < HARD_LIMIT), "the arbiter wrote revision {:#x}, which every member drops", last.rev);
+        assert_eq!(last.last_applied(&k(B)), Some(3));
+    }
 }
 
 // =============================================================================================
-// Finding 2: a stale acting record must not outrank the ghost
+// Finding 2 and P1: nothing rolls back when the coordinator (or a member) leaves
 // =============================================================================================
+
+/// A's arbiter watched C write the queue up to revision 50; C leaves and A gets the claim.
+fn queue_after_handover(faults: ArbFaults) -> Vec<Action> {
+    let mut cfg = ArbConfig::new(k(A), 1_000);
+    cfg.faults = faults;
+    let mut a = Arbiter::new(cfg);
+    a.handle(0, acoord(0, A, CoordState::Live));
+    a.handle(0, ArbEvent::Synced);
+    a.handle(0, aqueue(A, v(0, 2), &qrec(10, &[1])));
+    a.handle(S, acoord(1, C, CoordState::Live));
+    a.handle(S, aqueue(C, v(1, 4), &qrec(50, &[1, 2, 3])));
+    a.handle(2 * S, ArbEvent::Tick);
+    a.handle(3 * S, acoord(1, C, CoordState::Left));
+    a.handle(3 * S, ArbEvent::Member { key: k(C), state: MemberState::Removed });
+    let mut acts = a.handle(4 * S, acoord(2, A, CoordState::Live));
+    let acts2 = { let x = std::mem::take(&mut acts); commit(&mut a, 4 * S, x) };
+    let mut all = acts2;
+    all.extend(qrequest(&mut a, 5 * S, B, 1, add_op(4)));
+    all
+}
 
 #[test]
 fn f2_the_queue_does_not_roll_back_when_the_coordinator_leaves() {
-    let mut a = machine(A, 1, Faults::default());
-    a.handle(0, cap(A, 1));
-    a.handle(0, cap(C, 2));
-    // A is the acting authority and has written its queue up to revision 10.
-    a.handle(0, qev(false, A, &qrec(10, &[1])));
-    // C goes Live and takes over: room/queue climbs to 50.
-    a.handle(S, coord(1, C, CoordState::Live));
-    a.handle(S, qev(true, C, &qrec(50, &[1, 2, 3])));
-    a.handle(2 * S, Event::Tick);
-    // C leaves: its presence-bound record goes with it.
-    a.handle(3 * S, Event::QueueRemoved { room: true, writer: None });
-    a.handle(3 * S, coord(1, C, CoordState::Left));
-    a.handle(3 * S, Event::CapRemoved { writer: k(C) });
-    let v = a.queue_view().unwrap();
-    assert!(v.rev >= 50 && v.entries.len() == 3, "rolled back to revision {} with {} entries", v.rev, v.entries.len());
-    // And the next edit continues from it.
-    let acts = a.handle(4 * S, Event::Command(UserCommand::Queue(add_op(4))));
-    let w = queue_writes(&acts);
-    assert_eq!(w.last().map(|q| q.entries.len()), Some(4));
-    assert!(w.last().unwrap().rev > 50);
+    let all = queue_after_handover(ArbFaults::default());
+    let w = queue_writes(&all);
+    assert!(w.len() >= 2, "{w:?}");
+    assert_eq!(w[0].entries.len(), 3, "the takeover re-anchored a rolled-back queue");
+    assert!(w[0].rev > 50);
+    let last = w.last().unwrap();
+    assert_eq!(last.entries.len(), 4, "the next edit did not continue the room's queue");
+    assert!(last.rev > w[0].rev);
 }
 
 #[test]
-fn f2_a_member_that_stops_acting_retracts_its_acting_queue() {
-    let mut a = machine(A, 1, Faults::default());
-    a.handle(0, cap(A, 1));
-    a.handle(0, cap(C, 2));
-    a.handle(0, qev(false, A, &qrec(10, &[1])));
-    let acts = a.handle(S, coord(1, C, CoordState::Live));
-    let mut all = acts;
-    all.extend(a.handle(2 * S, Event::Tick));
-    assert!(
-        all.iter().any(|x| matches!(x, Action::Write { scope: WriteScope::Member, name, value, .. } if *name == NAME_QUEUE && value.is_empty())),
-        "member/<me>/queue was left behind when the coordinator took over"
-    );
+fn red_f2_an_arbiter_that_starts_fresh_at_a_takeover_loses_the_queue() {
+    let all = queue_after_handover(ArbFaults { fresh_on_takeover: true, ..Default::default() });
+    assert_eq!(queue_writes(&all).last().map(|q| q.entries.len()), Some(1), "the oracle must see the queue rolled back to one entry");
 }
 
-/// NOT FIXED HERE (finding P1, see the report): the playback record has the same shape. This test
-/// is the evidence; it fails today.
 #[test]
-#[ignore = "finding P1: the playback record rolls back the same way when the coordinator leaves; not fixed in this round"]
+fn f2_the_rooms_queue_survives_its_coordinator_leaving() {
+    let mut w = room_of(3, 120.0, 0);
+    let auth = (0..3).find(|&i| w.n(i).m.is_authority()).unwrap();
+    let rest: Vec<usize> = (0..3).filter(|&i| i != auth).collect();
+    for n in 1..=3 {
+        w.command(rest[0], add_cmd(n));
+    }
+    w.run(2_500);
+    let rev = w.n(rest[0]).m.queue_view().unwrap().rev;
+    let epoch = w.n(rest[0]).m.queue_version().unwrap().epoch();
+    w.kill(auth, false);
+    let took = w.run_until(20_000, |w| rest.iter().any(|&i| w.n(i).m.is_authority()) && rest.iter().all(|&i| w.n(i).m.queue_version().is_some_and(|v| v.epoch() > epoch)));
+    assert!(took.is_some(), "no new coordinator re-anchored the queue");
+    for &i in &rest {
+        let v = w.n(i).m.queue_view().expect("a queue");
+        assert!(v.entries.len() == 3 && v.rev >= rev, "member {i}: rolled back to revision {} with {} entries", v.rev, v.entries.len());
+    }
+    w.command(rest[1], add_cmd(4));
+    w.run(2_500);
+    for &i in &rest {
+        assert_eq!(w.n(i).m.queue_view().unwrap().entries.len(), 4, "member {i}: the next edit did not continue the queue");
+    }
+}
+
+/// P1 at the unit level: A's arbiter holds an old film it wrote itself (term 0) and the newer film
+/// C's arbiter wrote (term 1); C leaves and A gets the claim. A continues the newer film, the same
+/// playing of it (film id), and a follower that saw both never goes back.
+fn p1_handover(faults: ArbFaults) -> (Vec<Intent>, Vec<Vec<u8>>) {
+    let old = film(1, 11, 10_000, 5 * S, 100_000);
+    let new = film(2, 22, 20_000, 5 * S, 100_000);
+    let mut cfg = ArbConfig::new(k(A), 1_000);
+    cfg.faults = faults;
+    let mut a = Arbiter::new(cfg);
+    a.handle(0, acoord(0, A, CoordState::Live));
+    a.handle(0, ArbEvent::Synced);
+    a.handle(0, apev(A, v(0, 3), &old));
+    a.handle(S, acoord(1, C, CoordState::Live));
+    a.handle(S, apev(C, v(1, 2), &new));
+    a.handle(2 * S, ArbEvent::Tick);
+    a.handle(3 * S, acoord(1, C, CoordState::Left));
+    let mut acts = Vec::new();
+    for t in 0..8 {
+        acts.extend(a.handle(3 * S + t * 500_000, ArbEvent::Tick));
+    }
+    acts.extend(a.handle(7 * S, acoord(2, A, CoordState::Live)));
+    for t in 1..10 {
+        acts.extend(a.handle(7 * S + t * 500_000, ArbEvent::Tick));
+    }
+    let written = playback_writes(&acts);
+    // The follower on A: the same records, in the daemon's version order.
+    let mut m = machine(A, 1, Faults::default());
+    let mut fl = Vec::new();
+    fl.extend(m.handle(0, coord(0, A, CoordState::Live)));
+    fl.extend(m.handle(0, pev(A, v(0, 3), &old)));
+    fl.extend(m.handle(S, coord(1, C, CoordState::Live)));
+    fl.extend(m.handle(S, pev(C, v(1, 2), &new)));
+    fl.extend(m.handle(3 * S, coord(1, C, CoordState::Left)));
+    fl.extend(m.handle(4 * S, Event::Tick));
+    fl.extend(m.handle(7 * S, coord(2, A, CoordState::Live)));
+    for (i, w) in written.iter().enumerate() {
+        fl.extend(m.handle(7 * S + 1, pev(A, v(2, i as u64 + 1), w)));
+    }
+    fl.extend(m.handle(9 * S, Event::Tick));
+    (written, loads(&fl))
+}
+
+#[test]
 fn p1_playback_does_not_roll_back_when_the_coordinator_leaves() {
-    let intent = |rev: u32, src: &str| Intent {
-        rev,
-        paused: false,
-        live: false,
-        rate_milli: 1000,
-        position_ms: 10_000,
-        ref_us: 5 * S,
-        duration_ms: 100_000,
-        kind: SourceKind::Url,
-        source: src.as_bytes().to_vec(),
-    };
-    let mut a = machine(A, 1, Faults::default());
-    a.handle(0, cap(A, 1));
-    a.handle(0, cap(C, 2));
-    a.handle(0, Event::Playback { room: false, writer: k(A), value: intent(10, "https://old.test/x").encode() });
-    a.handle(S, coord(1, C, CoordState::Live));
-    a.handle(S, Event::Playback { room: true, writer: k(C), value: intent(50, "https://new.test/y").encode() });
-    a.handle(2 * S, Event::Tick);
-    let mut all = Vec::new();
-    all.extend(a.handle(3 * S, Event::PlaybackRemoved { room: true, writer: None }));
-    all.extend(a.handle(3 * S, coord(1, C, CoordState::Left)));
-    all.extend(a.handle(3 * S, Event::CapRemoved { writer: k(C) }));
-    all.extend(a.handle(4 * S, Event::Tick));
-    assert!(!loads(&all).iter().any(|s| s == b"https://old.test/x"), "the room went back to the film it had left");
+    let (written, loads) = p1_handover(ArbFaults::default());
+    assert!(!written.is_empty(), "the new arbiter never re-anchored the film");
+    for w in &written {
+        assert_eq!((w.source.clone(), w.film), (link(2), 22), "the arbiter wrote another film than the newest: {w:?}");
+    }
+    assert!(!loads.iter().any(|s| *s == link(1)) || loads.iter().rposition(|s| *s == link(1)) < loads.iter().position(|s| *s == link(2)), "the room went back to the film it had left: {loads:?}");
+    assert_eq!(loads.iter().filter(|s| **s == link(2)).count(), 1, "the newer film was loaded again at the takeover: {loads:?}");
+}
+
+#[test]
+fn red_p1_an_arbiter_that_starts_fresh_at_a_takeover_drops_the_film() {
+    let (written, _) = p1_handover(ArbFaults { fresh_on_takeover: true, ..Default::default() });
+    assert!(written.iter().all(|w| w.source != link(2)), "the oracle must see the film not carried over");
+}
+
+/// P1 on the simulator: three members watch film 2 (film 1 before it); `leaver` goes (gracefully or
+/// silently). Nobody goes back to film 1, nobody reloads film 2, and the room keeps the same playing of
+/// film 2 (its film id) and its timeline.
+fn p1_world(leaver_is_coordinator: bool, silent: bool) {
+    let mut w = room_of(3, 600.0, 0);
+    let auth = (0..3).find(|&i| w.n(i).m.is_authority()).unwrap();
+    let other = (auth + 1) % 3;
+    w.command(other, url("https://example.test/second.mp4"));
+    let all: Vec<usize> = (0..3).collect();
+    let ok = w.run_until(10_000, |w| all.iter().all(|&i| w.n(i).p.src == b"https://example.test/second.mp4" && w.n(i).p.playing_ready()));
+    assert!(ok.is_some(), "the second film never played everywhere");
+    w.run(3_000);
+    let film_id = w.n(other).m.view(w.sim.now_us).film.unwrap();
+    let leaver = if leaver_is_coordinator { auth } else { (auth + 2) % 3 };
+    let rest: Vec<usize> = all.iter().copied().filter(|&i| i != leaver).collect();
+    let loads_before: Vec<usize> = rest.iter().map(|&i| w.n(i).p.load_log.len()).collect();
+    let pos_before = w.n(rest[0]).p.pos;
+    w.kill(leaver, silent);
+    let t0 = w.sim.now_us;
+    let mut worst_skew: f64 = 0.0;
+    for _ in 0..(30_000 / STEP_MS) {
+        w.step();
+        if rest.iter().all(|&i| w.n(i).p.playing_ready()) {
+            worst_skew = worst_skew.max(w.skew(&rest));
+        }
+    }
+    let label = format!("leaver {} silent {silent}", if leaver_is_coordinator { "coordinator" } else { "member" });
+    for (j, &i) in rest.iter().enumerate() {
+        let n = w.n(i);
+        let after: Vec<String> = n.p.load_log[loads_before[j]..].iter().map(|s| String::from_utf8_lossy(s).into_owned()).collect();
+        assert!(after.is_empty(), "{label}: member {i} loaded {after:?} after the leave");
+        assert_eq!(n.p.src, b"https://example.test/second.mp4", "{label}: member {i} shows another film");
+        let view = n.m.view(w.sim.now_us);
+        assert_eq!(view.film, Some(film_id), "{label}: member {i} follows another playing of the film");
+        assert!(n.p.playing_ready() && !n.p.paused, "{label}: member {i} is not playing");
+        // 30 s later the film has moved on about 30 s, not restarted or jumped back.
+        let moved = n.p.pos - pos_before;
+        assert!(moved > 25.0 && moved < 35.0, "{label}: member {i} moved {moved:.1} s in {:.1} s", (w.sim.now_us - t0) as f64 / 1e6);
+    }
+    assert!(worst_skew < 1.0, "{label}: skew {worst_skew:.2} s after the leave");
+    if leaver_is_coordinator {
+        assert!(rest.iter().any(|&i| w.n(i).m.is_authority()), "{label}: nobody took the claim");
+        assert!(rest.iter().all(|&i| w.n(i).m.view(w.sim.now_us).sync.room == "ok"), "{label}: {:?}", rest.iter().map(|&i| w.n(i).m.view(w.sim.now_us).sync).collect::<Vec<_>>());
+    }
+}
+
+#[test]
+fn p1_on_the_simulator_the_film_survives_the_coordinator_leaving() {
+    p1_world(true, false);
+}
+
+#[test]
+fn p1_on_the_simulator_the_film_survives_the_coordinator_crashing() {
+    p1_world(true, true);
+}
+
+#[test]
+fn p1_on_the_simulator_the_film_survives_a_member_leaving() {
+    p1_world(false, false);
 }
 
 // =============================================================================================
@@ -290,6 +465,7 @@ fn f3_a_full_queue_cannot_outgrow_the_daemons_limit() {
         q.ack(k(s), 100 + s as u32);
         let id = q.entries[(s as usize) % q.entries.len()].id;
         let _ = q.apply(&QueueOp::PlayAt { id });
+        q.cur_film = u64::MAX;
         assert!(q.encode().len() <= 4096, "{} bytes after sender {s}", q.encode().len());
     }
     for e in q.entries.clone() {
@@ -305,70 +481,104 @@ fn f3_a_full_queue_cannot_outgrow_the_daemons_limit() {
 // Finding 4: an answer waits for the daemon; a refused pipeline is not applied twice
 // =============================================================================================
 
-fn authority_a() -> Cowatch {
-    let mut a = machine(A, 1, Faults::default());
-    a.handle(0, cap(A, 1));
-    a.handle(0, cap(B, 5));
-    a.handle(0, qcap(A));
-    a.handle(0, qcap(B));
-    a
+fn f4_first_answer(faults: ArbFaults) -> Vec<Action> {
+    let mut a = arb(faults);
+    qrequest(&mut a, S, B, 1, add_op(1))
 }
 
 #[test]
 fn f4_a_retry_is_not_answered_applied_before_the_daemon_took_the_write() {
-    let mut a = authority_a();
-    let acts = request(&mut a, S, B, 1, add_op(1));
+    let mut a = arb(ArbFaults::default());
+    let acts = qrequest(&mut a, S, B, 1, add_op(1));
     let t = write_tokens(&acts);
     assert_eq!(t.len(), 1);
     assert!(sends(&acts).is_empty(), "answered before the write was taken");
     // The sender's first retry (250 ms) arrives before the daemon answered.
-    let retry = request(&mut a, S + 250_000, B, 1, add_op(1));
-    assert!(sends(&retry).iter().all(|c| !matches!(c, Control::QueueReply { status: QueueStatus::Applied, .. })), "a retry was told 'applied' from an uncommitted record");
+    let retry = qrequest(&mut a, S + 250_000, B, 1, add_op(1));
+    assert!(qstatus(&retry).iter().all(|c| c.1 != QueueStatus::Applied), "a retry was told 'applied' from an uncommitted record");
+    assert!(write_tokens(&retry).is_empty(), "the retry was written again while the first was in flight");
     // The daemon refuses (the coordinator changed): nothing was applied, so the next retry applies it.
-    let r = a.handle(S + 300_000, Event::WriteResult { token: t[0], ok: false });
-    assert!(sends(&r).is_empty());
-    let again = request(&mut a, S + 600_000, B, 1, add_op(1));
+    let r = a.handle(S + 300_000, ArbEvent::WriteResult { token: t[0], ok: false });
+    assert!(sends(&r).is_empty(), "a refused write was answered");
+    assert!(a.queue().is_none_or(|q| q.entries.is_empty()), "the refused edit stayed in the arbiter's queue");
+    let again = qrequest(&mut a, S + 600_000, B, 1, add_op(1));
     let w = queue_writes(&again);
     assert_eq!(w.len(), 1, "the edit was lost: the retry found it 'applied'");
     assert_eq!(w[0].entries.len(), 1);
-    // Taken: now, and only now, the answer goes out (to the request and its retry).
-    let done = a.handle(S + 650_000, Event::WriteResult { token: write_tokens(&again)[0], ok: true });
-    assert!(sends(&done).iter().any(|c| matches!(c, Control::QueueReply { req_id: 1, status: QueueStatus::Applied, .. })));
+    // Taken: now, and only now, the answer goes out.
+    let done = a.handle(S + 650_000, ArbEvent::WriteResult { token: write_tokens(&again)[0], ok: true });
+    assert!(qstatus(&done).contains(&(1, QueueStatus::Applied)));
+}
+
+#[test]
+fn red_f4_replying_before_the_write_tells_the_sender_applied_too_early() {
+    let acts = f4_first_answer(ArbFaults { reply_before_write: true, ..Default::default() });
+    assert!(qstatus(&acts).contains(&(1, QueueStatus::Applied)), "the oracle must see the early answer");
 }
 
 #[test]
 fn f4_two_refused_pipelined_edits_are_each_applied_once() {
-    let mut a = authority_a();
-    let a1 = a.handle(S, Event::Command(UserCommand::Queue(add_op(1))));
-    let a2 = a.handle(S + 1000, Event::Command(UserCommand::Queue(add_op(2))));
+    // B's and C's edits are both written before the daemon answers either; both are refused.
+    let mut a = arb(ArbFaults::default());
+    let a1 = qrequest(&mut a, S, B, 1, add_op(1));
+    let a2 = qrequest(&mut a, S + 1000, C, 1, add_op(2));
     let (t1, t2) = (write_tokens(&a1), write_tokens(&a2));
     assert_eq!((t1.len(), t2.len()), (1, 1), "the edits were not both written before an answer");
-    a.handle(S + 2000, Event::WriteResult { token: t1[0], ok: false });
-    a.handle(S + 3000, Event::WriteResult { token: t2[0], ok: false });
+    assert_eq!(queue_writes(&a2)[0].entries.len(), 2, "the second write is built on the first");
+    a.handle(S + 2000, ArbEvent::WriteResult { token: t1[0], ok: false });
+    a.handle(S + 3000, ArbEvent::WriteResult { token: t2[0], ok: false });
+    // Both senders retry (same ids), and keep retrying until answered.
     let mut now = 2 * S;
-    for _ in 0..12 {
+    let mut answered = std::collections::BTreeSet::new();
+    for _ in 0..6 {
         now += 600_000;
-        let acts = a.handle(now, Event::Tick);
-        accept_all(&mut a, now, acts);
+        for (who, n) in [(B, 1), (C, 2)] {
+            if answered.contains(&who) {
+                continue;
+            }
+            let acts = qrequest(&mut a, now, who, 1, add_op(n));
+            let all = commit(&mut a, now, acts);
+            if qstatus(&all).contains(&(1, QueueStatus::Applied)) {
+                answered.insert(who);
+            }
+        }
     }
-    let v = a.queue_view().unwrap();
-    let urls: Vec<_> = v.entries.iter().map(|e| String::from_utf8_lossy(&e.source).into_owned()).collect();
+    assert_eq!(answered.len(), 2);
+    let urls: Vec<_> = a.queue().unwrap().entries.iter().map(|e| String::from_utf8_lossy(&e.source).into_owned()).collect();
     assert_eq!(urls.len(), 2, "{urls:?}");
     assert_ne!(urls[0], urls[1], "{urls:?}");
 }
 
 // =============================================================================================
-// Finding 5: nothing is acted on before the queue is known; a reset keeps what was in force
+// Finding 5: a resubscribe keeps what was in force
 // =============================================================================================
 
 #[test]
 fn f5_an_edit_after_a_resubscribe_continues_the_queue_it_does_not_replace_it() {
-    let mut a = authority_a();
-    a.handle(0, qev(false, A, &qrec(7, &[1, 2])));
-    a.handle(S, Event::QueueReset { room: false });
-    let acts = a.handle(2 * S, Event::Command(UserCommand::Queue(add_op(3))));
+    // The daemon restarts the `room/queue` subscription (a Reset, the snapshot follows); an edit
+    // arriving in between must not be applied to an empty queue.
+    let mut a = arb(ArbFaults::default());
+    a.handle(0, aqueue(A, v(0, 2), &qrec(7, &[1, 2])));
+    a.handle(S, ArbEvent::QueueReset);
+    let acts = qrequest(&mut a, 2 * S, B, 1, add_op(3));
     let w = queue_writes(&acts);
-    assert_eq!(w.last().map(|q| q.entries.len()), Some(3), "the room's queue was replaced by a queue of one");
+    assert!(w.iter().all(|q| q.entries.len() != 1), "the room's queue was replaced by a queue of one: {w:?}");
+}
+
+#[test]
+fn f5_a_playback_resubscribe_does_not_restart_the_queues_film() {
+    // The queue plays entry 1; 30 s in, the `room/playback` subscription restarts. The arbiter must
+    // not take the gap for "the queue's film is not playing" and write it again from 0.
+    let mut a = arb(ArbFaults::default());
+    a.handle(0, aqueue(A, v(0, 2), &qrec(7, &[1, 2])));
+    let acts = qrequest(&mut a, S, B, 1, QueueOp::PlayAt { id: 1 });
+    let acts = commit(&mut a, S, acts);
+    let started = playback_writes(&acts);
+    assert_eq!(started.len(), 1);
+    let mut acts = a.handle(31 * S, ArbEvent::PlaybackReset);
+    acts.extend(a.handle(31 * S + 50_000, ArbEvent::Tick));
+    let w = playback_writes(&acts);
+    assert!(w.iter().all(|i| i.position_ms > 25_000), "the film was restarted from {:?} ms", w.iter().map(|i| i.position_ms).collect::<Vec<_>>());
 }
 
 // =============================================================================================
@@ -379,114 +589,166 @@ fn report(token: u32, state: PlayerState, pos: f64, dur: f64) -> Event {
     Event::Player(PlayerReport { token, state, position_s: pos, duration_s: dur, paused: false, sample_us: None })
 }
 
-#[test]
-fn f7_a_stale_end_state_under_a_new_load_is_not_the_films_end() {
-    let mut a = authority_a();
+/// A follows its own arbiter's films: film 1 at `S`, film 2 a second later. Returns what the second
+/// load and the reports after it produced.
+fn stale_end(faults: Faults) -> Vec<Action> {
+    let mut a = machine(A, 1, faults);
+    a.handle(0, coord(0, A, CoordState::Live));
     let mut now = S;
-    let mut all = a.handle(now, Event::Command(UserCommand::Load { kind: SourceKind::Url, source: link(1) }));
+    let t1 = load_token(&a.handle(now, pev(A, v(0, 1), &film(1, 1, 0, now, 10_000)))).expect("film 1 loaded");
     now += 500_000;
-    all.extend(a.handle(now, report(1, PlayerState::Ready, 0.0, 10.0)));
+    a.handle(now, report(t1, PlayerState::Ready, 0.0, 10.0));
     now += S;
-    all.extend(a.handle(now, Event::Command(UserCommand::Load { kind: SourceKind::Url, source: link(2) })));
-    let before = loads(&all).len();
+    let mut acts = a.handle(now, pev(A, v(0, 2), &film(2, 2, 0, now, 10_000)));
+    let t2 = load_token(&acts).expect("film 2 loaded");
     // The player's observed properties still say "ended at 10 s of 10": under the new token, once.
     now += 100_000;
-    let mut acts = a.handle(now, report(2, PlayerState::Ended, 10.0, 10.0));
+    acts.extend(a.handle(now, report(t2, PlayerState::Ended, 10.0, 10.0)));
     for i in 1..6 {
         now += 100_000;
-        acts.extend(a.handle(now, report(2, PlayerState::Ready, 0.1 * i as f64, 10.0)));
+        acts.extend(a.handle(now, report(t2, PlayerState::Ready, 0.1 * i as f64, 10.0)));
     }
+    acts
+}
+
+#[test]
+fn f7_a_stale_end_state_under_a_new_load_is_not_the_films_end() {
+    let acts = stale_end(Faults::default());
     assert!(!acts.contains(&Action::Notice(Notice::Finished)), "a stale end state ended the film");
-    assert_eq!(loads(&acts).len(), 0, "the film was loaded again ({} loads before)", before);
+    assert_eq!(loads(&acts), vec![link(2)], "the film was loaded again");
+    // ... and nothing told the arbiter it ended.
+    let ended = acts.iter().any(|a| matches!(a, Action::Write { name, value, .. } if *name == NAME_SEEN && Seen::decode(value).is_ok_and(|s| s.state == SeenState::Ended)));
+    assert!(!ended, "an end was reported for film 2");
+}
+
+#[test]
+fn red_f7_an_unsettled_end_state_is_believed() {
+    let acts = stale_end(Faults { queue_ended_unsettled: true, ..Default::default() });
+    assert!(acts.contains(&Action::Notice(Notice::Finished)), "the oracle must see the stale end believed");
 }
 
 #[test]
 fn f7_a_real_end_that_stands_is_still_believed_without_ever_being_seen_playing() {
     // A clip so short, or a cache so warm, that the first thing the player says is "ended".
-    let mut a = authority_a();
+    let mut a = machine(A, 1, Faults::default());
+    a.handle(0, coord(0, A, CoordState::Live));
     let mut now = S;
-    a.handle(now, Event::Command(UserCommand::Load { kind: SourceKind::Url, source: link(1) }));
+    let t = load_token(&a.handle(now, pev(A, v(0, 1), &film(1, 1, 9_500, now, 10_000)))).unwrap();
     let mut all = Vec::new();
     for _ in 0..8 {
         now += 100_000;
-        all.extend(a.handle(now, report(1, PlayerState::Ended, 10.0, 10.0)));
+        all.extend(a.handle(now, report(t, PlayerState::Ended, 10.0, 10.0)));
     }
     assert!(all.contains(&Action::Notice(Notice::Finished)));
 }
 
 #[test]
-fn f6_a_seek_made_against_the_previous_film_is_not_sent_to_the_next() {
-    // B follows A. B pauses/seeks while film 1 plays; A moves to film 2 before the request is sent.
-    let mut b = machine(B, 5, Faults::default());
-    b.handle(0, cap(A, 1));
-    b.handle(0, cap(B, 5));
-    b.handle(0, qcap(A));
-    let rec = |rev: u32, n: u32| Intent {
-        rev,
-        paused: false,
-        live: false,
-        rate_milli: 1000,
-        position_ms: 9_000,
-        ref_us: S,
-        duration_ms: 10_000,
-        kind: SourceKind::Url,
-        source: link(n),
-    };
-    b.handle(0, Event::Playback { room: false, writer: k(A), value: rec(1, 1).encode() });
-    // The request is queued while the authority link is unusable (no send yet), then the film changes.
-    let mut all = b.handle(S, Event::Command(UserCommand::SeekTo(9.0)));
-    b.handle(S + 1000, Event::Playback { room: false, writer: k(A), value: rec(2, 2).encode() });
-    for i in 1..8 {
-        all.extend(b.handle(S + i * 300_000, Event::Tick));
+fn f7_duplicate_and_late_end_reports_advance_the_queue_once() {
+    let mut a = arb(ArbFaults::default());
+    a.handle(0, aqueue(A, v(0, 2), &qrec(7, &[1, 2, 3])));
+    let acts = { let x = qrequest(&mut a, S, B, 1, QueueOp::PlayAt { id: 1 }); commit(&mut a, S, x) };
+    let f1 = playback_writes(&acts)[0].film;
+    // 11 s later every member reports film 1 ended, twice.
+    let mut all = Vec::new();
+    for who in [A, B, C, B] {
+        let acts = a.handle(12 * S, seen(who, f1, SeenState::Ended, 10_000));
+        all.extend(commit(&mut a, 12 * S, acts));
     }
-    let seeks: Vec<_> = sends(&all)
-        .into_iter()
-        .filter(|c| matches!(c, Control::Request { body, .. } | Control::RequestFor { body, .. } if body.seek_ms.is_some()))
-        .collect();
-    // One send happens at the command itself (against film 1); none may follow the change.
-    assert!(seeks.len() <= 1, "the seek was sent again after the film changed: {seeks:?}");
+    let w = playback_writes(&all);
+    assert_eq!(w.iter().map(|i| i.source.clone()).collect::<Vec<_>>(), vec![link(2)], "film 1's end moved the queue more than once");
+    // A late report about film 1, after film 2 started: nothing.
+    let late = a.handle(13 * S, seen(C, f1, SeenState::Ended, 10_000));
+    assert!(playback_writes(&late).is_empty() && queue_writes(&late).is_empty(), "{late:?}");
+    assert_eq!(a.queue().unwrap().cur, 2);
+}
+
+fn early_end(faults: ArbFaults) -> Vec<Intent> {
+    // A member says film 1 ended (its player dropped the stream early, or its clock is off), but
+    // the room's timeline is only 3 s into the 10 s film.
+    let mut a = arb(faults);
+    a.handle(0, aqueue(A, v(0, 2), &qrec(7, &[1, 2])));
+    let acts = { let x = qrequest(&mut a, S, B, 1, QueueOp::PlayAt { id: 1 }); commit(&mut a, S, x) };
+    let f1 = playback_writes(&acts)[0].film;
+    let acts = a.handle(4 * S, seen(B, f1, SeenState::Ended, 10_000));
+    playback_writes(&commit(&mut a, 4 * S, acts))
 }
 
 #[test]
-fn f6_the_authority_drops_a_seek_made_against_another_film() {
-    let mut a = authority_a();
-    let mut now = S;
-    a.handle(now, Event::Command(UserCommand::Load { kind: SourceKind::Url, source: link(2) }));
-    now += S;
-    let key = auth_key(&a);
-    let tag1 = source_tag(SourceKind::Url, &link(1));
-    let acts = a.handle(
-        now,
-        Event::Message {
-            from: k(B),
-            payload: Control::RequestFor { req_id: 1, key, tag: tag1, body: Body { seek_ms: Some(9_000), ..Default::default() } }.encode(),
-        },
-    );
-    assert!(
-        sends(&acts).iter().any(|c| matches!(c, Control::Reply { status: ReplyStatus::BadRequest, .. })),
-        "a seek meant for film 1 was applied to film 2"
-    );
-    let tag2 = source_tag(SourceKind::Url, &link(2));
-    let ok = a.handle(
-        now + 1000,
-        Event::Message {
-            from: k(B),
-            payload: Control::RequestFor { req_id: 2, key, tag: tag2, body: Body { seek_ms: Some(3_000), ..Default::default() } }.encode(),
-        },
-    );
+fn f7_an_end_report_before_the_room_reaches_the_end_does_not_advance() {
+    assert!(early_end(ArbFaults::default()).is_empty(), "the queue moved on 7 s before the end");
+}
+
+#[test]
+fn red_f7_advancing_on_any_end_report_skips_the_rest_of_the_film() {
+    assert!(!early_end(ArbFaults { advance_any_end: true, ..Default::default() }).is_empty(), "the oracle must see the early advance");
+}
+
+/// B follows A. B seeks while film 1 plays; the film changes before the request is answered.
+fn seek_across_films(faults: Faults) -> Vec<Action> {
+    let mut b = machine(B, 5, faults);
+    b.handle(0, coord(0, A, CoordState::Live));
+    b.handle(0, pev(A, v(0, 1), &film(1, 1, 9_000, S, 10_000)));
+    let mut all = b.handle(S, Event::Command(UserCommand::SeekTo(9.0)));
+    all.extend(b.handle(S + 1000, pev(A, v(0, 2), &film(2, 2, 0, S, 10_000))));
+    for i in 1..8 {
+        all.extend(b.handle(S + i * 300_000, Event::Tick));
+    }
+    all
+}
+
+fn seek_sends(acts: &[Action]) -> Vec<Control> {
+    sends(acts)
+        .into_iter()
+        .filter(|c| matches!(c, Control::Request { body, .. } | Control::RequestFor { body, .. } if body.seek_ms.is_some()))
+        .collect()
+}
+
+#[test]
+fn f6_a_seek_made_against_the_previous_film_is_not_sent_to_the_next() {
+    let all = seek_across_films(Faults::default());
+    let seeks = seek_sends(&all);
+    // One send happens at the command itself (against film 1); none may follow the change.
+    assert_eq!(seeks.len(), 1, "the seek was sent again after the film changed: {seeks:?}");
+    assert!(matches!(seeks[0], Control::RequestFor { .. }));
+    assert!(all.contains(&Action::Notice(Notice::ControlUnavailable)));
+}
+
+#[test]
+fn red_f6_an_untagged_seek_follows_the_next_film() {
+    let seeks = seek_sends(&seek_across_films(Faults { queue_stale_request: true, ..Default::default() }));
+    assert!(seeks.len() > 1 && seeks.iter().all(|c| matches!(c, Control::Request { .. })), "the oracle must see the seek re-sent: {seeks:?}");
+}
+
+#[test]
+fn f6_the_arbiter_drops_a_seek_made_against_another_film() {
+    let mut a = arb(ArbFaults::default());
+    let load = |n: u32| Body { source: Some((SourceKind::Url, link(n))), ..Default::default() };
+    let first = { let x = prequest(&mut a, S, C, 1, load(2)); commit(&mut a, S, x) };
+    let tag_first = film_tag(&playback_writes(&first)[0]);
+    // The same link loaded again is another playing of it.
+    let again = { let x = prequest(&mut a, 2 * S, C, 2, load(2)); commit(&mut a, 2 * S, x) };
+    let tag_now = film_tag(&playback_writes(&again)[0]);
+    assert_ne!(tag_first, tag_now);
+    let key = a.acting().unwrap();
+    let seek = |id: u32, tag: u32, ms: u64| Control::RequestFor { req_id: id, key, tag, body: Body { seek_ms: Some(ms), ..Default::default() } };
+    let c = seek(1, tag_first, 9_000);
+    let acts = a.handle(3 * S, ArbEvent::Message { from: k(B), payload: c.encode() });
+    assert!(playback_writes(&acts).is_empty(), "a seek meant for the earlier playing was applied to this one");
+    assert!(sends(&acts).iter().any(|c| matches!(c, Control::Reply { status: ReplyStatus::BadRequest, .. })));
+    let c = seek(2, tag_now, 3_000);
+    let ok = { let x = a.handle(3 * S, ArbEvent::Message { from: k(B), payload: c.encode() }); commit(&mut a, 3 * S, x) };
+    assert_eq!(playback_writes(&ok).iter().map(|i| i.position_ms).collect::<Vec<_>>(), vec![3_000]);
     assert!(sends(&ok).iter().any(|c| matches!(c, Control::Reply { status: ReplyStatus::Applied, .. })));
 }
 
 // =============================================================================================
-// Finding 8: replies come from the authority and carry sane numbers
+// Finding 8: replies come from the coordinator and carry sane numbers
 // =============================================================================================
 
-fn follower_b_with_pending() -> (Cowatch, u32) {
-    let mut b = machine(B, 5, Faults::default());
-    b.handle(0, cap(A, 1));
-    b.handle(0, cap(B, 5));
-    b.handle(0, qcap(A));
-    b.handle(0, qev(false, A, &qrec(1, &[1])));
+fn follower_b_with_pending(faults: Faults) -> (Cowatch, u32) {
+    let mut b = machine(B, 5, faults);
+    b.handle(0, coord(0, A, CoordState::Live));
+    b.handle(0, qev(A, v(0, 1), &qrec(1, &[1])));
     let acts = b.handle(S, Event::Command(UserCommand::Queue(add_op(1))));
     let req = sends(&acts)
         .into_iter()
@@ -498,27 +760,39 @@ fn follower_b_with_pending() -> (Cowatch, u32) {
     (b, req)
 }
 
-#[test]
-fn f8_a_reply_from_somebody_else_does_not_answer_our_request() {
-    let (mut b, req) = follower_b_with_pending();
+fn forged_reply(faults: Faults) -> usize {
+    let (mut b, req) = follower_b_with_pending(faults);
     let forged = Control::QueueReply { req_id: req, status: QueueStatus::Applied, rev: 1, id: 0 }.encode();
     b.handle(2 * S, Event::Message { from: k(X), payload: forged });
-    assert_eq!(b.queue_view().map(|v| v.pending.len()), Some(1), "a stranger answered our edit");
+    b.queue_view().map_or(0, |v| v.pending.len())
+}
+
+#[test]
+fn f8_a_reply_from_somebody_else_does_not_answer_our_request() {
+    assert_eq!(forged_reply(Faults::default()), 1, "a stranger answered our edit");
+}
+
+#[test]
+fn red_f8_a_reply_believed_from_anyone_answers_our_request() {
+    assert_eq!(forged_reply(Faults { reply_from_anyone: true, ..Default::default() }), 0, "the oracle must see the stranger believed");
 }
 
 #[test]
 fn f8_a_stale_reply_with_an_absurd_number_cannot_push_our_ids_to_the_ceiling() {
-    let (mut b, req) = follower_b_with_pending();
+    let (mut b, req) = follower_b_with_pending(Faults::default());
     let stale = Control::QueueReply { req_id: req, status: QueueStatus::Stale, rev: 0xFFFF_FFFF, id: 0 }.encode();
     b.handle(2 * S, Event::Message { from: k(A), payload: stale });
     let acts = b.handle(3 * S, Event::Command(UserCommand::Queue(add_op(2))));
     let mut all = acts;
     all.extend(b.handle(4 * S, Event::Tick));
+    let mut n = 0;
     for c in sends(&all) {
         if let Control::QueueRequest { req_id, .. } = c {
+            n += 1;
             assert!(req_id < HARD_LIMIT, "a request went out with id {req_id:#x}");
         }
     }
+    assert!(n > 0);
 }
 
 // =============================================================================================
@@ -538,25 +812,40 @@ fn f9_next_id_at_the_ceiling_is_refused_not_wrapped() {
 // Findings 12, 13, 14, 16, 17
 // =============================================================================================
 
-#[test]
-fn f12_an_authority_does_not_start_the_queue_because_an_outside_film_ended_earlier() {
-    let mut a = authority_a();
-    let mut now = S;
-    a.handle(now, Event::Command(UserCommand::Load { kind: SourceKind::Url, source: link(7) }));
-    now += 500_000;
-    a.handle(now, report(1, PlayerState::Ready, 0.0, 10.0));
-    now += 11 * S;
+/// An outside film (not from the queue) plays and ends; the queue gets an entry before or after.
+fn outside_film_end(add_first: bool, faults: ArbFaults) -> Vec<Intent> {
+    let mut a = arb(faults);
+    let load = Body { source: Some((SourceKind::Url, link(7))), ..Default::default() };
+    let acts = { let x = prequest(&mut a, S, B, 1, load); commit(&mut a, S, x) };
+    let f7 = playback_writes(&acts)[0].film;
     let mut all = Vec::new();
-    for _ in 0..3 {
-        now += 300_000;
-        all.extend(a.handle(now, report(1, PlayerState::Ended, 10.0, 10.0)));
+    if add_first {
+        all.extend({ let x = qrequest(&mut a, 2 * S, C, 1, add_op(1)); commit(&mut a, 2 * S, x) });
     }
-    assert!(all.contains(&Action::Notice(Notice::Finished)));
-    let mut later = a.handle(now + S, Event::Command(UserCommand::Queue(add_op(1))));
-    for i in 1..8 {
-        later.extend(a.handle(now + S + i * 300_000, Event::Tick));
+    for who in [A, B, C] {
+        all.extend({ let x = a.handle(12 * S, seen(who, f7, SeenState::Ended, 10_000)); commit(&mut a, 12 * S, x) });
     }
-    assert!(loads(&later).is_empty(), "the first entry started by itself: {:?}", loads(&later));
+    if !add_first {
+        all.extend({ let x = qrequest(&mut a, 13 * S, C, 1, add_op(1)); commit(&mut a, 13 * S, x) });
+    }
+    for t in 1..8 {
+        all.extend(a.handle(13 * S + t * 300_000, ArbEvent::Tick));
+    }
+    playback_writes(&all)
+}
+
+#[test]
+fn f12_the_arbiter_does_not_start_the_queue_because_an_outside_film_ended() {
+    for add_first in [false, true] {
+        let w = outside_film_end(add_first, ArbFaults::default());
+        assert!(w.is_empty(), "add_first {add_first}: the first entry started by itself: {w:?}");
+    }
+}
+
+#[test]
+fn red_f12_advancing_on_any_end_starts_the_queue() {
+    let w = outside_film_end(true, ArbFaults { advance_any_end: true, ..Default::default() });
+    assert!(w.iter().any(|i| i.source == link(1)), "the oracle must see the queue started");
 }
 
 #[test]
@@ -569,46 +858,69 @@ fn f12_an_exhausted_queue_does_not_start_again_from_the_top() {
 }
 
 #[test]
-fn f13_the_authority_does_not_queue_its_own_file_path() {
-    let mut a = authority_a();
-    let acts = a.handle(S, Event::Command(UserCommand::Queue(QueueOp::Add { kind: SourceKind::File, source: b"/home/x/film.mkv".to_vec(), next: false, play: false })));
-    assert!(queue_writes(&acts).is_empty(), "a local path went into the room's queue");
+fn f13_a_file_path_is_never_queued() {
+    // The follower refuses it before sending ...
+    let mut b = machine(B, 5, Faults::default());
+    b.handle(0, coord(0, A, CoordState::Live));
+    let file = QueueOp::Add { kind: SourceKind::File, source: b"/home/x/film.mkv".to_vec(), next: false, play: false };
+    let acts = b.handle(S, Event::Command(UserCommand::Queue(file.clone())));
+    assert!(sends(&acts).is_empty(), "a local path was sent to the room's queue");
     assert!(acts.contains(&Action::Notice(Notice::QueueRefused(Refusal::BadLink))));
+    // ... and the arbiter refuses one that arrives anyway.
+    let mut a = arb(ArbFaults::default());
+    let acts = qrequest(&mut a, S, B, 1, file);
+    assert!(queue_writes(&acts).is_empty(), "a local path went into the room's queue");
+    assert_eq!(qstatus(&acts), vec![(1, QueueStatus::BadRequest)]);
 }
 
-#[test]
-fn f14_the_queue_moves_on_when_the_authoritys_own_player_cannot_play_an_entry() {
-    let mut a = authority_a();
-    let mut now = S;
-    let mut q = qrec(1, &[1, 2]);
-    q.cur = 1;
-    a.handle(now, qev(false, A, &q));
-    // Play entry 1 through the queue.
-    let acts = a.handle(now, Event::Command(UserCommand::Queue(QueueOp::PlayAt { id: 1 })));
-    accept_all(&mut a, now, acts);
+/// The queue plays entry 1 of [1, 2]; members' players report on it.
+fn failing_entry(reports: &[(u8, SeenState)]) -> Vec<Intent> {
+    let mut a = arb(ArbFaults::default());
+    a.handle(0, aqueue(A, v(0, 2), &qrec(7, &[1, 2])));
+    let acts = { let x = qrequest(&mut a, S, B, 1, QueueOp::PlayAt { id: 1 }); commit(&mut a, S, x) };
+    let f1 = playback_writes(&acts)[0].film;
     let mut all = Vec::new();
-    // The player errors on every load until the machine gives up.
-    for i in 0..60u32 {
-        now += 700_000;
-        let _ = i;
-        let t = a.debug_state();
-        let token: u32 = t.split("token=").nth(1).and_then(|r| r.split_whitespace().next()).and_then(|x| x.parse().ok()).unwrap_or(1);
-        all.extend(a.handle(now, report(token, PlayerState::Error, 0.0, 0.0)));
-        let acts = a.handle(now + 10_000, Event::Tick);
-        accept_all(&mut a, now, acts.clone());
-        all.extend(acts);
+    for (who, st) in reports {
+        all.extend({ let x = a.handle(2 * S, seen(*who, f1, *st, 0)); commit(&mut a, 2 * S, x) });
     }
-    assert!(loads(&all).iter().any(|s| *s == link(2)), "the queue stalled on an entry this player cannot open");
+    all.extend(a.handle(3 * S, ArbEvent::Tick));
+    playback_writes(&all)
 }
 
 #[test]
-fn f16_an_authority_does_not_rebuild_over_a_record_it_cannot_read() {
-    let mut a = authority_a();
-    let mut v2 = qrec(9, &[1, 2]).encode();
-    v2[0] = 2;
-    a.handle(S, Event::Queue { room: false, writer: k(A), value: v2 });
-    let acts = a.handle(2 * S, Event::Command(UserCommand::Queue(add_op(3))));
+fn f14_the_queue_moves_on_when_every_player_fails_an_entry_and_only_then() {
+    use SeenState::*;
+    // (Reports are fed in this order; the arbiter judges on each one, so the failures come last.)
+    let w = failing_entry(&[(C, Idle), (B, Showing), (A, Failed)]);
+    assert!(w.is_empty(), "one host's trouble cut the room's film short: {w:?}");
+    let w = failing_entry(&[(C, Idle), (B, Failed), (A, Failed)]);
+    assert_eq!(w.iter().map(|i| i.source.clone()).collect::<Vec<_>>(), vec![link(2)], "the queue stalled on an entry no player can open");
+    // The coordinator alone has a player (the others only listen) and it fails: the queue moves on.
+    let w = failing_entry(&[(A, Failed)]);
+    assert_eq!(w.iter().map(|i| i.source.clone()).collect::<Vec<_>>(), vec![link(2)]);
+}
+
+#[test]
+fn f16_a_record_of_a_newer_version_is_left_alone() {
+    let mut v3 = qrec(9, &[1, 2]).encode();
+    v3[0] = 3;
+    // The arbiter: no takeover write, no edit, the sender told.
+    let mut cfg = ArbConfig::new(k(A), 1_000);
+    cfg.faults = ArbFaults::default();
+    let mut a = Arbiter::new(cfg);
+    a.handle(0, acoord(0, C, CoordState::Live));
+    a.handle(0, ArbEvent::Synced);
+    a.handle(S, ArbEvent::Queue { writer: k(C), version: v(0, 3), value: v3.clone() });
+    let mut acts = a.handle(2 * S, acoord(1, A, CoordState::Live));
+    acts.extend(qrequest(&mut a, 3 * S, B, 1, add_op(3)));
     assert!(queue_writes(&acts).is_empty(), "wrote a queue over one it could not read");
+    assert_eq!(qstatus(&acts), vec![(1, QueueStatus::Newer)]);
+    // The follower: the person is told at once, nothing is sent.
+    let mut b = machine(B, 5, Faults::default());
+    b.handle(0, coord(0, A, CoordState::Live));
+    b.handle(S, Event::Queue { writer: k(A), version: v(0, 3), value: v3 });
+    let acts = b.handle(2 * S, Event::Command(UserCommand::Queue(add_op(3))));
+    assert!(sends(&acts).is_empty());
     assert!(notice_named(&acts, "QueueNewer"), "the person was not told");
 }
 
@@ -623,18 +935,12 @@ fn f17_a_mode_change_that_changes_nothing_about_shuffle_keeps_the_played_list() 
 
 #[test]
 fn f17_a_retried_refusal_is_answered_as_before() {
-    // The doc says what the code does: the answer to a refused request is remembered per sender.
-    let mut a = authority_a();
-    let first = request(&mut a, S, B, 4, QueueOp::Remove { id: 99 });
-    let again = request(&mut a, S + 300_000, B, 4, QueueOp::Remove { id: 99 });
-    let status = |acts: &[Action]| {
-        sends(acts).into_iter().find_map(|c| match c {
-            Control::QueueReply { status, .. } => Some(status),
-            _ => None,
-        })
-    };
-    assert_eq!(status(&first), Some(QueueStatus::Refused(Refusal::NoSuchEntry)));
-    assert_eq!(status(&again), status(&first));
+    // The answer to a refused request is remembered per sender.
+    let mut a = arb(ArbFaults::default());
+    let first = qrequest(&mut a, S, B, 4, QueueOp::Remove { id: 99 });
+    let again = qrequest(&mut a, S + 300_000, B, 4, QueueOp::Remove { id: 99 });
+    assert_eq!(qstatus(&first), vec![(4, QueueStatus::Refused(Refusal::NoSuchEntry))]);
+    assert_eq!(qstatus(&again), qstatus(&first));
 }
 
 // =============================================================================================
@@ -663,39 +969,41 @@ fn t18_every_op_is_cut_short_at_every_byte_and_never_decodes() {
     }
 }
 
-/// A record in the exact bytes a version-1 build writes (frozen here), and one a later version writes.
+/// A record in the exact bytes a version-2 build writes (frozen here); version 1 (`cur_rev`, before
+/// 2026-12-23) and a later version are told apart.
 #[test]
-fn t18_a_frozen_version_1_record_still_reads_and_a_later_version_is_told_apart() {
-    let mut v1 = vec![1u8];
-    v1.extend_from_slice(&9u32.to_le_bytes()); // rev
-    v1.push(1 | 4); // repeat all, shuffle
-    v1.extend_from_slice(&3u32.to_le_bytes()); // next_id
-    v1.extend_from_slice(&2u32.to_le_bytes()); // cur
-    v1.extend_from_slice(&7u32.to_le_bytes()); // cur_rev
-    v1.push(0); // no acks
-    v1.extend_from_slice(&0u16.to_le_bytes()); // played
-    v1.extend_from_slice(&2u16.to_le_bytes()); // entries
+fn t18_a_frozen_version_2_record_still_reads_and_other_versions_are_told_apart() {
+    let mut v2 = vec![2u8];
+    v2.extend_from_slice(&9u32.to_le_bytes()); // rev
+    v2.push(1 | 4); // repeat all, shuffle
+    v2.extend_from_slice(&3u32.to_le_bytes()); // next_id
+    v2.extend_from_slice(&2u32.to_le_bytes()); // cur
+    v2.extend_from_slice(&0x0102_0304_0506_0708u64.to_le_bytes()); // cur_film
+    v2.push(0); // no acks
+    v2.extend_from_slice(&0u16.to_le_bytes()); // played
+    v2.extend_from_slice(&2u16.to_le_bytes()); // entries
     for (id, url) in [(1u32, "https://a.test/1"), (2, "https://a.test/2")] {
-        v1.extend_from_slice(&id.to_le_bytes());
-        v1.push(1);
-        v1.extend_from_slice(&(url.len() as u16).to_le_bytes());
-        v1.extend_from_slice(url.as_bytes());
+        v2.extend_from_slice(&id.to_le_bytes());
+        v2.push(1);
+        v2.extend_from_slice(&(url.len() as u16).to_le_bytes());
+        v2.extend_from_slice(url.as_bytes());
     }
-    let q = QueueRec::decode(&v1).unwrap();
-    assert_eq!((q.rev, q.cur, q.cur_rev, q.repeat, q.shuffle, q.entries.len()), (9, 2, 7, Repeat::All, true, 2));
-    assert_eq!(q.encode(), v1, "the writer no longer produces the version-1 bytes");
-    let mut v2 = v1.clone();
-    v2[0] = 2;
-    assert_eq!(QueueRec::decode(&v2), Err(DecodeError::Version));
+    let q = QueueRec::decode(&v2).unwrap();
+    assert_eq!((q.rev, q.cur, q.cur_film, q.repeat, q.shuffle, q.entries.len()), (9, 2, 0x0102_0304_0506_0708, Repeat::All, true, 2));
+    assert_eq!(q.encode(), v2, "the writer no longer produces the version-2 bytes");
+    for ver in [1u8, 3] {
+        let mut other = v2.clone();
+        other[0] = ver;
+        assert_eq!(QueueRec::decode(&other), Err(DecodeError::Version), "version {ver}");
+    }
 }
 
 // =============================================================================================
-// Findings 7, 6, 14 and the old-authority path on the simulator (several members, real timing)
+// Findings 7, 6, 4 and a half-done advance on the simulator (several members, real timing)
 // =============================================================================================
 
 fn room_of(n: usize, secs: f64, stale_end_ms: u64) -> World {
     let mut w = World::new(33, n, net(0, 10));
-    w.shared_queue = true;
     for i in 0..n {
         w.start(i, secs, 0.0, 1_000_000 * (i as i64 + 1) * 3, (i as f64 - 1.0) * 4_000.0);
         w.nm(i).p.stale_end_ms = stale_end_ms;
@@ -720,7 +1028,6 @@ fn srcs(w: &World, i: usize) -> Vec<String> {
 /// "ended" for a moment after each load, and `racing` members seek near each film's end.
 fn four_films(stale: u64, racing: bool, faults: Faults) -> (Vec<Vec<String>>, Vec<(String, f64)>) {
     let mut w = World::new(33, 3, net(0, 10));
-    w.shared_queue = true;
     w.faults = faults;
     for i in 0..3 {
         w.start(i, 10.0, 0.0, 1_000_000 * (i as i64 + 1) * 3, (i as f64 - 1.0) * 4_000.0);
@@ -798,9 +1105,9 @@ fn f6_a_member_seeking_at_the_end_of_each_film_does_not_move_the_next_one() {
 }
 
 #[test]
-fn f4_an_edit_made_while_the_daemon_refuses_the_authoritys_writes_lands_once() {
+fn f4_an_edit_made_while_the_daemon_refuses_the_arbiters_writes_lands_once() {
     let mut w = room_of(3, 120.0, 0);
-    let auth = (0..3).find(|&i| w.n(i).m.view(w.sim.now_us).is_authority).unwrap();
+    let auth = (0..3).find(|&i| w.n(i).m.is_authority()).unwrap();
     let other = (auth + 1) % 3;
     w.refuse_queue.insert(auth);
     w.command(other, add_cmd(1));
@@ -810,28 +1117,56 @@ fn f4_an_edit_made_while_the_daemon_refuses_the_authoritys_writes_lands_once() {
     for i in 0..3 {
         let v = w.n(i).m.queue_view().expect("a queue");
         assert_eq!(v.entries.len(), 1, "member {i} holds {} entries", v.entries.len());
+        assert!(v.pending.is_empty(), "member {i} still waits on its edit");
+    }
+}
+
+/// The arbiter writes the queue (entry 2 is now playing, a new film id) and then its playback write
+/// is lost (it crashed between the two). The next one to write finishes the advance.
+fn half_done(faults: ArbFaults) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
+    let mut w = room_of(3, 120.0, 0);
+    w.arb_faults = faults;
+    let auth = (0..3).find(|&i| w.n(i).m.is_authority()).unwrap();
+    let other = (auth + 1) % 3;
+    for n in 1..=2 {
+        w.command(other, add_cmd(n));
+    }
+    w.run(2_500);
+    let ids: Vec<u32> = w.n(other).m.queue_view().unwrap().entries.iter().map(|e| e.id).collect();
+    w.command(other, UserCommand::Queue(QueueOp::PlayAt { id: ids[0] }));
+    w.run_until(8_000, |w| (0..3).all(|i| w.n(i).p.src == link(1) && w.n(i).p.playing_ready()));
+    // The current arbiter's playback writes vanish from here on; it skips to entry 2 on a request.
+    w.lose_playback.insert(auth);
+    w.command(other, UserCommand::Queue(QueueOp::Next));
+    w.run(1_000);
+    // It goes away: the next coordinator's arbiter starts with the faults under test.
+    for i in 0..3 {
+        if i != auth {
+            w.stop_arbiter(i);
+            w.start_arbiter(i);
+        }
+    }
+    w.kill(auth, true);
+    w.run(25_000);
+    let rest: Vec<usize> = (0..3).filter(|&i| i != auth).collect();
+    let queued = |i: usize| {
+        let v = w.n(i).m.queue_view().unwrap();
+        v.entries.iter().find(|e| e.id == v.cur).map(|e| e.source.clone()).unwrap_or_default()
+    };
+    (rest.iter().map(|&i| w.n(i).p.src.clone()).collect(), rest.iter().map(|&i| queued(i)).collect())
+}
+
+#[test]
+fn a_half_done_advance_is_finished_by_the_next_arbiter() {
+    let (shown, queued) = half_done(ArbFaults::default());
+    for (s, q) in shown.iter().zip(&queued) {
+        assert_eq!(q, &link(2), "the queue does not name entry 2");
+        assert_eq!(s, &link(2), "the queue's entry 2 never played");
     }
 }
 
 #[test]
-fn f16_an_older_authority_without_the_queue_is_never_sent_queue_requests() {
-    let mut w = World::new(34, 2, net(0, 10));
-    w.shared_queue = true;
-    for i in 0..2 {
-        if i == 0 {
-            w.no_qcap.insert(0);
-        }
-        w.start(i, 120.0, 0.0, 1_000_000 * (i as i64 + 1) * 3, 0.0);
-        w.run(100);
-    }
-    w.command(1, url("https://example.test/first.mp4"));
-    w.run_until(8_000, |w| w.all_playing(&[0, 1]));
-    w.run(3_000);
-    w.command(1, add_cmd(1));
-    w.run(4_000);
-    // The playback still works through the old path, and the person is told the queue stays local.
-    w.command(1, UserCommand::SeekTo(30.0));
-    w.run(3_000);
-    assert!(w.n(1).p.pos > 29.0, "plain playback control broke with an authority that predates the queue");
-    assert!(w.n(1).notices.iter().any(|(_, n)| matches!(n, Notice::QueueUnavailable)));
+fn red_a_half_done_advance_left_unfinished_shows_the_old_film() {
+    let (shown, _) = half_done(ArbFaults { no_complete: true, ..Default::default() });
+    assert!(shown.iter().all(|s| *s == link(1)), "the oracle must see entry 1 still showing: {shown:?}");
 }

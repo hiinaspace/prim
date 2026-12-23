@@ -703,6 +703,31 @@ impl Sim {
         true
     }
 
+    /// Deliver a state frame (a record's signed bytes) to `to` as if `from` sent it on the state lane,
+    /// over their live link: a test's way to choose the order in which a record and its claim arrive.
+    pub fn replay_state(&mut self, to: usize, from: usize, bytes: Vec<u8>) -> bool {
+        let link = self
+            .links
+            .iter()
+            .find(|(_, l)| l.up && ((l.a == to && l.b == from) || (l.a == from && l.b == to)))
+            .map(|(c, _)| *c);
+        let Some(conn) = link else {
+            return false;
+        };
+        let bytes = Frame::State(bytes).encode();
+        let at = self.now_us + self.latency_us();
+        self.schedule(
+            at,
+            Ev::Frame {
+                node: to,
+                conn,
+                lane: Lane::State,
+                bytes,
+            },
+        );
+        true
+    }
+
     /// Cut the network into `groups`; nodes not listed are together in one more group.
     pub fn partition(&mut self, groups: &[&[usize]]) {
         let n = self.nodes.len();

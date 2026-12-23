@@ -1068,3 +1068,97 @@ fn a_lone_resumed_node_stays_unsynced() {
     sim.run_for(30_000);
     assert!(!sim.status(1).synced);
 }
+
+/// Architecture read (astra #4): claims and state travel on different lanes, so after a partition a
+/// node can hold the winning side's room record before the claim that makes it valid. A known epoch
+/// with another holder used to be rejected outright, and the record was lost on that node until the
+/// coordinator wrote again. Forced order: the record first, then the claim, on one link.
+#[test]
+fn e_a_winning_record_that_arrives_before_its_claim_is_kept() {
+    for seed in 0..seeds() {
+        let mut sim = Sim::bootstrap(seed, 6);
+        let c = coordinator_idx(&sim, 0).unwrap();
+        let others: Vec<usize> = (0..6).filter(|&i| i != c).collect();
+        let (b, d) = (others[..2].to_vec(), others[2..].to_vec());
+        assert_eq!(write(&mut sim, c, Scope::Room, "cfg/w", Lifetime::PresenceBound, b"base"), Reply::Ok);
+        sim.run_for(3_000);
+        sim.partition(&[&[c], &b, &d]);
+        sim.run_for(60_000);
+        let (cb, cd) = (coordinator_idx(&sim, b[0]).unwrap(), coordinator_idx(&sim, d[0]).unwrap());
+        assert_eq!(write(&mut sim, cb, Scope::Room, "cfg/w", Lifetime::PresenceBound, b"from-b"), Reply::Ok);
+        assert_eq!(write(&mut sim, cd, Scope::Room, "cfg/w", Lifetime::PresenceBound, b"from-d"), Reply::Ok);
+        sim.run_for(3_000);
+        // Which claim wins once both are known: the lower (rank, key) of the same term.
+        let claim_of = |sim: &Sim, w: usize| {
+            sim.room(w)
+                .grants()
+                .unwrap()
+                .records()
+                .filter(|r| r.kind == Kind::Claim && r.issuer == sim.key(w))
+                .max_by_key(|r| match r.body {
+                    room_core::record::Body::Claim { term, .. } => term,
+                    _ => 0,
+                })
+                .unwrap()
+                .clone()
+        };
+        let rank = |r: &room_core::record::Record| match r.body {
+            room_core::record::Body::Claim { rank, .. } => (rank, r.issuer),
+            _ => unreachable!(),
+        };
+        let (wb, wd) = (claim_of(&sim, cb), claim_of(&sim, cd));
+        let (win, win_claim, lose_side) = if rank(&wb) < rank(&wd) { (cb, wb, &d) } else { (cd, wd, &b) };
+        let want: &[u8] = if win == cb { b"from-b" } else { b"from-d" };
+        // A node on the losing side that is not its coordinator, and a peer it is linked to on its side.
+        let lose_coord = if win == cb { cd } else { cb };
+        let x = *lose_side.iter().find(|&&i| i != lose_coord).unwrap();
+        let rec = sim.room(win).room_record_bytes("cfg/w").unwrap();
+        assert!(sim.replay_state(x, lose_coord, rec), "seed {seed}: no link on the losing side");
+        sim.run_for(500);
+        assert!(sim.replay_records(x, lose_coord, &[win_claim]), "seed {seed}");
+        sim.run_for(2_000);
+        assert_eq!(
+            sim.visible(x).get("room/cfg/w").map(|v| v.value.as_slice()),
+            Some(want),
+            "seed {seed}: n{x} learned the winning claim after its record and lost the record"
+        );
+    }
+}
+
+/// Architecture read (astra #3): a coordinator that restarts keeps its claim, but its room sequence
+/// numbers started again from what it had restored (presence-bound room records are not), so its
+/// first writes reused versions its peers already held with other values. Equal versions are
+/// dropped as stale, so the room could hold two values of one key for ever. Here the coordinator
+/// restarts cut off from its peers and writes twice before it hears from them.
+#[test]
+fn f_a_restarted_coordinator_never_reuses_a_room_version() {
+    for seed in 0..seeds() {
+        let mut sim = Sim::bootstrap(seed, 4);
+        let c = coordinator_idx(&sim, 0).unwrap();
+        let rest: Vec<usize> = (0..4).filter(|&i| i != c).collect();
+        for v in [&b"a"[..], b"b"] {
+            assert_eq!(write(&mut sim, c, Scope::Room, "film/x", Lifetime::PresenceBound, v), Reply::Ok);
+            sim.run_for(500);
+        }
+        sim.run_for(2_000);
+        sim.partition(&[&[c], &rest]);
+        sim.stop(c, true);
+        sim.run_for(200);
+        sim.restart(c);
+        sim.run_for(200);
+        assert_eq!(coordinator_idx(&sim, c), Some(c), "seed {seed}: restarted node no longer holds the claim");
+        for v in [&b"c"[..], b"d"] {
+            assert_eq!(write(&mut sim, c, Scope::Room, "film/x", Lifetime::PresenceBound, v), Reply::Ok, "seed {seed}");
+        }
+        sim.heal();
+        settle(&mut sim, seed, "restarted coordinator");
+        // The coordinator's latest write is the room's, everywhere.
+        for j in 0..4 {
+            assert_eq!(
+                sim.visible(j).get("room/film/x").map(|v| v.value.as_slice()),
+                Some(&b"d"[..]),
+                "seed {seed} n{j}: the restarted coordinator's write did not win"
+            );
+        }
+    }
+}

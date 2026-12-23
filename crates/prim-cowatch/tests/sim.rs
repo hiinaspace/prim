@@ -9,20 +9,39 @@ use prim_cowatch::*;
 const STEADY: f64 = 0.15;
 const SEEDS: std::ops::RangeInclusive<u64> = 1..=4;
 
+/// A room of `n` daemons whose host clocks are set before anything runs. The arbiter on each
+/// daemon starts at the first step and shares its host's clock with the player started there
+/// later, so the clock is the host's, chosen once: distinct origins (seconds apart) and rate
+/// errors of ±~100 ppm.
+fn world(seed: u64, n: usize, cfg: room_core::sim::NetConfig) -> World {
+    let mut w = World::new(seed, n, cfg);
+    for i in 0..n {
+        let k = i as i64;
+        w.clocks[i] = ((k % 3 - 1) as f64 * 100.0, 1_000_000 * (k + 1) * 7);
+    }
+    w
+}
+
 fn start_all(w: &mut World, idxs: &[usize], duration: f64) {
     for &i in idxs {
-        // Distinct clock origins (seconds apart), rate errors of ±~100 ppm on the machine
-        // clock and ±~200 ppm on the media clock.
+        // The host's clock (see `world`); media clocks ±~200 ppm.
         let k = i as i64;
-        w.start(
-            i,
-            duration,
-            (k % 3 - 1) as f64 * 100.0,
-            1_000_000 * (k + 1) * 7,
-            ((k + 1) % 3 - 1) as f64 * 200.0,
-        );
+        let (ppm, off) = w.clocks[i];
+        w.start(i, duration, ppm, off, ((k + 1) % 3 - 1) as f64 * 200.0);
         w.run(100);
     }
+}
+
+/// The player process on `i` starts again (same member key, fresh machine) on the same host.
+fn restart_player(w: &mut World, i: usize, duration: f64) {
+    let (ppm, off) = w.clocks[i];
+    w.nodes[i] = None;
+    w.start(i, duration, ppm, off, 0.0);
+}
+
+fn holder_is(w: &World, i: usize, of: usize) -> bool {
+    let now = w.sim.now_us;
+    w.n(i).m.view(now).authority.is_some_and(|a| a.key.holder == w.sim.key(of).0)
 }
 
 fn max_skew_over(w: &mut World, ms: u64, idxs: &[usize]) -> f64 {
@@ -44,7 +63,7 @@ fn settle(w: &mut World, idxs: &[usize]) {
 #[test]
 fn baseline_syncs_and_stays_synced() {
     for seed in SEEDS {
-        let mut w = World::new(seed, 3, net(10, 30));
+        let mut w = world(seed, 3, net(10, 30));
         start_all(&mut w, &[0, 1, 2], 3600.0);
         w.command(1, url("https://example.test/a.mp4"));
         settle(&mut w, &[0, 1, 2]);
@@ -57,7 +76,7 @@ fn baseline_syncs_and_stays_synced() {
 #[test]
 fn seek_and_pause_from_a_non_coordinator_take_effect_for_all() {
     for seed in SEEDS {
-        let mut w = World::new(seed, 3, net(10, 30));
+        let mut w = world(seed, 3, net(10, 30));
         start_all(&mut w, &[0, 1, 2], 3600.0);
         // Node 0 is the founder and so the coordinator; node 2 is a plain guest.
         w.command(2, url("https://example.test/a.mp4"));
@@ -95,7 +114,9 @@ fn seek_and_pause_from_a_non_coordinator_take_effect_for_all() {
 #[test]
 fn late_join_syncs_within_three_quarters_of_a_second_of_the_player_being_ready() {
     for seed in SEEDS {
-        let mut w = World::new(seed, 4, net(10, 30));
+        let mut w = world(seed, 4, net(10, 30));
+        // The newcomer's host: its own origin and rate.
+        w.clocks[3] = (80.0, -4_000_000);
         start_all(&mut w, &[0, 1, 2], 3600.0);
         w.command(1, url("https://example.test/a.mp4"));
         settle(&mut w, &[0, 1, 2]);
@@ -131,7 +152,7 @@ fn late_join_syncs_within_three_quarters_of_a_second_of_the_player_being_ready()
 
 /// Playback goes on and can still be steered after `gone` disappears.
 fn survive(seed: u64, silent: bool) -> (u64, u64) {
-    let mut w = World::new(seed, 4, net(10, 30));
+    let mut w = world(seed, 4, net(10, 30));
     start_all(&mut w, &[0, 1, 2, 3], 3600.0);
     w.command(2, url("https://example.test/a.mp4"));
     settle(&mut w, &[0, 1, 2, 3]);
@@ -195,74 +216,108 @@ fn coordinator_goes_unresponsive_and_playback_continues_with_control_recovered()
     }
 }
 
+/// Nothing in this room was written by a follower: room records come from arbiters only.
+fn no_follower_wrote_a_room_record(w: &World) -> bool {
+    !w.action_log.iter().any(|a| a.starts_with("write:room"))
+}
+
 #[test]
-fn coordinator_daemon_with_no_player_is_bypassed() {
+fn the_coordinator_daemon_without_a_player_still_orders_the_room() {
     for seed in SEEDS {
-        let mut w = World::new(seed, 3, net(10, 30));
-        // Node 0 (the founder, hence coordinator) runs a daemon but no player.
+        let mut w = world(seed, 3, net(10, 30));
+        // Node 0 (the founder, hence coordinator) runs a daemon and its arbiter, but no player.
         start_all(&mut w, &[1, 2], 3600.0);
         w.command(2, url("https://example.test/a.mp4"));
         let t = w.run_until(8_000, |w| w.all_playing(&[1, 2]) && w.skew(&[1, 2]) < 0.1);
-        println!(
-            "seed {seed}: no-player coordinator, synced after {t:?} ms; authority {:?}",
-            w.n(1).m.view(0).authority.map(|a| a.mode)
-        );
+        println!("seed {seed}: no-player coordinator, synced after {t:?} ms");
         assert!(t.is_some());
-        assert_eq!(w.n(1).m.view(0).authority.unwrap().mode, Mode::Acting);
-        // The guest's pause reaches the acting leader.
-        let guest = if w.n(1).m.is_authority() { 2 } else { 1 };
-        w.command(guest, UserCommand::Pause);
+        // The coordinator's arbiter is the one that wrote the film, and the players address it.
+        assert!(holder_is(&w, 1, 0) && holder_is(&w, 2, 0));
+        assert!(w.arb(0).acting().is_some());
+        assert!(w.arb(0).playback().is_some_and(|i| i.source == b"https://example.test/a.mp4"));
+        assert!(no_follower_wrote_a_room_record(&w));
+        // Either guest's pause reaches the arbiter.
+        w.command(1, UserCommand::Pause);
         assert!(w.run_until(5_000, |w| w.all_paused(&[1, 2])).is_some());
         let worst = max_skew_over(&mut w, 20_000, &[1, 2]);
         assert!(worst < STEADY);
-        // When the coordinator's user finally starts a player it takes over without a stutter.
-        w.command(guest, UserCommand::Play);
+        // When the coordinator's user finally starts a player it joins without a stutter for the others.
+        w.command(2, UserCommand::Play);
         assert!(w.run_until(5_000, |w| w.all_playing(&[1, 2])).is_some());
+        let film = w.n(1).m.view(w.sim.now_us).film;
         start_all(&mut w, &[0], 3600.0);
-        w.run(10_000);
-        let a = w.n(0).m.view(0).authority.unwrap();
+        let worst = max_skew_over(&mut w, 10_000, &[1, 2]);
+        let now = w.sim.now_us;
         println!(
-            "seed {seed}: after coordinator started a player: mode {:?}, holder is node0: {}",
-            a.mode,
-            a.key.holder == w.sim.key(0).0
+            "seed {seed}: after the coordinator started a player: skew {:.3}, others' worst {worst:.3}",
+            w.skew(&[0, 1, 2])
         );
-        assert_eq!(a.mode, Mode::Coordinator);
+        assert!(worst < STEADY, "the others stuttered: {worst}");
+        assert!(holder_is(&w, 0, 0) && w.n(0).m.is_authority());
+        assert_eq!(w.n(0).m.view(now).film, film, "the coordinator's player is on another film");
         assert!(
             w.all_playing(&[0, 1, 2]) && w.skew(&[0, 1, 2]) < STEADY + 0.05,
             "skew {}",
             w.skew(&[0, 1, 2])
         );
+        assert!(no_follower_wrote_a_room_record(&w));
     }
 }
 
 #[test]
-fn coordinators_player_crashed_but_daemon_alive_is_bypassed_via_no_channel() {
+fn with_no_arbiter_on_the_coordinator_nobody_runs_the_film_and_the_asker_is_told() {
     for seed in SEEDS {
-        let mut w = World::new(seed, 3, net(10, 30));
+        let mut w = world(seed, 3, net(10, 30));
+        // Node 0 (the coordinator) is a bare daemon: no session, so no arbiter and no player.
+        w.no_arbiter.insert(0);
+        start_all(&mut w, &[1, 2], 3600.0);
+        w.command(2, url("https://example.test/a.mp4"));
+        w.run(5_000);
+        let now = w.sim.now_us;
+        let v = w.n(2).m.view(now);
+        println!("seed {seed}: asker's sync view {:?}", v.sync);
+        // Nobody else orders the room in its place: nothing is written and nothing plays.
+        assert!(!w.action_log.iter().any(|a| a.starts_with("awrite:") || a.starts_with("write:room")));
+        assert!(!w.n(1).p.has_src && !w.n(2).p.has_src);
+        assert!(holder_is(&w, 2, 0), "the request is addressed to the coordinator");
+        // The asker sees why: the coordinator's daemon has no film service.
+        assert!(w.n(2).send_log.iter().any(|x| x.1 == SendOutcome::NoChannel));
+        assert_eq!(v.sync.room, "no_film_service");
+        assert!(!v.sync.ok());
+        assert!(v.request_pending);
+        // The request runs out of time (30 s) and says so.
+        w.run(26_000);
+        assert!(w.n(2).notices.iter().any(|n| n.1 == Notice::ControlUnavailable));
+        assert!(!w.n(2).m.view(w.sim.now_us).request_pending);
+        // The coordinator's session starts: the next ask plays for everyone, and the view clears.
+        w.start_arbiter(0);
+        w.command(2, url("https://example.test/a.mp4"));
+        let t = w.run_until(8_000, |w| w.all_playing(&[1, 2]) && w.skew(&[1, 2]) < 0.1);
+        assert!(t.is_some(), "seed {seed}: the film never started once the arbiter ran");
+        assert_eq!(w.n(2).m.view(w.sim.now_us).sync.room, "ok");
+    }
+}
+
+#[test]
+fn the_coordinators_player_crashing_leaves_control_with_its_arbiter() {
+    for seed in SEEDS {
+        let mut w = world(seed, 3, net(10, 30));
         start_all(&mut w, &[0, 1, 2], 3600.0);
         w.command(1, url("https://example.test/a.mp4"));
         settle(&mut w, &[0, 1, 2]);
         w.run(3_000);
-        w.crash_player(0); // daemon and its cap record stay; the channel is gone
+        w.crash_player(0); // the daemon and its arbiter stay
         w.run(2_000);
         w.command(2, UserCommand::Pause);
-        let t = w.run_until(15_000, |w| w.all_paused(&[1, 2]));
-        println!(
-            "seed {seed}: pause after player crash took {t:?} ms; no_channel acks seen: {}",
-            w.n(2)
-                .send_log
-                .iter()
-                .filter(|x| x.1 == SendOutcome::NoChannel)
-                .count()
-        );
+        let t = w.run_until(3_000, |w| w.all_paused(&[1, 2]));
+        println!("seed {seed}: pause after the coordinator's player crashed took {t:?} ms");
         assert!(t.is_some());
         assert!(
-            w.n(2)
-                .send_log
-                .iter()
-                .any(|x| x.1 == SendOutcome::NoChannel),
-            "the NoChannel path was not exercised"
+            w.n(2).send_log.iter().all(|x| x.1 == SendOutcome::Delivered),
+            "the arbiter's channel went with the player: {:?}",
+            w.n(2).send_log
         );
+        assert!(holder_is(&w, 2, 0));
         w.command(1, UserCommand::Play);
         assert!(w.run_until(5_000, |w| w.all_playing(&[1, 2])).is_some());
         assert!(max_skew_over(&mut w, 20_000, &[1, 2]) < STEADY);
@@ -270,10 +325,50 @@ fn coordinators_player_crashed_but_daemon_alive_is_bypassed_via_no_channel() {
 }
 
 #[test]
+fn a_stopped_coordinator_arbiter_freezes_control_visibly_and_players_keep_following() {
+    for seed in SEEDS {
+        let mut w = world(seed, 3, net(10, 30));
+        start_all(&mut w, &[0, 1, 2], 3600.0);
+        w.command(1, url("https://example.test/a.mp4"));
+        settle(&mut w, &[0, 1, 2]);
+        w.run(3_000);
+        // The coordinator's session loses its arbiter; its daemon and player stay.
+        w.stop_arbiter(0);
+        w.command(2, UserCommand::Pause);
+        let worst = max_skew_over(&mut w, 5_000, &[0, 1, 2]);
+        let now = w.sim.now_us;
+        let v = w.n(2).m.view(now);
+        println!("seed {seed}: arbiter stopped: worst skew {worst:.3}, asker's sync {:?}", v.sync);
+        // Nobody steps in: the pause does not happen, the film plays on together, the asker is told.
+        assert!(w.all_playing(&[0, 1, 2]), "something paused without an arbiter");
+        assert!(worst < STEADY, "{worst}");
+        assert!(w.n(2).send_log.iter().any(|x| x.1 == SendOutcome::NoChannel));
+        assert_eq!(v.sync.room, "no_film_service");
+        assert!(v.request_pending);
+        // The arbiter comes back (a fresh process): it continues the film where it is, and the
+        // waiting pause lands.
+        let before = w.n(1).p.pos;
+        w.start_arbiter(0);
+        let t = w.run_until(5_000, |w| w.all_paused(&[0, 1, 2]));
+        println!("seed {seed}: pause landed {t:?} ms after the arbiter restarted");
+        assert!(t.is_some());
+        let moved = w.n(1).p.pos - before;
+        assert!(moved > -0.5 && moved < 5.5, "the film jumped by {moved}");
+        assert!(w.skew(&[0, 1, 2]) < 0.2);
+        // The answer comes back after the record it waited for: then the asker's view clears.
+        w.run(1_000);
+        let v = w.n(2).m.view(w.sim.now_us);
+        assert!(!v.request_pending);
+        assert_eq!(v.sync.room, "ok");
+    }
+}
+
+#[test]
 fn clock_skew_and_rate_error_converge_and_stay_bounded() {
     for seed in SEEDS {
-        let mut w = World::new(seed, 3, net(10, 30));
+        let mut w = world(seed, 3, net(10, 30));
         // Machine clocks offset by seconds to hours, ±300 ppm; media clocks ±400 ppm.
+        w.clocks = vec![(300.0, 3_600_000_000), (-300.0, -2_000_000), (0.0, 90_000_000)];
         w.start(0, 7200.0, 300.0, 3_600_000_000, -400.0);
         w.start(1, 7200.0, -300.0, -2_000_000, 400.0);
         w.start(2, 7200.0, 0.0, 90_000_000, 250.0);
@@ -290,7 +385,7 @@ fn clock_skew_and_rate_error_converge_and_stay_bounded() {
 #[test]
 fn heavy_probe_loss_and_reordering() {
     for seed in SEEDS {
-        let mut w = World::new(seed, 3, net(40, 400));
+        let mut w = world(seed, 3, net(40, 400));
         start_all(&mut w, &[0, 1, 2], 3600.0);
         w.command(1, url("https://example.test/a.mp4"));
         let t = w.run_until(15_000, |w| {
@@ -314,7 +409,7 @@ fn heavy_probe_loss_and_reordering() {
 
 /// A clean file reaches Finished within 2 s of its length.
 fn clean_end(fault: bool) -> Option<u64> {
-    let mut w = World::new(7, 2, net(10, 30));
+    let mut w = world(7, 2, net(10, 30));
     w.faults.always_reload = fault;
     start_all(&mut w, &[0, 1], 40.0);
     w.command(1, url("https://example.test/short.mp4"));
@@ -348,7 +443,7 @@ fn red_always_reload_never_finishes() {
 #[test]
 fn a_dropped_stream_reloads_at_the_room_position_and_is_never_finished() {
     for seed in SEEDS {
-        let mut w = World::new(seed, 3, net(10, 30));
+        let mut w = world(seed, 3, net(10, 30));
         start_all(&mut w, &[0, 1, 2], 3600.0);
         w.command(1, url("https://example.test/a.mp4"));
         settle(&mut w, &[0, 1, 2]);
@@ -379,7 +474,7 @@ fn a_dropped_stream_reloads_at_the_room_position_and_is_never_finished() {
 
 /// A player that silently ends up 0.5 s off is noticed and pulled back.
 fn hidden_offset(fault: bool) -> f64 {
-    let mut w = World::new(3, 3, net(10, 30));
+    let mut w = world(3, 3, net(10, 30));
     w.faults.no_correction = fault;
     start_all(&mut w, &[0, 1, 2], 3600.0);
     w.command(1, url("https://example.test/a.mp4"));
@@ -410,7 +505,7 @@ fn red_without_correction_the_half_second_offset_persists() {
 /// Steer straight after the coordinator disappears, inside the gap before a new
 /// coordinator exists.
 fn steer_in_the_gap(seed: u64, silent: bool) -> (u64, bool) {
-    let mut w = World::new(seed, 4, net(10, 30));
+    let mut w = world(seed, 4, net(10, 30));
     start_all(&mut w, &[0, 1, 2, 3], 3600.0);
     w.command(2, url("https://example.test/a.mp4"));
     settle(&mut w, &[0, 1, 2, 3]);
@@ -435,9 +530,14 @@ fn steering_inside_the_gap_after_the_coordinator_is_gone() {
         for silent in [false, true] {
             let (t, agree) = steer_in_the_gap(seed, silent);
             println!("seed {seed} silent={silent}: pause took effect {t} ms after being asked (1 s after the loss); revisions agree: {agree}");
-            // Stated bound: a dead daemon stops counting as present at presence expiry
-            // (15 s); an acting leader takes over then, or sooner on a clean leave.
-            assert!(t <= if silent { 10_000 } else { 5_000 }, "{t}");
+            // Stated bound: nobody but the coordinator's arbiter applies a request, so it waits
+            // for room-core to move the claim: on a clean leave at once, after a crash once the
+            // holder's presence is older than `coordinator_liveness_ms` (20 s), at most that long
+            // after the loss. It is re-sent to the new arbiter the moment the claim moves (2 s
+            // for the election and the round trip). (The removed acting leader stepped in sooner,
+            // at 10 s; edits now wait, as the design says.)
+            let liveness = room_core::api::Timing::default().coordinator_liveness_ms;
+            assert!(t <= if silent { liveness + 2_000 } else { 5_000 }, "{t}");
             assert!(agree);
         }
     }
@@ -452,7 +552,7 @@ fn steering_inside_the_gap_after_the_coordinator_is_gone() {
 #[test]
 fn a_partition_with_the_old_coordinator_busy_heals_to_one_timeline() {
     for seed in SEEDS {
-        let mut w = World::new(seed, 4, net(10, 30));
+        let mut w = world(seed, 4, net(10, 30));
         start_all(&mut w, &[0, 1, 2, 3], 3600.0);
         w.command(1, url("https://example.test/a.mp4"));
         w.run_until(8_000, |w| w.all_playing(&[0, 1, 2, 3]));
@@ -499,7 +599,7 @@ fn a_partition_with_the_old_coordinator_busy_heals_to_one_timeline() {
 #[test]
 fn a_guest_whose_player_restarted_can_still_steer() {
     for seed in SEEDS {
-        let mut w = World::new(seed, 3, net(10, 30));
+        let mut w = world(seed, 3, net(10, 30));
         start_all(&mut w, &[0, 1, 2], 3600.0);
         w.command(1, url("https://example.test/a.mp4"));
         settle(&mut w, &[0, 1, 2]);
@@ -507,8 +607,7 @@ fn a_guest_whose_player_restarted_can_still_steer() {
             w.command(2, UserCommand::SeekTo(100.0 + k as f64));
             w.run(1_000);
         }
-        w.nodes[2] = None;
-        w.start(2, 3600.0, 0.0, 3_000_000, 0.0);
+        restart_player(&mut w, 2, 3600.0);
         settle(&mut w, &[0, 1, 2]);
         w.command(2, UserCommand::Pause);
         let ok = w.run_until(10_000, |w| w.all_paused(&[0, 1, 2]));
@@ -519,12 +618,12 @@ fn a_guest_whose_player_restarted_can_still_steer() {
     }
 }
 
-/// The coordinator's player is gone; a minute later (past the first block window) a guest
-/// still gets control.
+/// The coordinator's player is gone; a minute later a guest still gets control, from the
+/// coordinator's arbiter (which never needed the player).
 #[test]
-fn control_survives_a_dead_coordinator_player_past_the_block_window() {
+fn control_stays_with_the_coordinators_arbiter_a_minute_after_its_player_died() {
     for seed in SEEDS {
-        let mut w = World::new(seed, 3, net(10, 30));
+        let mut w = world(seed, 3, net(10, 30));
         start_all(&mut w, &[0, 1, 2], 3600.0);
         w.command(1, url("https://example.test/a.mp4"));
         settle(&mut w, &[0, 1, 2]);
@@ -551,10 +650,10 @@ fn control_survives_a_dead_coordinator_player_past_the_block_window() {
 /// snapshot of the previous run's records reaches it. Whatever role it has, the URL just
 /// entered is what everyone ends up playing, and it stays that way.
 fn restart_with(seed: u64, who: usize, drop_coordinator_player: bool) {
-    let mut w = World::new(seed, 3, net(10, 30));
+    let mut w = world(seed, 3, net(10, 30));
     let idxs: Vec<usize> = (0..3).filter(|i| !(drop_coordinator_player && *i == 0)).collect();
     if drop_coordinator_player {
-        // The coordinator runs no player: member 1 acts, so a restart of 1 is an acting-leader restart.
+        // The coordinator runs no player (its arbiter orders the room); a guest restarts.
         start_all(&mut w, &[1, 2], 3600.0);
     } else {
         start_all(&mut w, &[0, 1, 2], 3600.0);
@@ -567,9 +666,8 @@ fn restart_with(seed: u64, who: usize, drop_coordinator_player: bool) {
         w.run(500);
     }
     settle(&mut w, &idxs);
-    w.nodes[who] = None;
     w.early_cmd = Some(url("https://example.test/b.mp4"));
-    w.start(who, 3600.0, 0.0, 3_000_000, 0.0);
+    restart_player(&mut w, who, 3600.0);
     for secs in [2u64, 5, 15] {
         w.run(secs * 1000);
         for &i in &idxs {
@@ -598,7 +696,7 @@ fn a_restarted_guest_watcher_plays_the_url_it_was_just_given() {
 }
 
 #[test]
-fn a_restarted_acting_leader_plays_the_url_it_was_just_given() {
+fn a_restarted_watcher_whose_coordinator_has_no_player_plays_the_url_it_was_just_given() {
     for seed in SEEDS {
         restart_with(seed, 1, true);
     }
@@ -606,7 +704,7 @@ fn a_restarted_acting_leader_plays_the_url_it_was_just_given() {
 
 /// Loads the issuer's player ran for a new source asked for at the moment its film ended.
 fn loads_for_new_source_at_eof(issuer: usize, before_finished: bool) -> u32 {
-    let mut w = World::new(11, 2, net(0, 10));
+    let mut w = world(11, 2, net(0, 10));
     start_all(&mut w, &[0, 1], 20.0);
     w.command(1, url("https://example.test/a.mp4"));
     w.run_until(5_000, |w| w.all_playing(&[0, 1]));

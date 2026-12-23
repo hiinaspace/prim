@@ -1,11 +1,13 @@
-//! Test harness: N cowatch machines, each with a simulated player and a skewed clock,
-//! attached to the real `room_core::sim::Sim` (real signed state, real coordinator
-//! selection, real message acks). Only the media player and the per-machine clocks are
-//! models.
+//! Test harness: N daemons on the real `room_core::sim::Sim` (real signed state, real
+//! coordinator selection, real message acks). Each daemon hosts an [`Arbiter`] (what `prim
+//! session` runs) and, once started, a follower [`Cowatch`] with a simulated player. Both share
+//! the node's skewed clock, as two processes on one host share CLOCK_MONOTONIC. Only the media
+//! player and the clocks are models.
 #![allow(dead_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
+use prim_cowatch::arbiter::{datagram_channel, ArbConfig, ArbEvent, ArbFaults, Arbiter};
 use prim_cowatch::wire::*;
 use prim_cowatch::*;
 use room_core::api::{
@@ -195,14 +197,15 @@ impl Player {
 // One participant
 // --------------------------------------------------------------------------------
 
+/// Subscription ids: the follower's and the arbiter's (each its own snapshot, as two clients).
+const F_SUBS: [(u32, &str); 3] = [(1, "room/playback"), (2, "room/queue"), (3, "member/*/cowseen")];
+const A_SUBS: [(u32, &str); 3] = [(11, "room/playback"), (12, "room/queue"), (13, "member/*/cowseen")];
+
 pub struct Node {
     pub m: Cowatch,
     pub p: Player,
-    pub ppm: f64,
-    pub off_us: i64,
     pub alive: bool,
     ev_i: usize,
-    up_i: BTreeMap<u32, usize>,
     msg_tokens: BTreeMap<u64, u64>,
     pub notices: Vec<(u64, Notice)>,
     pub send_log: Vec<(u64, SendOutcome)>,
@@ -211,20 +214,36 @@ pub struct Node {
     pub started_us: u64,
 }
 
+/// The arbiter `prim session` runs beside the daemon.
+pub struct Arb {
+    pub a: Arbiter,
+    ev_i: usize,
+}
+
 pub struct World {
-    /// Nodes whose `playback` writes vanish on the way (a crash between two writes), though the machine is told they were taken.
-    pub lose_playback: std::collections::BTreeSet<usize>,
-    /// Nodes that never publish `cowqueue`: players that predate the shared queue.
-    pub no_qcap: std::collections::BTreeSet<usize>,
-    /// Machines are started with the shared queue on (the queue's tests) or off (the default of a real client).
+    /// Nodes whose arbiter's `playback` writes vanish on the way (a crash between two writes), though it is told they were taken.
+    pub lose_playback: BTreeSet<usize>,
+    /// Machines are started with the shared queue on (the default) or off.
     pub shared_queue: bool,
-    /// What every machine asked its host to do: `write:<scope>:<name>` and `send:<control kind>`.
+    /// What every follower and arbiter asked its host to do: `write:<scope>:<name>`, `send:<control kind>`,
+    /// `awrite:<name>` and `asend:<control kind>`.
     pub action_log: Vec<String>,
-    /// Nodes whose queue writes the daemon refuses (a stale view of who may write), while set.
-    pub refuse_queue: std::collections::BTreeSet<usize>,
+    /// Nodes whose arbiter's queue writes the daemon refuses, while set.
+    pub refuse_queue: BTreeSet<usize>,
+    /// Nodes whose arbiter's messages (its replies) are lost on the way, while set.
+    pub drop_arb_sends: BTreeSet<usize>,
+    /// Nodes whose player's requests are lost on the way (reported Lost), while set.
+    pub drop_sends: BTreeSet<usize>,
     pub sim: Sim,
     pub nodes: Vec<Option<Node>>,
+    pub arbs: Vec<Option<Arb>>,
+    /// Daemons that run no arbiter (a bare `prim room`, no session) until `start_arbiter`.
+    pub no_arbiter: BTreeSet<usize>,
+    /// Per-node clock: rate error (ppm) and offset. Shared by the node's arbiter and player.
+    pub clocks: Vec<(f64, i64)>,
+    up_i: Vec<BTreeMap<u32, usize>>,
     pub faults: Faults,
+    pub arb_faults: ArbFaults,
     /// Issued by the next `start`, after the machine is up but before it has seen any
     /// subscription snapshot: a host that feeds `Load` straight after construction.
     pub early_cmd: Option<UserCommand>,
@@ -238,8 +257,75 @@ pub fn net(loss_pct: u64, jitter_ms: u64) -> NetConfig {
     }
 }
 
+fn ver(v: room_core::staterec::Version) -> Ver {
+    Ver { generation: v.generation, term: v.term, seq: v.seq }
+}
+
+/// One subscription update in the shape both machines take: (kind 0 playback / 1 queue / 2 seen).
+enum Rec {
+    Reset(u8),
+    Value(u8, Key, Ver, Vec<u8>),
+    Removed(u8, Option<Key>),
+}
+
+fn rec(kind: u8, u: Update) -> Option<Rec> {
+    Some(match u {
+        Update::Reset => Rec::Reset(kind),
+        Update::Value { writer, value, .. } if value.is_empty() => Rec::Removed(kind, Some(writer.0)),
+        Update::Value { writer, version, value, .. } => Rec::Value(kind, writer.0, ver(version), value),
+        Update::Removed { path } => Rec::Removed(kind, path.split('/').nth(1).and_then(RKey::from_hex).map(|k| k.0)),
+        Update::SnapshotDone => return None,
+    })
+}
+
+fn f_event(r: Rec) -> Option<Event> {
+    Some(match r {
+        Rec::Reset(0) => Event::PlaybackReset,
+        Rec::Reset(1) => Event::QueueReset,
+        Rec::Reset(_) => Event::SeenReset,
+        Rec::Value(0, writer, version, value) => Event::Playback { writer, version, value },
+        Rec::Value(1, writer, version, value) => Event::Queue { writer, version, value },
+        Rec::Value(_, writer, _, value) => Event::Seen { writer, value },
+        Rec::Removed(0, _) => Event::PlaybackRemoved,
+        Rec::Removed(1, _) => Event::QueueRemoved,
+        Rec::Removed(_, w) => Event::SeenRemoved { writer: w? },
+    })
+}
+
+fn a_event(r: Rec) -> Option<ArbEvent> {
+    Some(match r {
+        Rec::Reset(0) => ArbEvent::PlaybackReset,
+        Rec::Reset(1) => ArbEvent::QueueReset,
+        Rec::Reset(_) => ArbEvent::SeenReset,
+        Rec::Value(0, writer, version, value) => ArbEvent::Playback { writer, version, value },
+        Rec::Value(1, writer, version, value) => ArbEvent::Queue { writer, version, value },
+        Rec::Value(_, writer, _, value) => ArbEvent::Seen { writer, value },
+        Rec::Removed(0, _) => ArbEvent::PlaybackRemoved,
+        Rec::Removed(1, _) => ArbEvent::QueueRemoved,
+        Rec::Removed(_, w) => ArbEvent::SeenRemoved { writer: w? },
+    })
+}
+
+fn coord_view(ev: &CoordinatorEvent) -> CoordView {
+    let (epoch, holder, state) = match ev {
+        CoordinatorEvent::Changed { epoch, holder } => (epoch, holder, CoordState::Live),
+        CoordinatorEvent::Left { epoch, holder } => (epoch, holder, CoordState::Left),
+        CoordinatorEvent::Unresponsive { epoch, holder } => (epoch, holder, CoordState::Unresponsive),
+    };
+    CoordView { generation: epoch.generation, term: epoch.term, holder: holder.0, state }
+}
+
+fn member_state(e: &MemberEvent) -> MemberState {
+    match e {
+        MemberEvent::Joined | MemberEvent::Online => MemberState::Online,
+        MemberEvent::Offline => MemberState::Offline,
+        MemberEvent::Unresponsive => MemberState::Unresponsive,
+        MemberEvent::Removed => MemberState::Removed,
+    }
+}
+
 impl World {
-    /// `n` daemons, all joined and connected; no machines yet.
+    /// `n` daemons, all joined and connected; no machines yet (arbiters start at the first step).
     pub fn new(seed: u64, n: usize, cfg: NetConfig) -> World {
         let mut sim = Sim::with_config(seed, n, cfg);
         // Node 0 founds; build the room like `Sim::bootstrap`, with the given net config.
@@ -250,43 +336,95 @@ impl World {
         sim.run_for(15_000);
         World {
             lose_playback: Default::default(),
-            no_qcap: Default::default(),
-            shared_queue: false,
+            shared_queue: true,
             action_log: Vec::new(),
             refuse_queue: Default::default(),
+            drop_arb_sends: Default::default(),
+            drop_sends: Default::default(),
             sim,
             nodes: (0..n).map(|_| None).collect(),
+            arbs: (0..n).map(|_| None).collect(),
+            no_arbiter: Default::default(),
+            clocks: vec![(0.0, 0); n],
+            up_i: vec![BTreeMap::new(); n],
             faults: Faults::default(),
+            arb_faults: ArbFaults::default(),
             early_cmd: None,
         }
     }
 
     pub fn clock(&self, i: usize) -> u64 {
-        let n = self.nodes[i].as_ref().unwrap();
-        ((self.sim.now_us as f64 * (1.0 + n.ppm * 1e-6)) as i64 + n.off_us).max(0) as u64
+        let (ppm, off_us) = self.clocks[i];
+        ((self.sim.now_us as f64 * (1.0 + ppm * 1e-6)) as i64 + off_us).max(0) as u64
     }
 
-    fn clock_of(&self, now_us: u64, ppm: f64, off_us: i64) -> u64 {
-        ((now_us as f64 * (1.0 + ppm * 1e-6)) as i64 + off_us).max(0) as u64
+    fn snapshot_coord(&self, i: usize) -> Option<CoordView> {
+        self.sim.status(i).coordinator.map(|(e, h)| CoordView {
+            generation: e.generation,
+            term: e.term,
+            holder: h.0,
+            state: CoordState::Live,
+        })
+    }
+
+    /// Start (or restart) the arbiter on daemon `i`: a new process with a fresh view.
+    pub fn start_arbiter(&mut self, i: usize) {
+        self.no_arbiter.remove(&i);
+        let me = self.sim.key(i).0;
+        let mut cfg = ArbConfig::new(me, 1_800_000_000_000 + self.sim.now_us / 1000 + i as u64);
+        cfg.shared_queue = self.shared_queue;
+        cfg.faults = self.arb_faults.clone();
+        let r = self.sim.request(i, |req| LocalCommand::RegisterChannel { req, channel: CH_ARBITER });
+        assert_eq!(r, Reply::Ok);
+        for (sub, pat) in A_SUBS {
+            self.up_i[i].insert(sub, self.sim.nodes[i].updates.get(&sub).map_or(0, |v| v.len()));
+            self.sim.subscribe(i, sub, pat);
+        }
+        self.arbs[i] = Some(Arb { a: Arbiter::new(cfg), ev_i: self.sim.nodes[i].events.len() });
+        let mut q = vec![ArbEvent::Coordinator(self.snapshot_coord(i)), ArbEvent::DaemonSynced(self.sim.status(i).synced)];
+        self.collect_arb(i, &mut q);
+        q.push(ArbEvent::Synced);
+        self.drain_arb(i, q);
+    }
+
+    /// The arbiter process on `i` goes away (its daemon stays).
+    pub fn stop_arbiter(&mut self, i: usize) {
+        self.no_arbiter.insert(i);
+        self.arbs[i] = None;
+        self.sim.command(i, LocalCommand::UnregisterChannel { channel: CH_ARBITER });
+    }
+
+    pub fn arb(&self, i: usize) -> &Arbiter {
+        &self.arbs[i].as_ref().unwrap().a
+    }
+
+    fn ensure_arbiters(&mut self) {
+        for i in 0..self.arbs.len() {
+            if self.arbs[i].is_none() && !self.no_arbiter.contains(&i) && self.sim.nodes[i].up {
+                self.start_arbiter(i);
+            }
+        }
     }
 
     /// Start a player on daemon `i`.
     pub fn start(&mut self, i: usize, duration: f64, ppm: f64, off_us: i64, media_ppm: f64) {
+        // The host clock is the node's, shared with its arbiter: set it before that arbiter starts.
+        // (Starting a player on a node whose arbiter already runs moves that host's clock: tests
+        // that care preset `clocks`.)
+        self.clocks[i] = (ppm, off_us);
+        self.ensure_arbiters();
         let now = self.sim.now_us;
         let me = self.sim.key(i).0;
         let mut cfg = prim_cowatch::Config::new(me, 1_800_000_000_000 + now / 1000);
         cfg.faults = self.faults;
         cfg.shared_queue = self.shared_queue;
-        let clk = self.clock_of(now, ppm, off_us);
+        let clk = self.clock(i);
         let (m, actions) = Cowatch::new(cfg, clk);
         self.nodes[i] = Some(Node {
             m,
             p: Player::new(duration, media_ppm),
-            ppm,
-            off_us,
             alive: true,
             ev_i: self.sim.nodes[i].events.len(),
-            up_i: BTreeMap::new(),
             msg_tokens: BTreeMap::new(),
             notices: Vec::new(),
             send_log: Vec::new(),
@@ -294,29 +432,16 @@ impl World {
             started_us: now,
         });
         for ch in [CH_CONTROL, CH_PROBE] {
-            let r = self
-                .sim
-                .request(i, |req| LocalCommand::RegisterChannel { req, channel: ch });
+            let r = self.sim.request(i, |req| LocalCommand::RegisterChannel { req, channel: ch });
             assert_eq!(r, Reply::Ok);
         }
-        for (sub, pat) in [
-            (1u32, "room/playback"),
-            (2, "member/*/playback"),
-            (3, "member/*/cowatch"),
-            (4, "room/queue"),
-            (5, "member/*/queue"),
-            (6, "member/*/cowqueue"),
-        ] {
+        for (sub, pat) in F_SUBS {
+            self.up_i[i].insert(sub, self.sim.nodes[i].updates.get(&sub).map_or(0, |v| v.len()));
             self.sim.subscribe(i, sub, pat);
         }
         let mut q = Vec::new();
-        if let Some((e, h)) = self.sim.status(i).coordinator {
-            q.push(Event::Coordinator(Some(CoordView {
-                generation: e.generation,
-                term: e.term,
-                holder: h.0,
-                state: CoordState::Live,
-            })));
+        if let Some(c) = self.snapshot_coord(i) {
+            q.push(Event::Coordinator(Some(c)));
         }
         self.exec(i, actions, &mut q);
         self.drain(i, q);
@@ -327,25 +452,37 @@ impl World {
         self.drain(i, vec![Event::Synced]);
     }
 
-    /// Player process dies; the daemon stays up with its channels unregistered and the
-    /// capability record still published.
+    /// The player process dies (its `stop` never runs); the daemon and its arbiter stay up.
     pub fn crash_player(&mut self, i: usize) {
         for ch in [CH_CONTROL, CH_PROBE] {
-            self.sim
-                .command(i, LocalCommand::UnregisterChannel { channel: ch });
+            self.sim.command(i, LocalCommand::UnregisterChannel { channel: ch });
         }
         self.nodes[i].as_mut().unwrap().alive = false;
     }
 
-    /// Daemon (and its player) go away. `silent`: crash without a goodbye.
+    /// Daemon (with its arbiter and player) goes away. `silent`: crash without a goodbye.
     pub fn kill(&mut self, i: usize, silent: bool) {
         if !silent {
-            let r = self.sim.request(i, |req| LocalCommand::Leave { req });
-            let _ = r;
+            let _ = self.sim.request(i, |req| LocalCommand::Leave { req });
             self.sim.run_for(300);
         }
         self.sim.stop(i, silent);
-        self.nodes[i].as_mut().unwrap().alive = false;
+        if let Some(n) = self.nodes[i].as_mut() {
+            n.alive = false;
+        }
+        self.arbs[i] = None;
+    }
+
+    /// A daemon killed silently comes back from its persisted state (member incarnation + 1),
+    /// with a fresh arbiter (unless `no_arbiter`); start its player again with `start`.
+    pub fn restart(&mut self, i: usize) {
+        self.sim.restart(i);
+        self.up_i[i].clear();
+        if let Some(n) = self.nodes[i].as_mut() {
+            n.alive = false;
+        }
+        self.arbs[i] = None;
+        self.ensure_arbiters();
     }
 
     pub fn n(&self, i: usize) -> &Node {
@@ -374,96 +511,103 @@ impl World {
         }
     }
 
-    fn exec(&mut self, i: usize, actions: Vec<Action>, q: &mut Vec<Event>) {
-        let sim_now = self.sim.now_us;
+    fn drain_arb(&mut self, i: usize, mut q: Vec<ArbEvent>) {
+        while !q.is_empty() {
+            let evs = std::mem::take(&mut q);
+            for ev in evs {
+                let clk = self.clock(i);
+                let Some(arb) = self.arbs[i].as_mut() else { return };
+                let a = arb.a.handle(clk, ev);
+                self.exec_arb(i, a, &mut q);
+            }
+        }
+    }
+
+    fn write(&mut self, i: usize, scope: WriteScope, name: &str, value: Vec<u8>) -> bool {
+        let scope = match scope {
+            WriteScope::Room => Scope::Room,
+            WriteScope::Member => Scope::Member,
+        };
+        let name = name.to_string();
+        self.sim.request(i, |req| LocalCommand::Write {
+            req,
+            scope,
+            name,
+            class: Class::Durable,
+            lifetime: Lifetime::PresenceBound,
+            value,
+        }) == Reply::Ok
+    }
+
+    fn exec_arb(&mut self, i: usize, actions: Vec<Action>, q: &mut Vec<ArbEvent>) {
         for a in actions {
             match a {
-                Action::Write {
-                    token,
-                    scope,
-                    name,
-                    value,
-                } => {
-                    let scope = match scope {
-                        WriteScope::Room => Scope::Room,
-                        WriteScope::Member => Scope::Member,
+                Action::Write { token, scope, name, value } => {
+                    self.action_log.push(format!("awrite:{name}"));
+                    let ok = if name == "playback" && self.lose_playback.contains(&i) {
+                        true
+                    } else if name == "queue" && self.refuse_queue.contains(&i) && !value.is_empty() {
+                        false
+                    } else {
+                        self.write(i, scope, name, value)
                     };
-                    let name = name.to_string();
-                    self.action_log.push(format!("write:{}:{}", if scope == Scope::Room { "room" } else { "member" }, name));
-                    if name == "playback" && self.lose_playback.contains(&i) {
-                        q.push(Event::WriteResult { token, ok: true });
-                        continue;
-                    }
-                    if name == "cowqueue" && self.no_qcap.contains(&i) {
-                        q.push(Event::WriteResult { token, ok: true });
-                        continue;
-                    }
-                    if name == "queue" && self.refuse_queue.contains(&i) && !value.is_empty() {
-                        q.push(Event::WriteResult { token, ok: false });
-                        continue;
-                    }
-                    let r = self.sim.request(i, |req| LocalCommand::Write {
-                        req,
-                        scope,
-                        name,
-                        class: Class::Durable,
-                        lifetime: Lifetime::PresenceBound,
-                        value,
-                    });
-                    q.push(Event::WriteResult {
-                        token,
-                        ok: r == Reply::Ok,
-                    });
+                    q.push(ArbEvent::WriteResult { token, ok });
                 }
-                Action::Send { token, to, payload } => {
-                    self.action_log.push(format!("send:{}", payload[0] & 15));
+                Action::Send { to, payload, .. } => {
+                    self.action_log.push(format!("asend:{}", payload[0] & 15));
+                    if self.drop_arb_sends.contains(&i) {
+                        continue;
+                    }
                     let to = match to {
                         Dest::Coordinator => To::Coordinator,
                         Dest::Member(k) => To::Member(RKey(k)),
                     };
-                    let r = self.sim.request(i, |req| LocalCommand::Send {
-                        req,
-                        to,
-                        channel: CH_CONTROL,
-                        reliable: true,
-                        payload,
-                    });
-                    match r {
-                        Reply::Sending { msg_id, .. } => {
-                            self.nm(i).msg_tokens.insert(msg_id, token);
-                        }
-                        Reply::Error(ErrorCode::NoCoordinator) => {
-                            self.nm(i)
-                                .send_log
-                                .push((sim_now, SendOutcome::NoCoordinator));
-                            q.push(Event::SendResult {
-                                token,
-                                outcome: SendOutcome::NoCoordinator,
-                            })
-                        }
-                        Reply::Error(ErrorCode::Offline) => {
-                            self.nm(i).send_log.push((sim_now, SendOutcome::Offline));
-                            q.push(Event::SendResult {
-                                token,
-                                outcome: SendOutcome::Offline,
-                            })
-                        }
-                        _ => q.push(Event::SendResult {
-                            token,
-                            outcome: SendOutcome::Other,
-                        }),
-                    }
+                    let _ = self.sim.request(i, |req| LocalCommand::Send { req, to, channel: CH_CONTROL, reliable: true, payload });
                 }
                 Action::Datagram { to, payload } => {
-                    self.sim.command(
-                        i,
-                        LocalCommand::SendDatagram {
-                            to: To::Member(RKey(to)),
-                            channel: CH_PROBE,
-                            payload,
-                            max_age_ms: 500,
-                        },
-                    );
+                    let channel = datagram_channel(&payload);
+                    self.sim.command(i, LocalCommand::SendDatagram { to: To::Member(RKey(to)), channel, payload, max_age_ms: 500 });
+                }
+                Action::Player(_) | Action::Notice(_) => {}
+            }
+        }
+    }
+
+    fn exec(&mut self, i: usize, actions: Vec<Action>, q: &mut Vec<Event>) {
+        let sim_now = self.sim.now_us;
+        for a in actions {
+            match a {
+                Action::Write { token, scope, name, value } => {
+                    self.action_log.push(format!("write:{}:{}", if scope == WriteScope::Room { "room" } else { "member" }, name));
+                    let ok = self.write(i, scope, name, value);
+                    q.push(Event::WriteResult { token, ok });
+                }
+                Action::Send { token, to, payload } => {
+                    self.action_log.push(format!("send:{}", payload[0] & 15));
+                    if self.drop_sends.contains(&i) {
+                        self.nm(i).send_log.push((sim_now, SendOutcome::Lost));
+                        q.push(Event::SendResult { token, outcome: SendOutcome::Lost });
+                        continue;
+                    }
+                    let to = match to {
+                        Dest::Coordinator => To::Coordinator,
+                        Dest::Member(k) => To::Member(RKey(k)),
+                    };
+                    let r = self.sim.request(i, |req| LocalCommand::Send { req, to, channel: CH_ARBITER, reliable: true, payload });
+                    let outcome = match r {
+                        Reply::Sending { msg_id, .. } => {
+                            self.nm(i).msg_tokens.insert(msg_id, token);
+                            continue;
+                        }
+                        Reply::Error(ErrorCode::NoCoordinator) => SendOutcome::NoCoordinator,
+                        Reply::Error(ErrorCode::Offline) => SendOutcome::Offline,
+                        _ => SendOutcome::Other,
+                    };
+                    self.nm(i).send_log.push((sim_now, outcome));
+                    q.push(Event::SendResult { token, outcome });
+                }
+                Action::Datagram { to, payload } => {
+                    self.sim.command(i, LocalCommand::SendDatagram { to: To::Member(RKey(to)), channel: CH_ARBITER, payload, max_age_ms: 500 });
                 }
                 Action::Player(c) => self.nm(i).p.apply(sim_now, &c),
                 Action::Notice(nt) => self.nm(i).notices.push((sim_now, nt)),
@@ -471,7 +615,42 @@ impl World {
         }
     }
 
-    /// Translate the daemon's new events and subscription updates for node `i`.
+    fn take_updates(&mut self, i: usize, sub: u32) -> Vec<Update> {
+        let all = self.sim.nodes[i].updates.get(&sub).cloned().unwrap_or_default();
+        let from = self.up_i[i].get(&sub).copied().unwrap_or(0).min(all.len());
+        self.up_i[i].insert(sub, all.len());
+        all[from..].to_vec()
+    }
+
+    /// The daemon's new events and updates for node `i`'s arbiter.
+    fn collect_arb(&mut self, i: usize, q: &mut Vec<ArbEvent>) {
+        let Some(arb) = self.arbs[i].as_mut() else { return };
+        let all = &self.sim.nodes[i].events;
+        let evs = all[arb.ev_i..].to_vec();
+        arb.ev_i = all.len();
+        for e in evs {
+            match e {
+                LocalEvent::Message { from, channel, payload } if channel == CH_ARBITER => {
+                    q.push(ArbEvent::Message { from: from.0, payload })
+                }
+                LocalEvent::Datagram { from, channel, payload, .. } if channel == CH_ARBITER => {
+                    q.push(ArbEvent::Datagram { from: from.0, payload })
+                }
+                LocalEvent::Member { key, event } => q.push(ArbEvent::Member { key: key.0, state: member_state(&event) }),
+                LocalEvent::Coordinator(ev) => q.push(ArbEvent::Coordinator(Some(coord_view(&ev)))),
+                _ => {}
+            }
+        }
+        for (k, (sub, _)) in A_SUBS.into_iter().enumerate() {
+            for u in self.take_updates(i, sub) {
+                if let Some(e) = rec(k as u8, u).and_then(a_event) {
+                    q.push(e);
+                }
+            }
+        }
+    }
+
+    /// Translate the daemon's new events and subscription updates for node `i`'s follower.
     fn collect(&mut self, i: usize) {
         let mut q = Vec::new();
         let sim_now = self.sim.now_us;
@@ -484,23 +663,12 @@ impl World {
         };
         for e in evs {
             match e {
-                LocalEvent::Message {
-                    from,
-                    channel,
-                    payload,
-                } if channel == CH_CONTROL => q.push(Event::Message {
-                    from: from.0,
-                    payload,
-                }),
-                LocalEvent::Datagram {
-                    from,
-                    channel,
-                    payload,
-                    ..
-                } if channel == CH_PROBE => q.push(Event::Datagram {
-                    from: from.0,
-                    payload,
-                }),
+                LocalEvent::Message { from, channel, payload } if channel == CH_CONTROL => {
+                    q.push(Event::Message { from: from.0, payload })
+                }
+                LocalEvent::Datagram { from, channel, payload, .. } if channel == CH_PROBE => {
+                    q.push(Event::Datagram { from: from.0, payload })
+                }
                 LocalEvent::MessageResult { msg_id, status, .. } => {
                     let n = self.nodes[i].as_mut().unwrap();
                     if let Some(token) = n.msg_tokens.remove(&msg_id) {
@@ -516,118 +684,15 @@ impl World {
                         q.push(Event::SendResult { token, outcome });
                     }
                 }
-                LocalEvent::Member { key, event } => {
-                    let state = match event {
-                        MemberEvent::Joined | MemberEvent::Online => MemberState::Online,
-                        MemberEvent::Offline => MemberState::Offline,
-                        MemberEvent::Unresponsive => MemberState::Unresponsive,
-                        MemberEvent::Removed => MemberState::Removed,
-                    };
-                    q.push(Event::Member { key: key.0, state });
-                }
-                LocalEvent::Coordinator(ev) => {
-                    let (epoch, holder, state) = match ev {
-                        CoordinatorEvent::Changed { epoch, holder } => {
-                            (epoch, holder, CoordState::Live)
-                        }
-                        CoordinatorEvent::Left { epoch, holder } => {
-                            (epoch, holder, CoordState::Left)
-                        }
-                        CoordinatorEvent::Unresponsive { epoch, holder } => {
-                            (epoch, holder, CoordState::Unresponsive)
-                        }
-                    };
-                    q.push(Event::Coordinator(Some(CoordView {
-                        generation: epoch.generation,
-                        term: epoch.term,
-                        holder: holder.0,
-                        state,
-                    })));
-                }
+                LocalEvent::Member { key, event } => q.push(Event::Member { key: key.0, state: member_state(&event) }),
+                LocalEvent::Coordinator(ev) => q.push(Event::Coordinator(Some(coord_view(&ev)))),
                 _ => {}
             }
         }
-        for sub in [1u32, 2, 3, 4, 5, 6] {
-            let ups: Vec<Update> = {
-                let n = self.nodes[i].as_mut().unwrap();
-                let all = self.sim.nodes[i]
-                    .updates
-                    .get(&sub)
-                    .cloned()
-                    .unwrap_or_default();
-                let from = n.up_i.get(&sub).copied().unwrap_or(0);
-                n.up_i.insert(sub, all.len());
-                all[from..].to_vec()
-            };
-            for u in ups {
-                if sub >= 4 {
-                    // The queue's records (4 room, 5 member) and capability (6).
-                    match u {
-                        Update::Reset => q.push(match sub {
-                            6 => Event::QueueCapsReset,
-                            s => Event::QueueReset { room: s == 4 },
-                        }),
-                        Update::Value { writer, value, .. } => q.push(match (sub, value.is_empty()) {
-                            (6, true) => Event::QueueCapRemoved { writer: writer.0 },
-                            (6, false) => Event::QueueCap { writer: writer.0, value },
-                            (s, true) => Event::QueueRemoved { room: s == 4, writer: Some(writer.0) },
-                            (s, false) => Event::Queue { room: s == 4, writer: writer.0, value },
-                        }),
-                        Update::Removed { path } => {
-                            let w = path.split('/').nth(1).and_then(RKey::from_hex).map(|k| k.0);
-                            match (sub, w) {
-                                (6, Some(w)) => q.push(Event::QueueCapRemoved { writer: w }),
-                                (6, None) => {}
-                                (s, w) => q.push(Event::QueueRemoved { room: s == 4, writer: if s == 4 { None } else { w } }),
-                            }
-                        }
-                        Update::SnapshotDone => {}
-                    }
-                    continue;
-                }
-                match u {
-                    Update::Reset => q.push(if sub == 3 {
-                        Event::CapsReset
-                    } else {
-                        Event::PlaybackReset { room: sub == 1 }
-                    }),
-                    Update::Value { writer, value, .. } => {
-                        if sub == 3 {
-                            if value.is_empty() {
-                                q.push(Event::CapRemoved { writer: writer.0 })
-                            } else {
-                                q.push(Event::Cap {
-                                    writer: writer.0,
-                                    value,
-                                })
-                            }
-                        } else if value.is_empty() {
-                            q.push(Event::PlaybackRemoved {
-                                room: sub == 1,
-                                writer: Some(writer.0),
-                            })
-                        } else {
-                            q.push(Event::Playback {
-                                room: sub == 1,
-                                writer: writer.0,
-                                value,
-                            })
-                        }
-                    }
-                    Update::Removed { path } => {
-                        let w = path.split('/').nth(1).and_then(RKey::from_hex).map(|k| k.0);
-                        if sub == 3 {
-                            if let Some(w) = w {
-                                q.push(Event::CapRemoved { writer: w })
-                            }
-                        } else {
-                            q.push(Event::PlaybackRemoved {
-                                room: sub == 1,
-                                writer: if sub == 1 { None } else { w },
-                            })
-                        }
-                    }
-                    Update::SnapshotDone => {}
+        for (k, (sub, _)) in F_SUBS.into_iter().enumerate() {
+            for u in self.take_updates(i, sub) {
+                if let Some(e) = rec(k as u8, u).and_then(f_event) {
+                    q.push(e);
                 }
             }
         }
@@ -636,8 +701,18 @@ impl World {
 
     /// Advance by one step: daemon time, then each live machine (events, player report, tick).
     pub fn step(&mut self) {
+        self.ensure_arbiters();
         self.sim.run_for(STEP_MS);
         let now = self.sim.now_us;
+        for i in 0..self.arbs.len() {
+            if self.arbs[i].is_some() {
+                let mut q = Vec::new();
+                q.push(ArbEvent::DaemonSynced(self.sim.status(i).synced));
+                self.collect_arb(i, &mut q);
+                q.push(ArbEvent::Tick);
+                self.drain_arb(i, q);
+            }
+        }
         for i in 0..self.nodes.len() {
             if !self.nodes[i].as_ref().is_some_and(|n| n.alive) {
                 continue;
@@ -731,19 +806,25 @@ impl World {
 impl World {
     /// A write straight to the daemon as member `i`, bypassing its machine (a buggy or hostile peer).
     pub fn raw_write(&mut self, i: usize, scope: WriteScope, name: &str, value: Vec<u8>) {
-        let scope = match scope {
-            WriteScope::Room => Scope::Room,
-            WriteScope::Member => Scope::Member,
+        assert!(self.write(i, scope, name, value), "the daemon refused the raw write");
+    }
+
+    /// A message straight from daemon `i`, bypassing its machines (a buggy or hostile peer).
+    pub fn raw_send(&mut self, i: usize, to: Dest, channel: u16, payload: Vec<u8>) {
+        let to = match to {
+            Dest::Coordinator => To::Coordinator,
+            Dest::Member(k) => To::Member(RKey(k)),
         };
-        let name = name.to_string();
-        let r = self.sim.request(i, |req| LocalCommand::Write {
-            req,
-            scope,
-            name,
-            class: Class::Durable,
-            lifetime: Lifetime::PresenceBound,
-            value,
-        });
-        assert_eq!(r, Reply::Ok, "the daemon refused the raw write");
+        let _ = self.sim.request(i, |req| LocalCommand::Send { req, to, channel, reliable: true, payload });
+    }
+
+    /// The same, returning whether the daemon took it (a room write from a non-coordinator is refused).
+    pub fn try_raw_write(&mut self, i: usize, scope: WriteScope, name: &str, value: Vec<u8>) -> bool {
+        self.write(i, scope, name, value)
+    }
+
+    /// Hand node `i`'s arbiter an event directly.
+    pub fn inject_arb(&mut self, i: usize, ev: ArbEvent) {
+        self.drain_arb(i, vec![ev]);
     }
 }

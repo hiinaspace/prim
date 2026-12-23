@@ -112,13 +112,26 @@ fn clip(dir: &Path, name: &str, secs: u32) -> PathBuf {
 
 struct Daemon {
     child: Child,
+    /// `prim cowatch-arbiter` for this daemon: what `prim session` runs beside it (the room's
+    /// film is written only by the coordinator's arbiter).
+    arbiter: Option<Child>,
     socket: PathBuf,
     key: String,
     addr: String,
 }
 
+impl Daemon {
+    fn kill_arbiter(&mut self) {
+        if let Some(mut a) = self.arbiter.take() {
+            let _ = a.kill();
+            let _ = a.wait();
+        }
+    }
+}
+
 impl Drop for Daemon {
     fn drop(&mut self) {
+        self.kill_arbiter();
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -148,7 +161,7 @@ fn start_daemon(dir: &Path, name: &str, join: Option<(&str, &[Daemon])>) -> Daem
         .stdout(std::fs::File::create(&out).unwrap())
         .stderr(Stdio::null());
     let child = c.spawn().unwrap();
-    let mut d = Daemon { child, socket, key: String::new(), addr: String::new() };
+    let mut d = Daemon { child, arbiter: None, socket, key: String::new(), addr: String::new() };
     wait_for(20.0, "daemon ready", || {
         let t = std::fs::read_to_string(&out).unwrap_or_default();
         if !t.lines().any(|l| l == "ready") {
@@ -164,6 +177,15 @@ fn start_daemon(dir: &Path, name: &str, join: Option<(&str, &[Daemon])>) -> Daem
         }
         true
     });
+    d.arbiter = Some(
+        prim()
+            .arg("cowatch-arbiter")
+            .arg(format!("--socket={}", d.socket.display()))
+            .stdout(Stdio::null())
+            .stderr(std::fs::File::create(root.join("arbiter.log")).unwrap())
+            .spawn()
+            .unwrap(),
+    );
     d
 }
 
@@ -532,6 +554,38 @@ fn coordinator_daemon_without_player() {
     eprintln!("pause from c reached b in {t:.1}s with the coordinator daemon having no player");
     b.ipc.call(json!(["seek", 30.0, "absolute"]));
     wait_for(15.0, "c at 30", || c.pos().is_some_and(|(p, _)| (p - 30.0).abs() < 0.3));
+}
+
+/// The coordinator's daemon (and its arbiter) dies mid-film: the two others keep the film and
+/// its timeline, and the room's controls work again under the new coordinator.
+#[test]
+fn coordinator_daemon_lost_mid_film_keeps_the_film_and_control() {
+    need_tools!();
+    let dir = testdir();
+    let media = clip(dir.path(), "t60.mp4", 60);
+    let mut ds = room(dir.path(), 3);
+    let mut b = watch(dir.path(), &ds[1], "b", Some(media.to_str().unwrap()), &[]);
+    let mut c = watch(dir.path(), &ds[2], "c", None, &[]);
+    wait_for(60.0, "b and c playing", || {
+        b.pos().is_some_and(|(_, p)| !p) && c.pos().is_some_and(|(_, p)| !p)
+    });
+    settle(20.0, "together", &mut b, &mut c, 0.3);
+    let before = b.pos().unwrap().0;
+    let path_b = b.path();
+    let mut d0 = ds.remove(0);
+    d0.kill_arbiter();
+    let _ = d0.child.kill();
+    let _ = d0.child.wait();
+    std::thread::sleep(Duration::from_secs(6));
+    let (pb, paused) = b.pos().expect("b still has a position");
+    assert!(!paused, "b paused when the coordinator died");
+    assert!(pb > before + 3.0 && pb < before + 9.0 * load_factor(), "b's timeline jumped: {before:.1} -> {pb:.1}");
+    assert_eq!(b.path(), path_b, "b's film changed when the coordinator died");
+    assert_eq!(c.path(), path_b, "c shows another film than b");
+    settle(20.0, "together after the takeover", &mut b, &mut c, 0.3);
+    c.ipc.call(json!(["set_property", "pause", true]));
+    let t = wait_for(25.0, "b paused by c under the new coordinator", || b.pos().is_some_and(|(_, p)| p));
+    eprintln!("pause from c reached b {t:.1}s after asking, with the old coordinator gone");
 }
 
 /// The coordinator's player quits and is started again (same daemon, so the same coordinator

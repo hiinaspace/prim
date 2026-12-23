@@ -150,6 +150,35 @@ func _session_changed() -> void:
 
 # ---- the room's queue (prim-cowatch, docs/VIDEO_QUEUE.md) -------------------------------------------
 
+## Whether everyone sees the same film, in words (empty when all is well). The cowatch view says who
+## shows another film and whether anyone orders the room's film (2026-12-23: the coordinator's arbiter
+## is the only writer; a split room or a missing arbiter is shown, not hidden).
+func sync_text() -> String:
+	if not available or not cowatch.is_ready():
+		return ""
+	var v: Dictionary = cowatch.view()
+	if bool(v.get("sync_ok", true)):
+		return ""
+	match str(v.get("sync_room", "ok")):
+		"no_coordinator":
+			return "Out of sync: no one is running the room's film"
+		"coordinator_unresponsive":
+			return "Out of sync: the room's host is not answering"
+		"no_film_service":
+			return "No one is running the queue (the room's host has no film service)"
+		"taking_over":
+			return "Reconnecting the room's film…"
+	var diff: int = (v.get("sync_different", []) as Array).size()
+	if diff > 0:
+		return "%d %s a different film" % [diff, "person sees" if diff == 1 else "people see"]
+	var gone: int = (v.get("sync_unreachable", []) as Array).size()
+	if gone > 0:
+		return "%d %s not reachable and may see something else" % [gone, "person is" if gone == 1 else "people are"]
+	if str(v.get("sync_own", "ok")) == "failed":
+		return "This film could not play here; the others go on"
+	return ""
+
+
 ## The member that holds the playback authority understands the shared queue. Otherwise the panel keeps its own.
 func queue_capable() -> bool:
 	return available and cowatch.is_ready() and bool(cowatch.view().get("queue_capable", false))

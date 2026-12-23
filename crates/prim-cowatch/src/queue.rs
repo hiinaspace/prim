@@ -26,7 +26,8 @@ pub const ID_LIMIT: u32 = 0x8000_0000;
 /// Senders whose last request id the record remembers; the least recently applied is forgotten first.
 pub const MAX_ACKS: usize = 12;
 
-const QVER: u8 = 1;
+/// Version 2 (2026-12-23): `cur_film` (u64, the playback record's film id) replaces `cur_rev`.
+pub const QVER: u8 = 2;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
@@ -56,9 +57,9 @@ pub struct QueueRec {
     pub next_id: u32,
     /// The playing entry, 0 when none of the queue is playing.
     pub cur: u32,
-    /// The playback revision that carries `cur`. The playback record is written right after this
-    /// one; until it shows a revision this high the queue's playing entry is not what plays.
-    pub cur_rev: u32,
+    /// The film id (`Intent::film`) that plays `cur`. The playback record is written right after this
+    /// one; until it carries this film the queue's playing entry is not what plays.
+    pub cur_film: u64,
     /// Entries already played this round when shuffling.
     pub played: Vec<u32>,
     /// Last request id applied per sender, most recent last.
@@ -267,7 +268,7 @@ impl QueueRec {
                 if self.cur == *id {
                     // The film goes on; it is no longer one of the queue's. What follows it is next.
                     self.cur = 0;
-                    self.cur_rev = 0;
+                    self.cur_film = 0;
                 }
             }
             QueueOp::Move { id, after } => {
@@ -342,7 +343,7 @@ impl QueueRec {
         o.push(self.repeat as u8 | (self.shuffle as u8) << 2);
         o.extend_from_slice(&self.next_id.to_le_bytes());
         o.extend_from_slice(&self.cur.to_le_bytes());
-        o.extend_from_slice(&self.cur_rev.to_le_bytes());
+        o.extend_from_slice(&self.cur_film.to_le_bytes());
         o.push(self.acks.len() as u8);
         for (k, r) in &self.acks {
             o.extend_from_slice(k);
@@ -383,7 +384,7 @@ impl QueueRec {
             return Err(DecodeError::Field("next id"));
         }
         let cur = r.u32()?;
-        let cur_rev = r.u32()?;
+        let cur_film = r.u64()?;
         let n_acks = r.u8()? as usize;
         if n_acks > MAX_ACKS {
             return Err(DecodeError::Field("acks"));
@@ -429,7 +430,7 @@ impl QueueRec {
         if cur != 0 && !entries.iter().any(|e| e.id == cur) {
             return Err(DecodeError::Field("playing entry"));
         }
-        Ok(Self { rev, repeat, shuffle, next_id, cur, cur_rev, played, acks, entries })
+        Ok(Self { rev, repeat, shuffle, next_id, cur, cur_film, played, acks, entries })
     }
 }
 
@@ -451,6 +452,9 @@ impl<'a> Rd<'a> {
     }
     fn u32(&mut self) -> Result<u32, DecodeError> {
         Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+    }
+    fn u64(&mut self) -> Result<u64, DecodeError> {
+        Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
     }
     fn key(&mut self) -> Result<Key, DecodeError> {
         Ok(self.take(32)?.try_into().unwrap())

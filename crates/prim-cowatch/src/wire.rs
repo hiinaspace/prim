@@ -4,10 +4,11 @@
 //!
 //! | what | where |
 //! |---|---|
-//! | intent record | durable state `room/playback` (coordinator mode) or `member/<me>/playback` (acting mode) |
-//! | capability record | durable state `member/<me>/cowatch` |
-//! | requests and replies | app message channel [`CH_CONTROL`] (reliable) |
-//! | clock probes | app datagram channel [`CH_PROBE`] |
+//! | intent record (v2) | durable state `room/playback`, written only by the coordinator's arbiter |
+//! | what a member sees | durable state `member/<me>/cowseen` ([`Seen`]) |
+//! | requests, and probes to the arbiter | app channel [`CH_ARBITER`] |
+//! | replies | app message channel [`CH_CONTROL`] (reliable) |
+//! | probe answers to players | app datagram channel [`CH_PROBE`] |
 
 use crate::queue::{QueueOp, Refusal};
 
@@ -17,13 +18,21 @@ pub type Key = [u8; 32];
 pub const CH_CONTROL: u16 = 101;
 /// App datagram channel carrying clock probes.
 pub const CH_PROBE: u16 = 102;
+/// The arbiter's channel (2026-12-23): requests and clock pings to the coordinator's arbiter, and
+/// the probes arbiters trade among themselves. Players send here and listen on [`CH_CONTROL`] and
+/// [`CH_PROBE`]. A send that comes back `NoChannel` means the coordinator runs no arbiter: no one
+/// orders the room's film, and the client says so.
+pub const CH_ARBITER: u16 = 103;
 
 pub const NAME_PLAYBACK: &str = "playback";
-pub const NAME_CAP: &str = "cowatch";
+/// `member/<me>/cowseen`: what this member's player shows ([`Seen`]).
+pub const NAME_SEEN: &str = "cowseen";
 
 /// Longest source string. A durable record may hold 4096 B; the rest is header.
 pub const MAX_SOURCE: usize = 3000;
 const VER: u8 = 1;
+/// The intent record's current version: version 1 plus `film` (2026-12-23). Version 1 still decodes (film 0).
+const INTENT_VER: u8 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DecodeError {
@@ -136,11 +145,34 @@ pub struct Intent {
     pub duration_ms: u64,
     pub kind: SourceKind,
     pub source: Vec<u8>,
+    /// Which playing of a film this is: a fresh id per load, chosen by the coordinator that wrote the
+    /// load (0: none, or a version-1 record). Members report the end of a film by this id, so a
+    /// late or repeated report, or one about the same link played again, never ends the wrong one.
+    pub film: u64,
+    /// The last playback request id the arbiters applied from each recent sender, oldest first
+    /// (at most [`crate::queue::MAX_ACKS`]). Carried by every rewrite, so a retry that crosses a
+    /// coordinator change is answered "applied" by the next arbiter instead of applied again
+    /// (version 2 only; empty for version 1).
+    pub acks: Vec<(Key, u32)>,
 }
 
 impl Intent {
+    /// Note that `req_id` from `sender` is applied (replacing its earlier entry; the oldest of
+    /// more than [`crate::queue::MAX_ACKS`] senders is forgotten).
+    pub fn ack(&mut self, sender: Key, req_id: u32) {
+        self.acks.retain(|a| a.0 != sender);
+        self.acks.push((sender, req_id));
+        while self.acks.len() > crate::queue::MAX_ACKS {
+            self.acks.remove(0);
+        }
+    }
+
+    pub fn last_applied(&self, sender: &Key) -> Option<u32> {
+        self.acks.iter().find(|a| a.0 == *sender).map(|a| a.1)
+    }
+
     pub fn encode(&self) -> Vec<u8> {
-        let mut o = vec![VER];
+        let mut o = vec![INTENT_VER];
         o.extend_from_slice(&self.rev.to_le_bytes());
         o.push(self.paused as u8 | (self.live as u8) << 1);
         o.extend_from_slice(&self.rate_milli.to_le_bytes());
@@ -149,12 +181,19 @@ impl Intent {
         o.extend_from_slice(&self.duration_ms.to_le_bytes());
         o.push(self.kind as u8);
         put_bytes16(&mut o, &self.source);
+        o.extend_from_slice(&self.film.to_le_bytes());
+        o.push(self.acks.len() as u8);
+        for (k, id) in &self.acks {
+            o.extend_from_slice(k);
+            o.extend_from_slice(&id.to_le_bytes());
+        }
         o
     }
 
     pub fn decode(b: &[u8]) -> Result<Self, DecodeError> {
         let mut r = R(b);
-        if r.u8()? != VER {
+        let ver = r.u8()?;
+        if ver != VER && ver != INTENT_VER {
             return Err(DecodeError::Version);
         }
         let rev = r.u32()?;
@@ -176,11 +215,29 @@ impl Intent {
             _ => return Err(DecodeError::Field("source kind")),
         };
         let source = r.bytes16()?;
+        let film = if ver == INTENT_VER { r.u64()? } else { 0 };
+        let mut acks: Vec<(Key, u32)> = Vec::new();
+        if ver == INTENT_VER {
+            let n = r.u8()? as usize;
+            if n > crate::queue::MAX_ACKS {
+                return Err(DecodeError::Field("acks"));
+            }
+            for _ in 0..n {
+                let k = r.key()?;
+                let id = r.u32()?;
+                if id >= crate::queue::ID_LIMIT || acks.iter().any(|a| a.0 == k) {
+                    return Err(DecodeError::Field("acks"));
+                }
+                acks.push((k, id));
+            }
+        }
         r.end()?;
         if (kind == SourceKind::None) != source.is_empty() {
             return Err(DecodeError::Field("source/kind"));
         }
         Ok(Self {
+            film,
+            acks,
             rev,
             paused: flags & 1 != 0,
             live: flags & 2 != 0,
@@ -194,30 +251,89 @@ impl Intent {
     }
 }
 
-/// `member/<me>/cowatch`: "I run a player". `since_ms` ranks acting leaders (lowest wins).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Cap {
-    pub since_ms: u64,
+// ---------------------------------------------------------------------------
+// What a member sees (`member/<me>/cowseen`)
+// ---------------------------------------------------------------------------
+
+/// A room record's version as the daemon delivered it: `(generation, term, seq)`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Ver {
+    pub generation: u32,
+    pub term: u32,
+    pub seq: u64,
 }
 
-impl Cap {
+impl Ver {
+    /// The coordinator epoch that wrote it.
+    pub fn epoch(&self) -> (u32, u32) {
+        (self.generation, self.term)
+    }
+}
+
+/// What this member's player shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum SeenState {
+    /// No player here (a member that only listens), or nothing loaded.
+    Idle = 0,
+    Loading = 1,
+    /// Showing the room's film (playing or paused, following the record).
+    Showing = 2,
+    /// The film ended cleanly here.
+    Ended = 3,
+    /// This player gave up on the film (reloads used up).
+    Failed = 4,
+}
+
+/// `member/<me>/cowseen` (presence-bound, written on change): the room records this member's player
+/// follows and what it shows. The coordinator's arbiter reads it for ends of films; every client
+/// reads it to tell people when someone sees something else.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Seen {
+    pub film: u64,
+    /// The `room/playback` version applied (all zero: none).
+    pub playback: Ver,
+    /// The `room/queue` version applied (all zero: none).
+    pub queue: Ver,
+    pub state: SeenState,
+    /// What this player found the film's duration to be (0 unknown).
+    pub duration_ms: u64,
+}
+
+impl Seen {
     pub fn encode(&self) -> Vec<u8> {
         let mut o = vec![VER];
-        o.extend_from_slice(&self.since_ms.to_le_bytes());
-        o.push(0);
+        o.extend_from_slice(&self.film.to_le_bytes());
+        for v in [self.playback, self.queue] {
+            o.extend_from_slice(&v.generation.to_le_bytes());
+            o.extend_from_slice(&v.term.to_le_bytes());
+            o.extend_from_slice(&v.seq.to_le_bytes());
+        }
+        o.push(self.state as u8);
+        o.extend_from_slice(&self.duration_ms.to_le_bytes());
         o
     }
+
     pub fn decode(b: &[u8]) -> Result<Self, DecodeError> {
         let mut r = R(b);
         if r.u8()? != VER {
             return Err(DecodeError::Version);
         }
-        let since_ms = r.u64()?;
-        if r.u8()? != 0 {
-            return Err(DecodeError::Field("flags"));
-        }
+        let film = r.u64()?;
+        let mut ver = || -> Result<Ver, DecodeError> { Ok(Ver { generation: r.u32()?, term: r.u32()?, seq: r.u64()? }) };
+        let playback = ver()?;
+        let queue = ver()?;
+        let state = match r.u8()? {
+            0 => SeenState::Idle,
+            1 => SeenState::Loading,
+            2 => SeenState::Showing,
+            3 => SeenState::Ended,
+            4 => SeenState::Failed,
+            _ => return Err(DecodeError::Field("seen state")),
+        };
+        let duration_ms = r.u64()?;
         r.end()?;
-        Ok(Self { since_ms })
+        Ok(Self { film, playback, queue, state, duration_ms })
     }
 }
 

@@ -1,8 +1,10 @@
-//! The room's shared queue on the real `room_core` simulator. Every oracle has a seeded fault
-//! (a `queue_*` field of `Faults`) under which it must fail: the test named `red_*` runs the same
-//! scenario with the fault and asserts the oracle notices.
+//! The room's shared queue on the real `room_core` simulator. The coordinator's arbiter is the
+//! only writer of `room/queue`; members send edits and follow the record. Oracles have a seeded
+//! fault (an `ArbFaults` field, or a harness knob on the arbiter's writes) under which they must
+//! fail: the test named `red_*` runs the same scenario with the fault and asserts the oracle notices.
 mod common;
 use common::*;
+use prim_cowatch::arbiter::{ArbEvent, ArbFaults};
 use prim_cowatch::queue::*;
 use prim_cowatch::wire::*;
 use prim_cowatch::*;
@@ -23,26 +25,31 @@ fn ids_urls(w: &World, i: usize) -> Vec<(u32, String)> {
     qv(w, i).map(|q| q.entries.iter().map(|e| (e.id, String::from_utf8_lossy(&e.source).into_owned())).collect()).unwrap_or_default()
 }
 
-fn authority(w: &mut World, n: usize) -> usize {
-    let now = w.sim.now_us;
-    (0..n).find(|&i| w.nodes[i].as_ref().is_some_and(|x| x.alive) && w.n(i).m.view(now).is_authority).expect("an authority")
+/// The member whose arbiter writes the room's records now (its node holds the coordinator claim).
+fn authority(w: &World, n: usize) -> usize {
+    (0..n).find(|&i| w.arbs[i].is_some() && w.arb(i).acting().is_some()).expect("an acting arbiter")
 }
 
 /// `n` members with players, all queue-capable and sharing one playing film of `secs` seconds.
-fn room(faults: Faults, n: usize, secs: f64) -> World {
+fn room(af: ArbFaults, n: usize, secs: f64) -> World {
     let mut w = World::new(21, n, net(0, 10));
     w.shared_queue = true;
-    w.faults = faults;
+    w.arb_faults = af;
+    // Host clocks are set before the arbiters start (at the first step) and shared with the players.
+    for i in 0..n {
+        w.clocks[i] = (0.0, 1_000_000 * (i as i64 + 1) * 3);
+    }
     for i in 0..n {
         // Media clocks a little apart: the players do not all reach the end in the same step.
-        w.start(i, secs, 0.0, 1_000_000 * (i as i64 + 1) * 3, (i as f64 - 1.0) * 4_000.0);
+        let (ppm, off) = w.clocks[i];
+        w.start(i, secs, ppm, off, (i as f64 - 1.0) * 4_000.0);
         w.run(100);
     }
     w.command(1, url("https://example.test/first.mp4"));
     w.run_until(8_000, |w| w.all_playing(&(0..n).collect::<Vec<_>>()));
     let now = w.sim.now_us;
     let ok = w.run_until(5_000, |w| (0..n).all(|i| w.n(i).m.view(now).queue_capable || w.n(i).m.view(w.sim.now_us).queue_capable));
-    assert!(ok.is_some(), "the members never saw each other's queue capability");
+    assert!(ok.is_some(), "the members never saw a coordinator to send queue edits to");
     w
 }
 
@@ -57,9 +64,9 @@ fn all_same(w: &World, idxs: &[usize]) -> bool {
 
 // --- concurrent adds ---------------------------------------------------------------------
 
-fn concurrent_adds(faults: Faults) -> bool {
-    let mut w = room(faults, 3, 120.0);
-    // Two members add in the same instant; the authority orders them.
+fn concurrent_adds() -> bool {
+    let mut w = room(ArbFaults::default(), 3, 120.0);
+    // Two members add in the same instant; the coordinator's arbiter orders them.
     w.command(1, add(1));
     w.command(2, add(2));
     settle(&mut w);
@@ -70,23 +77,18 @@ fn concurrent_adds(faults: Faults) -> bool {
 
 #[test]
 fn two_clients_add_at_once_and_both_entries_survive_in_one_order() {
-    assert!(concurrent_adds(Faults::default()));
-}
-
-#[test]
-fn red_last_writer_wins_loses_a_concurrent_add() {
-    let f = Faults { queue_lww: true, ..Faults::default() };
-    assert!(!concurrent_adds(f), "the oracle did not catch clients writing the record themselves");
+    assert!(concurrent_adds());
 }
 
 // --- advance exactly once ------------------------------------------------------------------
 
-/// Three members, a queue of three, the first entry playing a short film. A moment before its end
+/// Three members, a queue of four, the first entry playing a short film. A moment before its end
 /// one member removes the second entry; at the end the room must go to the third, once, on every
-/// member. (A member that advanced from a copy that had not heard of the removal would play the second.)
-fn advance_once(faults: Faults) -> bool {
-    let mut w = room(faults, 3, 30.0);
-    for n in 1..=3 {
+/// member. (An advance from a copy that had not heard of the removal would play the second; a
+/// second advance on the same end would go on to the fourth.)
+fn advance_once(af: ArbFaults) -> bool {
+    let mut w = room(af, 3, 30.0);
+    for n in 1..=4 {
         w.command(1, add(n));
     }
     settle(&mut w);
@@ -103,28 +105,29 @@ fn advance_once(faults: Faults) -> bool {
     let once = (0..3).all(|i| {
         let l = &w.n(i).p.load_log;
         let count = |s: &[u8]| l.iter().filter(|x| x.ends_with(s)).count();
-        count(b"film-1.mp4") == 1 && count(b"film-2.mp4") == 0 && count(b"film-3.mp4") == 1
+        count(b"film-1.mp4") == 1 && count(b"film-2.mp4") == 0 && count(b"film-3.mp4") == 1 && count(b"film-4.mp4") == 0
     });
     once && q.cur == ids[2] && (0..3).all(|i| w.n(i).p.src.ends_with(b"film-3.mp4")) && all_same(&w, &[0, 1, 2])
 }
 
 #[test]
 fn the_film_ending_advances_the_queue_once_with_three_clients() {
-    assert!(advance_once(Faults::default()));
+    assert!(advance_once(ArbFaults::default()));
 }
 
 #[test]
-fn red_every_member_advancing_with_no_guard_skips_entries() {
-    // Two protections, either one enough: only the authority advances, and an end is advanced from
-    // only once the playback record that carries the playing entry has landed. Both off: red.
-    let f = Faults { queue_advance_any: true, queue_double_advance: true, ..Faults::default() };
-    assert!(!advance_once(f), "the oracle did not catch every member advancing from its own copy");
+fn red_advancing_on_any_end_report_skips_entries() {
+    // The arbiter advances only on an end report that names the playing film's id (and only when
+    // the room's timeline is at its end). With that off, the reports of the film that just ended
+    // advance the queue again past the next one.
+    let af = ArbFaults { advance_any_end: true, ..ArbFaults::default() };
+    assert!(!advance_once(af), "the oracle did not catch an advance on a stale end report");
 }
 
 // --- move / remove racing an advance ---------------------------------------------------------
 
-fn race_advance(faults: Faults) -> bool {
-    let mut w = room(faults, 3, 25.0);
+fn race_advance() -> bool {
+    let mut w = room(ArbFaults::default(), 3, 25.0);
     for n in 1..=4 {
         w.command(1, add(n));
     }
@@ -167,21 +170,20 @@ impl Cur for QueueView {
 
 #[test]
 fn a_move_and_a_remove_racing_an_advance_leave_one_consistent_queue() {
-    assert!(race_advance(Faults::default()));
-}
-
-#[test]
-fn red_the_race_oracle_notices_clients_writing_the_record_themselves() {
-    let f = Faults { queue_lww: true, ..Faults::default() };
-    assert!(!race_advance(f), "the oracle did not catch a split record");
+    assert!(race_advance());
 }
 
 // --- a late joiner ------------------------------------------------------------------------
 
-fn late_joiner(faults: Faults) -> bool {
+/// `refuse`: the daemon refuses the coordinator's queue writes (the queue lives only in the
+/// arbiter's memory).
+fn late_joiner(refuse: bool) -> bool {
     let mut w = World::new(33, 3, net(0, 10));
     w.shared_queue = true;
-    w.faults = faults;
+    w.clocks = vec![(0.0, 3_000_000), (0.0, 6_000_000), (0.0, 9_000_000)];
+    if refuse {
+        w.refuse_queue.insert(0); // node 0 founds the room: the coordinator
+    }
     for i in 0..2 {
         w.start(i, 120.0, 0.0, 1_000_000 * (i as i64 + 1) * 3, 0.0);
         w.run(100);
@@ -194,6 +196,9 @@ fn late_joiner(faults: Faults) -> bool {
     }
     settle(&mut w);
     let ids: Vec<u32> = ids_urls(&w, 0).iter().map(|e| e.0).collect();
+    if ids.len() < 3 {
+        return false; // the adds never reached the room's record: the oracle fails
+    }
     w.command(1, UserCommand::Queue(QueueOp::PlayAt { id: ids[1] }));
     w.run(4_000);
     // The third member joins its player now.
@@ -210,19 +215,18 @@ fn late_joiner(faults: Faults) -> bool {
 
 #[test]
 fn a_late_joiner_gets_the_queue_and_the_current_entry() {
-    assert!(late_joiner(Faults::default()));
+    assert!(late_joiner(false));
 }
 
 #[test]
 fn red_a_queue_that_is_never_written_does_not_reach_a_late_joiner() {
-    let f = Faults { queue_no_write: true, ..Faults::default() };
-    assert!(!late_joiner(f));
+    assert!(!late_joiner(true));
 }
 
 // --- authority handover -----------------------------------------------------------------------
 
-fn handover(faults: Faults, lose_playback: bool) -> (bool, bool) {
-    let mut w = room(faults, 3, 40.0);
+fn handover(af: ArbFaults, lose_playback: bool) -> (bool, bool) {
+    let mut w = room(af, 3, 40.0);
     for n in 1..=3 {
         w.command(1, add(n));
     }
@@ -230,9 +234,9 @@ fn handover(faults: Faults, lose_playback: bool) -> (bool, bool) {
     let ids: Vec<u32> = ids_urls(&w, 0).iter().map(|e| e.0).collect();
     w.command(1, UserCommand::Queue(QueueOp::PlayAt { id: ids[0] }));
     w.run_until(8_000, |w| w.n(0).p.src.ends_with(b"film-1.mp4") && w.all_playing(&[0, 1, 2]));
-    let old = authority(&mut w, 3);
-    // The authority ends its film first (it is the one that advances), but the playback write of
-    // that advance is lost with it.
+    let old = authority(&w, 3);
+    // The coordinator's arbiter advances at the film's end, but the playback write of that advance
+    // is lost with it (the daemon is gone before it lands).
     if lose_playback {
         w.lose_playback.insert(old);
     }
@@ -248,7 +252,10 @@ fn handover(faults: Faults, lose_playback: bool) -> (bool, bool) {
     let rest: Vec<usize> = (0..3).filter(|&i| i != old).collect();
     w.run_until(60_000, |w| rest.iter().all(|&i| w.n(i).p.src.ends_with(b"film-2.mp4")));
     w.run(6_000);
-    let kept = rest.iter().all(|&i| ids_urls(&w, i).len() == 3) && all_same(&w, &rest);
+    // The next coordinator edits the queue it continued (not a fresh one).
+    w.command(rest[1], add(4));
+    settle(&mut w);
+    let kept = rest.iter().all(|&i| ids_urls(&w, i).len() == 4) && all_same(&w, &rest);
     let q = qv(&w, rest[0]).unwrap();
     // On entry two, once: not skipped to three.
     let on_two = q.cur == ids[1] && rest.iter().all(|&i| w.n(i).p.src.ends_with(b"film-2.mp4"));
@@ -261,66 +268,70 @@ fn handover(faults: Faults, lose_playback: bool) -> (bool, bool) {
 }
 
 #[test]
-fn the_authority_leaving_mid_film_keeps_the_queue_and_does_not_double_advance() {
-    let (kept, on_two) = handover(Faults::default(), false);
+fn the_coordinator_leaving_after_an_advance_keeps_the_queue_and_does_not_double_advance() {
+    let (kept, on_two) = handover(ArbFaults::default(), false);
     assert!(kept && on_two, "kept={kept} on_two={on_two}");
 }
 
 #[test]
-fn an_advance_whose_playback_write_was_lost_is_finished_by_the_next_authority_once() {
-    let (kept, on_two) = handover(Faults::default(), true);
+fn an_advance_whose_playback_write_was_lost_is_finished_by_the_next_coordinators_arbiter_once() {
+    let (kept, on_two) = handover(ArbFaults::default(), true);
     assert!(kept && on_two, "kept={kept} on_two={on_two}");
 }
 
 #[test]
-fn red_a_new_authority_that_starts_from_an_empty_queue_loses_it() {
-    let f = Faults { queue_fresh_on_takeover: true, ..Faults::default() };
-    let (kept, _) = handover(f, false);
+fn red_a_new_arbiter_that_starts_from_an_empty_queue_loses_it() {
+    let af = ArbFaults { fresh_on_takeover: true, ..ArbFaults::default() };
+    let (kept, _) = handover(af, false);
     assert!(!kept, "the oracle did not notice the queue being lost");
 }
 
 #[test]
 fn red_an_unfinished_advance_is_not_completed() {
-    let f = Faults { queue_no_complete: true, ..Faults::default() };
-    let (_, on_two) = handover(f, true);
+    let af = ArbFaults { no_complete: true, ..ArbFaults::default() };
+    let (_, on_two) = handover(af, true);
     assert!(!on_two, "the oracle did not notice the half-done advance");
 }
 
 #[test]
-fn red_ignoring_the_playback_revision_advances_twice() {
-    let f = Faults { queue_double_advance: true, ..Faults::default() };
-    let (_, on_two) = handover(f, true);
+fn red_advancing_on_the_ended_films_reports_advances_twice() {
+    // After the next arbiter finishes the half-done advance, the members' end reports still name
+    // the film before: only the film id keeps them from advancing the queue again.
+    let af = ArbFaults { advance_any_end: true, ..ArbFaults::default() };
+    let (_, on_two) = handover(af, true);
     assert!(!on_two, "the oracle did not notice a second advance");
 }
 
 // --- the cap -----------------------------------------------------------------------------------
 
-fn cap(faults: Faults) -> (usize, Vec<Notice>) {
-    // The most any member holds: the authority is the one that applies, a follower only sees what was written.
-    let mut w = room(faults, 2, 120.0);
-    // The member that is not the authority does the adding, so the refusal travels back.
-    let who = 1 - authority(&mut w, 2);
+fn cap(af: ArbFaults) -> (usize, Vec<Notice>) {
+    // The most anyone holds: the arbiter is the one that applies, a follower only sees what was written.
+    let mut w = room(af, 2, 120.0);
+    // The member that is not the coordinator does the adding, so the refusal travels back.
+    let auth = authority(&w, 2);
+    let who = 1 - auth;
     for n in 0..(MAX_ENTRIES as u32 + 3) {
         w.command(who, add(n));
         w.run(120);
     }
     settle(&mut w);
     let n = (0..2).map(|i| qv(&w, i).map_or(0, |q| q.entries.len())).max().unwrap();
+    let n = n.max(w.arb(auth).queue().map_or(0, |q| q.entries.len()));
     let notices = w.n(who).notices.iter().map(|x| x.1).filter(|n| matches!(n, Notice::QueueRefused(_))).collect();
     (n, notices)
 }
 
 #[test]
 fn the_fifty_first_link_is_refused_with_a_notice_and_the_queue_is_untouched() {
-    let (n, notices) = cap(Faults::default());
+    let (n, notices) = cap(ArbFaults::default());
     assert_eq!(n, MAX_ENTRIES);
     assert!(notices.iter().all(|x| *x == Notice::QueueRefused(Refusal::Full)) && notices.len() == 3, "{notices:?}");
 }
 
 #[test]
 fn a_record_that_would_not_fit_is_refused_as_too_large() {
-    let mut w = room(Faults::default(), 2, 120.0);
-    let who = 1 - authority(&mut w, 2);
+    let mut w = room(ArbFaults::default(), 2, 120.0);
+    let who = 1 - authority(&w, 2);
     let long = |n: u32| {
         let mut s = format!("https://example.test/{n}/").into_bytes();
         s.resize(MAX_LINK, b'x');
@@ -340,31 +351,30 @@ fn a_record_that_would_not_fit_is_refused_as_too_large() {
 
 #[test]
 fn red_without_the_limits_the_queue_overflows() {
-    let f = Faults { queue_no_cap: true, ..Faults::default() };
-    let (n, _) = cap(f);
+    let af = ArbFaults { no_cap: true, ..ArbFaults::default() };
+    let (n, _) = cap(af);
     assert!(n > MAX_ENTRIES, "the oracle did not notice the missing cap ({n})");
 }
 
 // --- a request id replayed --------------------------------------------------------------------------
 
-fn replay(faults: Faults) -> usize {
-    let mut w = room(faults, 2, 120.0);
-    let auth = authority(&mut w, 2);
+fn replay(af: ArbFaults) -> usize {
+    let mut w = room(af, 2, 120.0);
+    let auth = authority(&w, 2);
     let from = 1 - auth;
     let from_key = w.sim.key(from).0;
-    let now = w.sim.now_us;
-    let key = w.n(auth).m.view(now).authority.unwrap().key;
+    let key = w.arb(auth).acting().unwrap();
     let payload = Control::QueueRequest { req_id: 77, key, op: QueueOp::Add { kind: SourceKind::Url, source: link(1), next: false, play: false } }.encode();
     for _ in 0..3 {
-        w.inject(auth, Event::Message { from: from_key, payload: payload.clone() });
+        w.inject_arb(auth, ArbEvent::Message { from: from_key, payload: payload.clone() });
         w.run(100);
     }
     // And a request with an older id, after a newer one.
     let newer = Control::QueueRequest { req_id: 79, key, op: QueueOp::Add { kind: SourceKind::Url, source: link(2), next: false, play: false } }.encode();
     let older = Control::QueueRequest { req_id: 78, key, op: QueueOp::Add { kind: SourceKind::Url, source: link(3), next: false, play: false } }.encode();
-    w.inject(auth, Event::Message { from: from_key, payload: newer });
+    w.inject_arb(auth, ArbEvent::Message { from: from_key, payload: newer });
     w.run(100);
-    w.inject(auth, Event::Message { from: from_key, payload: older });
+    w.inject_arb(auth, ArbEvent::Message { from: from_key, payload: older });
     w.run(100);
     settle(&mut w);
     ids_urls(&w, auth).len()
@@ -372,20 +382,20 @@ fn replay(faults: Faults) -> usize {
 
 #[test]
 fn a_replayed_request_id_is_applied_once_and_an_older_one_not_at_all() {
-    assert_eq!(replay(Faults::default()), 2);
+    assert_eq!(replay(ArbFaults::default()), 2);
 }
 
 #[test]
 fn red_without_dedupe_a_replay_adds_again() {
-    let f = Faults { queue_no_dedupe: true, ..Faults::default() };
-    assert!(replay(f) > 2);
+    let af = ArbFaults { no_dedupe: true, ..ArbFaults::default() };
+    assert!(replay(af) > 2);
 }
 
 // --- the wire ---------------------------------------------------------------------------------------
 
 #[test]
 fn records_and_requests_round_trip_and_reject_garbage() {
-    let mut q = QueueRec { rev: 9, repeat: Repeat::All, shuffle: true, next_id: 5, cur: 2, cur_rev: 7, ..Default::default() };
+    let mut q = QueueRec { rev: 9, repeat: Repeat::All, shuffle: true, next_id: 5, cur: 2, cur_film: 7 << 32 | 3, ..Default::default() };
     q.acks.push(([3; 32], 41));
     q.played = vec![1, 2];
     for (id, n) in [(1u32, 1u32), (2, 2), (4, 3)] {
@@ -396,9 +406,13 @@ fn records_and_requests_round_trip_and_reject_garbage() {
     for cut in 0..b.len() {
         assert!(QueueRec::decode(&b[..cut]).is_err(), "truncated at {cut}");
     }
-    let mut bad = b.clone();
-    bad[0] = 2;
-    assert_eq!(QueueRec::decode(&bad), Err(DecodeError::Version));
+    // Version 2 (film ids); the version 1 record (`cur_rev`) and a later one are not read.
+    assert_eq!(b[0], 2);
+    for v in [1u8, 3] {
+        let mut bad = b.clone();
+        bad[0] = v;
+        assert_eq!(QueueRec::decode(&bad), Err(DecodeError::Version));
+    }
     let mut trailing = b.clone();
     trailing.push(0);
     assert_eq!(QueueRec::decode(&trailing), Err(DecodeError::Trailing));

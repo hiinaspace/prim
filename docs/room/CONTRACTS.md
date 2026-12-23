@@ -241,6 +241,11 @@ rejected.
   writer's **member incarnation**, a counter the daemon persists and bumps on
   every start. For room scope it is the coordinator epoch.
 - **Ordering.** Records order by `(generation, term, seq)` **per (writer, scope, name, class)**.
+  A coordinator's room `seq` at an epoch starts above `member_incarnation << 32`, so a run that
+  restarts while holding the claim never reuses a version an earlier run wrote.
+- **Competing claims.** A room record whose epoch our grant set gives to another holder is held
+  back like one of an unknown epoch (bounded) and tried again when the grant set changes: after a
+  partition the winning claim can arrive after its records.
   There is no ordering across keys, classes or lanes. A reader keeps the greatest
   version and drops anything not greater.
 - **Caps.**
