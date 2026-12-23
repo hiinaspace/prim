@@ -18,7 +18,7 @@ signal mode_changed
 const VoicePanel := preload("res://ui/voice_panel.gd")
 
 # logical sizes of the two menus
-const QUICK_SIZE := Vector2(640, 420)
+const QUICK_SIZE := Vector2(640, 380)
 const MAIN_SIZE := Vector2(1000, 640)
 ## Heights in logical units. In the headset 1 unit = 0.9 mm (ui/vr_menu.gd), so ROW 56 is about 50 mm.
 const ROW := 56
@@ -63,14 +63,21 @@ var hud:
 var _controls := {} # my text fields by id (VrMenu asks whether one is still on screen)
 var logical_size: Vector2:
 	get:
-		return QUICK_SIZE if mode == "quick" else MAIN_SIZE
+		if mode != "quick":
+			return MAIN_SIZE
+		return Vector2(QUICK_SIZE.x, 360.0 if (alone() and view_name == "") else (QUICK_SIZE.y if view_name == "" else 300.0))
 
+## The size that the window-fit scale is worked out from, so the tiles stay one size when the quick menu is shorter.
+var scale_ref: Vector2:
+	get:
+		return QUICK_SIZE if mode == "quick" else MAIN_SIZE
 var debug_text := false
 var _sig := ""
 var _clock := 0.0
 var _note := "" # one visible line of what the last press did ("Invite copied.")
 var _note_until := 0.0
 var _invite_pending := false
+var _invite_deadline := 0.0
 var _root: Control
 var _edit_in_progress := false
 var _fields := {} # id -> LineEdit
@@ -213,6 +220,9 @@ func _process(dt: float) -> void:
 		_invite_pending = false
 		DisplayServer.clipboard_set(session.invite)
 		_say("Invite copied. Send it to your friend.")
+	if _invite_pending and now > _invite_deadline:
+		_invite_pending = false
+		_say("Could not make an invite. Try again.")
 	_apply_debug()
 	if not is_visible_in_tree():
 		_set_avatar_page(false)
@@ -244,6 +254,7 @@ func _set_avatar_page(on: bool) -> void:
 
 
 func _signature() -> String:
+	_resize()
 	var p := PackedStringArray([mode, view_name, tab, sub, str(ui_scale), mic_state(), _note, str(vr_mode)])
 	if session != null:
 		p.append("%s|%s|%s|%s|%d|%s" % [session.phase, session.lifecycle, session.invite, session.error, session.members.size(), str(session.solo)])
@@ -283,7 +294,7 @@ func _style(bg: Color, border := Color(0, 0, 0, 0), radius := 8) -> StyleBoxFlat
 	return sb
 
 
-func _label(text: String, size := FONT, color := C_TEXT, align := HORIZONTAL_ALIGNMENT_LEFT) -> Label:
+func _label(text: String, size: float = FONT, color := C_TEXT, align := HORIZONTAL_ALIGNMENT_LEFT) -> Label:
 	var l := Label.new()
 	l.text = text
 	l.horizontal_alignment = align
@@ -296,7 +307,7 @@ func _label(text: String, size := FONT, color := C_TEXT, align := HORIZONTAL_ALI
 	return l
 
 
-func _button(text: String, cb: Callable, h := ROW, bg := C_TILE, size := FONT) -> Button:
+func _button(text: String, cb: Callable, h: float = ROW, bg := C_TILE, size: float = FONT) -> Button:
 	var b := Button.new()
 	b.text = text
 	b.custom_minimum_size = Vector2(0, _k(h))
@@ -363,10 +374,9 @@ func _rebuild() -> void:
 	size = sz
 	_root = PanelContainer.new()
 	_root.name = "Root"
-	_root.set_anchors_preset(Control.PRESET_FULL_RECT)
-	_root.size = sz
 	(_root as PanelContainer).add_theme_stylebox_override("panel", _style(C_BG, C_EDGE, 10))
 	add_child(_root)
+	_root.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	if mode == "quick":
 		_build_quick()
 	else:
@@ -399,7 +409,7 @@ func _build_quick() -> void:
 	v.add_child(hdr)
 	var ms := mic_state()
 	var mic_bg := C_LIVE if ms == "live" else (C_MUTED if ms == "muted" else C_TILE)
-	var mic_txt := {"live": "Live", "muted": "Muted", "off": "Off"}[ms]
+	var mic_txt: String = {"live": "Live", "muted": "Muted", "off": "Off"}[ms]
 	if alone():
 		var big := HBoxContainer.new()
 		big.add_theme_constant_override("separation", roundi(_k(10)))
@@ -444,7 +454,7 @@ func _build_join(v: VBoxContainer) -> void:
 	paste.custom_minimum_size = Vector2(_k(120), _k(ROW))
 	row.add_child(paste)
 	v.add_child(row)
-	var err := session.error if session != null else ""
+	var err: String = session.error if session != null else ""
 	var joining: bool = session != null and session.phase == "pending" and session.starting_kind == "join"
 	v.add_child(_label("Joining..." if joining else err, FONT_SMALL, Color(0.95, 0.55, 0.5) if err != "" and not joining else C_DIM))
 	var spacer := Control.new()
@@ -481,8 +491,10 @@ func _invite() -> void:
 	if session == null:
 		return
 	_invite_pending = true
+	_invite_deadline = Time.get_ticks_msec() / 1000.0 + 20.0
 	session.make_invite()
 	_say("Making an invite...")
+	_note_until = _invite_deadline
 
 
 func _leave() -> void:
@@ -617,6 +629,8 @@ func _update_preview() -> void:
 
 
 func _page_room(body: VBoxContainer) -> void:
+	if session != null and _name_field.text == "" and not _name_field.has_focus():
+		_name_field.text = session.display_name()
 	_field_style(_name_field)
 	var nr := HBoxContainer.new()
 	nr.add_theme_constant_override("separation", roundi(_k(10)))
@@ -712,8 +726,6 @@ func _page_film(body: VBoxContainer) -> void:
 	body.add_child(sp)
 	if _note != "":
 		body.add_child(_label(_note, FONT_SMALL, C_DIM))
-	else:
-		body.add_child(_label("Everything here is for everyone in the room.", FONT_SMALL, C_DIM))
 
 
 var _inner_box: Control
@@ -749,6 +761,13 @@ func _place_inner() -> void:
 		return
 	var s := minf(bs.x / 830.0, bs.y / (564.0 - INNER_CROP))
 	inner.set_ui_scale(s)
+	# the old panel's pager says "Page 1 of 1" on a one-page tab: nothing to show
+	var lab = inner._controls.get("pager.label")
+	var one: bool = lab is Label and (lab.text.ends_with("of 1"))
+	for pid in ["pager.prev", "pager.label", "pager.next"]:
+		var pc = inner._controls.get(pid)
+		if pc != null:
+			pc.visible = not one
 	inner.position = Vector2(roundf((bs.x - 830.0 * s) / 2.0), -INNER_CROP * s)
 
 
@@ -818,3 +837,4 @@ func _height(cm: float) -> void:
 func _copy_invite() -> void:
 	DisplayServer.clipboard_set(session.invite)
 	_say("Invite copied.")
+

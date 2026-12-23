@@ -131,6 +131,8 @@ func _layout() -> void:
 	if vr != null or voice_panel == null:
 		return
 	var logical: Vector2 = voice_panel.logical_size
+	var sref = voice_panel.get("scale_ref")
+	var scale_logical: Vector2 = sref if sref != null else logical
 	if logical.x <= 0.0 or logical.y <= 0.0:
 		return
 	var vp := view_size()
@@ -139,7 +141,7 @@ func _layout() -> void:
 	var pv := _preview_texture() != null
 	var wide := 1.0 + (PREVIEW_SHARE + PREVIEW_GAP if pv else 0.0) # the window and, when it is there, the turntable
 	var share := 0.52 if style_a and voice_panel.mode == "quick" else HEIGHT_SHARE
-	voice_panel.set_ui_scale(minf(share * vp.y / logical.y, WIDTH_SHARE_MAX * vp.x / (logical.x * wide)))
+	voice_panel.set_ui_scale(minf(share * vp.y / scale_logical.y, WIDTH_SHARE_MAX * vp.x / (scale_logical.x * wide)))
 	var pair_w: float = voice_panel.size.x * wide
 	voice_panel.position = Vector2((vp.x - pair_w) / 2.0, (vp.y - voice_panel.size.y) / 2.0).round()
 	_place_preview(pv)
