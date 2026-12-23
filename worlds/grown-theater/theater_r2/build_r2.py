@@ -76,7 +76,7 @@ def dip_frame():
     nb = vl.norm(np.array([np.sin(a) * 0.8, np.cos(a), -np.sin(a) * 0.6]))
     t1 = vl.norm(np.cross(nb, [0.0, 0.0, 1.0]))
     t2 = np.cross(nb, t1)
-    return np.stack([t1, nb * 1.7, t2])  # rows: q = M p
+    return np.stack([t1, nb * 1.3, t2])  # rows: q = M p
 
 
 def voronoi_layer(P, N, w_src, size_fn, rng, tilt=(0.25, 0.75), joint=0.012, ao_min=0.45, step=0.03, aniso=True):
@@ -104,7 +104,7 @@ def voronoi_layer(P, N, w_src, size_fn, rng, tilt=(0.25, 0.75), joint=0.012, ao_
     ns = len(S)
     tv = rng.normal(size=(ns, 3)) * rng.uniform(*tilt, size=(ns, 1))
     h = rng.uniform(-1, 1, ns) * step
-    tone = rng.uniform(0.78, 1.16, ns)
+    tone = rng.uniform(0.68, 1.28, ns)
     tt = tv[i1] - N * np.sum(tv[i1] * N, 1, keepdims=True)
     n1 = vl.norm(N + tt)
     w = joint * (s / 0.3) ** 0.5
@@ -114,7 +114,10 @@ def voronoi_layer(P, N, w_src, size_fn, rng, tilt=(0.25, 0.75), joint=0.012, ao_
     n1 = vl.norm(n1 + g * (k * 1.1)[:, None])
     ao = ao_min + (1 - ao_min) * smoothstep(0, w * 1.4, dist)
     dh = np.clip((h[i2] - h[i1]) / max(step, 1e-6), 0, 1)
-    ao = ao * (1 - 0.45 * dh * np.exp(-dist / (0.6 * s)))
+    ao = ao * (1 - 0.6 * dh * np.exp(-dist / (0.5 * s)))
+    # the higher plate's broken lip catches light: a thin brighter band along joints where this plate stands above its neighbour
+    lip = np.clip((h[i1] - h[i2]) / max(step, 1e-6), 0, 1) * np.exp(-((dist - w * 1.2) / (0.6 * w)) ** 2)
+    ao = ao * (1 + 0.35 * lip)
     return n1, ao, tone[i1], dist, i1, i2
 
 
@@ -172,7 +175,7 @@ def lichen_tile(res=2048, tile_m=1.0, seed=9):
     thick = smoothstep(-0.9, 0.9, T)
     dens = (0.60 + 0.40 * thick) * (0.82 + 0.18 * crand) * (0.30 + 0.70 * crk)
     col = thick
-    base = np.array([0.20, 0.25, 0.20])
+    base = np.array([0.15, 0.19, 0.15])
     tone = (0.80 + 0.30 * crand) * (0.45 + 0.55 * crk) * (0.85 + 0.15 * dome) * (0.85 + 0.25 * thick)
     rgb = np.clip(base[None] * tone[:, None], 0, 1)
     # emission: a luminous network in the cracks of the thick crust and a few glowing areolae (fruiting bodies)
@@ -201,7 +204,7 @@ def growth_field(P, Nrm, ao, seed=3, amount=1.0):
     raw = np.where(scr | (P[:, 1] < 0.12), raw - 5.0, raw)
     # `amount` = fraction of the rock (by vertex) that is inside a colony area at full growth; the rest falls off over ~0.25 of raw
     thr = np.percentile(raw, 100 * (1 - amount))
-    return np.clip(0.78 + (raw - thr) * 1.6, 0, 1.1)
+    return np.clip(0.78 + (raw - thr) * 1.0, 0, 1.1)
 
 
 def lichen_overlay(rock, ao_img, amount=1.0, tile_m=1.0, lift=0.006):
@@ -292,7 +295,7 @@ def main():
     la, le, ln, lcov = lichen_tile()
     if not a.no_lichen:
       parts.append(dict(name="Lichen", pos=lo["pos"], nrm=lo["nrm"], uv=lo["uv"], tan=lo["tan"], col=lo["col"], idx=lo["idx"],
-                      tex=dict(albedo=la, emis=le, normal=ln), alpha=0.5, rough=0.85, emis_factor=(0.9, 0.9, 0.9), double=False))
+                      tex=dict(albedo=la, emis=le, normal=ln), alpha=0.5, rough=0.85, emis_factor=(0.55, 0.55, 0.55), double=False))
     stats["lichen_tris"] = int(len(lo["idx"]))
     stats["lichen_tile"] = "2048 px over 1.0 m (0.49 mm/texel), crust fill at full growth %.2f" % lcov
     # lichen emitters for the halo: sample vertices weighted by growth
@@ -311,7 +314,7 @@ def main():
             em = [[], [], []]
             walls = [surf.pos[:, 0] < -3.0, surf.pos[:, 0] > 4.4, surf.pos[:, 2] > 4.8, surf.pos[:, 2] < -4.6, surf.pos[:, 1] > 3.6]
             for k, wm in enumerate(walls):
-                r = v4.build(surf, seed=51 + k, n_fronds=7, region=region & wm)
+                r = v4.build(surf, seed=51 + k, n_fronds=5, region=region & wm)
                 p = r["part"]
                 off = sum(len(x) for x in P_)
                 P_.append(p["pos"]); N_.append(p["nrm"]); U_.append(p["uv"]); I_.append(p["idx"] + off)
