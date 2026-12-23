@@ -79,7 +79,7 @@ def dip_frame():
     return np.stack([t1, nb * 1.7, t2])  # rows: q = M p
 
 
-def voronoi_layer(P, N, w_src, size_fn, rng, tilt=(0.15, 0.5), joint=0.016, ao_min=0.3, step=0.03, aniso=True):
+def voronoi_layer(P, N, w_src, size_fn, rng, tilt=(0.25, 0.75), joint=0.012, ao_min=0.45, step=0.03, aniso=True):
     """One Voronoi fracture level over texel points P (n,3) with base normals N. Returns new normal, ao factor, tone factor, joint dist."""
     M = dip_frame() if aniso else np.eye(3)
     s = size_fn(P)
@@ -133,7 +133,7 @@ def fracture_atlas(alb, nrm, orm, P, N, wb, ys, xs, busy=1.0, seed=5):
     w = wb[:, None]
     nn = vl.norm(N * (1 - w) + n2 * w)
     ao = 1 - wb * (1 - ao1 * ao2)
-    tone = 1 - wb * (1 - tone1 * (0.92 + 0.08 * tone2) * (0.55 + 0.45 * ao1))
+    tone = 1 - wb * (1 - tone1 * (0.92 + 0.08 * tone2) * (0.72 + 0.28 * ao1) * 0.9)
     alb = alb.copy(); nrm = nrm.copy(); orm = orm.copy()
     a = alb[ys, xs].astype(np.float32) * tone[:, None]
     alb[ys, xs] = np.clip(a, 0, 255).astype(np.uint8)
@@ -145,7 +145,7 @@ def fracture_atlas(alb, nrm, orm, P, N, wb, ys, xs, busy=1.0, seed=5):
 
 
 # ------------------------------------------------------------------ lichen tile
-def lichen_tile(res=1024, tile_m=0.5, seed=9):
+def lichen_tile(res=2048, tile_m=1.0, seed=9):
     """Seamless areolate crust: polygonal areolae (4-9 mm) inside lobed colonies (2.5-9 cm). Returns albedo RGBA (alpha = growth density),
     emissive RGB, tangent-space normal RGB (all uint8)."""
     rng = np.random.default_rng(seed)
@@ -162,37 +162,26 @@ def lichen_tile(res=1024, tile_m=0.5, seed=9):
     cell = ii[:, 0] % na
     csize = np.sqrt(res * res / na)
     dome = np.clip(1 - d[:, 0] / (0.75 * csize), 0, 1) ** 0.6
-    # colonies
-    nc = 46
-    C = rng.random((nc, 2)) * res
-    R = rng.uniform(0.025, 0.09, nc) / px
-    ph = rng.uniform(0, 2 * np.pi, (nc, 3))
-    col = np.full(len(G), -1.0, np.float32)
-    ring = np.zeros(len(G), np.float32)
-    for c in range(nc):
-        v = (G - C[c] + res / 2) % res - res / 2
-        r = np.linalg.norm(v, axis=1)
-        th = np.arctan2(v[:, 1], v[:, 0])
-        lob = 1 + 0.16 * np.sin(5 * th + ph[c, 0]) + 0.08 * np.sin(11 * th + ph[c, 1]) + 0.05 * np.sin(23 * th + ph[c, 2])
-        f = 1 - r / (R[c] * lob)
-        better = f > col
-        col = np.where(better, f, col)
-        ring = np.where(better, np.sin(r * px * 2 * np.pi / 0.011), ring)
-    inside = col > 0
+    # crust thickness: periodic low-frequency field (6-25 cm features); the room-scale patches come from the vertex growth field
+    T = np.zeros(len(G), np.float32)
+    for kx, ky in [(2, 1), (1, 3), (3, -2), (4, 1), (-2, 5), (6, 3), (5, -6), (8, 2)]:
+        T += np.sin(2 * np.pi * (kx * G[:, 0] + ky * G[:, 1]) / res + rng.uniform(0, 2 * np.pi)) / np.hypot(kx, ky) ** 0.6
+    T = T / T.std()
     crk = smoothstep(0.8, 2.4, crack)
     crand = rng.random(na)[cell]
-    dens = np.where(inside, (0.48 + 0.52 * smoothstep(0.0, 0.45, col)) * (0.78 + 0.22 * crand) * (0.35 + 0.65 * crk), 0.0)
-    # albedo: pale grey-green crust, darker growth rings, dark cracks
-    base = np.array([0.50, 0.58, 0.47])
-    tone = (0.82 + 0.25 * crand) * (0.9 + 0.1 * ring) * (0.45 + 0.55 * crk) * (0.85 + 0.15 * dome)
+    thick = smoothstep(-0.9, 0.9, T)
+    dens = (0.42 + 0.58 * thick) * (0.80 + 0.20 * crand) * (0.30 + 0.70 * crk)
+    col = thick
+    base = np.array([0.20, 0.25, 0.20])
+    tone = (0.80 + 0.30 * crand) * (0.45 + 0.55 * crk) * (0.85 + 0.15 * dome) * (0.85 + 0.25 * thick)
     rgb = np.clip(base[None] * tone[:, None], 0, 1)
-    # emission: the active growth rim of each colony and luminous dots in a few areolae (fruiting bodies)
-    rim = np.where(inside, np.exp(-(col / 0.07) ** 2), 0.0) * crk
-    dots = (rng.random(na)[cell] < 0.035) & (d[:, 0] < 0.28 * csize) & inside
-    glow = 0.55 * rim + 1.0 * dots
+    # emission: a luminous network in the cracks of the thick crust and a few glowing areolae (fruiting bodies)
+    dots = (rng.random(na)[cell] < 0.015) & (d[:, 0] < 0.30 * csize)
+    glow = 0.30 * (1 - crk) * smoothstep(0.35, 0.95, thick) + 1.0 * dots * thick
     em = np.clip(glow[:, None] * np.array([0.25, 0.95, 0.80])[None], 0, 1)
+    inside = dens > 0.5
     # height -> normal
-    hgt = (np.where(inside, 0.4 + 0.6 * dome * crk + 0.3 * smoothstep(0, 0.3, col), 0.0)).reshape(res, res)
+    hgt = (0.6 * dome * crk + 0.8 * thick).reshape(res, res)
     gx = (np.roll(hgt, -1, 1) - np.roll(hgt, 1, 1)) * 0.5
     gy = (np.roll(hgt, -1, 0) - np.roll(hgt, 1, 0)) * 0.5
     n = vl.norm(np.stack([-gx * 2.5, gy * 2.5, np.ones_like(gx)], -1))
@@ -207,20 +196,20 @@ def growth_field(P, Nrm, ao, seed=3, amount=1.0):
     kept off the screen rectangle and the floor line."""
     n1 = plane_noise(seed, 9, 0.8, 2.2)(P)
     n2 = plane_noise(seed + 1, 9, 3.0, 7.0)(P)
-    g = 0.42 + 0.55 * n1 + 0.22 * n2 + 0.35 * (0.55 - ao) + 0.08 * (-Nrm[:, 1])
-    g = g + (amount - 1.0) * 0.5
+    raw = 0.55 * n1 + 0.22 * n2 + 0.35 * (0.55 - ao) + 0.08 * (-Nrm[:, 1])
     scr = (np.abs(P[:, 0]) < 2.7) & (P[:, 1] > 0.2) & (P[:, 1] < 3.5) & (P[:, 2] < -5.2)
-    g = np.where(scr, g - 1.2, g)
-    g = g * smoothstep(0.08, 0.4, P[:, 1])
-    return np.clip(g * 1.25, 0, 1.15)
+    raw = np.where(scr | (P[:, 1] < 0.12), raw - 5.0, raw)
+    # `amount` = fraction of the rock (by vertex) that is inside a colony area at full growth; the rest falls off over ~0.25 of raw
+    thr = np.percentile(raw, 100 * (1 - amount))
+    return np.clip(0.78 + (raw - thr) * 1.6, 0, 1.1)
 
 
-def lichen_overlay(rock, ao_img, amount=1.0, tile_m=0.5, lift=0.006):
+def lichen_overlay(rock, ao_img, amount=1.0, tile_m=1.0, lift=0.006):
     P, N, UV, F = rock["pos"].astype(np.float64), vl.norm(rock["nrm"].astype(np.float64)), rock["uv"], rock["idx"]
     res = ao_img.shape[0]
     ao = ao_img[np.clip((UV[:, 1] * res).astype(int), 0, res - 1), np.clip((UV[:, 0] * res).astype(int), 0, res - 1), 0] / 255.0
     g = growth_field(P, N, ao, amount=amount)
-    keep = g[F].max(1) > 0.38
+    keep = g[F].max(1) > 0.48
     Fk = F[keep]
     tri = P[Fk]
     fn = vl.norm(np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]))
@@ -256,6 +245,8 @@ def main():
     ap.add_argument("--res", type=int, default=4096)
     ap.add_argument("--energy", type=float, default=14.0)
     ap.add_argument("--no-plants", action="store_true")
+    ap.add_argument("--no-lichen", action="store_true")
+    ap.add_argument("--no-fracture", action="store_true", help="the R3 rock as it was (for before/after)")
     a = ap.parse_args()
     global TEXEL_AREA
     t0 = time.time()
@@ -282,7 +273,11 @@ def main():
     print(f"rock {len(F)} tris {area:.0f} m2, {len(TP)} texels at {res}: {np.sqrt(TEXEL_AREA) * 1000:.1f} mm/texel ({time.time() - t0:.0f}s)")
     wb = backing_weight(TP)
     print(f"backing texels: {(wb > 0.5).mean() * 100:.1f}% of rock area ({time.time() - t0:.0f}s)")
-    alb, nrm, orm, jt = fracture_atlas(alb, nrm, orm, TP, TN, wb, ys, xs, busy=1.25 if D == "C" else 1.0)
+    if a.no_fracture:
+        wb = wb * 0
+        jt = None
+    else:
+        alb, nrm, orm, jt = fracture_atlas(alb, nrm, orm, TP, TN, wb, ys, xs, busy=1.25 if D == "C" else 1.0)
     print(f"fracture done ({time.time() - t0:.0f}s)")
     emis = np.zeros((res, res, 3), np.float32)
     # ---- plants
@@ -292,18 +287,20 @@ def main():
     stats = {"direction": D, "rock_tris": int(len(F)), "rock_m2": round(area, 1), "rock_mm_per_texel": round(float(np.sqrt(TEXEL_AREA) * 1000), 2),
              "backing_pct": round(float((wb > 0.5).mean() * 100), 1)}
     ao_img = orm
-    amount = 0.75 if D == "C" else 1.0
+    amount = 0.25 if D == "C" else 0.45
     lo = lichen_overlay(rock, ao_img, amount=amount)
     la, le, ln, lcov = lichen_tile()
-    parts.append(dict(name="Lichen", pos=lo["pos"], nrm=lo["nrm"], uv=lo["uv"], tan=lo["tan"], col=lo["col"], idx=lo["idx"],
+    if not a.no_lichen:
+      parts.append(dict(name="Lichen", pos=lo["pos"], nrm=lo["nrm"], uv=lo["uv"], tan=lo["tan"], col=lo["col"], idx=lo["idx"],
                       tex=dict(albedo=la, emis=le, normal=ln), alpha=0.5, rough=0.85, emis_factor=(0.9, 0.9, 0.9), double=False))
     stats["lichen_tris"] = int(len(lo["idx"]))
-    stats["lichen_tile"] = "1024 px over 0.5 m (0.49 mm/texel), colony fill %.2f" % lcov
+    stats["lichen_tile"] = "2048 px over 1.0 m (0.49 mm/texel), crust fill at full growth %.2f" % lcov
     # lichen emitters for the halo: sample vertices weighted by growth
     rng = np.random.default_rng(4)
     gv = lo["col"][:, 3]
     sel = np.nonzero((gv > 0.6) & (rng.random(len(gv)) < 0.25))[0]
-    emit = [lo["pos"][sel], lo["nrm"][sel], np.tile(np.array([0.10, 0.45, 0.38]), (len(sel), 1)) * gv[sel, None]]
+    if not a.no_lichen:
+        emit = [lo["pos"][sel], lo["nrm"][sel], np.tile(np.array([0.10, 0.45, 0.38]), (len(sel), 1)) * gv[sel, None]]
     if not a.no_plants:
         sec = dict(pos=P.astype(np.float32), nrm=Nv.astype(np.float32), uv=UV.astype(np.float32), idx=F)
         surf = vl.Surface(sec, orm, spacing=0.03)
@@ -335,6 +332,8 @@ def main():
     # ---- glow on the rock: bake at 2048 (low frequency) and upsample
     sec = dict(pos=P, nrm=Nv, uv=UV, idx=F)
     small = {k: np.asarray(Image.fromarray(v).resize((2048, 2048), Image.BILINEAR)) for k, v in (("alb", alb), ("nrm", nrm), ("orm", orm))}
+    if len(emit[0]) == 0:
+        emit = [np.array([[0, -10.0, 0]]), np.array([[0, 1.0, 0]]), np.zeros((1, 3))]
     e, m2 = vl.bake_light(sec, emit, tex=small, res=2048, R=0.22)
     e = vl.tonemap_bake(e, m2, peak=0.22 if D != "A" else 0.28, gain=1.0)
     emis = np.asarray(Image.fromarray((np.clip(e, 0, 1) ** (1 / 2.2) * 255 + 0.5).astype(np.uint8)).resize((res, res), Image.BILINEAR)).astype(np.float32) / 255.0
@@ -395,11 +394,12 @@ def main():
             c8 = np.clip(np.asarray(p["col"]) * 255 + 0.5, 0, 255).astype(np.uint8)
             g.meshes[mi]["primitives"][0]["attributes"]["COLOR_0"] = g._acc(c8, 5121, "VEC4", 34962, norm=True)
         g.root.append(g.node(p["name"], mesh=mi))
-    path = out / f"theater_r2_{D}.glb"
+    tag = D + ("-nofrac" if a.no_fracture else "") + ("-bare" if a.no_lichen and a.no_plants else "")
+    path = out / f"theater_r2_{tag}.glb"
     total = g.write(path, f"TheaterR2{D}")
     stats.update(glb_mb=round(total / 2 ** 20, 1), seconds=round(time.time() - t0, 1),
                  total_tris=int(len(F) + sum(len(np.asarray(p["idx"])) for p in parts)))
-    (out / f"theater_r2_{D}.json").write_text(json.dumps(stats, indent=1))
+    (out / f"theater_r2_{tag}.json").write_text(json.dumps(stats, indent=1))
     print(json.dumps(stats))
 
 
