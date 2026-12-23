@@ -1,4 +1,5 @@
 extends Node3D
+const TestHook := preload("res://avatar/test_hook.gd")
 ## Draws every other member at the pose they publish. Owns its own `member/*/pose`
 ## subscription, so it survives scene hot reloads and works the same whoever started
 ## the daemon. An avatar is hidden when its pose stops arriving (STALE_S), when the
@@ -35,20 +36,20 @@ var body_old := 0 # reordered/duplicate
 var body_off := 0 # arrived while this client was not drawing (should stay 0: senders skip us)
 var body_unknown := 0 # from a member with no avatar yet
 var body_lost_sim := 0 # dropped by the test-only loss simulation
-var fault_no_flag := OS.get_environment("PRIM_FAULT") == "no-flag"
+var fault_no_flag := TestHook.get_hook("PRIM_FAULT") == "no-flag"
 var loss := 0.0 # PRIM_AVATAR_LOSS: test-only receive-side loss probability
 var _rng := RandomNumberGenerator.new()
 var body_log_path := "" # test hook: one JSON line per frame, per remote avatar (what is displayed)
 var _flag_sent := -1 # what the daemon last showed us for our own flag record (-1 unknown)
-var fault_flag_lost := OS.get_environment("PRIM_FAULT") in ["flag-lost", "flag-lost-noretry"]
-var fault_no_retry := OS.get_environment("PRIM_FAULT") == "flag-lost-noretry" # what the old code did: no retry
+var fault_flag_lost := TestHook.get_hook("PRIM_FAULT") in ["flag-lost", "flag-lost-noretry"]
+var fault_no_retry := TestHook.get_hook("PRIM_FAULT") == "flag-lost-noretry" # what the old code did: no retry
 var _flag_lost_done := false
 const FLAG_BACKOFF_MIN := 1.0
 const FLAG_BACKOFF_MAX := 30.0
 var _flag_backoff := FLAG_BACKOFF_MIN # seconds between retries while the daemon has not shown our flag
 var flag_attempts := 0 # writes attempted (a test reads it)
 var flag_reject := false # test knob: refuse every write
-var fault_flag_cache := OS.get_environment("PRIM_FAULT") == "flag-cache"
+var fault_flag_cache := TestHook.get_hook("PRIM_FAULT") == "flag-cache"
 var _last_me := ""
 
 
@@ -62,8 +63,8 @@ func setup(c: PrimClient, me_callable: Callable, name_callable: Callable) -> voi
 	client.register_channel(Wire.CHANNEL)
 	client.datagram_received.connect(_on_datagram)
 	_add_floor()
-	loss = OS.get_environment("PRIM_AVATAR_LOSS").to_float() if OS.get_environment("PRIM_AVATAR_LOSS") != "" else 0.0
-	_rng.seed = OS.get_environment("PRIM_AVATAR_LOSS_SEED").to_int() if OS.get_environment("PRIM_AVATAR_LOSS_SEED") != "" else 1
+	loss = TestHook.get_hook("PRIM_AVATAR_LOSS").to_float() if TestHook.get_hook("PRIM_AVATAR_LOSS") != "" else 0.0
+	_rng.seed = TestHook.get_hook("PRIM_AVATAR_LOSS_SEED").to_int() if TestHook.get_hook("PRIM_AVATAR_LOSS_SEED") != "" else 1
 	body_log_path = OS.get_environment("PRIM_AVATAR_BODY_LOG")
 	client.state_value.connect(_on_value)
 	client.state_removed.connect(_on_removed)

@@ -65,10 +65,6 @@ fn descendants(root: u32) -> Vec<u32> {
     out
 }
 
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
-}
-
 /// Make `cmd`'s child die with this test process, even when the runner is killed and no destructor
 /// runs (a timeout, a SIGKILL): a parent-death SIGKILL, with a re-check that the parent is still
 /// the one that started it (it may have died before the signal was armed). `Drop` below still
@@ -339,14 +335,14 @@ impl Rig {
         let session = cmd.spawn().unwrap();
         let rig = Rig { dir, sock, session };
         wait_for(15, "the session answers", || rig.client().status().ok());
-        let port = free_port();
         let st = rig
             .client()
             .call(&SessionRequest::Create {
                 name: "tray".into(),
                 args: vec![
                     "--relay=none".into(),
-                    format!("--bind=127.0.0.1:{port}"),
+                    // Port 0: the daemon picks its own UDP port (nothing here needs it; no pick-then-rebind race).
+                    "--bind=127.0.0.1:0".into(),
                     format!("--state-dir={}", rig.dir.path().join("room-state").display()),
                 ],
             })

@@ -1,4 +1,5 @@
 extends Node3D
+const TestHook := preload("res://avatar/test_hook.gd")
 ## One Alicia, in one of two ways of being posed:
 ##
 ##  IK        the sender's mode, and a receiver's fallback while no solved body is arriving: head and
@@ -91,9 +92,9 @@ var reset_pending := false
 var last_head := Transform3D.IDENTITY
 var resets := 0
 var tracked_mask := 0
-var fault_hand_roll := OS.get_environment("PRIM_FAULT") == "hand-roll" # oracle fault: palms rolled 180 degrees
-var fault_ik_off := OS.get_environment("PRIM_FAULT") == "ik-off" # oracle fault: the body never follows the targets
-var fault_head_visible := OS.get_environment("PRIM_FAULT") == "head-visible" # oracle fault: own head drawn in first person
+var fault_hand_roll := TestHook.get_hook("PRIM_FAULT") == "hand-roll" # oracle fault: palms rolled 180 degrees
+var fault_ik_off := TestHook.get_hook("PRIM_FAULT") == "ik-off" # oracle fault: the body never follows the targets
+var fault_head_visible := TestHook.get_hook("PRIM_FAULT") == "head-visible" # oracle fault: own head drawn in first person
 var mirror_lr := false # oracle fault (PRIM_FAULT=mirror-lr): apply left bones to right ones
 var _cache_l: Array[Transform3D] = [] # bone poses as the modifiers left them (see _cache_poses)
 var _cache_g: Array[Transform3D] = []
@@ -236,7 +237,7 @@ func _build_ik(head_rest: Transform3D) -> void:
 		_add_limb(i, true)
 	finger_mod = FingerMod.new()
 	finger_mod.gain = CURL_GAIN
-	finger_mod.flip_fault = OS.get_environment("PRIM_FAULT") == "curl-flip"
+	finger_mod.flip_fault = TestHook.get_hook("PRIM_FAULT") == "curl-flip"
 	for h in 2:
 		var per_hand := []
 		for f in 5:

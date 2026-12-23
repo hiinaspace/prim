@@ -40,8 +40,8 @@ var seq := 0
 var sent := 0 # datagrams handed to the daemon
 var sent_to := {} # member key -> count
 var log_path := "" # test hook: one JSON line per datagram sent (the snapshot it carried)
-var fault_bone_order := OS.get_environment("PRIM_FAULT") == "bone-order"
-var fault_swap_hands := OS.get_environment("PRIM_FAULT") == "swap-hands"
+var fault_bone_order := TestHook.get_hook("PRIM_FAULT") == "bone-order"
+var fault_swap_hands := TestHook.get_hook("PRIM_FAULT") == "swap-hands"
 var _acc := 0.0
 signal fit_changed # the body, the world scale or the arm scale changed
 var scale_recalcs := 0 # how many times the world scale and arm fit were worked out (they are only when an input changes; the oracle counts)

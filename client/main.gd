@@ -1,4 +1,5 @@
 extends Node3D
+const TestHook := preload("res://avatar/test_hook.gd")
 ## Loop room shell: owns the daemon connection (PrimClient), the shared room model, hot
 ## reload of res://room/*, VR/desktop view setup, and the --verify oracles.
 ##
@@ -201,7 +202,7 @@ func _ready() -> void:
 	listener_sender = preload("res://avatar/listener_sender.gd").new()
 	add_child(listener_sender)
 	listener_sender.setup(self, _rt_socket_path(sock))
-	if OS.get_environment("PRIM_FAULT") == "stale":
+	if TestHook.get_hook("PRIM_FAULT") == "stale":
 		avatars.stale_s = 0.05 # the fault: avatars expire faster than poses arrive
 	if args.has("pose-test"):
 		var pt = preload("res://avatar/pose_test.gd").new()
@@ -594,7 +595,7 @@ func _verify() -> void:
 	if _verify_started:
 		return
 	_verify_started = true
-	var fault := OS.get_environment("PRIM_FAULT")
+	var fault := TestHook.get_hook("PRIM_FAULT")
 	if OS.get_environment("XRPROBE_OUT") != "" or xr_active:
 		xrprobe = XRProbe.new()
 		add_child(xrprobe)
@@ -666,7 +667,7 @@ func _finish() -> void:
 	if args.has("report"):
 		var f := FileAccess.open(args["report"], FileAccess.WRITE)
 		f.store_string(JSON.stringify({"checks": _checks, "failures": failures,
-			"xr": xr_active, "fault": OS.get_environment("PRIM_FAULT"),
+			"xr": xr_active, "fault": TestHook.get_hook("PRIM_FAULT"),
 			"members": model.members.size(), "reloads": model.reloads}, "  "))
 		f.close()
 	if xrprobe:

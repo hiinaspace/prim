@@ -29,7 +29,7 @@ reloadable = false
 
 [libraries]
 linux.x86_64.single.debug = "./linux/libmpv_zero.linux.template_debug.x86_64.so"
-linux.x86_64.single.release = "./linux/libmpv_zero.linux.template_release.x86_64.so"
+linux.x86_64.single.release = "./linux/libmpv_zero.linux.template_debug.x86_64.so"
 """
 
 

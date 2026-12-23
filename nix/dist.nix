@@ -1,7 +1,10 @@
 # Distribution outputs of the flake: the pieces of an installable Linux package as separate
 # derivations, so that a change touches only the pieces whose inputs it touches.
 #
-#   godot-prim   the patched Godot engine (build-support/godot)           inputs: patches only
+#   godot-prim   the patched Godot editor engine (build-support/godot)    inputs: patches only
+#                (dev build: exports the pack in `content`, runs the tests; not shipped)
+#   godot-prim-runtime  the shipped engine: the same patches, built as    inputs: patches, sdk, nothing else
+#                template_release with Godot's SDK (nix/engine-portable.nix); no editor, no debug hooks
 #   video        libmpv-zero extension + mpv                              inputs: dependencies/godot-libmpv-zero
 #   prim-native  libprim_native.so (the GDExtension)                      inputs: Rust sources
 #   prim         the `prim` multi-call binary                             inputs: Rust sources
@@ -31,6 +34,13 @@ let
   glibcLibs = "libc.so.6,libm.so.6,libdl.so.2,libpthread.so.0,librt.so.1,ld-linux-x86-64.so.2";
   engineLibs = glibcLibs;
   hostLibs = "${glibcLibs},libasound.so.2";
+  # The video runtime's own floor: Ubuntu 24.04, glibc 2.39 (tools/package-prim.py FLOOR; the oldest host it is
+  # tested on). It is built with the shipping nixpkgs' newer glibc, so what is held to the floor is the finished
+  # tree: version needs, and the names of the symbols the packer lowered (tools/data/glibc-2.39-symbols.txt).
+  # Host libraries it expects besides the glibc family: the Vulkan loader (libmpv, libplacebo, libavcodec), libdrm
+  # (libavutil, libva-drm) and fontconfig (libass).
+  videoFloor = "2.39";
+  videoHostLibs = "libvulkan.so.1,libdrm.so.2,libfontconfig.so.1";
   # The engine's other shipped property, used by the standalone gate and by package-portable on the packaged
   # binary: no exported libstdc++/cxxabi symbol (they would interpose on the host libstdc++).
   # The check reads the dynamic symbols with the same fail-closed reader as the floor gate (not nm: an empty nm
@@ -69,20 +79,39 @@ let
       --expect hello-c --expect hello-cxx | tee $out/report.txt
   '';
 
-  # ---- the portable engine (nix/engine-portable.nix) and its gate: the editor binary asks the
+  # ---- the portable engine (nix/engine-portable.nix) and its gate: the runtime binary asks the
   # host for glibc 2.34 at most, depends on the glibc family only (every other library is dlopen'd),
   # carries no libstdc++ version tags and exports no libstdc++ symbol (the prebuilt Steam Audio library
   # loads the host's libstdc++.so.6, and a static copy exporting the same names would interpose on it).
-  godot-prim-portable = import ./engine-portable.nix { inherit pkgs; sdk = godot-sdk; };
-  # Same engine without link-time optimisation: a quick way (minutes, little memory) to see that the
+  # The shipped engine is the template_release build: package-prim.py copies it as engine/prim-engine. The
+  # editor is not in the package; the pack export (`content`) and the tests use `godot-prim` below.
+  godot-prim-runtime = import ./engine-portable.nix { inherit pkgs; sdk = godot-sdk; target = "template_release"; };
+  # The same SDK build as an editor: not shipped, for checking the editor against the same toolchain.
+  godot-prim-portable = import ./engine-portable.nix { inherit pkgs; sdk = godot-sdk; target = "editor"; };
+  # Same engines without link-time optimisation: a quick way (minutes, little memory) to see that the
   # SDK toolchain and the flags work, for iterating on a build host. Not shipped.
-  godot-prim-portable-nolto = import ./engine-portable.nix { inherit pkgs; sdk = godot-sdk; extraFlags = [ "lto=none" ]; };
-  engine-floor-check = pkgs.runCommand "godot-prim-portable-floor-check" { nativeBuildInputs = [ pkgs.python3 ]; } ''
+  godot-prim-runtime-nolto = import ./engine-portable.nix { inherit pkgs; sdk = godot-sdk; target = "template_release"; extraFlags = [ "lto=none" ]; };
+  godot-prim-portable-nolto = import ./engine-portable.nix { inherit pkgs; sdk = godot-sdk; target = "editor"; extraFlags = [ "lto=none" ]; };
+  # A smaller runtime (SZ1's build profile and module list): the classes the client never mentions and the modules
+  # it does not use are left out. Built in round G1: 61.5 MB against 72.9 MB, but it does NOT boot: libprim_native
+  # (godot-rust) binds methods of classes the profile removed ("Failed to load class method AnimatableBody2D::
+  # set_sync_to_physics"), the GDExtension does not load and main.gd fails to parse. Kept as a separate, unshipped
+  # output for the day the Rust bindings are pruned to the same class list.
+  trimProfile = pkgs.writeText "godot-trim-build-profile.json" (builtins.toJSON {
+    type = "feature_profile";
+    disabled_classes = builtins.fromJSON (builtins.readFile ./godot-trim-classes.json);
+  });
+  trimModules = map (m: "module_${m}_enabled=no") [ "csg" "enet" "gridmap" "interactive_music" "jsonrpc" "mobile_vr" "multiplayer"
+    "navigation_2d" "navigation_3d" "upnp" "visual_shader" "webrtc" "websocket" "webxr" "theora" "camera" "godot_physics_2d"
+    "ogg" "vorbis" "mp3" ];
+  godot-prim-runtime-trim = (import ./engine-portable.nix { inherit pkgs; sdk = godot-sdk; target = "template_release";
+    extraFlags = [ "build_profile=${trimProfile}" ] ++ trimModules; }).overrideAttrs (old: { pname = "godot-prim-runtime-trim"; });
+  engine-floor-check = pkgs.runCommand "godot-prim-runtime-floor-check" { nativeBuildInputs = [ pkgs.python3 ]; } ''
     mkdir -p tree $out
-    cp ${godot-prim-portable}/libexec/${godot-prim-portable.binary} tree/
+    cp ${godot-prim-runtime}/libexec/${godot-prim-runtime.binary} tree/
     python3 -I ${floorSrc}/tools/check-glibc-floor.py tree --floor ${glibcFloor} --glibcxx-floor 0 --cxxabi-floor 0 \
-      --allow-needed ${engineLibs} --expect ${godot-prim-portable.binary} | tee $out/report.txt
-    ${engineExportCheck "tree/${godot-prim-portable.binary}" "$out/report.txt"}
+      --allow-needed ${engineLibs} --expect ${godot-prim-runtime.binary} | tee $out/report.txt
+    ${engineExportCheck "tree/${godot-prim-runtime.binary}" "$out/report.txt"}
   '';
 
   # ---- sources
@@ -120,7 +149,7 @@ let
   toolsSrc = fs.toSource {
     root = ./..;
     fileset = fs.unions [
-      ../tools/package-prim.py ../tools/client_pack.py ../tools/stage-video.py
+      ../tools/package-prim.py ../tools/client_pack.py ../tools/stage-video.py ../tools/data/glibc-2.39-symbols.txt
       ../tools/version_marker.py ../tools/check-no-nix.py ../tools/compat/prim-compat.c
       ../UNLICENSE ../LICENSES.md ../docs/LICENSING_PLAN.md
       ../native/viseme-model/LICENSE ../native/viseme-model/NOTICE.md ../native/viseme-model/THIRD_PARTY_NOTICES.md
@@ -131,7 +160,7 @@ let
   };
   # The last step (pack, revision, check-no-nix) has its own tools: editing them leaves `binaries` alone.
   floorSrc = fs.toSource { root = ./..; fileset = ../tools/check-glibc-floor.py; };
-  portableFloorSrc = fs.toSource { root = ./..; fileset = fs.unions [ ../tools/check-glibc-floor.py ../tools/check-portable-package.py ]; };
+  portableFloorSrc = fs.toSource { root = ./..; fileset = fs.unions [ ../tools/check-glibc-floor.py ../tools/check-portable-package.py ../tools/data/glibc-2.39-symbols.txt ../tools/data/ubuntu-24.04-host-symbols.txt ]; };
   stampSrc = fs.toSource { root = ./..; fileset = ../tools/package-stamp.py; };
   finishSrc = fs.toSource { root = ./..; fileset = fs.unions [ ../tools/package-finish.py ../tools/check-no-nix.py ]; };
 
@@ -189,6 +218,8 @@ let
       buildInputs = with p; [ opus openssl alsa-lib ];
       LIBCLANG_PATH = "${p.libclang.lib}/lib";
       cargoExtraArgs = "--locked";
+      # opus-sys links this static libopus instead of running CMake on the vendored copy (zigCommon inherits it).
+      OPUS_PREBUILT_DIR = "${p.opus}/lib";
       # (postUnpack: the one hook every phase sequence runs, the dependency-only build included)
       postUnpack = ''
         export RUSTFLAGS="$RUSTFLAGS --remap-path-prefix=$NIX_BUILD_TOP=/build"
@@ -295,7 +326,7 @@ let
     '';
   };
 
-  release = { version ? "0.4.0-dev", sourceRev ? (self.rev or self.dirtyRev or "dirty"), shipPkgs ? pkgs, shipMpvPkgs ? mpvPkgs, portableEngine ? godot-prim-portable }: rec {
+  release = { version ? "0.4.0-dev", sourceRev ? (self.rev or self.dirtyRev or "dirty"), shipPkgs ? pkgs, shipMpvPkgs ? mpvPkgs, portableEngine ? godot-prim-runtime }: rec {
     dev = pieces { p = pkgs; mpv = mpvPkgs; inherit version; };
     ship = pieces { p = shipPkgs; mpv = shipMpvPkgs; inherit version; };
     inherit (dev) godot-prim video prim-native prim;
@@ -329,7 +360,7 @@ let
       mkdir rel
       ln -s ${ship.portable-prim}/bin/prim rel/prim
       ln -s ${ship.portable-prim-native}/lib/libprim_native.so rel/libprim_native.so
-      python3 -I ${toolsSrc}/tools/package-prim.py --layer binaries --release rel --engine ${portableEngine} --portable-engine \
+      python3 -I ${toolsSrc}/tools/package-prim.py --layer binaries --release rel --engine ${portableEngine} --engine-binary ${portableEngine.binary} --portable-engine \
         --compat-lib ${ship.compat}/lib/libprim-compat.so \
         --mpv ${ship.video}/mpv --video-ext ${ship.video}/bin --version ${version} --out "$TMPDIR/tree"
       cp -r "$TMPDIR/tree" $out
@@ -337,13 +368,15 @@ let
     # The floor is checked on what ships: the Rust binaries and the engine as they sit in the finished package
     # (after the interpreter and RUNPATH were rewritten), so a package cannot exist without having passed, and
     # a `portableEngine` override is checked in place of the default. The video runtime in the same tree is held
-    # to its own floor in a later round, which is why only these three files are in scope.
+    # to its own floor (videoFloor), and every ELF file in the package must be covered by one of the runs.
     package-portable = pkgs.runCommand "prim-linux-portable-${version}" {
       nativeBuildInputs = with pkgs; [ python3 binutils patchelf glibc.bin ];
     } ''
       python3 -I -c 'from compression import zstd'
       python3 -I ${finishSrc}/tools/package-finish.py ${binaries-portable} $out --pck ${content}/prim.pck
-      python3 -I ${portableFloorSrc}/tools/check-portable-package.py $out --floor ${glibcFloor} --host-libs ${hostLibs} --engine-libs ${engineLibs}  # floor, host libraries and engine exports, on the finished tree
+      python3 -I ${portableFloorSrc}/tools/check-portable-package.py $out --floor ${glibcFloor} --host-libs ${hostLibs} --engine-libs ${engineLibs} \
+        --video-floor ${videoFloor} --video-host-libs ${videoHostLibs} --glibc-symbols ${portableFloorSrc}/tools/data/glibc-2.39-symbols.txt \
+        --host-symbols ${portableFloorSrc}/tools/data/ubuntu-24.04-host-symbols.txt  # floor, host libraries and engine exports, on the finished tree; the video runtime to its own floor
     '';
 
     # check-no-nix must be able to decode every packed member: this python has compression.zstd.
@@ -362,7 +395,7 @@ let
   default = release { };
 in {
   packages.${system} = {
-    inherit godot-sdk sdk-hello-check godot-prim-portable godot-prim-portable-nolto engine-floor-check;
+    inherit godot-sdk sdk-hello-check godot-prim-runtime godot-prim-runtime-trim godot-prim-runtime-nolto godot-prim-portable godot-prim-portable-nolto engine-floor-check;
     inherit (default) binaries-portable package-portable;
     inherit (default) godot-prim video prim prim-native content binaries package package-stamped portable-prim portable-prim-native portable-floor-check;
   };

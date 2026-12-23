@@ -567,7 +567,8 @@ func _run() -> void:
 	# ---- the test-hook gate is the native library, not the engine build
 	_check("the native library exposes is_debug_build (wiring)", ClassDB.class_exists("PrimRt") and (ClassDB.instantiate("PrimRt") as Object).has_method("is_debug_build"))
 	var nat: bool = (ClassDB.instantiate("PrimRt") as Object).call("is_debug_build") if ClassDB.class_exists("PrimRt") else false
-	_check("TestHook follows the native answer", TestHook.native_debug() == nat and (TestHook.get_hook("PATH") != "") == nat, {"native": nat})
+	var want: bool = nat and OS.is_debug_build() # both gates: the engine build and the native library
+	_check("TestHook follows the engine and the native answer", TestHook.native_debug() == want and (TestHook.get_hook("PATH") != "") == want, {"native": nat, "engine_debug": OS.is_debug_build()})
 
 	# ---- switches are inert outside a debug build
 	_check("a test switch reads as empty when the build is not a debug build", TestHook.get_hook("PATH", false) == "")

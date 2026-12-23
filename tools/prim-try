@@ -42,6 +42,15 @@ The OpenXR runtime is the desktop session's (systemctl --user show-environment),
 shell inherited a different XR_RUNTIME_JSON from before a runtime switch; PRIM_TRY_XR_RUNTIME_JSON=PATH
 overrides. Desktop clients start with `--xr-mode off`, so they never open a session on the headset.
 
+The engine (a nix store path the bundle names) changes rarely. When this machine lacks it, prim-try
+first asks nix for it (`nix-store --realise`, no signature bypass), then builds it from the bundle's
+tree: on a terminal by itself, after one line saying how long it takes (about 9 minutes), through
+`local-job` when that exists (otherwise at nice 19, half the cores), one build at a time per machine,
+a progress line every 30 s, the log under ~/.cache/prim-try/logs. Not on a terminal, and not with
+--check, it only prints the command: add --build-engine to opt in; --no-build-engine or
+PRIM_TRY_BUILD_ENGINE=0 never builds. `prim-try REF --engine-status` says what a ref needs and
+whether this machine has it.
+
 Needs on PATH: gh (logged in, with access to the CI mirror) and nix (for the engine's
 store path). Bundles are kept under ~/.cache/prim-try (newest 5; --keep N).
 
@@ -60,6 +69,7 @@ docs/PRIM_TRY.md.
 from __future__ import annotations
 
 import argparse
+import fcntl
 import hashlib
 import http.client
 import json
@@ -67,6 +77,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import struct
 import subprocess
 import sys
@@ -342,6 +353,246 @@ def gc_root(name: str, store_path: str) -> None:
         say(f"could not register a GC root for {store_path} (continuing): {p.stderr.strip()[:200]}")
 
 
+# ---- the engine: found, fetched by nix, or built here -----------------------------------------
+# The engine is a nix store path the bundle's manifest names. It changes rarely (when an engine
+# patch lands); each change costs each machine one build, which prim-try now does by itself.
+
+ENGINE_LOCKS = CACHE / "locks"
+ENGINE_LOGS = CACHE / "logs"
+ENGINE_TIMES = CACHE / "engine-builds.json"
+# Measured: 9 min 17 s with 8 build jobs on a build host. Used only until a build here is recorded.
+ENGINE_SECONDS_AT_8_JOBS = 557
+# "auto": build on a terminal, refuse otherwise. "yes": --build-engine / PRIM_TRY_BUILD_ENGINE=1.
+# "no": --no-build-engine / PRIM_TRY_BUILD_ENGINE=0. --check without --build-engine never builds.
+ENGINE_POLICY = {"mode": "auto", "check": False}
+
+
+def fmt_secs(secs: float) -> str:
+    secs = int(secs)
+    return f"{secs // 3600}h{secs % 3600 // 60:02d}m" if secs >= 3600 else f"{secs // 60}m{secs % 60:02d}s"
+
+
+def on_battery() -> bool:
+    for f in Path("/sys/class/power_supply").glob("*/status"):
+        try:
+            if f.read_text().strip() == "Discharging" and (f.parent / "type").read_text().strip() == "Battery":
+                return True
+        except OSError:
+            pass
+    return False
+
+
+def engine_jobs() -> int:
+    """Half the cores (two on battery): what local-job admits next to someone using the machine."""
+    env = os.environ.get("PRIM_TRY_ENGINE_CPUS")
+    if env and env.isdigit() and int(env) > 0:
+        return int(env)
+    n = max(1, (os.cpu_count() or 2) // 2)
+    return min(n, 2) if on_battery() else n
+
+
+def engine_estimate(jobs: int) -> tuple[float, str]:
+    """(seconds, where the number comes from): the last build recorded here, else the table."""
+    try:
+        last = json.loads(ENGINE_TIMES.read_text()).get("last")
+        if last and last["seconds"] > 0:
+            return last["seconds"] * max(last.get("cpus", jobs), 1) / jobs, "the last build here"
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return ENGINE_SECONDS_AT_8_JOBS * 8 / jobs, "a build host's time"
+
+
+def record_engine_build(store: str, seconds: float, jobs: int) -> None:
+    try:
+        data = json.loads(ENGINE_TIMES.read_text())
+    except (OSError, ValueError):
+        data = {}
+    entry = {"seconds": round(seconds, 2), "cpus": jobs, "finished": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+    data[Path(store).name] = entry
+    data["last"] = entry
+    try:
+        ENGINE_TIMES.parent.mkdir(parents=True, exist_ok=True)
+        tmp = ENGINE_TIMES.with_name(ENGINE_TIMES.name + f".{os.getpid()}")
+        tmp.write_text(json.dumps(data, indent=1))
+        os.replace(tmp, ENGINE_TIMES)
+    except OSError as e:
+        say(f"could not record the build time (continuing): {e}")
+
+
+def engine_build_allowed() -> bool:
+    mode = ENGINE_POLICY["mode"]
+    if mode != "auto":
+        return mode == "yes"
+    if ENGINE_POLICY["check"]:
+        return False
+    return sys.stdin.isatty()
+
+
+def tail_of(path: Path, n: int = 20) -> str:
+    try:
+        return "\n".join("    " + l for l in path.read_text(errors="replace").splitlines()[-n:])
+    except OSError:
+        return "    (no log)"
+
+
+def realise_engine(store: str) -> bool:
+    """The cheap routes: nix-store --realise works where a substituter or a trusted copy has the path.
+    Never a signature bypass."""
+    p = subprocess.run(["nix-store", "--realise", store], text=True, capture_output=True)
+    return p.returncode == 0 and (Path(store) / "bin/godot").exists()
+
+
+class _Stop(BaseException):
+    pass
+
+
+def _stop_group(proc: subprocess.Popen) -> None:
+    """Stop the build's whole process group politely, then firmly. Nix leaves no half-built output."""
+    for sig, wait in ((signal.SIGINT, 20), (signal.SIGTERM, 10), (signal.SIGKILL, 5)):
+        try:
+            os.killpg(proc.pid, sig)
+        except ProcessLookupError:
+            return
+        try:
+            proc.wait(timeout=wait)
+            return
+        except subprocess.TimeoutExpired:
+            continue
+
+
+def build_engine(build: Path, store: str, exe: Path) -> Path:
+    script = build / "tools/build-godot.sh"
+    if not script.exists() or not (build / "build-support/godot/engine.nix").exists():
+        die(f"this build wants the engine at {store}, which is not on this machine, and the bundle has no "
+            f"tools/build-godot.sh to build it with.")
+    ENGINE_LOCKS.mkdir(parents=True, exist_ok=True)
+    ENGINE_LOGS.mkdir(parents=True, exist_ok=True)
+    lock = open(ENGINE_LOCKS / f"engine-{Path(store).name}.lock", "a+")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        say("another prim-try on this machine is already building this engine; waiting for it "
+            "(not starting a second build)")
+        started = time.monotonic()
+        beat = float(os.environ.get("PRIM_TRY_HEARTBEAT", "30"))
+        last = started
+        try:
+            while True:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    time.sleep(min(0.2, beat))
+                    if time.monotonic() - last >= beat:
+                        last = time.monotonic()
+                        say(f"still waiting for the other engine build ({fmt_secs(last - started)})")
+        except KeyboardInterrupt:
+            die("stopped while waiting for the other engine build.", 130)
+        if exe.exists():
+            say("the engine is there now (built by the other prim-try)")
+            return exe
+    lock.truncate(0)
+    lock.write(f"{os.getpid()}\n")
+    lock.flush()
+    if exe.exists():  # built between our check and the lock
+        return exe
+
+    jobs = engine_jobs()
+    link = build / ".local/godot"
+    # Cheap early check: does this tree's engine recipe make the path the manifest names?
+    p = subprocess.run(["nix", "eval", "--impure", "--raw", "--expr",
+                        "(import ./build-support/godot/engine.nix { }).outPath"],
+                       cwd=build, text=True, capture_output=True)
+    if p.returncode == 0 and p.stdout.strip() and p.stdout.strip() != store:
+        die(f"this bundle's engine recipe makes {p.stdout.strip()}, not the {store} its manifest names, so "
+            f"building it here would not give prim-try the engine it asks for. Not building.")
+
+    secs, source = engine_estimate(jobs)
+    log = ENGINE_LOGS / f"engine-{Path(store).name[:12]}-{time.strftime('%Y%m%d-%H%M%S')}.log"
+    for old in sorted(ENGINE_LOGS.glob("engine-*.log"))[:-5]:
+        old.unlink(missing_ok=True)
+    local_job = shutil.which("local-job")
+    how = ("through local-job, which keeps out of the way of whoever uses this machine"
+           if local_job else "at low priority")
+    say(f"the engine this build needs ({Path(store).name}) is not on this machine. Building it now {how}: "
+        f"{jobs} cores, expected about {fmt_secs(secs)} ({source}). Log: {log}. "
+        f"Ctrl-C stops it safely; nothing half-built is kept. It happens once per engine change.")
+    inner = ["env", f"JOBS={jobs}", str(script)]
+    cmd = ([local_job, "--cpus", str(jobs), "--wait", "20m", "--", *inner] if local_job
+           else ["nice", "-n", "19", *inner])
+    link.unlink(missing_ok=True)
+    started = time.monotonic()
+    beat = float(os.environ.get("PRIM_TRY_HEARTBEAT", "30"))
+    proc = None
+
+    def on_term(_sig, _frm):
+        raise _Stop()
+
+    old_term = signal.signal(signal.SIGTERM, on_term)
+    try:
+        with open(log, "wb") as lf:
+            proc = subprocess.Popen(cmd, cwd=build, stdin=subprocess.DEVNULL, stdout=lf, stderr=subprocess.STDOUT,
+                                    start_new_session=True)
+            while True:
+                try:
+                    rc = proc.wait(timeout=beat)
+                    break
+                except subprocess.TimeoutExpired:
+                    say(f"building the engine: {fmt_secs(time.monotonic() - started)} elapsed "
+                        f"(expected about {fmt_secs(secs)}), log {log}")
+    except (KeyboardInterrupt, _Stop):
+        if proc is not None:
+            say("stopping the engine build...")
+            _stop_group(proc)
+        link.unlink(missing_ok=True)
+        die("engine build stopped; nothing was kept. Run prim-try again to start it over.", 130)
+    finally:
+        signal.signal(signal.SIGTERM, old_term)
+    took = time.monotonic() - started
+    if rc == 75 and local_job:
+        die(f"not building the engine now, local-job refused (it protects this machine):\n{tail_of(log, 8)}\n"
+            f"  Try again later, or build it elsewhere. Log: {log}", 75)
+    if rc != 0:
+        die(f"the engine build failed (exit {rc}) after {fmt_secs(took)}. Last lines of {log}:\n{tail_of(log)}")
+    built = os.path.realpath(link) if link.exists() else ""
+    if built != store:
+        die(f"the engine build finished but made {built or 'nothing at .local/godot'}, not the {store} this "
+            f"bundle's manifest names (the bundle's engine recipe and its manifest disagree). Not starting it "
+            f"with a different engine. Log: {log}")
+    if not exe.exists():
+        die(f"the engine build finished but {exe} is missing. Log: {log}")
+    record_engine_build(store, took, jobs)
+    say(f"the engine is built ({fmt_secs(took)}); starting.")
+    return exe
+
+
+def engine_missing_text(build: Path, store: str) -> str:
+    sha = manifest(build).get("sha", "REF")
+    return (f"this build wants the engine at {store}, which is not on this machine.\n"
+            f"  Let prim-try build it here (about {fmt_secs(engine_estimate(engine_jobs())[0])}, politely):  "
+            f"prim-try {sha} --build-engine\n"
+            f"  or copy it from a machine that has it:  nix copy --from ssh-ng://HOST {store}\n"
+            f"  (nix refuses an unsigned path on a machine that does not trust it; then build it)\n"
+            f"  or build it by hand:  {build}/tools/build-godot.sh\n"
+            f"  or point PRIM_GODOT at another engine binary.")
+
+
+def engine_status(build: Path) -> int:
+    m = manifest(build)
+    store = m["engine"]
+    exe = Path(store) / "bin/godot"
+    print(f"{m['sha'][:12]} needs the engine {store}")
+    if os.environ.get("PRIM_GODOT") and os.access(os.environ["PRIM_GODOT"], os.X_OK):
+        print(f"  PRIM_GODOT is set ({os.environ['PRIM_GODOT']}); prim-try would use that instead")
+    if exe.exists():
+        print(f"  this machine ({os.uname().nodename}) has it")
+        return 0
+    secs, source = engine_estimate(engine_jobs())
+    print(f"  this machine ({os.uname().nodename}) does not have it; prim-try would build it (about "
+          f"{fmt_secs(secs)}, {source}).")
+    return 1
+
+
 def engine(build: Path) -> Path:
     path = os.environ.get("PRIM_GODOT")
     if path and os.access(path, os.X_OK):
@@ -349,10 +600,12 @@ def engine(build: Path) -> Path:
     store = manifest(build)["engine"]
     exe = Path(store) / "bin/godot"
     if not exe.exists():
-        die(f"this build wants the engine at {store}, which is not on this machine.\n"
-            f"  Either copy it from a machine that has it:  nix copy --from ssh-ng://HOST {store}\n"
-            f"  or build it here (about 16 cores for many minutes):  {build}/tools/build-godot.sh\n"
-            f"  or point PRIM_GODOT at another engine binary.")
+        if realise_engine(store):
+            say(f"nix had the engine {Path(store).name} (no build needed)")
+        elif not engine_build_allowed():
+            die(engine_missing_text(build, store))
+        else:
+            exe = build_engine(build, store, exe)
     gc_root("godot-" + Path(store).name[:12], store)
     return exe
 
@@ -1300,10 +1553,22 @@ def main() -> int:
     ap.add_argument("--fresh", action="store_true")
     ap.add_argument("--stop", action="store_true")
     ap.add_argument("--voice", choices=["a", "b", "both", "none"], default="a")
+    ap.add_argument("--build-engine", action="store_true",
+                    help="build the engine if this machine lacks it (the default on a terminal, except with --check)")
+    ap.add_argument("--no-build-engine", action="store_true",
+                    help="never build the engine; refuse with the commands instead (PRIM_TRY_BUILD_ENGINE=0 does the same)")
+    ap.add_argument("--engine-status", action="store_true",
+                    help="say which engine REF needs and whether this machine has it; builds nothing")
     ap.add_argument("--install", action="store_true", help="write the current stub to ~/.local/bin/prim-try")
     ap.add_argument("--self-check", action="store_true", help="stub version, launcher revision and age")
     a = ap.parse_args(argv)
     a.rest = rest
+    if a.build_engine and a.no_build_engine:
+        die("--build-engine and --no-build-engine do not go together")
+    envmode = os.environ.get("PRIM_TRY_BUILD_ENGINE", "")
+    ENGINE_POLICY["mode"] = ("yes" if a.build_engine else "no" if a.no_build_engine
+                             else "no" if envmode == "0" else "yes" if envmode == "1" else "auto")
+    ENGINE_POLICY["check"] = a.check
     if a.install:
         return install()
     if a.self_check:
@@ -1342,6 +1607,8 @@ def main() -> int:
     say(f"{matched} = {sha[:12]} in {build}")
     if a.fetch:
         return 0
+    if a.engine_status:
+        return engine_status(build)
     problem = bundle_problem(build)
     if problem:
         die(problem)

@@ -177,9 +177,12 @@ The user tested single-player headset use successfully; scaled-foot log spam
 and preview mirroring fixes have automated regression coverage.
 
 - Host: the home server; root: `/mnt/nvme/prim` (separate from the miscellaneous file site).
-- nginx: `/etc/nginx/sites-available/prim.hiina.space`, symlink in `sites-enabled`.
-  The local source is `prim.hiina.space.conf` beside this document.
-- TLS: existing `/etc/letsencrypt/live/hiina.space/` wildcard certificate.
+  Releases are still published there.
+- Serving (since 2026-12-20): the home cluster's public edge terminates TLS for
+  prim.hiina.space with its own certificate and serves the same directory read-only
+  over NFS, with the same headers. The home server's own vhost and certificate are
+  retired; `prim.hiina.space.conf` beside this document is the historical source
+  of those headers. Serving config lives in the (private) homelab infrastructure repo.
 - DNS already resolved to the home server's public address; no DNS change or Cloudflare
   reverse proxy was needed.
 - Feed base: `https://prim.hiina.space/downloads`; channels `friends-linux` and
@@ -215,12 +218,22 @@ against the local build, then rename them into `downloads/linux` or
 `downloads/windows`. Replace bootstrap files from staging with same-filesystem
 renames. Replace each signed manifest **last**, after every referenced package is
 available. Serialize publication; retain old packages referenced by the feed.
-Update `index.html` and public `SHA256SUMS` to match. nginx does not need a reload
-for a content-only release.
+Update `index.html` and public `SHA256SUMS` to match. Nothing needs a reload for a
+content-only release.
 
-For configuration changes, install this vhost file, run `sudo -n nginx -t`, then
-`sudo -n systemctl reload nginx`. Do not edit other vhosts. Existing protocol-option
-warnings for funkwhale/ntfy were present before this deployment and unchanged.
+**Prune old full packages at the next release.** As of 0.3.9 the signed feeds still
+list every full nupkg back to 0.3.1 (about 4.1 GB on the server). An updating
+launcher only needs the newest full package plus the delta chain, so when signing
+the next feeds, drop the old *full* entries (keep the deltas, which friends on older
+versions update through). Only after the new signed manifests are live, delete those
+full nupkgs from `downloads/{linux,windows}`. Check first that the launcher tolerates a
+feed without the old full entries (a 0.3.x client applying a delta, and a repair).
+The `.backup-before-*` and `.staging-*` directories from 0.3.1–0.3.9 were deleted on
+2026-12-20; the per-release backup of the previous bootstraps/feeds is still worth
+making, and can be removed once the release is verified.
+
+Configuration changes (headers, TLS) now go through the homelab infrastructure repo,
+not the home server's nginx.
 
 ## Verified after deployment
 

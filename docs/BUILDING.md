@@ -226,9 +226,22 @@ Rust binaries (`prim`, `engine/libprim_native.so`) are linked with zig against g
 built with Godot's glibc 2.34 SDK (`nix/sdk.nix`, `nix/engine-portable.nix`). `tools/check-glibc-floor.py` reads
 each file the way the loader does and fails on a glibc version above 2.34, a library outside the lists below, or
 a file it cannot read; the package derivation runs it on the finished tree
-(`tools/check-portable-package.py`), so a package cannot exist without having passed. The video runtime in the
-same tree still asks for glibc 2.38 or newer and is held to its own floor in a later round. The SDK targets
-x86-64-v2 (every CPU of the last fifteen years), which the checker does not test.
+(`tools/check-portable-package.py`), so a package cannot exist without having passed.
+
+The video runtime in the same tree (every ELF file under `engine/bin/linux`, `engine/lib` and the GDExtension
+`engine/libmpv_zero.linux.*.so`) is built with the shipping nixpkgs' much newer glibc and is held to its own floor,
+2.39 (Ubuntu 24.04): `tools/package-prim.py` removes the version tag of each symbol newer than that
+(`compat()`), which lets the file load only if the host has the symbol. Three glibc 2.43 symbols (`free_sized`,
+`free_aligned_sized`, `__memset_explicit_chk`, and `memset_explicit` beside it) are not on glibc 2.39, so
+`tools/compat/prim-compat.c` provides them and the library that needs one depends on `libprim-compat.so`; any other
+symbol the floor glibc lacks stops the build (`tools/data/glibc-2.39-symbols.txt` lists what 2.39 exports). The gate on
+the finished tree (`check-portable-package.py --video-floor`) fails on a glibc version need above the floor (a weak-tagged
+marker nothing is bound to is the packer's doing and passes), on a dependency that is neither bundled, glibc nor one of
+`videoHostLibs` in `nix/dist.nix` (libvulkan, libdrm, libfontconfig), on a symbol left to those that Ubuntu 24.04 does not export (`tools/data/ubuntu-24.04-host-symbols.txt`; libass once asked for a fontconfig 2.17 function), on any unversioned undefined symbol that no bundled
+library the file depends on defines, glibc 2.39 does not export and no host library could supply, and on any ELF file of the
+package that no run covered. `tools/test-video-load.py`, run inside an Ubuntu 24.04 userland, loads `libmpv.so.2` and plays a short
+file with `vo=null`: a pass on the build host proves nothing, it must be the old glibc. Before this the floor
+gate never looked at the video files, and libglib's unresolved `free_aligned_sized` shipped. x86-64-v2 (every CPU of the last fifteen years), which the checker does not test.
 
 What the package assumes the host supplies, and what happens when it does not. The lists live in
 `nix/dist.nix` (`glibcLibs`, `hostLibs`, `engineLibs`); the Rust files and the engine differ only in ALSA.
@@ -242,6 +255,30 @@ What the package assumes the host supplies, and what happens when it does not. T
 
 The Rust files may link ALSA and the engine may not, because ALSA is a link-time dependency of the voice crate
 only; one list per file class keeps a new link on either side a finding.
+
+## Which engine is which (shipped runtime, editor, debug)
+
+The package ships a `template_release` engine, not the editor (round G1). Three engines exist in the flake and each
+has one job:
+
+| engine | flake output | what it is | used for |
+|---|---|---|---|
+| shipped runtime | `godot-prim-runtime` | the ten patches, Godot's glibc 2.34 SDK, `template_release`, `production=yes`; no editor, `OS.is_debug_build()` is false | `engine/prim-engine` in `package-portable` (and any later shipped package); `engine-floor-check` |
+| dev editor | `godot-prim` | the same patches built with nixpkgs' toolchain as the editor | the pack export in `content` (`--import`, `--export-pack` need an editor), every test and probe (prim-try bundles, Godot press tests, `tools/test-*.py`, XR probes), `./run.sh` |
+| SDK editor | `godot-prim-portable` | the runtime's SDK build with `target=editor` | not shipped, kept to compare the editor against the same toolchain |
+
+`tools/package-prim.py --engine STORE --engine-binary NAME` ships `STORE/libexec/NAME` as `engine/prim-engine`
+(the flake passes the runtime's `passthru.binary`); without `--pck` it still needs an editor binary to export the
+pack and refuses a runtime. The tests and probes keep the dev editor and the debug native library on purpose: the
+test and fault switches (`PRIM_FAULT`, `PRIM_MOVIE_FAULT`, `PRIM_AVATAR_LOSS`, `PRIM_AVATAR_REMOTE`; all read through
+`client/avatar/test_hook.gd`) are live only when both `OS.is_debug_build()` and the native library's
+`PrimRt.is_debug_build()` are true, so they are off in the shipped package for two independent reasons.
+The runtime keeps the command-line path overrides (`--main-pack`, `--path`, `--scene`, `-s`) that export templates drop by
+default, with `disable_path_overrides=no` in `nix/engine-portable.nix`: `prim play` starts the engine with `--main-pack`
+and the package tests use `--path`. Dropping that option (ship the pack as `prim-engine.pck` beside the binary instead)
+is a possible later hardening; it needs `prim play` and the tests changed together.
+The video extension is built `template_debug` only (godot-cpp); `stage-video.py`'s `.gdextension` lists that one file
+for the release feature as well, as the OpenVR overlay extension does.
 
 ## aarch64 cross-build (Steam Frame)
 

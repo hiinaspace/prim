@@ -1,4 +1,5 @@
 extends Node
+const TestHook := preload("res://avatar/test_hook.gd")
 ## Sends this client's head to `prim voice` on rt.sock once per rendered frame, so the ears
 ## turn with the head at head rate. (The 20 Hz `member/<me>/pose` record is for other
 ## people's screens; it is not what the listener hears through.) The head is the camera in
@@ -12,11 +13,11 @@ extends Node
 var rt: PrimRt
 var rig # main.gd: camera
 var enabled := true
-var frozen := OS.get_environment("PRIM_FAULT") == "freeze-listener"
+var frozen := TestHook.get_hook("PRIM_FAULT") == "freeze-listener"
 ## PRIM_FAULT=invert-listener-yaw sends the head turned the other way about the vertical axis
 ## (yaw negated; pitch, roll and position as they are). A turn of 0 or 180 degrees is its own
 ## inverse, so only a quarter turn tells it apart (V1 oracle, check C90).
-var invert_yaw := OS.get_environment("PRIM_FAULT") == "invert-listener-yaw"
+var invert_yaw := TestHook.get_hook("PRIM_FAULT") == "invert-listener-yaw"
 var _frozen_pose := Transform3D.IDENTITY
 var _have_frozen := false
 var sent := 0

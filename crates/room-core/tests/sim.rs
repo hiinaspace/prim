@@ -8,7 +8,11 @@ use room_core::record::Kind;
 use room_core::sim::{Sim, SplitMix};
 use room_core::staterec::{Class, Lifetime, Scope};
 
-const SEEDS: u64 = 50;
+/// Seeds per oracle. The full 50 is the default (local `cargo test`, release builds, the nightly);
+/// a quick CI tier on a dev branch sets `SIM_SEEDS` to something smaller.
+fn seeds() -> u64 {
+    std::env::var("SIM_SEEDS").ok().and_then(|v| v.parse().ok()).filter(|n| *n > 0).unwrap_or(50)
+}
 
 fn write(sim: &mut Sim, i: usize, scope: Scope, name: &str, life: Lifetime, v: &[u8]) -> Reply {
     let (name, value) = (name.to_string(), v.to_vec());
@@ -95,7 +99,7 @@ fn partition_run(seed: u64) -> Sim {
 
 #[test]
 fn a_partition_and_reorder_converge() {
-    for seed in 0..SEEDS {
+    for seed in 0..seeds() {
         let sim = partition_run(seed);
         let live = sim.live_nodes();
         assert!(live.len() >= 5, "seed {seed}");
@@ -110,7 +114,7 @@ fn a_partition_and_reorder_converge() {
 
 #[test]
 fn b_late_join_snapshot_then_strictly_newer() {
-    for seed in 0..SEEDS {
+    for seed in 0..seeds() {
         let mut sim = Sim::new(seed, 5);
         for i in 1..4 {
             sim.join(i, 0);
@@ -227,7 +231,7 @@ fn b_late_join_snapshot_then_strictly_newer() {
 
 #[test]
 fn c_revoke_removes_everywhere() {
-    for seed in 0..SEEDS {
+    for seed in 0..seeds() {
         let mut sim = Sim::bootstrap(seed, 5);
         let victim = 4;
         let vk = sim.key(victim);
@@ -284,7 +288,7 @@ fn c_revoke_removes_everywhere() {
 
 #[test]
 fn c_retire_keeps_kept_removes_unredeemed() {
-    for seed in 0..SEEDS {
+    for seed in 0..seeds() {
         let mut sim = Sim::new(seed, 4);
         sim.join(1, 0);
         sim.run_for(3_000);
@@ -351,7 +355,7 @@ fn c_retire_keeps_kept_removes_unredeemed() {
 
 #[test]
 fn d_close_reopen_replay() {
-    for seed in 0..SEEDS {
+    for seed in 0..seeds() {
         let mut sim = Sim::new(seed, 5);
         for i in 1..4 {
             sim.join(i, 0);
@@ -473,7 +477,7 @@ fn d_close_reopen_replay() {
 
 #[test]
 fn e_coordinator_claim_conflict() {
-    for seed in 0..SEEDS {
+    for seed in 0..seeds() {
         let mut sim = Sim::bootstrap(seed, 6);
         let c = coordinator_idx(&sim, 0).unwrap();
         let others: Vec<usize> = (0..6).filter(|&i| i != c).collect();
@@ -611,7 +615,7 @@ fn e_coordinator_claim_conflict() {
 
 #[test]
 fn e_coordinator_value_falls_back_after_losing() {
-    for seed in 0..SEEDS {
+    for seed in 0..seeds() {
         let mut sim = Sim::bootstrap(seed, 6);
         let c = coordinator_idx(&sim, 0).unwrap();
         let others: Vec<usize> = (0..6).filter(|&i| i != c).collect();
@@ -681,7 +685,7 @@ fn e_coordinator_value_falls_back_after_losing() {
 #[test]
 fn e_left_vs_unresponsive_and_no_coordinator() {
     let mut no_coord_checks = 0;
-    for seed in 0..SEEDS {
+    for seed in 0..seeds() {
         let mut sim = Sim::bootstrap(seed, 5);
         let c = coordinator_idx(&sim, 0).unwrap();
         let ck = sim.key(c);
@@ -760,7 +764,7 @@ fn e_left_vs_unresponsive_and_no_coordinator() {
 
 #[test]
 fn f_restart_bumps_incarnation() {
-    for seed in 0..SEEDS {
+    for seed in 0..seeds() {
         let mut sim = Sim::bootstrap(seed, 4);
         let (p, b) = (member_path(&sim, 2, "kv/p"), member_path(&sim, 2, "kv/b"));
         write(
@@ -817,7 +821,7 @@ fn f_restart_bumps_incarnation() {
 
 #[test]
 fn g_messages_ack_offline_and_nothing_queued() {
-    for seed in 0..SEEDS {
+    for seed in 0..seeds() {
         let mut sim = Sim::bootstrap(seed, 4);
         let k1 = sim.key(1);
         let k3 = sim.key(3);
@@ -1022,7 +1026,7 @@ fn h_expiry_drops_connected_peers_and_self() {
 /// `Status::synced`: true at founding, false on resume and while no connection is up, true again at a peer's SnapshotEnd.
 #[test]
 fn status_synced_follows_the_peer_snapshot() {
-    for seed in 0..SEEDS {
+    for seed in 0..seeds() {
         // Founding: synced from the start.
         let mut sim = Sim::new(seed, 2);
         assert!(sim.status(0).synced, "seed {seed}: a founder is synced");

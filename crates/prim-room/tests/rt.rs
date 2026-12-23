@@ -325,6 +325,15 @@ async fn voice_flows_between_two_daemons() {
         "stamp is {} us old",
         now - received_at_mono_us
     );
+    // The in-process transport can deliver the datagram to B before A's sender thread has
+    // bumped its `enqueued` counter (the push comes first), so a single snapshot taken the moment
+    // B's client has the message may read 0. Wait for the counter, with a deadline; the exact
+    // equalities below are still asserted.
+    eventually!(
+        5,
+        "A counts the datagram it enqueued",
+        a.daemon.rt.as_ref().unwrap().snapshot().datagrams_enqueued >= 1
+    );
     let sa = a.daemon.rt.as_ref().unwrap().snapshot();
     let sb = b.daemon.rt.as_ref().unwrap().snapshot();
     assert_eq!(sa.sent, 1);
@@ -709,9 +718,12 @@ async fn listener_poses_are_forwarded_at_once_and_replaced_not_queued() {
     let voice = acquire(rt_path(&a), Role::Voice, 5, LM).await;
     let track = acquire(rt_path(&a), Role::TrackingSource, 0, 0).await;
 
-    // 90 Hz: each pose reaches the voice client within a few ms.
+    // Each pose reaches the voice client within a few ms. 1000 samples, so p99 is a real percentile (ten
+    // samples above the bound fail it, not one outlier); paced at 0.5 ms, each pose is read before the next
+    // is sent, so there is never a backlog to hide behind.
+    const SAMPLES: u32 = 1000;
     let mut lat = Vec::new();
-    for seq in 0..90u32 {
+    for seq in 0..SAMPLES {
         let src = mono_us();
         track
             .sock
@@ -735,7 +747,11 @@ async fn listener_poses_are_forwarded_at_once_and_replaced_not_queued() {
         assert_eq!((source_mono_us, s, pose), (src, seq, POSE));
         assert!(forwarded_mono_us >= src);
         lat.push(mono_us() - src);
-        tokio::time::sleep(Duration::from_micros(11_111)).await;
+        // The voice client sends nothing else, and its lease (LEASE_TTL_MS, 2 s) is renewed by any message.
+        if seq % 50 == 49 {
+            voice.sock.send_msg(&RtMsg::Keepalive).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_micros(500)).await;
     }
     lat.sort_unstable();
     let p99 = lat[lat.len() * 99 / 100];
@@ -746,7 +762,7 @@ async fn listener_poses_are_forwarded_at_once_and_replaced_not_queued() {
     );
     assert!(p99 < 5_000, "p99 {p99} us");
     let h = shared.snapshot().pose_hop;
-    assert_eq!(h.count, 90);
+    assert_eq!(h.count, SAMPLES as u64);
     assert!(h.p99_us < 5_000);
 
     // A stalled reader gets the newest pose, never a backlog.

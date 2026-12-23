@@ -29,6 +29,32 @@ current launcher, not by the `tools/prim-try` inside that old commit's bundle.
 - Bundle too old or too new: a commit whose client cannot start a session, or that was written for
   a newer launcher protocol than main's, is refused in one sentence.
 
+## The engine
+
+A bundle names the engine it needs (a nix store path in `prim-try.json`'s `engine`). The engine
+changes rarely, when an engine patch lands, and each change costs each machine one build (about 9
+minutes with 8 build jobs). When this machine lacks it, `prim-try` does this by itself:
+
+1. Asks nix for the path (`nix-store --realise`; works where a substituter or a trusted copy has it,
+   never bypasses signature checks).
+2. Otherwise builds it from the bundle's own tree (`tools/build-godot.sh`), after one line saying
+   what is missing, how long it takes, where the log is and that Ctrl-C stops it safely. It first
+   evaluates the recipe and refuses (before building) if it would not make the path the manifest
+   names; after the build it checks that again and refuses to start with a different engine.
+3. The build runs through `local-job --cpus N --wait 20m` when that exists (half the cores, two on
+   battery; local-job's refusal, for example a low battery, is printed and prim-try stops), else
+   at `nice 19` on half the cores. One build per engine per machine: a second `prim-try` (for
+   example `--pair` starts) says it is waiting and then uses the result. A progress line comes
+   every 30 s, the log is in `~/.cache/prim-try/logs`, a failure shows its last 20 lines, and the
+   build time is recorded in `~/.cache/prim-try/engine-builds.json` and used for the next estimate.
+   Then the GC root is registered and prim-try carries on.
+
+On a terminal this starts without a question. Without one (agents, scripts) and with `--check`, it
+only prints the command and exits 1 unless you add `--build-engine`. `--no-build-engine` or
+`PRIM_TRY_BUILD_ENGINE=0` never builds; `PRIM_TRY_BUILD_ENGINE=1` always may.
+`prim-try REF --engine-status` says which engine REF needs and whether this machine has it (exit 0
+or 1), building nothing. `PRIM_GODOT=PATH` still overrides all of it.
+
 ## Install or reinstall
 
 Once per machine (needs `gh` logged in; replaces an old full copy, leaves no backup):
@@ -46,4 +72,5 @@ After that, `prim-try --install` rewrites the stub from the repository's current
   `~/.cache/prim-try/builds/<sha12>/tools/prim-try` or a checkout's. `PRIM_TRY_LAUNCHER=PATH` does the
   same; `PRIM_TRY_LAUNCHER_REF=BRANCH` takes the launcher from another branch.
 
-Tests: `python3 tools/test-prim-try-fresh.py` (a fake `gh`, no network).
+Tests: `python3 tools/test-prim-try-fresh.py` (a fake `gh`, no network) and
+`python3 tools/test-prim-try-engine.py` (a fake `nix`, `nix-store` and `local-job`; no engine is built).
