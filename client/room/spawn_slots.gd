@@ -1,19 +1,42 @@
 extends RefCounted
-## Where each member stands relative to the world's spawn point once more than one person is in the room.
-## Alone (or the host before anyone joins) you stand on the spawn point itself; once the room has several members every
-## member takes a distinct slot by the order of their member keys, in the spawn's own frame (-Z is forward): a row of
-## five slots one step ahead of the spawn, 0.9 m apart, then further rows. No slot is the spawn point itself, so nobody stands where the host first stood.
+## Where a member stands relative to the world's spawn point once the room has several members. Alone (or the host before
+## anyone joins) you stand on the spawn point itself. After a join you take the nearest FREE slot: slots are in the spawn's
+## own frame (-Z is toward the screen), in the spawn's row first, alternating right and left 0.9 m apart (x = 0, +0.9, -0.9,
+## +1.8, ...), then a row 0.9 m further BACK, and so on. No slot is ever ahead of the spawn point, so nobody stands between
+## the host and the film. Free means no other member's head within CLEAR metres (horizontally).
 const STEP := 0.9
-const PER_ROW := 5
+const CLEAR := 0.6
+const COLS := 7
+const ROWS := 4
 
 
-## Offset in the spawn's frame for `me` among `keys` (member keys, any order). Vector3.ZERO when alone or unknown.
-static func offset(keys: Array, me: String) -> Vector3:
-	if keys.size() < 2 or not keys.has(me):
+## All slots, nearest first, as offsets in the spawn frame (y is 0).
+static func candidates() -> Array:
+	var out := []
+	for row in ROWS:
+		for k in COLS:
+			var side := (k + 1) / 2 # 0, 1, 1, 2, 2, 3, 3
+			var x := float(side) * STEP * (1.0 if k % 2 == 1 else -1.0)
+			out.append(Vector3(x, 0.0, row * STEP))
+	return out
+
+
+## The nearest slot with nobody within CLEAR of it. `spawn` is the world's spawn transform, `others` the world positions
+## of the other members' heads. With no free slot, or when `others` is unknown (null), the slot by rank of `me` among `keys`.
+static func pick(spawn: Transform3D, others, keys: Array, me: String) -> Vector3:
+	if keys.size() < 2:
 		return Vector3.ZERO
+	var cs := candidates()
+	if others is Array:
+		for c in cs:
+			var w: Vector3 = spawn * c
+			var free := true
+			for o in others:
+				if Vector2(o.x - w.x, o.z - w.z).length() < CLEAR:
+					free = false
+					break
+			if free:
+				return c
 	var sorted := keys.duplicate()
 	sorted.sort()
-	var i := sorted.find(me)
-	var row: int = i / PER_ROW
-	var col := i % PER_ROW
-	return Vector3((col - PER_ROW / 2) * STEP, 0.0, -STEP * (1 + row))
+	return cs[maxi(sorted.find(me), 0) % cs.size()]
