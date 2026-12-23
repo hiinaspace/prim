@@ -360,7 +360,7 @@ func _offset_checks(report: Dictionary) -> void:
 	_set_profiles("frame", "frame")
 	fit.set_source("grip")
 	await _frames(40)
-	var fr_ok := not wf.idle and wf.active and wf.source == "grip"
+	var fr_ok: bool = not wf.idle and wf.active and wf.source == "grip"
 	var fr_detail := {"idle": wf.idle, "active": wf.active, "src": wf.source}
 	for side in ["left", "right"]:
 		var plain: Transform3D = Body.wrist_of(_grip_world(side), side == "left", wf.scale_k)
@@ -368,7 +368,7 @@ func _offset_checks(report: Dictionary) -> void:
 		var gb: Basis = _grip_world(side).basis
 		var local: Vector3 = gb.inverse() * moved # grip frame: +Y toward the wrist, -Y fingers, +X the left palm normal
 		var sx := 1.0 if side == "left" else -1.0
-		var want := Vector3(sx * -0.035, -0.0125, 0.0) * wf.scale_k
+		var want: Vector3 = Vector3(sx * -0.035, -0.0125, 0.0) * wf.scale_k
 		fr_ok = fr_ok and local.distance_to(want) < 0.001 * maxf(wf.scale_k, 0.25)
 		fr_detail[side] = {"local_cm": local * 100.0, "want_cm": want * 100.0}
 	_check("frame: the Steam Frame controller's grip start values (along +1.25, out -3.5 cm) reach the wrist target, and the idle shortcut is off", fr_ok, fr_detail)
