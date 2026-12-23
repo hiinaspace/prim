@@ -129,10 +129,10 @@ def fracture_atlas(alb, nrm, orm, P, N, wb, ys, xs, busy=1.0, seed=5):
     rng = np.random.default_rng(seed)
     dscr = np.linalg.norm(P - SCREEN_C, axis=1)
     tscr = smoothstep(1.5, 7.5, dscr)
-    big = lambda p: (0.20 + 0.24 * smoothstep(1.5, 7.5, np.linalg.norm(p - SCREEN_C, axis=1))) / busy
+    big = lambda p: (0.27 + 0.20 * smoothstep(1.5, 7.5, np.linalg.norm(p - SCREEN_C, axis=1))) / busy
     small = lambda p: big(p) * 0.33
     n1, ao1, tone1, dist1, a1, a2 = voronoi_layer(P, N, wb, big, rng)
-    n2, ao2, tone2, _, _, _ = voronoi_layer(P, n1, wb, small, rng, tilt=(0.06, 0.22), joint=0.007, ao_min=0.6, step=0.01, aniso=False)
+    n2, ao2, tone2, _, _, _ = voronoi_layer(P, n1, wb, small, rng, tilt=(0.06, 0.22), joint=0.007, ao_min=0.82, step=0.01, aniso=False)
     w = wb[:, None]
     nn = vl.norm(N * (1 - w) + n2 * w)
     ao = 1 - wb * (1 - ao1 * ao2)
@@ -173,7 +173,7 @@ def lichen_tile(res=2048, tile_m=1.0, seed=9):
     crk = smoothstep(0.8, 2.4, crack)
     crand = rng.random(na)[cell]
     thick = smoothstep(-0.9, 0.9, T)
-    dens = (0.60 + 0.40 * thick) * (0.82 + 0.18 * crand) * (0.30 + 0.70 * crk)
+    dens = (0.70 + 0.30 * thick) * (0.82 + 0.18 * crand) * (0.30 + 0.70 * crk)
     col = thick
     base = np.array([0.15, 0.19, 0.15])
     tone = (0.80 + 0.30 * crand) * (0.45 + 0.55 * crk) * (0.85 + 0.15 * dome) * (0.85 + 0.25 * thick)
@@ -199,7 +199,7 @@ def growth_field(P, Nrm, ao, seed=3, amount=1.0):
     kept off the screen rectangle and the floor line."""
     n1 = plane_noise(seed, 9, 0.8, 2.2)(P)
     n2 = plane_noise(seed + 1, 9, 3.0, 7.0)(P)
-    raw = 0.55 * n1 + 0.22 * n2 + 0.35 * (0.55 - ao) + 0.08 * (-Nrm[:, 1])
+    raw = 0.40 * n1 + 0.12 * n2 + 1.20 * (0.55 - ao) + 0.08 * (-Nrm[:, 1])
     scr = (np.abs(P[:, 0]) < 2.7) & (P[:, 1] > 0.2) & (P[:, 1] < 3.5) & (P[:, 2] < -5.2)
     raw = np.where(scr | (P[:, 1] < 0.12), raw - 5.0, raw)
     # `amount` = fraction of the rock (by vertex) that is inside a colony area at full growth; the rest falls off over ~0.25 of raw
@@ -347,12 +347,12 @@ def main():
         dist = jt["dist"]
         pair = (jt["cell"] * 7919 + jt["cell2"] * 104729) % 1000
         pair = np.minimum(pair, (jt["cell2"] * 7919 + jt["cell"] * 104729) % 1000)
-        on = (pair < 380) & (wb > 0.5)
+        on = (pair < 250) & (wb > 0.5)
         gf = smoothstep(0.1, 0.6, plane_noise(21, 9, 0.6, 1.8)(TP) * 0.6 + 0.35)
         along = np.sin(TP @ np.array([31.0, 23.0, 37.0])) * 0.5 + 0.5
-        fil = np.exp(-(dist / 0.0030) ** 2) * on * gf * (0.25 + 0.75 * along ** 3)
+        fil = np.exp(-(dist / 0.0035) ** 2) * on * gf * smoothstep(0.55, 0.9, along)  # beaded, broken runs, not continuous lines
         seam = np.zeros((res, res, 3), np.float32)
-        seam[ys, xs] = fil[:, None] * np.array([0.10, 0.75, 0.95])[None] * 0.5
+        seam[ys, xs] = fil[:, None] * np.array([0.20, 0.70, 0.62])[None] * 0.35
         emis = np.maximum(emis, seam)
         stats["seam_texels_pct"] = round(float((fil > 0.2).mean() * 100), 2)
     emis_u8 = (np.clip(emis, 0, 1) ** (1 / 2.2) * 255 + 0.5).astype(np.uint8)

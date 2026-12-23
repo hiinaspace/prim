@@ -288,7 +288,7 @@ def build_cards(surf, seed=71, region=None, n_clusters=40, cards_per_cluster=(4,
     push = np.clip(0.003 - sd, 0, 0.30)
     pos = (pos + nn * push[:, None]).astype(np.float32)
     pal = (np.full((4, 4, 3), 255, np.uint8), np.zeros((4, 4, 3), np.uint8))
-    part = dict(name="Vines_cards", pos=pos, nrm=nrm, uv=uv, idx=idx, pal=pal, emis_factor=(2.5, 2.5, 2.5), rough=0.55, double=True,
+    part = dict(name="Vines_cards", pos=pos, nrm=nrm, uv=uv, idx=idx, pal=pal, emis_factor=(1.4, 1.4, 1.4), rough=0.55, double=True,
                 alpha=0.5, extra={"albedo": alb, "emis": emis})
     cpts = surf.pos[centres]
     return dict(part=part, emit=(np.array(emit_p), np.array(emit_n), np.array(emit_c)), pts=np.array(bases), centres=cpts,
