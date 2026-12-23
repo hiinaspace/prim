@@ -170,14 +170,14 @@ def lichen_tile(res=2048, tile_m=1.0, seed=9):
     crk = smoothstep(0.8, 2.4, crack)
     crand = rng.random(na)[cell]
     thick = smoothstep(-0.9, 0.9, T)
-    dens = (0.42 + 0.58 * thick) * (0.80 + 0.20 * crand) * (0.30 + 0.70 * crk)
+    dens = (0.60 + 0.40 * thick) * (0.82 + 0.18 * crand) * (0.30 + 0.70 * crk)
     col = thick
     base = np.array([0.20, 0.25, 0.20])
     tone = (0.80 + 0.30 * crand) * (0.45 + 0.55 * crk) * (0.85 + 0.15 * dome) * (0.85 + 0.25 * thick)
     rgb = np.clip(base[None] * tone[:, None], 0, 1)
     # emission: a luminous network in the cracks of the thick crust and a few glowing areolae (fruiting bodies)
     dots = (rng.random(na)[cell] < 0.015) & (d[:, 0] < 0.30 * csize)
-    glow = 0.30 * (1 - crk) * smoothstep(0.35, 0.95, thick) + 1.0 * dots * thick
+    glow = 0.12 * (1 - crk) * smoothstep(0.35, 0.95, thick) + 1.0 * dots * thick
     em = np.clip(glow[:, None] * np.array([0.25, 0.95, 0.80])[None], 0, 1)
     inside = dens > 0.5
     # height -> normal
@@ -287,7 +287,7 @@ def main():
     stats = {"direction": D, "rock_tris": int(len(F)), "rock_m2": round(area, 1), "rock_mm_per_texel": round(float(np.sqrt(TEXEL_AREA) * 1000), 2),
              "backing_pct": round(float((wb > 0.5).mean() * 100), 1)}
     ao_img = orm
-    amount = 0.25 if D == "C" else 0.45
+    amount = 0.16 if D == "C" else 0.26
     lo = lichen_overlay(rock, ao_img, amount=amount)
     la, le, ln, lcov = lichen_tile()
     if not a.no_lichen:
@@ -347,9 +347,9 @@ def main():
         on = (pair < 380) & (wb > 0.5)
         gf = smoothstep(0.1, 0.6, plane_noise(21, 9, 0.6, 1.8)(TP) * 0.6 + 0.35)
         along = np.sin(TP @ np.array([31.0, 23.0, 37.0])) * 0.5 + 0.5
-        fil = np.exp(-(dist / 0.0045) ** 2) * on * gf * (0.55 + 0.45 * along ** 4)
+        fil = np.exp(-(dist / 0.0030) ** 2) * on * gf * (0.25 + 0.75 * along ** 3)
         seam = np.zeros((res, res, 3), np.float32)
-        seam[ys, xs] = fil[:, None] * np.array([0.10, 0.75, 0.95])[None] * 0.9
+        seam[ys, xs] = fil[:, None] * np.array([0.10, 0.75, 0.95])[None] * 0.5
         emis = np.maximum(emis, seam)
         stats["seam_texels_pct"] = round(float((fil > 0.2).mean() * 100), 2)
     emis_u8 = (np.clip(emis, 0, 1) ** (1 / 2.2) * 255 + 0.5).astype(np.uint8)
