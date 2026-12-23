@@ -269,7 +269,8 @@ pub struct Faults {
     pub queue_ended_unsettled: bool,
     /// A seek or pause is sent untagged (applied whatever film it was made against).
     pub queue_stale_request: bool,
-    /// Never say that someone sees something else.
+    /// Never say that someone sees something else, nor that the room's film service is gone
+    /// unless a request bounced.
     pub sync_blind: bool,
     /// A pending request is not re-sent when the coordinator changes (only on its timer).
     pub no_reroute: bool,
@@ -616,9 +617,12 @@ impl Cowatch {
             }
             Event::Playback { writer, version, value } => {
                 if let Ok(i) = Intent::decode(&value) {
-                    if let Some((_, old, _)) = &self.room_rec {
-                        if version < *old && version.epoch() != old.epoch() {
-                            // The daemon fell back to an older epoch's record: a claim we followed lost.
+                    if let Some((_, old, oi)) = &self.room_rec {
+                        // Another claim's film replaced ours: a heal, or a fallback to an older
+                        // epoch's record. Whichever way the versions went, the person is told the
+                        // film is what the other side chose (a takeover keeps the film id, so it
+                        // says nothing).
+                        if version.epoch() != old.epoch() && oi.film != i.film && oi.kind != SourceKind::None && !self.cfg.faults.sync_blind {
                             out.push(Action::Notice(Notice::Reconciled));
                         }
                     }
@@ -733,6 +737,10 @@ impl Cowatch {
             Some(c) if c.state == CoordState::Left => "no_coordinator",
             Some(c) if c.state == CoordState::Unresponsive => "coordinator_unresponsive",
             Some(_) if self.service_missing => "no_film_service",
+            // The record's writer is the coordinator, yet its arbiter has not answered a probe for
+            // 6 s: its film service is gone (the record goes on, but nobody orders the room).
+            Some(c) if !self.cfg.faults.sync_blind && self.room_rec.as_ref().is_some_and(|r| r.0 == c.holder && r.0 != self.cfg.me)
+                && now_us.saturating_sub(self.probe_since_us) >= 6_000_000 => "no_film_service",
             Some(_) if self.behind_since.is_some_and(|t| now_us.saturating_sub(t) >= self.cfg.diverge_after_ms * 1000) => "taking_over",
             Some(_) => "ok",
         };
@@ -996,6 +1004,7 @@ impl Cowatch {
             }
             let first = !self.est.has_samples();
             if self.est.pong(now_us, &p) {
+                self.probe_since_us = now_us; // heard from the writer's arbiter
                 // The first estimate after a rekey is the moment to jump to the room.
                 self.force_next |= first;
             }

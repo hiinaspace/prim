@@ -378,7 +378,7 @@ impl World {
             self.sim.subscribe(i, sub, pat);
         }
         self.arbs[i] = Some(Arb { a: Arbiter::new(cfg), ev_i: self.sim.nodes[i].events.len() });
-        let mut q = vec![ArbEvent::Coordinator(self.snapshot_coord(i))];
+        let mut q = vec![ArbEvent::Coordinator(self.snapshot_coord(i)), ArbEvent::DaemonSynced(self.sim.status(i).synced)];
         self.collect_arb(i, &mut q);
         q.push(ArbEvent::Synced);
         self.drain_arb(i, q);
@@ -699,6 +699,7 @@ impl World {
         for i in 0..self.arbs.len() {
             if self.arbs[i].is_some() {
                 let mut q = Vec::new();
+                q.push(ArbEvent::DaemonSynced(self.sim.status(i).synced));
                 self.collect_arb(i, &mut q);
                 q.push(ArbEvent::Tick);
                 self.drain_arb(i, q);
@@ -807,6 +808,11 @@ impl World {
             Dest::Member(k) => To::Member(RKey(k)),
         };
         let _ = self.sim.request(i, |req| LocalCommand::Send { req, to, channel, reliable: true, payload });
+    }
+
+    /// The same, returning whether the daemon took it (a room write from a non-coordinator is refused).
+    pub fn try_raw_write(&mut self, i: usize, scope: WriteScope, name: &str, value: Vec<u8>) -> bool {
+        self.write(i, scope, name, value)
     }
 
     /// Hand node `i`'s arbiter an event directly.

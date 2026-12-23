@@ -174,6 +174,8 @@ func sync_text() -> String:
 	var gone: int = (v.get("sync_unreachable", []) as Array).size()
 	if gone > 0:
 		return "%d %s not reachable and may see something else" % [gone, "person is" if gone == 1 else "people are"]
+	if str(v.get("sync_own", "ok")) == "failed":
+		return "This film could not play here; the others go on"
 	return ""
 
 

@@ -35,12 +35,13 @@ fn now(w: &World) -> u64 {
     w.sim.now_us
 }
 
+/// Views are asked at the node's own clock (the machines run on it), not the sim's.
 fn film(w: &World, i: usize) -> Option<u64> {
-    w.n(i).m.view(now(w)).film
+    w.n(i).m.view(w.clock(i)).film
 }
 
 fn sync(w: &World, i: usize) -> SyncView {
-    w.n(i).m.view(now(w)).sync
+    w.n(i).m.view(w.clock(i)).sync
 }
 
 /// The node whose daemon `i` believes holds the claim.
@@ -75,6 +76,8 @@ struct Split {
     converged: bool,
     /// A player loaded a superseded film after the room had converged.
     stale_after: bool,
+    /// Every member whose film the heal replaced was told (`Notice::Reconciled`).
+    told: bool,
 }
 
 fn split_brain(seed: u64, faults: Faults) -> Split {
@@ -108,12 +111,17 @@ fn split_brain(seed: u64, faults: Faults) -> Split {
     }
     // The tail of the split must show the mismatch on every member, whatever happened early.
     let ok_at_end = all.iter().filter(|&&i| sync(&w, i).ok()).count() as u32;
+    let before: Vec<Option<u64>> = all.iter().map(|&i| film(&w, i)).collect();
+    let heal_at = now(&w);
     w.sim.heal();
     let converged = w
         .run_until(60_000, |w| {
             w.all_playing(&all) && agree(w, &all) && all.iter().all(|&i| sync(w, i).ok())
         })
         .is_some();
+    let told = all.iter().all(|&i| {
+        film(&w, i) == before[i] || w.n(i).notices.iter().any(|(t, n)| *t >= heal_at && *n == Notice::Reconciled)
+    });
     let winner = w.n(0).p.src.clone();
     let loads_at: Vec<usize> = all.iter().map(|&i| w.n(i).p.load_log.len()).collect();
     w.run(30_000);
@@ -123,7 +131,7 @@ fn split_brain(seed: u64, faults: Faults) -> Split {
         "seed {seed}: mismatch seen {seen:?}, ok ticks during split {ok_during}, ok at end {ok_at_end}, converged {converged}, srcs {:?}",
         srcs(&w, &all)
     );
-    Split { seen_mismatch: seen.iter().all(|&s| s) && ok_at_end == 0, ok_during_split: ok_during, converged, stale_after }
+    Split { seen_mismatch: seen.iter().all(|&s| s) && ok_at_end == 0, ok_during_split: ok_during, converged, stale_after, told }
 }
 
 #[test]
@@ -133,6 +141,7 @@ fn split_brain_each_side_shows_the_mismatch_and_the_heal_converges_with_no_old_f
         assert!(s.seen_mismatch, "seed {seed}: a member was not told during the split");
         assert!(s.converged, "seed {seed}: the room did not converge (or a sync view did not clear) after the heal");
         assert!(!s.stale_after, "seed {seed}: a superseded film came back after the room converged");
+        assert!(s.told, "seed {seed}: a member whose film the heal replaced was not told");
     }
 }
 
@@ -140,6 +149,7 @@ fn split_brain_each_side_shows_the_mismatch_and_the_heal_converges_with_no_old_f
 fn red_a_blind_client_says_nothing_during_the_split() {
     let s = split_brain(1, Faults { sync_blind: true, ..Faults::default() });
     assert!(!s.seen_mismatch, "the oracle did not notice a client that hides the split ({} ok ticks)", s.ok_during_split);
+    assert!(!s.told, "the oracle did not notice a heal that replaced a film silently");
 }
 
 // -------------------------------------------------------------------------------------------------
@@ -357,11 +367,11 @@ fn hostile(arb: ArbFaults, faults: Faults) -> (bool, bool, bool) {
     w.raw_send(2, Dest::Coordinator, CH_ARBITER, bogus);
     // Node 1 asks for a pause and node 2 forges the coordinator's answer with an absurd revision.
     w.command(1, UserCommand::Pause);
-    let pend = w.n(1).m.view(now(&w)).request_pending;
+    let pend = w.n(1).m.view(w.clock(1)).request_pending;
     let req_id = w.n(1).m.pending_request_id().expect("a pending pause");
     let forged = Control::Reply { req_id, status: ReplyStatus::Applied, rev: u32::MAX }.encode();
     w.inject(1, Event::Message { from: w.sim.key(2).0, payload: forged });
-    let believed = pend && !w.n(1).m.view(now(&w)).request_pending;
+    let believed = pend && !w.n(1).m.view(w.clock(1)).request_pending;
     w.run(5_000);
     let on_film = agree(&w, &all) && w.n(0).p.src.ends_with(b"film-1.mp4") && film(&w, 0) == Some(f);
     w.command(2, UserCommand::Play);
@@ -547,4 +557,78 @@ fn the_winning_film_arriving_before_its_claim_is_kept_on_the_losing_side() {
         assert!(x_on_winner, "seed {seed}: the member that got the winning film before its claim did not play it");
         assert!(ok.is_some() && w.n(0).p.src.ends_with(want), "seed {seed}: the room did not end on the winner's film: {:?}", srcs(&w, &all));
     }
+}
+
+/// The coordinator's arbiter dies while a film plays and nobody asks for anything: the players go
+/// on with the record, and within a few seconds every member says nobody runs the room's film.
+#[test]
+fn a_dead_arbiter_is_shown_without_anyone_asking() {
+    assert!(dead_arbiter(Faults::default()), "members still say all is well with the arbiter dead");
+}
+
+#[test]
+fn red_a_blind_client_hides_the_dead_arbiter() {
+    assert!(!dead_arbiter(Faults { sync_blind: true, ..Faults::default() }), "the oracle did not notice a client that hides a dead arbiter");
+}
+
+fn dead_arbiter(faults: Faults) -> bool {
+    let all = [0, 1, 2];
+    let mut w = World::new(4, 3, net(5, 20));
+    w.faults = faults;
+    start_all(&mut w, &all, 3600.0);
+    w.command(1, film_url(1));
+    assert!(w.run_until(10_000, |w| w.all_playing(&all) && agree(w, &all) && all.iter().all(|&i| sync(w, i).ok())).is_some());
+    let c = coordinator(&w, 1).unwrap();
+    w.stop_arbiter(c);
+    let others: Vec<usize> = all.iter().copied().filter(|&i| i != c).collect();
+    let shown = w.run_until(10_000, |w| others.iter().all(|&i| sync(w, i).room == "no_film_service"));
+    if shown.is_none() {
+        return false;
+    }
+    assert!(w.all_playing(&all) && agree(&w, &all), "the players stopped following the record");
+    w.start_arbiter(c);
+    assert!(w.run_until(15_000, |w| all.iter().all(|&i| sync(w, i).ok())).is_some(), "the view did not clear when the arbiter came back");
+    true
+}
+
+// -------------------------------------------------------------------------------------------------
+// A coordinator whose daemon restarts does not act on its empty view before it resynced
+// -------------------------------------------------------------------------------------------------
+
+/// The coordinator's daemon crashes and comes straight back (it keeps the claim); its own player
+/// adds an entry at once. The room's three entries must survive: the edit lands on the room's
+/// queue, not on an empty one. Returns the entries the room ends with.
+fn restart_then_edit(arb: ArbFaults) -> Vec<String> {
+    let all = [0, 1, 2];
+    let mut w = World::new(8, 3, net(0, 20));
+    w.arb_faults = arb;
+    start_all(&mut w, &all, 3600.0);
+    for n in 1..=3 {
+        w.command(1, add(n));
+        w.run(300);
+    }
+    w.run(2_000);
+    let c = coordinator(&w, 1).unwrap();
+    w.kill(c, true);
+    w.run(200);
+    w.restart(c);
+    let (ppm, off) = w.clocks[c];
+    w.start(c, 3600.0, ppm, off, 0.0);
+    w.command(c, add(9));
+    w.run(20_000);
+    qcur(&w, 1).map(|(e, _)| e).unwrap_or_default()
+}
+
+#[test]
+fn a_restarted_coordinator_does_not_edit_an_empty_view_of_the_queue() {
+    let e = restart_then_edit(ArbFaults::default());
+    for n in [1, 2, 3, 9] {
+        assert!(e.iter().filter(|s| s.ends_with(&format!("film-{n}.mp4"))).count() == 1, "entry {n}: {e:?}");
+    }
+}
+
+#[test]
+fn red_an_arbiter_that_acts_before_its_daemon_resynced_wipes_the_queue() {
+    let e = restart_then_edit(ArbFaults { ignore_daemon_sync: true, ..ArbFaults::default() });
+    assert!(e.len() != 4, "the oracle did not notice the queue edited from an empty view: {e:?}");
 }

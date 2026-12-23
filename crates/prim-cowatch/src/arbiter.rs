@@ -28,6 +28,8 @@ use crate::wire::*;
 const END_SLACK_S: f64 = 4.0;
 /// Ping ids of the arbiter (the follower on the same node shares the probe channel).
 const PING_ID_BASE: u32 = 0x4000_0000;
+/// How long an arbiter waits for its daemon to resync with a peer before it acts anyway.
+const UNSYNCED_GRACE_US: u64 = 10_000_000;
 
 #[derive(Clone, Debug)]
 pub enum ArbEvent {
@@ -36,6 +38,11 @@ pub enum ArbEvent {
     Member { key: Key, state: MemberState },
     /// The first snapshots of `room/playback`, `room/queue` and `member/*/cowseen` have arrived.
     Synced,
+    /// The daemon's `status.synced`: it holds the room's state as of a peer's snapshot. False
+    /// after a daemon restart or reconnect until a peer's snapshot ends; the arbiter does not act
+    /// on what may be a stale view meanwhile (at most `UNSYNCED_GRACE_US`, so a member alone in
+    /// its room can still watch).
+    DaemonSynced(bool),
     Playback { writer: Key, version: Ver, value: Vec<u8> },
     PlaybackRemoved,
     PlaybackReset,
@@ -67,6 +74,8 @@ pub struct ArbFaults {
     pub no_dedupe: bool,
     /// Apply queue edits without the entry and record-size limits.
     pub no_cap: bool,
+    /// Act as soon as the local snapshot is in, whether or not the daemon has resynced with a peer.
+    pub ignore_daemon_sync: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -103,6 +112,11 @@ pub struct Arbiter {
     coord: Option<CoordView>,
     members: BTreeMap<Key, MemberState>,
     synced: bool,
+    /// Since when the daemon has said it is not synced with a peer (None: synced, or never told).
+    daemon_unsynced_since: Option<u64>,
+    now_us: u64,
+    /// A subscription restarted (playback, queue): its next value is the room's, taken as is.
+    resnap: (bool, bool),
     playback: Option<(Key, Ver, Intent)>,
     queue: Option<(Key, Ver, QueueRec)>,
     /// `room/queue` holds a record of a version this build cannot read: leave it alone.
@@ -136,6 +150,9 @@ impl Arbiter {
             coord: None,
             members: BTreeMap::new(),
             synced: false,
+            daemon_unsynced_since: None,
+            now_us: 0,
+            resnap: (false, false),
             playback: None,
             queue: None,
             queue_newer: false,
@@ -156,7 +173,9 @@ impl Arbiter {
     /// The epoch this arbiter writes under now, if its node holds the claim and the view is synced.
     pub fn acting(&self) -> Option<AuthKey> {
         let c = self.coord?;
-        (self.synced && c.holder == self.cfg.me && c.state == CoordState::Live)
+        let daemon_ok = self.cfg.faults.ignore_daemon_sync
+            || self.daemon_unsynced_since.is_none_or(|t| self.now_us.saturating_sub(t) >= UNSYNCED_GRACE_US);
+        (self.synced && daemon_ok && c.holder == self.cfg.me && c.state == CoordState::Live)
             .then_some(AuthKey { generation: c.generation, term: c.term, holder: c.holder })
     }
 
@@ -175,8 +194,13 @@ impl Arbiter {
 
     pub fn handle(&mut self, now_us: u64, ev: ArbEvent) -> Vec<Action> {
         let mut out = Vec::new();
+        self.now_us = now_us;
         match ev {
             ArbEvent::Tick => {}
+            ArbEvent::DaemonSynced(true) => self.daemon_unsynced_since = None,
+            ArbEvent::DaemonSynced(false) => {
+                self.daemon_unsynced_since.get_or_insert(now_us);
+            }
             ArbEvent::Coordinator(c) => self.coord = c,
             ArbEvent::Member { key, state } => {
                 self.members.insert(key, state);
@@ -185,7 +209,8 @@ impl Arbiter {
             ArbEvent::Playback { writer, version, value } => {
                 if let Ok(i) = Intent::decode(&value) {
                     // Our own echo behind what we have written since: keep ours.
-                    let behind = writer == self.cfg.me
+                    let behind = !std::mem::take(&mut self.resnap.0)
+                        && writer == self.cfg.me
                         && self.playback.as_ref().is_some_and(|(w, _, cur)| *w == self.cfg.me && cur.rev > i.rev);
                     if !behind {
                         self.rev = self.rev.max(i.rev);
@@ -194,11 +219,17 @@ impl Arbiter {
                     }
                 }
             }
-            ArbEvent::PlaybackRemoved | ArbEvent::PlaybackReset => self.playback = None,
+            ArbEvent::PlaybackRemoved => self.playback = None,
+            // A restarted subscription: its snapshot follows. Keep the record in force until it
+            // does; an edit or a pass in between must not see "no film" (and restart the queue's
+            // film from 0) or "no queue" (and replace the room's queue with a queue of one). The
+            // snapshot's value then wins whatever its revision (it is the room's, not an echo).
+            ArbEvent::PlaybackReset => self.resnap.0 = true,
             ArbEvent::Queue { writer, version, value } => match QueueRec::decode(&value) {
                 Ok(q) => {
                     self.queue_newer = false;
-                    let behind = writer == self.cfg.me
+                    let behind = !std::mem::take(&mut self.resnap.1)
+                        && writer == self.cfg.me
                         && self.queue.as_ref().is_some_and(|(w, _, cur)| *w == self.cfg.me && cur.rev > q.rev);
                     if !behind {
                         self.qrev = self.qrev.max(q.rev);
@@ -214,10 +245,11 @@ impl Arbiter {
                 Err(DecodeError::Version) => self.queue_newer = true,
                 Err(_) => {}
             },
-            ArbEvent::QueueRemoved | ArbEvent::QueueReset => {
+            ArbEvent::QueueRemoved => {
                 self.queue = None;
                 self.queue_newer = false;
             }
+            ArbEvent::QueueReset => self.resnap.1 = true,
             ArbEvent::Seen { writer, value } => {
                 if let Ok(s) = Seen::decode(&value) {
                     self.seen.insert(writer, s);

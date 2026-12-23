@@ -24,6 +24,12 @@ use crate::host::{hex_key, mono_us, now_ms, rec_of, status_coord, Rec};
 
 /// The lock that makes one arbiter per daemon: `<room socket>.arbiter.lock`.
 pub fn lock_path(socket: &Path) -> PathBuf {
+    // One lock per daemon however its socket was named (relative, through a symlink).
+    // The directory, not the socket: the socket may not exist yet when a process starts.
+    let socket = match (socket.parent().map(|d| if d.as_os_str().is_empty() { Path::new(".") } else { d }), socket.file_name()) {
+        (Some(d), Some(f)) => d.canonicalize().map(|d| d.join(f)).unwrap_or_else(|_| socket.to_path_buf()),
+        _ => socket.to_path_buf(),
+    };
     let mut p = socket.as_os_str().to_owned();
     p.push(".arbiter.lock");
     PathBuf::from(p)
@@ -82,6 +88,7 @@ pub fn run_cli(socket: PathBuf, stop: &'static AtomicBool) -> Result<()> {
 enum Pending {
     Write(u64),
     Status,
+    SyncPoll,
 }
 
 /// One connection's life: until the daemon goes away (Ok) or `stop`.
@@ -112,7 +119,9 @@ fn run_once(socket: &Path, stop: &AtomicBool) -> Result<()> {
     cfg.shared_queue = crate::host::shared_queue_enabled();
     let mut h = ArbHost { client, arb: Arbiter::new(cfg), pending: HashMap::new(), subs, snaps: Default::default(), synced: false };
     h.feed(ArbEvent::Coordinator(status_coord(&status)));
+    h.feed(ArbEvent::DaemonSynced(status.get("synced").and_then(|v| v.as_bool()).unwrap_or(true)));
     let mut last_tick = Instant::now();
+    let mut last_status = Instant::now();
     loop {
         if stop.load(Ordering::Relaxed) {
             return Ok(());
@@ -129,6 +138,13 @@ fn run_once(socket: &Path, stop: &AtomicBool) -> Result<()> {
                 }
                 ClientEvent::Unknown(_) => {}
                 ClientEvent::Event(ev) => h.daemon_event(ev)?,
+            }
+        }
+        // The daemon's sync with its peers changes without an event: ask once a second.
+        if last_status.elapsed() >= Duration::from_secs(1) {
+            last_status = Instant::now();
+            if let Ok(req) = h.client.status() {
+                h.pending.insert(req, Pending::SyncPoll);
             }
         }
         if last_tick.elapsed() >= Duration::from_millis(100) {
@@ -183,7 +199,13 @@ impl ArbHost {
         match ev {
             W::Reply { req, reply } => match (self.pending.remove(&req), reply) {
                 (Some(Pending::Write(token)), r) => self.feed(ArbEvent::WriteResult { token, ok: r == ReplyJson::Ok }),
-                (Some(Pending::Status), ReplyJson::Status { status }) => self.feed(ArbEvent::Coordinator(status_coord(&status))),
+                (Some(Pending::Status), ReplyJson::Status { status }) => {
+                    self.feed(ArbEvent::DaemonSynced(status.get("synced").and_then(|v| v.as_bool()).unwrap_or(true)));
+                    self.feed(ArbEvent::Coordinator(status_coord(&status)));
+                }
+                (Some(Pending::SyncPoll), ReplyJson::Status { status }) => {
+                    self.feed(ArbEvent::DaemonSynced(status.get("synced").and_then(|v| v.as_bool()).unwrap_or(true)));
+                }
                 _ => {}
             },
             W::Message { from, channel, payload } if channel == CH_ARBITER => {

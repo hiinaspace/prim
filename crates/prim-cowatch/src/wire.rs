@@ -4,10 +4,11 @@
 //!
 //! | what | where |
 //! |---|---|
-//! | intent record | durable state `room/playback` (coordinator mode) or `member/<me>/playback` (acting mode) |
-//! | capability record | durable state `member/<me>/cowatch` |
-//! | requests and replies | app message channel [`CH_CONTROL`] (reliable) |
-//! | clock probes | app datagram channel [`CH_PROBE`] |
+//! | intent record (v2) | durable state `room/playback`, written only by the coordinator's arbiter |
+//! | what a member sees | durable state `member/<me>/cowseen` ([`Seen`]) |
+//! | requests, and probes to the arbiter | app channel [`CH_ARBITER`] |
+//! | replies | app message channel [`CH_CONTROL`] (reliable) |
+//! | probe answers to players | app datagram channel [`CH_PROBE`] |
 
 use crate::queue::{QueueOp, Refusal};
 
@@ -24,7 +25,6 @@ pub const CH_PROBE: u16 = 102;
 pub const CH_ARBITER: u16 = 103;
 
 pub const NAME_PLAYBACK: &str = "playback";
-pub const NAME_CAP: &str = "cowatch";
 /// `member/<me>/cowseen`: what this member's player shows ([`Seen`]).
 pub const NAME_SEEN: &str = "cowseen";
 
@@ -208,33 +208,6 @@ impl Intent {
             kind,
             source,
         })
-    }
-}
-
-/// `member/<me>/cowatch`: "I run a player". `since_ms` ranks acting leaders (lowest wins).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Cap {
-    pub since_ms: u64,
-}
-
-impl Cap {
-    pub fn encode(&self) -> Vec<u8> {
-        let mut o = vec![VER];
-        o.extend_from_slice(&self.since_ms.to_le_bytes());
-        o.push(0);
-        o
-    }
-    pub fn decode(b: &[u8]) -> Result<Self, DecodeError> {
-        let mut r = R(b);
-        if r.u8()? != VER {
-            return Err(DecodeError::Version);
-        }
-        let since_ms = r.u64()?;
-        if r.u8()? != 0 {
-            return Err(DecodeError::Field("flags"));
-        }
-        r.end()?;
-        Ok(Self { since_ms })
     }
 }
 
