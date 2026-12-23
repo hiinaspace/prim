@@ -357,3 +357,48 @@ fn reconnects_after_daemon_restart_and_replays_subscription_and_channel() {
     assert_eq!(st, "delivered", "channel 3 registration must have been replayed");
     call_ok(&c, |req| Request::Leave { req });
 }
+
+/// Someone who leaves and someone whose connection drops look different to the others
+/// (2026-12-23, S: "oh wait did they disconnect, let's pause until they come back"). B leaves the
+/// room the way a quit does (Leave, then the daemon stops): its signed presence goes offline, the
+/// roster says Offline and the line says "left". C's daemon stops without leaving (a crash, a
+/// killed process, a cable pulled): its presence goes stale, the roster says NotResponding and the
+/// line says "dropped". (A network cut with both sides running is room-core's
+/// `e_member_left_vs_dropped`.)
+#[test]
+fn a_clean_leave_and_a_dropped_connection_read_differently() {
+    use prim_client::room::{Handle, Presence, RoomOpts};
+    let w = World::new();
+    let (a, mut b, ca, cb) = two_nodes(&w);
+    let token = invite(&ca);
+    let mut c = w.start("c", Start::Join(token));
+    let cc = client(&c);
+    wait(&cc, 5, "c connect", |e| matches!(e, ClientEvent::Connected).then_some(()));
+    eventually(10, "all see 3 members", || members(&ca) == 3 && members(&cb) == 3 && members(&cc) == 3);
+    let view = Handle::attach(LocalTransport::new(&a.socket), RoomOpts::default());
+    let key = |cl: &Client| match cl.call(|req| Request::Status { req }, Duration::from_secs(5)) {
+        Ok(ReplyJson::Status { status }) => status["me"].as_str().unwrap().to_string(),
+        other => panic!("{other:?}"),
+    };
+    let (kb, kc) = (key(&cb), key(&cc));
+    let presence = |m: &prim_client::room::Model, k: &str| m.members().into_iter().find(|r| r.key == k).map(|r| r.presence);
+    view.wait_for(10, "b and c online", |m| presence(m, &kb) == Some(Presence::Online) && presence(m, &kc) == Some(Presence::Online))
+        .unwrap();
+    // B leaves cleanly.
+    call_ok(&cb, |req| Request::Leave { req });
+    std::thread::sleep(Duration::from_millis(200));
+    w.stop(&mut b);
+    // C drops.
+    w.stop(&mut c);
+    view.wait_for(10, "b offline, c not responding", |m| {
+        presence(m, &kb) == Some(Presence::Offline) && presence(m, &kc) == Some(Presence::NotResponding)
+    })
+    .unwrap();
+    let m = view.lock();
+    let (nb, nc) = (m.name_of(&kb), m.name_of(&kc));
+    let lines: Vec<&str> = m.chat.iter().map(|l| l.text.as_str()).collect();
+    assert!(lines.contains(&format!("{nb} left").as_str()), "{lines:?}");
+    assert!(lines.contains(&format!("{nc} dropped — connection lost").as_str()), "{lines:?}");
+    assert!(!lines.iter().any(|l| l.starts_with(&nb) && l.contains("dropped")), "{lines:?}");
+    assert!(!lines.iter().any(|l| l.starts_with(&nc) && l.ends_with("left")), "{lines:?}");
+}

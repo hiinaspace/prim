@@ -23,6 +23,7 @@ ap.add_argument("--out", required=True)
 ap.add_argument("--tree", default=str(ROOT))
 ap.add_argument("--godot")
 ap.add_argument("--mesa", default=os.environ.get("PRIM_MESA"))
+ap.add_argument("--script", help="another shots script to run the same way (default: video-panel-shots.gd)")
 a = ap.parse_args()
 TREE = Path(a.tree).resolve()
 OUT = Path(a.out).absolute()
@@ -73,7 +74,7 @@ def main():
         else:
             sys.exit("sway: no wayland socket")
         env["WAYLAND_DISPLAY"] = Path(socks[0]).name
-        script = Path(__file__).resolve().with_suffix(".gd")
+        script = Path(a.script).resolve() if a.script else Path(__file__).resolve().with_suffix(".gd")
         p = spawn("godot", [godot_bin(), "--display-driver", "wayland", "--audio-driver", "Dummy", "--path", TREE / "client", "--xr-mode", "off",
                             "--resolution", "1280x720", "--script", script, "--", OUT], env)
         try:
@@ -81,7 +82,7 @@ def main():
         except subprocess.TimeoutExpired:
             print("FAIL godot did not finish in 300 s")
             return 2
-        shots = sorted(OUT.glob("panel-*.png"))
+        shots = sorted(OUT.glob("*.png"))
         print("pictures:", *[str(s) for s in shots])
         return 0 if shots else 1
     finally:

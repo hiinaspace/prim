@@ -237,7 +237,8 @@ func _room_report() -> Dictionary:
 	var keys: Array = s.members.keys()
 	keys.sort_custom(func(a, b): return (a == s.me) and (b != s.me))
 	for k in keys:
-		members.append({"id": s.short(k), "name": s.names.get(k, ""), "me": k == s.me, "online": bool(s.members[k].get("online", false))})
+		members.append({"id": s.short(k), "name": s.names.get(k, ""), "me": k == s.me, "online": bool(s.members[k].get("online", false)),
+			"presence": str(s.members[k].get("presence", ""))})
 	return {"phase": str(s.phase), "joining": str(s.starting_kind) == "join", "implicit": bool(s.solo), "lifecycle": str(s.lifecycle),
 		"attached": bool(s.attached), "error": str(s.error), "name": s.display_name(),
 		"my_id": s.short(s.me) if s.me != "" else "", "invite": str(s.invite), "members": members}

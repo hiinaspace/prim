@@ -411,8 +411,15 @@ fn room_rows(r: &Reports, ui: &UiState, page: usize) -> Vec<Node> {
             let from = (page - 1) * MEMBERS_PER_PAGE;
             for (i, m) in room.members.iter().skip(from).take(MEMBERS_PER_PAGE).enumerate() {
                 let who = if m.name.is_empty() { "unnamed".to_string() } else { m.name.clone() };
-                let text = format!("{who}{}  ({})  {}", if m.me { " (you)" } else { "" }, m.id, if m.online { "online" } else { "offline" });
-                rows.push(row(i, vec![(label_node(&format!("member.{}", m.id), &text, if m.online { Tone::Live } else { Tone::Normal }), 1)]));
+                // A dropped connection is marked apart from a clean leave (S, 2026-12-23: "did they
+                // disconnect? let's pause until they come back"). The wording is a placeholder for S.
+                let (state, tone) = match m.presence() {
+                    "online" => ("online", Tone::Live),
+                    "dropped" => ("connection lost", Tone::Warn),
+                    _ => ("offline", Tone::Normal),
+                };
+                let text = format!("{who}{}  ({})  {state}", if m.me { " (you)" } else { "" }, m.id);
+                rows.push(row(i, vec![(label_node(&format!("member.{}", m.id), &text, tone), 1)]));
             }
         }
         _ => {
