@@ -1,0 +1,199 @@
+{
+ "pass": true,
+ "items": [
+  {
+   "name": "A: rock tris within the 7A budget",
+   "ok": true,
+   "detail": "130291 vs 7A 138929 (+11.2k allowed: shell budget 150k)"
+  },
+  {
+   "name": "A: shell tris <= 150k",
+   "ok": true,
+   "detail": 130291
+  },
+  {
+   "name": "A: viewer glb under 11 MB",
+   "ok": true,
+   "detail": 9454060
+  },
+  {
+   "name": "A: flatness (geometry, <2 deg) improved over 7A",
+   "ok": true,
+   "detail": "0.571 vs 0.047"
+  },
+  {
+   "name": "A: flatness (shaded) improved over 7A",
+   "ok": true,
+   "detail": "0.291 vs 0.001"
+  },
+  {
+   "name": "A: floor has no vein segments and zero vein fraction",
+   "ok": true,
+   "detail": "segments 0 fraction 0.0"
+  },
+  {
+   "name": "A: floor clearcoat carried (markup + KHR_materials_clearcoat)",
+   "ok": true,
+   "detail": "KHR_materials_clearcoat in material, clearcoat in PRIM_world markup"
+  },
+  {
+   "name": "A: floor has no emissive",
+   "ok": true,
+   "detail": "none"
+  },
+  {
+   "name": "A: floor albedo is dark everywhere (max 43/255, mean 26.5); 7A veins reached 100+",
+   "ok": true,
+   "detail": "max 43 p99.99 39"
+  },
+  {
+   "name": "A: emissive strips are on the fracture planes of their chain (geometry-derived mask)",
+   "ok": true,
+   "detail": "22158 vertices, worst distance to chain plane(s) 3.0 cm, 0 beyond limit"
+  },
+  {
+   "name": "A: glb strip mesh equals the selected chains",
+   "ok": true,
+   "detail": "glb 20860 tris / 22158 verts, npz 20860 / 22158"
+  },
+  {
+   "name": "A: emitted light (strip area x mean emissive) within 15% of 7A",
+   "ok": true,
+   "detail": "2.208 vs 7A 2.208 (area 14.85 m2 vs 7A 19.44 m2, gain 0.59)"
+  },
+  {
+   "name": "B: rock tris within the 7A budget",
+   "ok": true,
+   "detail": "130237 vs 7A 138929 (+11.2k allowed: shell budget 150k)"
+  },
+  {
+   "name": "B: shell tris <= 150k",
+   "ok": true,
+   "detail": 130237
+  },
+  {
+   "name": "B: viewer glb under 11 MB",
+   "ok": true,
+   "detail": 9162136
+  },
+  {
+   "name": "B: flatness (geometry, <2 deg) improved over 7A",
+   "ok": true,
+   "detail": "0.529 vs 0.047"
+  },
+  {
+   "name": "B: flatness (shaded) improved over 7A",
+   "ok": true,
+   "detail": "0.250 vs 0.001"
+  },
+  {
+   "name": "B: floor has no vein segments and zero vein fraction",
+   "ok": true,
+   "detail": "segments 0 fraction 0.0"
+  },
+  {
+   "name": "B: floor clearcoat carried (markup + KHR_materials_clearcoat)",
+   "ok": true,
+   "detail": "KHR_materials_clearcoat in material, clearcoat in PRIM_world markup"
+  },
+  {
+   "name": "B: floor has no emissive",
+   "ok": true,
+   "detail": "none"
+  },
+  {
+   "name": "B: floor albedo is dark everywhere (max 43/255, mean 26.5); 7A veins reached 100+",
+   "ok": true,
+   "detail": "max 43 p99.99 39"
+  },
+  {
+   "name": "B: emissive strips are on the fracture planes of their chain (geometry-derived mask)",
+   "ok": true,
+   "detail": "14570 vertices, worst distance to chain plane(s) 3.3 cm, 0 beyond limit"
+  },
+  {
+   "name": "B: glb strip mesh equals the selected chains",
+   "ok": true,
+   "detail": "glb 10334 tris / 14570 verts, npz 10334 / 14570"
+  },
+  {
+   "name": "B: emitted light (strip area x mean emissive) within 15% of 7A",
+   "ok": true,
+   "detail": "2.208 vs 7A 2.208 (area 10.48 m2 vs 7A 19.44 m2, gain 0.84)"
+  }
+ ],
+ "table": {
+  "7A": {
+   "tris_rock": 138929,
+   "glb_bytes": 10088820,
+   "flat": {
+    "geom_lt1deg": 0.012189336332434372,
+    "geom_lt2deg": 0.04747722364910083,
+    "geom_lt5deg": 0.24356818337310904,
+    "shaded_lt2deg": 0.0009397710080192012,
+    "geom_lt2deg_away_from_screen": 0.05307771655221544,
+    "area_m2": 529.9357546567877,
+    "tris": 138929,
+    "tris_per_m2": 262.16196733126117
+   },
+   "strip_area": 19.44327004556162,
+   "strip_share": 0.03668986263845139,
+   "strip_tris": 4802,
+   "emit": 2.208384
+  },
+  "8A": {
+   "tris_rock": 130291,
+   "glb_bytes": 9454060,
+   "glb_full_bytes": 16159296,
+   "flat": {
+    "geom_lt1deg": 0.49862393410462935,
+    "geom_lt2deg": 0.5713665289566442,
+    "geom_lt5deg": 0.6455554137510828,
+    "shaded_lt2deg": 0.29101377526192956,
+    "geom_lt2deg_away_from_screen": 0.6639832872416243,
+    "area_m2": 559.6045143379988,
+    "tris": 130291,
+    "tris_per_m2": 232.8269280567397
+   },
+   "strip_area": 14.84862281095365,
+   "strip_share": 0.026534136931542236,
+   "strip_tris": 20860,
+   "seam_straight_share_ge20cm": 0.5706577732812311,
+   "seam_segments_per_m": 9.196325497424576,
+   "emit": {
+    "area_m2": 14.84862281095365,
+    "mean_em": 0.14872652017067212,
+    "gain": 0.5899898749677529,
+    "emit": 2.208384,
+    "emit7": 2.208384
+   }
+  },
+  "8B": {
+   "tris_rock": 130237,
+   "glb_bytes": 9162136,
+   "glb_full_bytes": 15828860,
+   "flat": {
+    "geom_lt1deg": 0.43876141701193416,
+    "geom_lt2deg": 0.5288832831026817,
+    "geom_lt5deg": 0.6220163537970482,
+    "shaded_lt2deg": 0.24977693034232756,
+    "geom_lt2deg_away_from_screen": 0.6184526913230194,
+    "area_m2": 549.7670820692432,
+    "tris": 130237,
+    "tris_per_m2": 236.89486738603355
+   },
+   "strip_area": 10.478797956070075,
+   "strip_share": 0.019060431767994195,
+   "strip_tris": 10334,
+   "seam_straight_share_ge20cm": 0.6637814713466501,
+   "seam_segments_per_m": 7.677011009917674,
+   "emit": {
+    "area_m2": 10.478797956070075,
+    "mean_em": 0.21074783665627841,
+    "gain": 0.836025005196625,
+    "emit": 2.208384,
+    "emit7": 2.208384
+   }
+  }
+ }
+}

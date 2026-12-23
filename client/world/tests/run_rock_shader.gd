@@ -37,6 +37,9 @@ func _make_fixture() -> String:
 				"micro_normal_strength": 0.45,
 				"micro_scale": 20.0,
 				"ao_strength": 0.9,
+				"micro_normal": 3,
+				"micro_tile": 0.4,
+				"micro_tile_strength": 0.6,
 			}
 		}
 	}
@@ -70,11 +73,12 @@ func _make_fixture() -> String:
 			"normalTexture": {"index": 1, "scale": 1.15},
 			"occlusionTexture": {"index": 2}
 		}],
-		"textures": [{"source": 0}, {"source": 1}, {"source": 2}],
+		"textures": [{"source": 0}, {"source": 1}, {"source": 2}, {"source": 3}],
 		"images": [
 			{"uri": _png(Color(0.25, 0.22, 0.20))},
 			{"uri": _png(Color(0.5, 0.5, 1.0))},
 			{"uri": _png(Color(0.8, 0.7, 0.5))},
+			{"uri": _png(Color(0.5, 0.5, 1.0))},
 		],
 		"accessors": [
 			{"bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3", "min": [0, 0, 0], "max": [1, 1, 0]},
@@ -124,6 +128,13 @@ func _init() -> void:
 		_check("ORM+curvature texture wired and mipmapped", t_orm != null and t_orm.get_image().has_mipmaps())
 		_check("micro_scale parameter applied", absf(float(sm.get_shader_parameter("micro_scale")) - 20.0) < 1e-4)
 		_check("micro_normal_strength parameter applied", absf(float(sm.get_shader_parameter("micro_normal_strength")) - 0.45) < 1e-4)
+	if mat_a is ShaderMaterial:
+		var sm2 := mat_a as ShaderMaterial
+		var t_micro := sm2.get_shader_parameter("tex_micro") as Texture2D
+		_check("micro normal texture wired and mipmapped", t_micro != null and t_micro.get_image().has_mipmaps())
+		_check("micro normal switched on with its tile and strength", bool(sm2.get_shader_parameter("use_micro_tex"))
+			and absf(float(sm2.get_shader_parameter("micro_tile")) - 0.4) < 1e-4 and absf(float(sm2.get_shader_parameter("micro_tile_strength")) - 0.6) < 1e-4)
+		_check("no emission texture: nothing in the rock glows", sm2.get_shader_parameter("tex_emissive") == null)
 	var mat_warns := []
 	for w in r.placement.warnings:
 		if "RockWall" in str(w):

@@ -1,0 +1,134 @@
+{
+ "variant": "T3-cave-sparse",
+ "params": {
+  "seed": 33,
+  "edge": 0.55,
+  "tilt": 0.0,
+  "azimuth": 0.0,
+  "center": [
+   0.0,
+   3.0,
+   0.5
+  ],
+  "ycan": 2.45,
+  "corridor": 0.8,
+  "fade_z0": -4.4,
+  "fade_z1": 3.0,
+  "rho_min": 0.05,
+  "keep_margin": 0.3,
+  "roots": "sides",
+  "n_roots": 9,
+  "n_attr": 800,
+  "attr_pow": 1.0,
+  "wobble": 0.4,
+  "beta": 0.55,
+  "dir_vert": 0.9,
+  "infill": 0.8,
+  "bmin": 1,
+  "gens": 5,
+  "loop": 0.8,
+  "decay": 0.3,
+  "r0": 0.014,
+  "murray": 2.5,
+  "rmax": 0.13,
+  "organic": 0.0,
+  "bend": 0.0,
+  "smooth": 0.95,
+  "nucleus": 0.0,
+  "nuc_sigma": 1.8,
+  "max_tris": 150000,
+  "chamber": "cave",
+  "bmax": 1.1,
+  "fmin": 0.12,
+  "depthk": 2.5,
+  "maturity_thr": 0.62,
+  "maturity_lo": 0.0,
+  "mat_lambda": [
+   4.0,
+   8.0
+  ],
+  "shell_tris": 40000,
+  "leaves": false,
+  "n_plates": 0
+ },
+ "chamber": {
+  "seed": 303,
+  "w0": 4.0,
+  "wfan": 1.2,
+  "fan_pow": 1.2,
+  "curve": 1.8,
+  "H0": 3.6,
+  "Hback": 5.8,
+  "vault": 1.2,
+  "floor": "ramp",
+  "zr0": 2.2,
+  "ramp_rise": 0.4,
+  "amp": 1.15,
+  "warp": 0.8,
+  "ledge": 0.33,
+  "bias": 0.1,
+  "spacing": [
+   0.45,
+   0.8,
+   1.1
+  ],
+  "jitter": 0.5,
+  "chips": 40,
+  "tilt0": 12.0
+ },
+ "triangles": {
+  "floor": 128,
+  "rock": 39868,
+  "ribs": 22222,
+  "leaves": 0,
+  "total": 62218
+ },
+ "rib_mesh": {
+  "segments": 1478,
+  "joints": 296,
+  "triangles": 22222,
+  "vertices": 19854
+ },
+ "leaf": null,
+ "checks": {
+  "rib_nodes": 444,
+  "nodes_in_keepout_hull": 0,
+  "nodes_inside_rock(f>0)": 0,
+  "rib_vertices_inside_rock(f>0.02)": 30,
+  "node_clearance_to_rock_m(min,median,max)": [
+   0.12,
+   0.44,
+   1.09
+  ],
+  "radius_cm(min,max)": [
+   1.4,
+   6.24
+  ],
+  "roots": 8,
+  "rib_vertices_in_front_of_screen_outline(+0.15m)": {
+   "spawn": 0,
+   "left_seat": 0,
+   "right_seat": 0,
+   "back_centre": 0
+  }
+ },
+ "cameras": {
+  "corner": {
+   "pos": [
+    2.75,
+    1.7,
+    2.75
+   ],
+   "look": [
+    0.0,
+    1.5,
+    -4.0
+   ],
+   "fov": 75
+  },
+  "spawn_eye": 1.7
+ },
+ "glb_bytes": 3977464,
+ "seconds": 9.4,
+ "voxel": 0.06
+}
