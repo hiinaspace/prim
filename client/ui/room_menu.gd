@@ -178,7 +178,29 @@ func _session_changed() -> void:
 		_first = false
 		set_open(true)
 	elif session.phase == "in_room":
+		# First run, alone in the room you start in: open on the Room page, where Join a friend is the main action.
+		if _first and session.solo and session.members.size() <= 1 and not _seen_marker_exists():
+			_first = false
+			_write_seen_marker()
+			voice_panel.menu.set_ui(JSON.stringify({"tab": "room"}))
+			set_open(true)
 		_first = false
+
+
+func _seen_marker() -> String:
+	return voice_panel.settings_path.get_base_dir().path_join("menu-seen")
+
+
+func _seen_marker_exists() -> bool:
+	return FileAccess.file_exists(_seen_marker())
+
+
+func _write_seen_marker() -> void:
+	DirAccess.make_dir_recursive_absolute(_seen_marker().get_base_dir())
+	var f := FileAccess.open(_seen_marker(), FileAccess.WRITE)
+	if f != null:
+		f.store_string("1")
+		f.close()
 
 
 func _input(ev: InputEvent) -> void:

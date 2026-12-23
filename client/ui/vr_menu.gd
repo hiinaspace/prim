@@ -33,10 +33,10 @@ extends Node3D
 ## text to the panel (`commit_field`), Cancel, closing the menu, or the field's page going away
 ## drops the edit.
 
-const DIST := 0.6 # metres ahead of the head when it opens
+const DIST := 0.65 # metres ahead of the head when it opens
 const MAX_PITCH := deg_to_rad(30.0) # how far above or below the head's height it may open
 const RESUMMON := 1.5 # metres of head distance after which it comes back
-const WIDTH_M := 0.75
+const WIDTH_M := 0.9 # sketch B: a row is 43 mm, 3.8 degrees at 0.65 m (was 29 mm, 2.8 degrees)
 const PX_PER_UNIT := 2.0 # texture pixels per logical unit of the panel (about 2140 px per metre)
 const PRESS := 0.5
 const RELEASE := 0.4
@@ -166,8 +166,8 @@ func setup(r, p, owner_menu) -> void:
 		(h.laser.mesh as BoxMesh).size = Vector3(0.004, 0.004, 1.0)
 		h.laser.name = "Laser_" + side
 		h.dot = _glow_mesh(SphereMesh.new(), Color(1, 1, 1, 0.95))
-		(h.dot.mesh as SphereMesh).radius = 0.007
-		(h.dot.mesh as SphereMesh).height = 0.014
+		(h.dot.mesh as SphereMesh).radius = 0.011
+		(h.dot.mesh as SphereMesh).height = 0.022
 		h.dot.name = "Dot_" + side
 		add_child(h.laser)
 		add_child(h.dot)
@@ -266,8 +266,8 @@ func _follow_scale() -> void:
 	for side in hands:
 		var h: Hand = hands[side]
 		(h.laser.mesh as BoxMesh).size = Vector3(0.004 * k, 0.004 * k, 1.0)
-		(h.dot.mesh as SphereMesh).radius = 0.007 * k
-		(h.dot.mesh as SphereMesh).height = 0.014 * k
+		(h.dot.mesh as SphereMesh).radius = 0.011 * k
+		(h.dot.mesh as SphereMesh).height = 0.022 * k
 	if open:
 		summon()
 

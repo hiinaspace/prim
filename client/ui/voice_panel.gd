@@ -73,6 +73,7 @@ const CONTROL_FONT := 14
 var _controls := {} # node id -> Control
 var _roles := {} # node id -> role
 var _shape := ""
+var _pages := 1 # how many pages the tab has: the pager is drawn only when there is more than one
 var _tick := 0.0
 var _lease := 0.0
 var _monitor_sent := false
@@ -492,6 +493,7 @@ func _apply() -> void:
 		_rebuild(t)
 		_shape = shape
 	logical_size = Vector2(int(t["width"]), int(t["height"]))
+	_pages = int(t.get("pages", 1))
 	var sz := logical_size * ui_scale
 	if size != sz:
 		custom_minimum_size = sz
@@ -686,6 +688,8 @@ func _update(n: Dictionary) -> void:
 		c.position = Vector2(int(r["x"]), int(r["y"])) * ui_scale
 		c.size = Vector2(int(r["w"]), int(r["h"])) * ui_scale
 		var on: bool = n["enabled"]
+		if str(n["id"]).begins_with("pager."):
+			c.visible = _pages > 1 # a one-page tab has no pager: nothing to explain
 		var tip: String = "" if on else str(n.get("disabled_reason", ""))
 		c.tooltip_text = tip
 		match str(n["role"]):
@@ -707,6 +711,9 @@ func _update(n: Dictionary) -> void:
 				pr.value = float(n["secondary"]) if n["secondary"] != null else 0.0
 			"toggle":
 				c.text = "%s: %s" % [n["label"], n["text"]]
+				if n["id"] == "voice.mic":
+					c.text = "%s\n%s" % [n["label"], n["text"]] # the bar's mic button: big, two lines
+					c.add_theme_font_size_override("font_size", roundi(CONTROL_FONT * 1.25 * ui_scale))
 				c.disabled = not on
 				var pend: ColorRect = c.get_node("Pending")
 				pend.visible = bool(n["pending"])

@@ -72,6 +72,7 @@ func setup(m, desktop: bool, in_room := false) -> void:
 	if desktop:
 		var layer := CanvasLayer.new()
 		hud = Label.new()
+		hud.visible = board_wanted() # the status lines and the metre labels are debug text: F3 shows them
 		hud.position = Vector2(16, 12)
 		hud.add_theme_font_size_override("font_size", 22)
 		hud.add_theme_color_override("font_outline_color", Color.BLACK)
@@ -89,7 +90,9 @@ static func board_wanted() -> bool:
 func _adopt(p: Dictionary) -> void:
 	world = switcher.world
 	placement = p
-	world.add_child(ScaleMarks.build(placement.scale_marks)) # freed with the world
+	var marks := ScaleMarks.build(placement.scale_marks)
+	marks.visible = _debug_on or board_wanted() # a room without axis labels unless F3 (or PRIM_DEBUG_BOARD=1)
+	world.add_child(marks) # freed with the world
 	# above the screen (falls back to the old fixed spot without one)
 	board.position = (placement.screen.pos + Vector3(0, 1.45, 0.1)) if placement.get("screen") != null else Vector3(0, 2.6, -1.9)
 
@@ -193,6 +196,22 @@ func leave_room() -> void:
 	if str(want.id) != switcher.current_id or switcher.state == "loading":
 		switcher.request(want)
 	switcher.state_changed.emit()
+
+
+var _debug_on := false
+
+
+## F3: the debug text (status lines, roster board, metre labels) on or off. Off by default.
+func _unhandled_key_input(ev: InputEvent) -> void:
+	if ev is InputEventKey and ev.pressed and not ev.echo and ev.physical_keycode == KEY_F3:
+		_debug_on = not _debug_on
+		if hud != null:
+			hud.visible = _debug_on
+		board.visible = _debug_on or board_wanted()
+		var m = world.get_node_or_null("ScaleMarks") if world != null else null
+		if m != null:
+			m.visible = _debug_on
+		get_viewport().set_input_as_handled()
 
 
 func _process(_dt: float) -> void:
