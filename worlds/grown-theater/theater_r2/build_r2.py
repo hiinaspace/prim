@@ -148,7 +148,7 @@ def fracture_atlas(alb, nrm, orm, P, N, wb, ys, xs, busy=1.0, seed=5):
 
 
 # ------------------------------------------------------------------ lichen tile
-def lichen_tile(res=2048, tile_m=1.0, seed=9):
+def lichen_tile(res=2048, tile_m=1.0, seed=9, base=(0.15, 0.19, 0.15)):
     """Seamless areolate crust: polygonal areolae (4-9 mm) inside lobed colonies (2.5-9 cm). Returns albedo RGBA (alpha = growth density),
     emissive RGB, tangent-space normal RGB (all uint8)."""
     rng = np.random.default_rng(seed)
@@ -175,7 +175,7 @@ def lichen_tile(res=2048, tile_m=1.0, seed=9):
     thick = smoothstep(-0.9, 0.9, T)
     dens = (0.70 + 0.30 * thick) * (0.82 + 0.18 * crand) * (0.30 + 0.70 * crk)
     col = thick
-    base = np.array([0.15, 0.19, 0.15])
+    base = np.array(base)
     tone = (0.80 + 0.30 * crand) * (0.45 + 0.55 * crk) * (0.85 + 0.15 * dome) * (0.85 + 0.25 * thick)
     rgb = np.clip(base[None] * tone[:, None], 0, 1)
     # emission: a luminous network in the cracks of the thick crust and a few glowing areolae (fruiting bodies)
@@ -194,12 +194,14 @@ def lichen_tile(res=2048, tile_m=1.0, seed=9):
             ((n * 0.5 + 0.5) * 255 + 0.5).astype(np.uint8), float(inside.mean()))
 
 
-def growth_field(P, Nrm, ao, seed=3, amount=1.0):
+def growth_field(P, Nrm, ao, seed=3, amount=1.0, crevice=False):
     """Whole-room lichen growth 0..1: low-frequency patches over every wall and the vault, preferring crevices and down/side-facing rock,
     kept off the screen rectangle and the floor line."""
     n1 = plane_noise(seed, 9, 0.8, 2.2)(P)
     n2 = plane_noise(seed + 1, 9, 3.0, 7.0)(P)
     raw = 0.40 * n1 + 0.12 * n2 + 1.20 * (0.55 - ao) + 0.08 * (-Nrm[:, 1])
+    if crevice:  # B2: crevices and joints only, no broad sheets: AO dominates, a sharper ramp
+        raw = 0.12 * n1 + 2.5 * (0.55 - ao)
     scr = (np.abs(P[:, 0]) < 2.7) & (P[:, 1] > 0.2) & (P[:, 1] < 3.5) & (P[:, 2] < -5.2)
     raw = np.where(scr | (P[:, 1] < 0.12), raw - 5.0, raw)
     # `amount` = fraction of the rock (by vertex) that is inside a colony area at full growth; the rest falls off over ~0.25 of raw
@@ -207,11 +209,11 @@ def growth_field(P, Nrm, ao, seed=3, amount=1.0):
     return np.clip(0.78 + (raw - thr) * 1.0, 0, 1.1)
 
 
-def lichen_overlay(rock, ao_img, amount=1.0, tile_m=1.0, lift=0.006):
+def lichen_overlay(rock, ao_img, amount=1.0, tile_m=1.0, lift=0.006, crevice=False):
     P, N, UV, F = rock["pos"].astype(np.float64), vl.norm(rock["nrm"].astype(np.float64)), rock["uv"], rock["idx"]
     res = ao_img.shape[0]
     ao = ao_img[np.clip((UV[:, 1] * res).astype(int), 0, res - 1), np.clip((UV[:, 0] * res).astype(int), 0, res - 1), 0] / 255.0
-    g = growth_field(P, N, ao, amount=amount)
+    g = growth_field(P, N, ao, amount=amount, crevice=crevice)
     keep = g[F].max(1) > 0.48
     Fk = F[keep]
     tri = P[Fk]
@@ -243,7 +245,7 @@ def lichen_overlay(rock, ao_img, amount=1.0, tile_m=1.0, lift=0.006):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--rock", required=True)
-    ap.add_argument("--direction", required=True, choices=["A", "B", "C"])
+    ap.add_argument("--direction", required=True, choices=["A", "B", "C", "B2", "D"])
     ap.add_argument("--out", required=True)
     ap.add_argument("--res", type=int, default=4096)
     ap.add_argument("--energy", type=float, default=14.0)
@@ -256,6 +258,8 @@ def main():
     out = Path(a.out); out.mkdir(parents=True, exist_ok=True)
     (out / "CACHEDIR.TAG").write_text("Signature: 8a477f597d28d172789f06886806bc55\n")
     D = a.direction
+    if D == "D":  # another rock (theater-workbench's diagonal shelf rock): the R3 backing field does not apply
+        a.no_fracture = True
     rock = vl.load_rock(a.rock)
     P, Nv, UV, F = rock["pos"], rock["nrm"], rock["uv"], rock["idx"]
     res = a.res
@@ -290,9 +294,9 @@ def main():
     stats = {"direction": D, "rock_tris": int(len(F)), "rock_m2": round(area, 1), "rock_mm_per_texel": round(float(np.sqrt(TEXEL_AREA) * 1000), 2),
              "backing_pct": round(float((wb > 0.5).mean() * 100), 1)}
     ao_img = orm
-    amount = 0.16 if D == "C" else 0.26
-    lo = lichen_overlay(rock, ao_img, amount=amount)
-    la, le, ln, lcov = lichen_tile()
+    amount = {"C": 0.16, "B2": 0.13}.get(D, 0.26)
+    lo = lichen_overlay(rock, ao_img, amount=amount, crevice=(D == "B2"))
+    la, le, ln, lcov = lichen_tile(base=(0.10, 0.115, 0.10) if D == "B2" else (0.15, 0.19, 0.15))
     if not a.no_lichen:
       parts.append(dict(name="Lichen", pos=lo["pos"], nrm=lo["nrm"], uv=lo["uv"], tan=lo["tan"], col=lo["col"], idx=lo["idx"],
                       tex=dict(albedo=la, emis=le, normal=ln), alpha=0.5, rough=0.85, emis_factor=(0.55, 0.55, 0.55), double=False))
@@ -326,7 +330,7 @@ def main():
             stats["frond_tris"] = int(sum(len(i) for i in I_))
         else:
             import cards
-            r = cards.build_cards(surf, region=region, n_clusters=46 if D == "B" else 34)
+            r = cards.build_cards(surf, region=region, n_clusters=34 if D == "C" else 46)
             p = r["part"]
             parts.append(p)
             emit = [np.concatenate([emit[j], np.asarray(r["emit"][j])]) for j in range(3)]

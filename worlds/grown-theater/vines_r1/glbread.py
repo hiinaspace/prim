@@ -40,8 +40,9 @@ def load_rock(path):
     at = p["attributes"]
     mat = js["materials"][p["material"]]
     tex = {}
-    for k, ref in (("alb", mat["pbrMetallicRoughness"]["baseColorTexture"]), ("nrm", mat["normalTexture"]),
-                   ("orm", mat["occlusionTexture"]), ("ems", mat["emissiveTexture"])):
-        tex[k] = image_bytes(js, b, js["textures"][ref["index"]]["source"])
+    for k, ref in (("alb", mat["pbrMetallicRoughness"].get("baseColorTexture")), ("nrm", mat.get("normalTexture")),
+                   ("orm", mat.get("occlusionTexture")), ("ems", mat.get("emissiveTexture"))):
+        if ref is not None:
+            tex[k] = image_bytes(js, b, js["textures"][ref["index"]]["source"])
     return dict(pos=accessor(js, b, at["POSITION"]), nrm=accessor(js, b, at["NORMAL"]), uv=accessor(js, b, at["TEXCOORD_0"]),
                 idx=accessor(js, b, p["indices"]).astype(np.int64).reshape(-1, 3), tex=tex, js=js)
