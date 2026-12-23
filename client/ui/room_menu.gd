@@ -25,6 +25,10 @@ var voice_panel # VoicePanel (ui/voice_panel.gd)
 var rig = null # main.gd (xr_active, xr_origin, xr_camera, hand_nodes): set before setup, null in tests
 var vr # VrMenu (ui/vr_menu.gd) in the headset, else null
 var open := false
+## Menu sketch A (ui/menu_a.gd): a Quick Menu and a Main Menu in place of the old pages. main.gd sets it before setup;
+## PRIM_MENU=classic keeps the old window.
+var style_a := false
+var _chip: Label
 ## The desktop window's share of the screen's height (and the widest share of its width).
 const HEIGHT_SHARE := 0.76
 const WIDTH_SHARE_MAX := 0.95
@@ -62,7 +66,7 @@ func setup(s, v = null, sock := "") -> void:
 	_shade.mouse_filter = Control.MOUSE_FILTER_STOP
 	_shade.visible = false
 	add_child(_shade)
-	voice_panel = preload("res://ui/voice_panel.gd").new()
+	voice_panel = _new_panel()
 	voice_panel.visible = false
 	if settings_path != "":
 		voice_panel.settings_path = settings_path
@@ -80,7 +84,7 @@ func setup(s, v = null, sock := "") -> void:
 	voice_panel.hud.view_override = view_override
 	_hint = Label.new()
 	_hint.name = "Hint"
-	_hint.text = "Esc  menu"
+	_hint.text = "Esc  menu" if not style_a else "Esc  quick menu"
 	_hint.modulate = Color(1, 1, 1, 0.45)
 	_hint.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	_hint.set_anchors_preset(Control.PRESET_BOTTOM_RIGHT)
@@ -89,12 +93,26 @@ func setup(s, v = null, sock := "") -> void:
 	_hint.offset_right = -16
 	_hint.offset_bottom = -12
 	add_child(_hint)
+	if style_a:
+		# the microphone is always visible: a chip bottom-left, red when muted, green when live
+		_chip = Label.new()
+		_chip.name = "MicChip"
+		_chip.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		_chip.set_anchors_preset(Control.PRESET_BOTTOM_LEFT)
+		_chip.grow_vertical = Control.GROW_DIRECTION_BEGIN
+		_chip.offset_left = 16
+		_chip.offset_bottom = -12
+		add_child(_chip)
 	session.changed.connect(_session_changed)
 
 
 ## The headset's menu: the panel goes into a SubViewport on a quad, the mute icon onto the head.
+func _new_panel():
+	return preload("res://ui/menu_a.gd").new() if style_a else preload("res://ui/voice_panel.gd").new()
+
+
 func _setup_vr(sock: String) -> void:
-	voice_panel = preload("res://ui/voice_panel.gd").new()
+	voice_panel = _new_panel()
 	voice_panel.visible = false
 	voice_panel.vr_mode = true
 	if settings_path != "":
@@ -120,7 +138,8 @@ func _layout() -> void:
 		return
 	var pv := _preview_texture() != null
 	var wide := 1.0 + (PREVIEW_SHARE + PREVIEW_GAP if pv else 0.0) # the window and, when it is there, the turntable
-	voice_panel.set_ui_scale(minf(HEIGHT_SHARE * vp.y / logical.y, WIDTH_SHARE_MAX * vp.x / (logical.x * wide)))
+	var share := 0.52 if style_a and voice_panel.mode == "quick" else HEIGHT_SHARE
+	voice_panel.set_ui_scale(minf(share * vp.y / logical.y, WIDTH_SHARE_MAX * vp.x / (logical.x * wide)))
 	var pair_w: float = voice_panel.size.x * wide
 	voice_panel.position = Vector2((vp.x - pair_w) / 2.0, (vp.y - voice_panel.size.y) / 2.0).round()
 	_place_preview(pv)
@@ -170,11 +189,27 @@ func view_size() -> Vector2:
 func _process(_dt: float) -> void:
 	if open:
 		_layout()
+	if _chip != null:
+		var ms: String = voice_panel.mic_state()
+		_chip.text = {"live": "V   Mic live", "muted": "V   Mic muted", "off": "Mic off"}[ms]
+		var sb := StyleBoxFlat.new()
+		sb.bg_color = {"live": Color(0.14, 0.40, 0.25, 0.85), "muted": Color(0.52, 0.16, 0.16, 0.85), "off": Color(0.2, 0.2, 0.2, 0.7)}[ms]
+		sb.set_corner_radius_all(8)
+		sb.content_margin_left = 12
+		sb.content_margin_right = 12
+		sb.content_margin_top = 6
+		sb.content_margin_bottom = 6
+		_chip.add_theme_stylebox_override("normal", sb)
+		_chip.visible = not open
 
 
 func _session_changed() -> void:
 	# A client with no room has nothing to look at but this menu: open it once, on the Room page.
 	if _first and session.phase in ["choose", "removed"]:
+		_first = false
+		set_open(true)
+	elif style_a and _first and session.phase == "in_room" and session.members.size() <= 1 and vr == null:
+		# first run, alone: the Quick Menu opens once, with Join a friend and Invite a friend
 		_first = false
 		set_open(true)
 	elif session.phase == "in_room":
@@ -184,7 +219,12 @@ func _session_changed() -> void:
 func _input(ev: InputEvent) -> void:
 	if vr != null:
 		return
-	if ev is InputEventKey and ev.pressed and not ev.echo and ev.physical_keycode == KEY_ESCAPE:
+	if ev is InputEventKey and ev.pressed and not ev.echo and ev.physical_keycode == KEY_TAB and style_a:
+		var tf: Control = get_viewport().gui_get_focus_owner() if get_viewport() != null else null
+		if not (tf is LineEdit or tf is TextEdit):
+			set_open(not open)
+			get_viewport().set_input_as_handled()
+	elif ev is InputEventKey and ev.pressed and not ev.echo and ev.physical_keycode == KEY_ESCAPE:
 		set_open(not open)
 		get_viewport().set_input_as_handled()
 	elif ev is InputEventKey and ev.pressed and not ev.echo and ev.physical_keycode == KEY_V \
@@ -200,6 +240,8 @@ func _input(ev: InputEvent) -> void:
 func set_open(on: bool) -> void:
 	if on == open and voice_panel.visible == on:
 		return
+	if on and style_a and not open:
+		voice_panel.show_page("quick")
 	open = on
 	voice_panel.visible = on
 	if vr != null:

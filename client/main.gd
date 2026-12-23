@@ -145,6 +145,7 @@ func _ready() -> void:
 	menu = preload("res://ui/room_menu.gd").new()
 	menu.name = "RoomMenu"
 	menu.rig = self # in the headset the menu is a quad in the room (ui/vr_menu.gd)
+	menu.style_a = OS.get_environment("PRIM_MENU") != "classic"
 	add_child(menu)
 	menu.setup(session, video if video.available else null)
 	menu.voice_panel.worlds = self # the Worlds page

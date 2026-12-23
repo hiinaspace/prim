@@ -37,6 +37,16 @@ const DIST := 0.6 # metres ahead of the head when it opens
 const MAX_PITCH := deg_to_rad(30.0) # how far above or below the head's height it may open
 const RESUMMON := 1.5 # metres of head distance after which it comes back
 const WIDTH_M := 0.75
+## Menu sketch A (ui/menu_a.gd): the panel's size changes between the Quick and the Main menu, 1 logical unit = 0.9 mm,
+## it opens 0.75 m ahead, and the pointer dot is bigger (about 1.7x).
+const A_M_PER_UNIT := 0.0009
+const A_DIST := 0.75
+const A_DOT_R := 0.012
+const A_LASER := 0.005
+var _a := false
+var _dist := DIST
+var _dot_r := 0.007
+var _laser_w := 0.004
 const PX_PER_UNIT := 2.0 # texture pixels per logical unit of the panel (about 2140 px per metre)
 const PRESS := 0.5
 const RELEASE := 0.4
@@ -124,12 +134,17 @@ func setup(r, p, owner_menu) -> void:
 	viewport.gui_embed_subwindows = true
 	viewport.render_target_update_mode = SubViewport.UPDATE_DISABLED
 	add_child(viewport)
+	_a = panel.has_method("mic_state")
+	if _a:
+		_dist = A_DIST
+		_dot_r = A_DOT_R
+		_laser_w = A_LASER
 	panel.vr_mode = true
 	panel.position = Vector2.ZERO
 	viewport.add_child(panel)
 	panel.set_ui_scale(PX_PER_UNIT)
 	var q := QuadMesh.new()
-	q.size = Vector2(WIDTH_M, WIDTH_M * logical.y / logical.x)
+	q.size = logical * A_M_PER_UNIT if _a else Vector2(WIDTH_M, WIDTH_M * logical.y / logical.x)
 	quad = MeshInstance3D.new()
 	quad.name = "MenuQuad"
 	quad.mesh = q
@@ -163,11 +178,11 @@ func setup(r, p, owner_menu) -> void:
 		var h: Hand = hands[side]
 		h.side = side
 		h.laser = _glow_mesh(BoxMesh.new(), Color(0.55, 0.8, 1.0, 0.85))
-		(h.laser.mesh as BoxMesh).size = Vector3(0.004, 0.004, 1.0)
+		(h.laser.mesh as BoxMesh).size = Vector3(_laser_w, _laser_w, 1.0)
 		h.laser.name = "Laser_" + side
 		h.dot = _glow_mesh(SphereMesh.new(), Color(1, 1, 1, 0.95))
-		(h.dot.mesh as SphereMesh).radius = 0.007
-		(h.dot.mesh as SphereMesh).height = 0.014
+		(h.dot.mesh as SphereMesh).radius = _dot_r
+		(h.dot.mesh as SphereMesh).height = _dot_r * 2.0
 		h.dot.name = "Dot_" + side
 		add_child(h.laser)
 		add_child(h.dot)
@@ -265,9 +280,9 @@ func _follow_scale() -> void:
 	kb.quad.scale = Vector3.ONE * k
 	for side in hands:
 		var h: Hand = hands[side]
-		(h.laser.mesh as BoxMesh).size = Vector3(0.004 * k, 0.004 * k, 1.0)
-		(h.dot.mesh as SphereMesh).radius = 0.007 * k
-		(h.dot.mesh as SphereMesh).height = 0.014 * k
+		(h.laser.mesh as BoxMesh).size = Vector3(_laser_w * k, _laser_w * k, 1.0)
+		(h.dot.mesh as SphereMesh).radius = _dot_r * k
+		(h.dot.mesh as SphereMesh).height = _dot_r * 2.0 * k
 	if open:
 		summon()
 
@@ -292,7 +307,7 @@ func summon() -> void:
 	flat = flat.normalized() if flat.length() > 0.001 else Vector3.FORWARD
 	var pitch := clampf(asin(clampf(f.normalized().y, -1.0, 1.0)), -MAX_PITCH, MAX_PITCH)
 	var dir := flat * cos(pitch) + Vector3.UP * sin(pitch)
-	var pos := head + dir * DIST * _k
+	var pos := head + dir * _dist * _k
 	var z := (head - pos).normalized()
 	var x := Vector3.UP.cross(z).normalized()
 	var y := z.cross(x)
@@ -414,6 +429,7 @@ func _process(_dt: float) -> void:
 	if kb.open and kb_target != null and not is_instance_valid(kb_target):
 		kb_target = null
 		kb.close()
+	_sync_panel_size()
 	_pointers()
 	_buttons()
 
@@ -647,3 +663,17 @@ func _buttons() -> void:
 			panel.toggle_mic()
 		h.ax_blocked = false
 	h.ax_prev = ax
+
+
+## Sketch A: the panel is a different size in its Quick and Main menus; the texture and the quad follow it.
+func _sync_panel_size() -> void:
+	if not _a or not open:
+		return
+	var lg: Vector2 = panel.logical_size
+	var want := Vector2i(roundi(lg.x * PX_PER_UNIT), roundi(lg.y * PX_PER_UNIT))
+	if viewport.size == want:
+		return
+	viewport.size = want
+	panel.size = Vector2(want)
+	(quad.mesh as QuadMesh).size = lg * A_M_PER_UNIT
+	summon()
