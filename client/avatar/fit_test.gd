@@ -325,7 +325,7 @@ func _offset_checks(report: Dictionary) -> void:
 	# profiles are read from what is bound
 	_check("profile: each hand reports the interaction profile its tracker has", wf.profile_of("left") == PROFILES["index"] and wf.profile_of("right") == PROFILES["touch"], {"l": wf.profile_of("left"), "r": wf.profile_of("right")})
 	var fam := {"/interaction_profiles/valve/index_controller": "index", "/interaction_profiles/oculus/touch_controller": "touch", "/interaction_profiles/meta/touch_controller_plus": "touch",
-		"/interaction_profiles/meta/touch_pro_controller": "touch", "/interaction_profiles/facebook/touch_controller_pro": "touch", "/interaction_profiles/htc/vive_controller": "generic", "": "generic", "/interaction_profiles/valve/frame_controller_valve": "generic",
+		"/interaction_profiles/meta/touch_pro_controller": "touch", "/interaction_profiles/facebook/touch_controller_pro": "touch", "/interaction_profiles/htc/vive_controller": "generic", "": "generic", "/interaction_profiles/valve/frame_controller_valve": "frame",
 		"/interaction_profiles/acme/not_touch_at_all_touch": "generic", "/interaction_profiles/none": "generic"}
 	var fam_ok := true
 	for k in fam:
