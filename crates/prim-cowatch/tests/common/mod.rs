@@ -791,6 +791,11 @@ impl World {
         assert!(self.write(i, scope, name, value), "the daemon refused the raw write");
     }
 
+    /// The same, returning whether the daemon took it (a room write from a non-coordinator is refused).
+    pub fn try_raw_write(&mut self, i: usize, scope: WriteScope, name: &str, value: Vec<u8>) -> bool {
+        self.write(i, scope, name, value)
+    }
+
     /// Hand node `i`'s arbiter an event directly.
     pub fn inject_arb(&mut self, i: usize, ev: ArbEvent) {
         self.drain_arb(i, vec![ev]);
