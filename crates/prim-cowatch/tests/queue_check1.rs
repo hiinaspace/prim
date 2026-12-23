@@ -72,6 +72,7 @@ fn film(n: u32, id: u64, pos_ms: u64, ref_us: u64, dur_ms: u64) -> Intent {
         kind: SourceKind::Url,
         source: link(n),
         film: id,
+        acks: Vec::new(),
     }
 }
 

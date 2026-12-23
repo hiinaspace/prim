@@ -76,6 +76,8 @@ pub struct ArbFaults {
     pub no_cap: bool,
     /// Act as soon as the local snapshot is in, whether or not the daemon has resynced with a peer.
     pub ignore_daemon_sync: bool,
+    /// Keep no playback acks in the record (dedupe from this arbiter's memory only).
+    pub no_playback_acks: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -117,6 +119,9 @@ pub struct Arbiter {
     now_us: u64,
     /// A subscription restarted (playback, queue): its next value is the room's, taken as is.
     resnap: (bool, bool),
+    /// When the playback record in force arrived as a live update (our clock), for a takeover
+    /// with no clock estimate of its writer.
+    heard_us: Option<u64>,
     playback: Option<(Key, Ver, Intent)>,
     queue: Option<(Key, Ver, QueueRec)>,
     /// `room/queue` holds a record of a version this build cannot read: leave it alone.
@@ -153,6 +158,7 @@ impl Arbiter {
             daemon_unsynced_since: None,
             now_us: 0,
             resnap: (false, false),
+            heard_us: None,
             playback: None,
             queue: None,
             queue_newer: false,
@@ -209,6 +215,7 @@ impl Arbiter {
             ArbEvent::Playback { writer, version, value } => {
                 if let Ok(i) = Intent::decode(&value) {
                     // Our own echo behind what we have written since: keep ours.
+                    let snap = self.resnap.0 || !self.synced;
                     let behind = !std::mem::take(&mut self.resnap.0)
                         && writer == self.cfg.me
                         && self.playback.as_ref().is_some_and(|(w, _, cur)| *w == self.cfg.me && cur.rev > i.rev);
@@ -216,6 +223,8 @@ impl Arbiter {
                         self.rev = self.rev.max(i.rev);
                         self.film_ctr = self.film_ctr.max(i.film & 0xffff_ffff);
                         self.playback = Some((writer, version, i));
+                        // A live update was written a network delay ago; a snapshot's could be old.
+                        self.heard_us = (!snap).then_some(now_us);
                     }
                 }
             }
@@ -306,6 +315,21 @@ impl Arbiter {
         Some((pos, rec.paused))
     }
 
+    /// Without a clock to the writer: the record's position carried on from when it reached us
+    /// as a live update (it was written a network delay before; better than rewinding and
+    /// pausing at the position of the last write).
+    fn position_from_heard(&self, now_us: u64) -> Option<(f64, bool)> {
+        let (_, _, rec) = self.playback.as_ref()?;
+        let heard = self.heard_us?;
+        let base = rec.position_ms as f64 / 1000.0;
+        let mut pos = if rec.paused { base } else { base + now_us.saturating_sub(heard) as f64 / 1e6 * rec.rate_milli as f64 / 1000.0 };
+        let dur = self.duration_s();
+        if dur > 0.0 {
+            pos = pos.min(dur);
+        }
+        Some((pos, rec.paused))
+    }
+
     /// The film's duration: the record's, else the longest any member's player found for this film.
     fn duration_s(&self) -> f64 {
         let Some((_, _, rec)) = self.playback.as_ref() else { return 0.0 };
@@ -370,7 +394,7 @@ impl Arbiter {
         // 3 s, hold it at the record's position, paused (better than a jump).
         let film = self.playback.as_ref().map(|p| p.2.clone()).filter(|i| i.kind != SourceKind::None);
         let pos = match &film {
-            Some(i) => match self.position(now_us) {
+            Some(i) => match self.position(now_us).or_else(|| self.position_from_heard(now_us)) {
                 Some(p) => Some(p),
                 None => {
                     let since = *self.adopt_since.get_or_insert(now_us);
@@ -543,7 +567,15 @@ impl Arbiter {
             kind: base.kind,
             source: base.source,
             film,
+            // The acks travel with the room's record whatever is written over it.
+            acks: self.playback.as_ref().map(|p| p.2.acks.clone()).unwrap_or_default(),
         };
+        let mut rec = rec;
+        if let Some((sender, 1, req_id)) = reply {
+            if !self.cfg.faults.no_playback_acks {
+                rec.ack(sender, req_id);
+            }
+        }
         let value = rec.encode();
         let prev = self.playback.clone();
         let ver = self.anchored.map(|k| Ver { generation: k.generation, term: k.term, seq: u64::MAX }).unwrap_or_default();
@@ -639,6 +671,17 @@ impl Arbiter {
             if let Some((last, status, rev)) = self.last_from.get(&from).copied() {
                 if req_id == last {
                     send(&mut self.next_token, from, reply(status, rev), out);
+                    return;
+                }
+                if req_id < last {
+                    send(&mut self.next_token, from, reply(ReplyStatus::Stale, last), out);
+                    return;
+                }
+            }
+            // What a predecessor applied (its memory went with it; the record's acks did not).
+            if let Some(last) = self.playback.as_ref().and_then(|p| p.2.last_applied(&from)) {
+                if req_id == last {
+                    send(&mut self.next_token, from, reply(ReplyStatus::Applied, self.rev), out);
                     return;
                 }
                 if req_id < last {
@@ -782,6 +825,7 @@ fn blank(kind: SourceKind, source: &[u8], now_us: u64) -> Intent {
         kind,
         source: source.to_vec(),
         film: 0,
+        acks: Vec::new(),
     }
 }
 

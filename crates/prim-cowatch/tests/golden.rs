@@ -49,6 +49,7 @@ fn intent(film: u64) -> Intent {
         kind: SourceKind::Url,
         source: b"ab".to_vec(),
         film,
+        acks: Vec::new(),
     }
 }
 
@@ -59,9 +60,47 @@ fn intent_v2() {
         &[2], // version
         &intent_body(),
         &[8, 7, 6, 5, 4, 3, 2, 1], // film, u64
+        &[0],                      // n_acks
     ]);
     assert_eq!(i.encode(), want);
     assert_eq!(Intent::decode(&want).unwrap(), i);
+}
+
+#[test]
+fn intent_v2_acks() {
+    let mut i = intent(1);
+    i.ack([7; 32], 0x0102_0304);
+    i.ack([9; 32], 5);
+    i.ack([7; 32], 0x0102_0305); // replaces 7's entry and moves it last
+    let want = cat(&[
+        &[2],
+        &intent_body(),
+        &[1, 0, 0, 0, 0, 0, 0, 0],
+        &[2],
+        &[9; 32], &[5, 0, 0, 0],
+        &[7; 32], &[5, 3, 2, 1],
+    ]);
+    assert_eq!(i.encode(), want);
+    assert_eq!(Intent::decode(&want).unwrap(), i);
+    assert_eq!(i.last_applied(&[7; 32]), Some(0x0102_0305));
+    // Strict: an id at the ceiling, a repeated sender, more than 12, a short table.
+    let mut b = want.clone();
+    let n = b.len();
+    b[n - 1] = 0x80;
+    assert!(Intent::decode(&b).is_err(), "id at the ceiling");
+    let mut b = want.clone();
+    let at = b.len() - 36;
+    b[at..at + 32].copy_from_slice(&[9; 32]);
+    assert!(Intent::decode(&b).is_err(), "repeated sender");
+    let mut b = want.clone();
+    let at = b.len() - 73;
+    b[at] = 13;
+    assert!(Intent::decode(&b).is_err(), "more than 12");
+    assert!(Intent::decode(&want[..want.len() - 1]).is_err(), "short");
+    for k in 0..20u8 {
+        i.ack([k; 32], k as u32);
+    }
+    assert_eq!(i.acks.len(), 12, "the oldest senders are forgotten");
 }
 
 #[test]
@@ -247,6 +286,7 @@ fn decoders_are_strict() {
         kind: SourceKind::None,
         source: vec![],
         film: 0,
+        acks: Vec::new(),
     }
     .encode();
     assert!(Intent::decode(&i).is_ok());

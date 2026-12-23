@@ -232,6 +232,8 @@ pub struct World {
     pub refuse_queue: BTreeSet<usize>,
     /// Nodes whose arbiter's messages (its replies) are lost on the way, while set.
     pub drop_arb_sends: BTreeSet<usize>,
+    /// Nodes whose player's requests are lost on the way (reported Lost), while set.
+    pub drop_sends: BTreeSet<usize>,
     pub sim: Sim,
     pub nodes: Vec<Option<Node>>,
     pub arbs: Vec<Option<Arb>>,
@@ -338,6 +340,7 @@ impl World {
             action_log: Vec::new(),
             refuse_queue: Default::default(),
             drop_arb_sends: Default::default(),
+            drop_sends: Default::default(),
             sim,
             nodes: (0..n).map(|_| None).collect(),
             arbs: (0..n).map(|_| None).collect(),
@@ -581,6 +584,11 @@ impl World {
                 }
                 Action::Send { token, to, payload } => {
                     self.action_log.push(format!("send:{}", payload[0] & 15));
+                    if self.drop_sends.contains(&i) {
+                        self.nm(i).send_log.push((sim_now, SendOutcome::Lost));
+                        q.push(Event::SendResult { token, outcome: SendOutcome::Lost });
+                        continue;
+                    }
                     let to = match to {
                         Dest::Coordinator => To::Coordinator,
                         Dest::Member(k) => To::Member(RKey(k)),

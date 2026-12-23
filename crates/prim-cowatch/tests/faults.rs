@@ -632,3 +632,49 @@ fn red_an_arbiter_that_acts_before_its_daemon_resynced_wipes_the_queue() {
     let e = restart_then_edit(ArbFaults { ignore_daemon_sync: true, ..ArbFaults::default() });
     assert!(e.len() != 4, "the oracle did not notice the queue edited from an empty view: {e:?}");
 }
+
+// -------------------------------------------------------------------------------------------------
+// A playback request retried across a takeover is applied once (the record's acks)
+// -------------------------------------------------------------------------------------------------
+
+/// Node 1 seeks to 100 s; the coordinator applies it but the answer is lost, so node 1 keeps
+/// asking. The coordinator leaves; node 2 seeks to 500 s under the new one; only then does node
+/// 1's retry get through. It must be answered "applied", not applied again (which would take the
+/// room back to 100 s). Returns the room's position a few seconds later.
+fn retried_seek(arb: ArbFaults) -> f64 {
+    let all = [0, 1, 2];
+    let mut w = World::new(6, 3, net(0, 20));
+    w.arb_faults = arb;
+    start_all(&mut w, &all, 3600.0);
+    w.command(1, film_url(1));
+    assert!(w.run_until(10_000, |w| w.all_playing(&all) && agree(w, &all)).is_some());
+    let c = coordinator(&w, 1).unwrap();
+    assert_eq!(c, 0, "the founder coordinates");
+    w.drop_arb_sends.insert(0);
+    w.command(1, UserCommand::SeekTo(100.0));
+    w.run(2_000);
+    assert!(w.n(1).m.view(w.clock(1)).request_pending, "the seek's answer was not lost");
+    w.drop_sends.insert(1);
+    w.kill(0, false);
+    let live = [1, 2];
+    assert!(w.run_until(10_000, |w| coordinator(w, 1).is_some_and(|x| x != 0)).is_some());
+    w.run(2_000);
+    w.command(2, UserCommand::SeekTo(500.0));
+    assert!(w.run_until(5_000, |w| live.iter().all(|&i| (w.n(i).p.pos - 500.0).abs() < 2.0)).is_some(), "node 2's seek did not land");
+    w.drop_sends.clear();
+    w.run(6_000);
+    assert!(!w.n(1).m.view(w.clock(1)).request_pending, "node 1's retry was never answered");
+    w.n(1).p.pos
+}
+
+#[test]
+fn a_seek_retried_across_a_takeover_is_applied_once() {
+    let pos = retried_seek(ArbFaults::default());
+    assert!(pos > 500.0 && pos < 520.0, "the room went to {pos:.1} s: the old seek was applied again");
+}
+
+#[test]
+fn red_without_the_records_acks_the_retried_seek_lands_twice() {
+    let pos = retried_seek(ArbFaults { no_playback_acks: true, ..ArbFaults::default() });
+    assert!(pos < 200.0, "the oracle did not notice the retried seek taking the room back (at {pos:.1} s)");
+}

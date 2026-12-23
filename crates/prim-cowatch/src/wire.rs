@@ -149,9 +149,28 @@ pub struct Intent {
     /// load (0: none, or a version-1 record). Members report the end of a film by this id, so a
     /// late or repeated report, or one about the same link played again, never ends the wrong one.
     pub film: u64,
+    /// The last playback request id the arbiters applied from each recent sender, oldest first
+    /// (at most [`crate::queue::MAX_ACKS`]). Carried by every rewrite, so a retry that crosses a
+    /// coordinator change is answered "applied" by the next arbiter instead of applied again
+    /// (version 2 only; empty for version 1).
+    pub acks: Vec<(Key, u32)>,
 }
 
 impl Intent {
+    /// Note that `req_id` from `sender` is applied (replacing its earlier entry; the oldest of
+    /// more than [`crate::queue::MAX_ACKS`] senders is forgotten).
+    pub fn ack(&mut self, sender: Key, req_id: u32) {
+        self.acks.retain(|a| a.0 != sender);
+        self.acks.push((sender, req_id));
+        while self.acks.len() > crate::queue::MAX_ACKS {
+            self.acks.remove(0);
+        }
+    }
+
+    pub fn last_applied(&self, sender: &Key) -> Option<u32> {
+        self.acks.iter().find(|a| a.0 == *sender).map(|a| a.1)
+    }
+
     pub fn encode(&self) -> Vec<u8> {
         let mut o = vec![INTENT_VER];
         o.extend_from_slice(&self.rev.to_le_bytes());
@@ -163,6 +182,11 @@ impl Intent {
         o.push(self.kind as u8);
         put_bytes16(&mut o, &self.source);
         o.extend_from_slice(&self.film.to_le_bytes());
+        o.push(self.acks.len() as u8);
+        for (k, id) in &self.acks {
+            o.extend_from_slice(k);
+            o.extend_from_slice(&id.to_le_bytes());
+        }
         o
     }
 
@@ -192,12 +216,28 @@ impl Intent {
         };
         let source = r.bytes16()?;
         let film = if ver == INTENT_VER { r.u64()? } else { 0 };
+        let mut acks: Vec<(Key, u32)> = Vec::new();
+        if ver == INTENT_VER {
+            let n = r.u8()? as usize;
+            if n > crate::queue::MAX_ACKS {
+                return Err(DecodeError::Field("acks"));
+            }
+            for _ in 0..n {
+                let k = r.key()?;
+                let id = r.u32()?;
+                if id >= crate::queue::ID_LIMIT || acks.iter().any(|a| a.0 == k) {
+                    return Err(DecodeError::Field("acks"));
+                }
+                acks.push((k, id));
+            }
+        }
         r.end()?;
         if (kind == SourceKind::None) != source.is_empty() {
             return Err(DecodeError::Field("source/kind"));
         }
         Ok(Self {
             film,
+            acks,
             rev,
             paused: flags & 1 != 0,
             live: flags & 2 != 0,

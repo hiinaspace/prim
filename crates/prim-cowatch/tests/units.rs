@@ -45,6 +45,7 @@ fn intent(rev: u32, pos_s: u64, ref_us: u64) -> Intent {
         kind: SourceKind::Url,
         source: b"https://x.test/v".to_vec(),
         film: 1,
+        acks: Vec::new(),
     }
 }
 fn room_rec(who: u8, ver: Ver, i: &Intent) -> Event {
@@ -613,12 +614,28 @@ fn a_new_arbiter_continues_the_timeline_and_keeps_the_film() {
 }
 
 #[test]
-fn a_new_arbiter_without_a_clock_waits_then_holds_the_film_paused_where_it_was() {
+fn a_new_arbiter_without_a_clock_carries_the_film_on_from_when_it_heard_the_record() {
     let mut b = arbiter(B, ArbFaults::default());
     b.handle(0, acoord(0, A));
     b.handle(0, ArbEvent::Synced);
+    // A live update: the room was at 10 s, playing, when it reached B (B-time 0).
     b.handle(0, arec(A, v(0, 5), &intent(4, 10, 5 * S)));
-    // No pong ever comes. B gets the claim at 1 s.
+    // No pong ever comes. B gets the claim at 1 s: it goes on from 11 s, playing, at once
+    // (it used to rewind to 10 s and pause).
+    let acts = b.handle(S, acoord(1, B));
+    let w = playback_writes(&acts);
+    assert_eq!(w.len(), 1, "{acts:?}");
+    assert!((w[0].position_ms as i64 - 11_000).abs() < 30, "{}", w[0].position_ms);
+    assert_eq!((w[0].paused, w[0].film), (false, 1));
+}
+
+#[test]
+fn a_new_arbiter_with_only_a_snapshot_waits_then_holds_the_film_paused_where_it_was() {
+    let mut b = arbiter(B, ArbFaults::default());
+    b.handle(0, acoord(0, A));
+    // The record came in the first snapshot (before Synced): it may be old, so no projection.
+    b.handle(0, arec(A, v(0, 5), &intent(4, 10, 5 * S)));
+    b.handle(0, ArbEvent::Synced);
     let mut early = b.handle(S, acoord(1, B));
     early.extend(b.handle(S + 2_900_000, ArbEvent::Tick));
     assert!(writes(&early).is_empty(), "wrote before the clock wait: {early:?}");
