@@ -36,12 +36,12 @@ func _init() -> void:
 		wf.profile_override = {"left": FRAME, "right": FRAME}
 		_check("frame (k %.1f): grip is the default source, the idle shortcut is off and the cache says active" % k, wf.source == "grip" and not wf.idle and wf.active, {"src": wf.source, "idle": wf.idle, "active": wf.active})
 		for side in ["left", "right"]:
-			var pose := _pose(side)
-			var plain := Body.wrist_of(pose, side == "left", k)
-			var got := wf.wrist_for(side, pose)
+			var pose: Transform3D = _pose(side)
+			var plain: Transform3D = Body.wrist_of(pose, side == "left", k)
+			var got: Transform3D = wf.wrist_for(side, pose)
 			var local: Vector3 = pose.basis.inverse() * (got.origin - plain.origin)
 			var sx := 1.0 if side == "left" else -1.0
-			var want := Vector3(sx * -0.035, -0.0125, 0.0) * k # grip frame: +X the left palm normal, -Y the fingers
+			var want: Vector3 = Vector3(sx * -0.035, -0.0125, 0.0) * k # grip frame: +X the left palm normal, -Y the fingers
 			_check("frame (k %.1f) %s: the wrist is %.2f cm along and %.2f cm out from the plain mapping" % [k, side, -local.y * 100.0, sx * local.x * 100.0], local.distance_to(want) < 0.0005, {"local_cm": local * 100.0, "want_cm": want * 100.0})
 		wf.source = "default"
 		wf._recompute()
@@ -50,7 +50,7 @@ func _init() -> void:
 		var wf := WristFit.new()
 		wf.path = "/nonexistent-dir/prim-fit.json"
 		wf.profile_override = {"left": p, "right": p}
-		var pose := _pose("left")
+		var pose: Transform3D = _pose("left")
 		_check("%s: grip stays idle and plain" % p.get_file(), wf.idle and not wf.active and wf.wrist_for("left", pose).origin.is_equal_approx(Body.wrist_of(pose, true).origin))
 	print("FAILED %d" % fails if fails else "all passed")
 	quit(1 if fails else 0)
