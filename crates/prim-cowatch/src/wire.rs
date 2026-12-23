@@ -154,6 +154,9 @@ pub struct Intent {
     /// coordinator change is answered "applied" by the next arbiter instead of applied again
     /// (version 2 only; empty for version 1).
     pub acks: Vec<(Key, u32)>,
+    /// This write switched the room to the film most members watched before a heal (policy (d)):
+    /// a member whose film it replaces is told. Flag bit 2; only on that one write.
+    pub healed: bool,
 }
 
 impl Intent {
@@ -174,7 +177,7 @@ impl Intent {
     pub fn encode(&self) -> Vec<u8> {
         let mut o = vec![INTENT_VER];
         o.extend_from_slice(&self.rev.to_le_bytes());
-        o.push(self.paused as u8 | (self.live as u8) << 1);
+        o.push(self.paused as u8 | (self.live as u8) << 1 | (self.healed as u8) << 2);
         o.extend_from_slice(&self.rate_milli.to_le_bytes());
         o.extend_from_slice(&self.position_ms.to_le_bytes());
         o.extend_from_slice(&self.ref_us.to_le_bytes());
@@ -198,7 +201,7 @@ impl Intent {
         }
         let rev = r.u32()?;
         let flags = r.u8()?;
-        if flags & !3 != 0 {
+        if flags & !7 != 0 || (ver != INTENT_VER && flags & 4 != 0) {
             return Err(DecodeError::Field("flags"));
         }
         let rate_milli = r.u16()?;
@@ -241,6 +244,7 @@ impl Intent {
             rev,
             paused: flags & 1 != 0,
             live: flags & 2 != 0,
+            healed: flags & 4 != 0,
             rate_milli,
             position_ms,
             ref_us,
@@ -469,6 +473,29 @@ pub enum Control {
         rev: u32,
         id: u32,
     },
+    /// Kind 6, arbiter to arbiter on [`CH_ARBITER`] (heal policy (d), 2026-12-23): sent by an arbiter
+    /// whose claim `key` was overtaken while it was acting, to the new holder. `film` is the
+    /// playback record it last wrote (an encoded [`Intent`], its position projected to the moment of
+    /// sending), and `members` the members it saw watching that film. The new holder switches the
+    /// room to it if more members were watching it than its own film.
+    Branch {
+        key: AuthKey,
+        film: Vec<u8>,
+        members: Vec<Key>,
+    },
+}
+
+/// Most members a [`Control::Branch`] names.
+pub const MAX_BRANCH_MEMBERS: usize = 64;
+
+/// The app channel an arbiter's message goes out on: a [`Control::Branch`] goes to the other
+/// arbiter's [`CH_ARBITER`]; replies go to the player's [`CH_CONTROL`].
+pub fn message_channel(payload: &[u8]) -> u16 {
+    if payload.first().is_some_and(|h| h & 15 == 6) {
+        CH_ARBITER
+    } else {
+        CH_CONTROL
+    }
 }
 
 impl Control {
@@ -518,6 +545,16 @@ impl Control {
                 o.push(status.code());
                 o.extend_from_slice(&rev.to_le_bytes());
                 o.extend_from_slice(&id.to_le_bytes());
+            }
+            Control::Branch { key, film, members } => {
+                o.push(VER << 4 | 6);
+                key.put(&mut o);
+                put_bytes16(&mut o, film);
+                let n = members.len().min(MAX_BRANCH_MEMBERS);
+                o.push(n as u8);
+                for m in &members[..n] {
+                    o.extend_from_slice(m);
+                }
             }
         }
         o
@@ -591,6 +628,16 @@ impl Control {
                 let req_id = r.u32()?;
                 let status = QueueStatus::from_code(r.u8()?).ok_or(DecodeError::Field("status"))?;
                 Control::QueueReply { req_id, status, rev: r.u32()?, id: r.u32()? }
+            }
+            6 => {
+                let key = AuthKey::get(&mut r)?;
+                let film = r.bytes16()?;
+                let n = r.u8()? as usize;
+                if n > MAX_BRANCH_MEMBERS {
+                    return Err(DecodeError::Field("members"));
+                }
+                let members = (0..n).map(|_| r.key()).collect::<Result<Vec<_>, _>>()?;
+                Control::Branch { key, film, members }
             }
             _ => return Err(DecodeError::Kind),
         };

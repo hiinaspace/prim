@@ -276,6 +276,8 @@ pub struct Faults {
     pub no_reroute: bool,
     /// A reply is believed from anyone.
     pub reply_from_anyone: bool,
+    /// Another claim's film is played the moment it arrives (no hold for the heal vote).
+    pub no_heal_hold: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -296,6 +298,11 @@ pub struct Config {
     /// How long another member may show a different film (or the record an older epoch than the
     /// coordinator's) before [`SyncView`] says so.
     pub diverge_after_ms: u64,
+    /// How long a film from another claim waits before it replaces ours (heal policy (d)): at a heal
+    /// the winning claim's film arrives first, and its arbiter may switch the room back to the film
+    /// most members (perhaps this side) were watching a moment later. Holding it spares this side a
+    /// load of a film it would leave again.
+    pub heal_hold_ms: u64,
     /// The room's shared queue (`crate::queue`). On by default (2026-12-23); `PRIM_SHARED_QUEUE=0` turns it off.
     pub shared_queue: bool,
     pub faults: Faults,
@@ -315,6 +322,7 @@ impl Config {
             persist_drift_s: 0.25,
             persist_after_ms: 2_000,
             diverge_after_ms: 3_000,
+            heal_hold_ms: 2_500,
             shared_queue: true,
             faults: Faults::default(),
         }
@@ -396,6 +404,9 @@ pub struct Cowatch {
     coord: Option<CoordView>,
     members: BTreeMap<Key, MemberState>,
     room_rec: Option<(Key, Ver, Intent)>,
+    /// Another claim's film, held for `heal_hold_ms` before it replaces ours: (writer, version,
+    /// record, since).
+    heal_hold: Option<(Key, Ver, Intent, u64)>,
     /// Others' `cowseen` (ours is `seen_written`).
     seen: BTreeMap<Key, Seen>,
     seen_written: Option<Seen>,
@@ -473,6 +484,7 @@ impl Cowatch {
             coord: None,
             members: BTreeMap::new(),
             room_rec: None,
+            heal_hold: None,
             seen: BTreeMap::new(),
             seen_written: None,
             seen_at_us: 0,
@@ -617,22 +629,26 @@ impl Cowatch {
             }
             Event::Playback { writer, version, value } => {
                 if let Ok(i) = Intent::decode(&value) {
-                    if let Some((_, old, oi)) = &self.room_rec {
-                        // Another claim's film replaced ours: a heal, or a fallback to an older
-                        // epoch's record. Whichever way the versions went, the person is told the
-                        // film is what the other side chose (a takeover keeps the film id, so it
-                        // says nothing).
-                        if version.epoch() != old.epoch() && oi.film != i.film && oi.kind != SourceKind::None && !self.cfg.faults.sync_blind {
-                            out.push(Action::Notice(Notice::Reconciled));
-                        }
+                    // Another claim's film (a heal, or a takeover that started the next film): hold
+                    // it for `heal_hold_ms` in case the heal vote switches the room back to ours.
+                    let other_film = self
+                        .room_rec
+                        .as_ref()
+                        .is_some_and(|(_, old, oi)| version.epoch() != old.epoch() && oi.film != i.film && oi.kind != SourceKind::None && !i.healed);
+                    if other_film && !self.cfg.faults.no_heal_hold && self.cfg.heal_hold_ms > 0 {
+                        let since = self.heal_hold.as_ref().map_or(now_us, |h| h.3);
+                        self.heal_hold = Some((writer, version, i, since));
+                    } else {
+                        self.heal_hold = None;
+                        self.take_record(writer, version, i, &mut out);
                     }
-                    self.room_rec = Some((writer, version, i));
                 }
             }
             Event::PlaybackRemoved | Event::PlaybackReset => {
                 // A removal is the room's (a new generation, or a fallback with nothing under it);
                 // the player keeps what it shows until a record says otherwise.
                 self.room_rec = None;
+                self.heal_hold = None;
             }
             Event::Queue { .. } | Event::QueueRemoved | Event::QueueReset if !self.cfg.shared_queue => {}
             Event::Queue { writer, version, value } => self.store_queue(writer, version, &value),
@@ -664,8 +680,28 @@ impl Cowatch {
                 }
             }
         }
+        if self.heal_hold.as_ref().is_some_and(|h| now_us.saturating_sub(h.3) >= self.cfg.heal_hold_ms * 1000) {
+            let (w, v, i, _) = self.heal_hold.take().unwrap();
+            self.take_record(w, v, i, &mut out);
+        }
         self.run(now_us, &mut out);
         out
+    }
+
+    /// A room record this player now follows.
+    fn take_record(&mut self, writer: Key, version: Ver, i: Intent, out: &mut Vec<Action>) {
+        if let Some((_, old, oi)) = &self.room_rec {
+            // Another claim's film replaced ours: a heal, or a fallback to an older epoch's record.
+            // Whichever way the versions went, the person is told the film is what the other side
+            // chose (a takeover keeps the film id, so it says nothing). A heal vote's switch (policy
+            // (d)) comes under the winner's epoch, which this side may already follow: the record
+            // says so itself.
+            let other_claim = version.epoch() != old.epoch() || i.healed;
+            if other_claim && oi.film != i.film && oi.kind != SourceKind::None && !self.cfg.faults.sync_blind {
+                out.push(Action::Notice(Notice::Reconciled));
+            }
+        }
+        self.room_rec = Some((writer, version, i));
     }
 
     /// The record every player follows.

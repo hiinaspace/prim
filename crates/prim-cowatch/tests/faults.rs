@@ -4,7 +4,7 @@
 //! seeded fault (`Faults` / `ArbFaults`) and asserts the oracle notices.
 mod common;
 use common::*;
-use prim_cowatch::arbiter::ArbFaults;
+use prim_cowatch::arbiter::{ArbEvent, ArbFaults};
 use prim_cowatch::queue::*;
 use prim_cowatch::wire::*;
 use prim_cowatch::*;
@@ -702,11 +702,12 @@ struct Heal {
 /// `sides[0]` holds node 0 (the founder's coordinator); `sides[1]` elects its own coordinator.
 /// `cmd[s]` asks a film change on side `s` during the split (node, film n). The room must end on
 /// film `want` within [`HEAL_BOUND_MS`] and stay there.
-fn heal(seed: u64, sides: [&[usize]; 2], cmd: [(usize, u32); 2], want: u32, arb: ArbFaults) -> Heal {
+fn heal(seed: u64, sides: [&[usize]; 2], cmd: [(usize, u32); 2], want: u32, arb: ArbFaults, faults: Faults) -> Heal {
     let n = sides[0].len() + sides[1].len();
     let all: Vec<usize> = (0..n).collect();
     let mut w = World::new(seed, n, net(5, 20));
     w.arb_faults = arb;
+    w.faults = faults;
     start_all(&mut w, &all, 3600.0);
     w.command(1, film_url(1));
     assert!(w.run_until(10_000, |w| w.all_playing(&all) && agree(w, &all)).is_some(), "seed {seed}: never started");
@@ -749,10 +750,11 @@ fn heal(seed: u64, sides: [&[usize]; 2], cmd: [(usize, u32); 2], want: u32, arb:
 #[test]
 fn a_lone_member_that_wins_the_heal_takes_the_majoritys_film() {
     for seed in SEEDS {
-        let h = heal(seed, [&[0, 1, 2], &[3]], [(1, 2), (3, 3)], 2, ArbFaults::default());
+        let h = heal(seed, [&[0, 1, 2], &[3]], [(1, 2), (3, 3)], 2, ArbFaults::default(), Faults::default());
         assert_eq!(h.winner, Some(3), "seed {seed}: the premise (the lone member's claim wins the heal) does not hold");
         assert!(h.settled_ms.is_some(), "seed {seed}: the room was not on the majority's film within {HEAL_BOUND_MS} ms: {:?}", h.srcs);
         assert!(!h.stray_after, "seed {seed}: a member played another film after the room settled: {:?}", h.srcs);
+        assert_eq!(h.detours, 0, "seed {seed}: the majority loaded the lone member's film before the vote took it back");
     }
 }
 
@@ -761,7 +763,7 @@ fn a_lone_member_that_wins_the_heal_takes_the_majoritys_film() {
 #[test]
 fn a_two_two_heal_keeps_the_winning_claims_film() {
     for seed in SEEDS {
-        let h = heal(seed, [&[0, 3], &[1, 2]], [(3, 3), (2, 2)], 2, ArbFaults::default());
+        let h = heal(seed, [&[0, 3], &[1, 2]], [(3, 3), (2, 2)], 2, ArbFaults::default(), Faults::default());
         assert!(h.winner.is_some_and(|c| c == 1 || c == 2), "seed {seed}: the premise (the side that elected wins) does not hold");
         assert!(h.settled_ms.is_some(), "seed {seed}: the room was not on one film within {HEAL_BOUND_MS} ms: {:?}", h.srcs);
         assert!(!h.stray_after, "seed {seed}: a member played another film after the room settled: {:?}", h.srcs);
@@ -774,7 +776,7 @@ fn a_two_two_heal_keeps_the_winning_claims_film() {
 #[test]
 fn a_lone_coordinator_that_loses_the_heal_takes_the_majoritys_film() {
     for seed in SEEDS {
-        let h = heal(seed, [&[0], &[1, 2, 3]], [(0, 3), (2, 2)], 2, ArbFaults::default());
+        let h = heal(seed, [&[0], &[1, 2, 3]], [(0, 3), (2, 2)], 2, ArbFaults::default(), Faults::default());
         assert!(h.winner.is_some_and(|c| c != 0), "seed {seed}: the premise (the elected side wins) does not hold");
         assert!(h.settled_ms.is_some() && !h.stray_after, "seed {seed}: {:?}", h.srcs);
     }
@@ -782,6 +784,45 @@ fn a_lone_coordinator_that_loses_the_heal_takes_the_majoritys_film() {
 
 #[test]
 fn red_without_the_heal_vote_the_lone_members_film_wins() {
-    let h = heal(1, [&[0, 1, 2], &[3]], [(1, 2), (3, 3)], 2, ArbFaults { no_heal_vote: true, ..ArbFaults::default() });
+    let h = heal(1, [&[0, 1, 2], &[3]], [(1, 2), (3, 3)], 2, ArbFaults { no_heal_vote: true, ..ArbFaults::default() }, Faults::default());
     assert!(h.settled_ms.is_none(), "the oracle did not notice the lone member's film overriding the majority's: {:?}", h.srcs);
+}
+
+#[test]
+fn red_without_the_hold_the_majority_loads_the_losing_film_first() {
+    let h = heal(1, [&[0, 1, 2], &[3]], [(1, 2), (3, 3)], 2, ArbFaults::default(), Faults { no_heal_hold: true, ..Faults::default() });
+    assert!(h.settled_ms.is_some(), "the vote should still settle the room: {:?}", h.srcs);
+    assert!(h.detours > 0, "the oracle did not notice the majority loading the lone member's film");
+}
+
+/// A report from a former holder that names members who stayed with the new coordinator (a node
+/// that slept through a takeover and woke with an old view, or a forged report) moves nothing:
+/// only members the new coordinator saw away count for another side.
+#[test]
+fn a_branch_report_naming_members_who_stayed_moves_nothing() {
+    for seed in SEEDS {
+        let all = [0, 1, 2, 3];
+        let live = [1, 2, 3];
+        let mut w = World::new(seed, 4, net(5, 20));
+        start_all(&mut w, &all, 3600.0);
+        w.command(1, film_url(1));
+        assert!(w.run_until(10_000, |w| w.all_playing(&all) && agree(w, &all)).is_some(), "seed {seed}: never started");
+        w.run(2_000);
+        w.kill(0, true);
+        assert!(w.run_until(40_000, |w| coordinator(w, 1).is_some_and(|c| c != 0)).is_some(), "seed {seed}: no takeover");
+        w.run(5_000);
+        let c = coordinator(&w, 1).unwrap();
+        let (epoch, _) = w.sim.status(c).coordinator.unwrap();
+        let f = film(&w, 1);
+        let everyone: Vec<Key> = all.iter().map(|&i| w.sim.key(i).0).collect();
+        let stale = Intent { film: 0x77, source: link(9), ..w.arb(c).playback().expect("the room's film").clone() };
+        for from in [0, 2] {
+            let key = AuthKey { generation: epoch.generation, term: epoch.term - 1, holder: w.sim.key(from).0 };
+            let payload = Control::Branch { key, film: stale.encode(), members: everyone.clone() }.encode();
+            w.inject_arb(c, ArbEvent::Message { from: w.sim.key(from).0, payload });
+            w.run(5_000);
+        }
+        let back = live.iter().any(|&i| w.n(i).p.load_log.iter().any(|s| *s == link(9)));
+        assert!(!back && film(&w, 1) == f && agree(&w, &live), "seed {seed}: a stale branch report moved the room: {:?}", srcs(&w, &live));
+    }
 }

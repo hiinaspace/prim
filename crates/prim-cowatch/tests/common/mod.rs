@@ -562,7 +562,8 @@ impl World {
                         Dest::Coordinator => To::Coordinator,
                         Dest::Member(k) => To::Member(RKey(k)),
                     };
-                    let _ = self.sim.request(i, |req| LocalCommand::Send { req, to, channel: CH_CONTROL, reliable: true, payload });
+                    let channel = message_channel(&payload);
+                    let _ = self.sim.request(i, |req| LocalCommand::Send { req, to, channel, reliable: true, payload });
                 }
                 Action::Datagram { to, payload } => {
                     let channel = datagram_channel(&payload);
