@@ -754,7 +754,6 @@ pub fn view(r: &Reports, ui: &UiState) -> UiTree {
     let unavailable = matches!(ph, Phase::Unavailable(_));
     let v = r.voice.clone().unwrap_or_default();
     let shown = match ui.tab {
-        Tab::Volumes | Tab::Fit => Tab::Own, // sections of Settings now
         Tab::Theater if r.watch.is_none() => Tab::Room,
         Tab::Fit if r.fit.is_none() => Tab::Room,
         Tab::Worlds if r.worlds.is_none() => Tab::Room,
@@ -763,8 +762,10 @@ pub fn view(r: &Reports, ui: &UiState) -> UiTree {
     };
     let pages = pages_of(shown, r);
     let overall = (ui.page as usize).min(pages - 1);
-    // Settings runs through its sections page by page; every other tab is its own page.
+    // Settings runs through its sections page by page; every other tab is its own page. (A state that names Volumes or
+    // Fit directly still shows that section on its own, with Settings lit in the bar.)
     let (tab, page) = if shown == Tab::Own { settings_map(r)[overall] } else { (shown, overall) };
+    let rail = if matches!(shown, Tab::Volumes | Tab::Fit) { Tab::Own } else { shown };
 
     // status: two notices, always there
     let (text, tone) = match &ph {
@@ -829,7 +830,7 @@ pub fn view(r: &Reports, ui: &UiState) -> UiTree {
 
     // tabs
     let tab_node = |id: &str, label: &str, me: Tab| {
-        let me_on = shown == me;
+        let me_on = rail == me;
         let mut n = Node::new(id, Role::Tab, label);
         n.actions = vec![Action::Activate];
         n.value = Value::Bool(me_on);
