@@ -296,7 +296,7 @@ def main():
     stats = {"direction": D, "rock_tris": int(len(F)), "rock_m2": round(area, 1), "rock_mm_per_texel": round(float(np.sqrt(TEXEL_AREA) * 1000), 2),
              "backing_pct": round(float((wb > 0.5).mean() * 100), 1)}
     ao_img = orm
-    amount = {"C": 0.16, "B2": 0.13}.get(D, 0.26)
+    amount = {"C": 0.16, "B2": 0.22}.get(D, 0.26)
     lo = lichen_overlay(rock, ao_img, amount=amount, crevice=(D == "B2"))
     la, le, ln, lcov = lichen_tile(base=(0.06, 0.07, 0.06) if D == "B2" else (0.08, 0.10, 0.08))
     if not a.no_lichen:
