@@ -149,7 +149,7 @@ func _run() -> void:
 	await frames(5)
 
 	# ---- idle: nothing playing
-	ok("idle: status says nothing is playing", panel._status.visible and panel._status.text == "Nothing playing", panel._status.text)
+	ok("idle: status says to paste or type a link", panel._status.visible and panel._status.text == "Paste or type a link to play", panel._status.text)
 	ok("idle: play and seek are not usable", (panel.ctl("play") as BaseButton).disabled and not panel._seek.enabled)
 
 	# ---- URL typed -> popup -> play now (queue empty, so Add also plays at once)

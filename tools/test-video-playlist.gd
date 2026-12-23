@@ -148,5 +148,11 @@ func _initialize() -> void:
 	check(Playlist.title_for("https://example.org/live/") == "example.org/live", "title: no file name falls back to the address")
 	check(Playlist.title_for("x", "Given") == "Given", "title: a given title wins")
 
+	# link shape: a typo is named, a well-formed link is left to the player
+	for good in ["https://example.org/a.mp4", "http://10.0.0.5:8080/f", "rtmp://live.example/x", "/home/me/My Film.mp4", "~/film.mkv", "film.mp4", "C:\\films\\a.mp4", "file:///tmp/a.mp4"]:
+		check(Playlist.link_problem(good) == "", "link ok: " + good)
+	for typo in ["ttp://example.org/a.mp4", "htps://example.org/a", "http://", "ttp:/example.org/a", "http:///x", "http://exa mple.org/x"]:
+		check(Playlist.link_problem(typo) == Playlist.BAD_LINK, "link refused: " + typo)
+
 	print("test-video-playlist: %d failure(s)" % bad)
 	quit(1 if bad > 0 else 0)

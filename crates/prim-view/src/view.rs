@@ -761,7 +761,7 @@ pub fn view(r: &Reports, ui: &UiState) -> UiTree {
         let room = &r.room;
         let (t, tn) = match room.phase.as_str() {
             "choose" => ("No room yet.".to_string(), Tone::Normal),
-            "pending" if room.joining => ("Joining... an invite that is used up, expired or revoked is refused. Cancel stops waiting.".to_string(), Tone::Info),
+            "pending" if room.joining => ("Joining the room... Cancel stops waiting.".to_string(), Tone::Info),
             "pending" => ("Starting the room...".to_string(), Tone::Info),
             "in_room" => (format!("In the room ({}){}", room.lifecycle, if room.attached { "  - attached to a running daemon" } else { "" }), Tone::Live),
             "removed" => ("You are not in a room.".to_string(), Tone::Warn),
@@ -946,7 +946,7 @@ pub fn view(r: &Reports, ui: &UiState) -> UiTree {
                 let mut hint = Node::new("volume.hint", Role::Toggle, "Mute hint");
                 hint.actions = vec![Action::Activate];
                 hint.value = Value::Bool(ui.settings.mute_hint);
-                hint.text = if ui.settings.mute_hint { "Mute hint: on".into() } else { "Mute hint: off".into() };
+                hint.text = if ui.settings.mute_hint { "on".into() } else { "off".into() }; // shown as "label: text"
                 hint.label = "Mute hint".into();
                 rows.push(row(2, vec![(hint, 1)]));
             }

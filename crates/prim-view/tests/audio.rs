@@ -180,14 +180,14 @@ fn the_mute_hint_row_turns_the_hint_and_its_lease_off_and_on() {
     let n = node(&t, "volume.hint");
     assert!(n.enabled, "{:?}", n.disabled_reason);
     assert_eq!(n.value, Value::Bool(true));
-    assert_eq!(n.text, "Mute hint: on");
+    assert_eq!(n.text, "on");
     assert!(t.hud.monitor, "on by default: the hint holds the microphone open while muted");
     let base = t.slot_signature();
     // Off: the intent asks the host to keep it, the lease is released.
     let (ui, out) = update(ui, &r, Event::Activate { id: "volume.hint".into() });
     assert_eq!(out, vec![Intent::SetMuteHint { on: false }]);
     let t = tree(&r, &ui);
-    assert_eq!(node(&t, "volume.hint").text, "Mute hint: off");
+    assert_eq!(node(&t, "volume.hint").text, "off");
     assert!(!t.hud.monitor, "off: no lease, so voice can close the capture stream while muted");
     assert_eq!(t.slot_signature(), base, "the row does not move anything");
     // On again.

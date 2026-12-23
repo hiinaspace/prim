@@ -149,6 +149,14 @@ func join_room(token: String) -> void:
 	_start("join", token, "join")
 
 
+## The person changed the invite field: what was said about the old text no longer applies.
+func clear_error() -> void:
+	if error == "":
+		return
+	error = ""
+	_emit()
+
+
 func make_invite(expiry_ms := 0) -> void:
 	invite = ""
 	client.make_invite(expiry_ms)

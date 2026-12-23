@@ -280,6 +280,29 @@ static func title_for(url: String, given := "") -> String:
 	return no_scheme.trim_suffix("/")
 
 
+const LINK_SCHEMES := ["http", "https", "file", "ftp", "rtsp", "rtsps", "rtmp", "rtmps", "mms", "mmsh", "udp", "tcp", "srt"]
+const BAD_LINK := "That isn't a valid web address or file."
+
+
+## "" when `u` has the shape of something the player can be asked to open: an address with a known scheme and a host or path
+## after it, or a file path. Otherwise a plain sentence, so a typo (a lost first letter: "ttp://...") is named as one instead
+## of surfacing later as a dropped connection. A link that is well formed but unplayable is not judged here.
+static func link_problem(u: String) -> String:
+	u = u.strip_edges()
+	if u == "":
+		return ""
+	var at := u.find("://")
+	if at >= 0:
+		var scheme := u.substr(0, at).to_lower()
+		var rest := u.substr(at + 3)
+		if not LINK_SCHEMES.has(scheme) or rest == "" or (rest.begins_with("/") and scheme != "file") or u.contains(" "):
+			return BAD_LINK
+		return ""
+	if u.contains(":") and not (u.length() > 2 and u[1] == ":" and (u[2] == "\\" or u[2] == "/")):
+		return BAD_LINK # "ttp:/x", "htp:x": a scheme-looking prefix that is none of ours (a Windows drive path is fine)
+	return ""
+
+
 ## The sources prim-cowatch calls live (it ignores seeks on them): mpv may still report a growing "duration" for them.
 static func is_live_url(u: String) -> bool:
 	for p in ["rtsp://", "rtsps://", "rtmp://", "rtmps://"]:
