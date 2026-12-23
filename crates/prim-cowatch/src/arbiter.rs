@@ -410,7 +410,7 @@ impl Arbiter {
         let reports: Vec<&Seen> = self
             .seen
             .iter()
-            .filter(|(k, s)| s.film == rec.film && s.state == SeenState::Ended && self.present(k))
+            .filter(|(k, s)| (s.film == rec.film || self.cfg.faults.advance_any_end) && s.state == SeenState::Ended && self.present(k))
             .map(|(_, s)| s)
             .collect();
         if reports.is_empty() {
