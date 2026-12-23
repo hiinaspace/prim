@@ -749,10 +749,17 @@ def stage(build: Path, env: dict, quiet: bool = True) -> subprocess.CompletedPro
     lib.parent.mkdir(parents=True, exist_ok=True)
     if not lib.exists():
         shutil.copy2(build / "target/debug/libprim_native.so", lib)
-    if (build / "client/.godot/extension_list.cfg").exists():
+    # extension_list.cfg is written early in an import, so an import that was cut short (a killed first start, two
+    # clients racing) leaves it behind with fonts and other assets half imported: the panel then falls back to the default
+    # font ("No loader found for resource: ...Comfortaa-Regular.ttf"). Only a marker written after a clean finish counts.
+    done = build / "client/.godot/prim-try-imported"
+    if done.exists():
         return None
-    return subprocess.run([env["PRIM_GODOT"], "--headless", "--path", "client", "--import"],
-                          cwd=build, env=env, text=True, capture_output=quiet)
+    p = subprocess.run([env["PRIM_GODOT"], "--headless", "--path", "client", "--import"],
+                       cwd=build, env=env, text=True, capture_output=quiet)
+    if p.returncode == 0 and (build / "client/.godot/extension_list.cfg").exists():
+        done.write_text("ok\n")
+    return p
 
 
 # ---- the engine's glibc against the host's OpenXR runtime ---------------------------------
@@ -1166,6 +1173,8 @@ def check(build: Path) -> int:
     out = (p.stdout + p.stderr) if p else ""
     listed = (build / "client/.godot/extension_list.cfg")
     line(listed.exists() and "prim" in listed.read_text(), "headless import lists the native extension")
+    font = build / "client/media/video_panel/fonts/Comfortaa-Regular.ttf.import"
+    line(font.exists() and any((build / "client/.godot/imported").glob("Comfortaa-Regular.ttf-*.fontdata")), "headless import imports the panel font (Comfortaa)")
     bad = [l for l in out.splitlines() if "Can't open dynamic library" in l or "SCRIPT ERROR" in l or "Parse Error" in l]
     line(not bad, "import log has no library or script errors", "; ".join(bad[:3]))
     if "prim session" not in helptext:

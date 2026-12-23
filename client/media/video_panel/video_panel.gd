@@ -572,6 +572,10 @@ func _commit(how: int) -> void:
 	var url := _url.text.strip_edges()
 	if url == "":
 		return
+	var bad := Playlist.link_problem(url)
+	if bad != "":
+		_say(bad) # not sent anywhere: a malformed address never reaches the player
+		return
 	var idle := _is_idle()
 	var title := Playlist.title_for(url)
 	if shared:
@@ -973,7 +977,7 @@ func refresh() -> void:
 			ptxt = str(video.status_text) if video != null else "No video here."
 			tone = C_ERR
 		"idle":
-			ptxt = "Nothing playing"
+			ptxt = "Paste or type a link to play"
 		"loading":
 			ptxt = "Loading…"
 		"error":

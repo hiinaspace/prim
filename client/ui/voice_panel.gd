@@ -316,6 +316,7 @@ func _exec(i: Dictionary) -> void:
 			DisplayServer.clipboard_set(str(i["text"]))
 			menu.note("Invite copied.")
 		"room_paste":
+			_clear_stale_room_error("room.token")
 			_do(menu.event(JSON.stringify({"t": "set_text", "id": "room.token", "text": DisplayServer.clipboard_get().strip_edges()})))
 		"room_leave":
 			session.leave_room()
@@ -884,7 +885,14 @@ func _update_select(c: Control, n: Dictionary, on: bool) -> void:
 ## A field's text changed (typed on the desktop, or committed from the headset keyboard): the one
 ## path to the view-model, which validates and owns the value.
 func _field_changed(id: String, text: String) -> void:
+	_clear_stale_room_error(id)
 	_do(menu.event(JSON.stringify({"t": "set_text", "id": id, "text": text})))
+
+
+## The invite field was edited or pasted into: an error about what it held before (not an invite, refused) is stale now.
+func _clear_stale_room_error(id: String) -> void:
+	if id == "room.token" and session != null and session.has_method("clear_error"):
+		session.clear_error()
 
 
 ## The headset keyboard's Enter: put `text` in the field and send it down the same path the

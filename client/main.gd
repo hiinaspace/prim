@@ -1,5 +1,6 @@
 extends Node3D
 const TestHook := preload("res://avatar/test_hook.gd")
+const SpawnSlots := preload("res://room/spawn_slots.gd")
 ## Loop room shell: owns the daemon connection (PrimClient), the shared room model, hot
 ## reload of res://room/*, VR/desktop view setup, and the --verify oracles.
 ##
@@ -23,12 +24,15 @@ class RoomModel:
 	var poses := {} # key -> {pos: Vector3, yaw: float, n: int, recv_ms: int}
 	var pose_log := {} # key -> Array of [recv_ms, Vector3]
 	var connected := false
+	var joining := false # a join is in flight: the room is not dead, it is not here yet
 	var reloads := 0
 
 	func short(key: String) -> String:
 		return key.left(6)
 
 	func roster_text() -> String:
+		if joining and lifecycle != "open":
+			return "PRIM loop  |  daemon %s  |  joining the room..." % ("up" if connected else "DOWN")
 		var lines := ["PRIM loop  |  daemon %s  |  room %s" % [
 			"up" if connected else "DOWN", lifecycle]]
 		lines.append("members: %d" % members.size())
@@ -320,14 +324,27 @@ var desk_dx := 0.0 # this desktop client's sideways offset from the spawn point
 var xr_origin: XROrigin3D
 
 
+func _member_slot() -> Vector3:
+	if session == null:
+		return Vector3.ZERO
+	return SpawnSlots.offset(session.members.keys(), session.me)
+
+
+var _seen_me := "" # the member identity last seen: a different one means I moved into another room (a join)
+var _slot_pending := false
+
+
+
 ## Stands the viewer on the world's spawn point (set once the room view has loaded the world): the
 ## XR origin there facing its -Z; on the desktop an eye-height camera beside it, looking at the screen.
 func _place_at_spawn() -> void:
+	_slot_pending = false
 	var sp: Transform3D = view.spawn_transform()
+	var slot := _member_slot()
 	if xr_active:
-		xr_origin.transform = sp
+		xr_origin.transform = sp * Transform3D(Basis.IDENTITY, slot)
 	else:
-		camera.global_transform = sp * Transform3D(Basis.IDENTITY, Vector3(desk_dx, local_body.avatar_eye_height() if local_body != null else 1.7, 0.0)) # facing the spawn's -Z, eyes at the avatar's eyes
+		camera.global_transform = sp * Transform3D(Basis.IDENTITY, Vector3(desk_dx, local_body.avatar_eye_height() if local_body != null else 1.7, 0.0) + slot) # facing the spawn's -Z, eyes at the avatar's eyes
 		mover.setup(camera) # re-read the look angles
 
 
@@ -478,6 +495,14 @@ func _snapshot_mtimes() -> bool:
 
 
 func _process(dt: float) -> void:
+	if session != null:
+		model.joining = session.phase == "pending" and session.starting_kind == "join"
+	if session != null and session.me != "":
+		if _seen_me != "" and session.me != _seen_me:
+			_slot_pending = true
+		_seen_me = session.me
+		if _slot_pending and view != null and session.members.size() > 1:
+			_place_at_spawn() # I joined somebody's room: stand at my own slot, not inside the host
 	var us := Time.get_ticks_usec()
 	if _fps_prev_us != 0:
 		_fps_max_gap_ms = maxi(_fps_max_gap_ms, int((us - _fps_prev_us) / 1000))
