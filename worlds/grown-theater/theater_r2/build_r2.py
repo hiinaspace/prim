@@ -180,7 +180,7 @@ def lichen_tile(res=2048, tile_m=1.0, seed=9, base=(0.15, 0.19, 0.15)):
     rgb = np.clip(base[None] * tone[:, None], 0, 1)
     # emission: a luminous network in the cracks of the thick crust and a few glowing areolae (fruiting bodies)
     dots = (rng.random(na)[cell] < 0.015) & (d[:, 0] < 0.30 * csize)
-    glow = 0.22 * crk * (0.6 + 0.4 * thick) * (0.7 + 0.3 * crand) + 0.25 * (1 - crk) * smoothstep(0.35, 0.95, thick) + 1.0 * dots * thick
+    glow = 0.055 * crk * (0.6 + 0.4 * thick) * (0.7 + 0.3 * crand) + 0.16 * (1 - crk) * smoothstep(0.35, 0.95, thick) + 1.0 * dots * thick
     em = np.clip(glow[:, None] * np.array([0.25, 0.95, 0.80])[None], 0, 1)
     inside = dens > 0.5
     # height -> normal
@@ -301,7 +301,7 @@ def main():
     la, le, ln, lcov = lichen_tile(base=(0.06, 0.07, 0.06) if D == "B2" else (0.08, 0.10, 0.08))
     if not a.no_lichen:
       parts.append(dict(name="Lichen", pos=lo["pos"], nrm=lo["nrm"], uv=lo["uv"], tan=lo["tan"], col=lo["col"], idx=lo["idx"],
-                      tex=dict(albedo=la, emis=le, normal=ln), alpha=0.5, rough=0.85, emis_factor=(0.75, 0.75, 0.75), double=False))
+                      tex=dict(albedo=la, emis=le, normal=ln), alpha=0.5, rough=0.85, emis_factor=(0.6, 0.6, 0.6), double=False))
     stats["lichen_tris"] = int(len(lo["idx"]))
     stats["lichen_tile"] = "2048 px over 1.0 m (0.49 mm/texel), crust fill at full growth %.2f" % lcov
     # lichen emitters for the halo: sample vertices weighted by growth
@@ -313,7 +313,7 @@ def main():
     if not a.no_plants:
         sec = dict(pos=P.astype(np.float32), nrm=Nv.astype(np.float32), uv=UV.astype(np.float32), idx=F)
         surf = vl.Surface(sec, orm, spacing=0.03)
-        region = (surf.pos[:, 1] > 0.25) & ~((np.abs(surf.pos[:, 0]) < 3.6) & (surf.pos[:, 1] > 1.2) & (surf.pos[:, 2] < -3.6))  # clear margin around the screen
+        region = (surf.pos[:, 1] > 0.25) & ~((np.abs(surf.pos[:, 0]) < 3.6) & (surf.pos[:, 2] < -3.6))  # clear margin around the screen
         if D == "A":
             import v4b_fronds as v4
             P_, N_, U_, I_ = [], [], [], []
