@@ -8,6 +8,7 @@ const TONEMAPS := {"linear": Environment.TONE_MAPPER_LINEAR, "reinhard": Environ
 const GROUP_SCREEN := "prim_screen"
 const GROUP_SPEAKER := "prim_speaker"
 const GROUP_SPAWN := "prim_spawn"
+const GROUP_VIDEO_PANEL := "prim_video_panel"
 
 const Extension := preload("res://world/prim_world_extension.gd")
 const RockShader := preload("res://world/rock_shader.gd")
@@ -93,9 +94,10 @@ static func load_requested(requested: String, default_path: String) -> Dictionar
 
 ## Placement dictionary, world space relative to `root`:
 ## {version, screen: {path, pos, basis_z, size}|null, speakers: [{path, channel, pos}],
-##  spawn: {path, pos, yaw}|null, environment: {...}, scale_marks: {...}, warnings: [String]}
+##  spawn: {path, pos, yaw}|null, video_panel: {path, pos, normal, width}|null (the marker is the panel's centre, +Z toward the
+##  viewers; width in metres, 0 = the client's default), environment: {...}, scale_marks: {...}, warnings: [String]}
 static func place(root: Node3D) -> Dictionary:
-	var out := {"version": 0, "screen": null, "speakers": [], "spawn": null,
+	var out := {"version": 0, "screen": null, "speakers": [], "spawn": null, "video_panel": null,
 		"environment": {}, "scale_marks": {}, "warnings": []}
 	var rootmeta: Dictionary = root.get_meta("prim_world_root", {})
 	out.version = int(rootmeta.get("version", 0))
@@ -130,6 +132,11 @@ static func _walk(root: Node3D, n: Node, xf: Transform3D, out: Dictionary) -> vo
 						out.screen = {"path": path, "pos": cxf.origin, "normal": cxf.basis.z.normalized(),
 							"size": Vector2(float(m.get("width", 0)), float(m.get("height", 0))),
 							"light": m.get("light", null)}
+				"video_panel":
+					if out.video_panel != null:
+						out.warnings.append("second video_panel %s ignored" % path)
+					else:
+						out.video_panel = {"path": path, "pos": cxf.origin, "normal": cxf.basis.z.normalized(), "width": float(m.get("width", 0))}
 				"speaker":
 					out.speakers.append({"path": path, "channel": str(m.get("channel", "")), "pos": cxf.origin})
 				"spawn":
@@ -145,9 +152,9 @@ static func _walk(root: Node3D, n: Node, xf: Transform3D, out: Dictionary) -> vo
 
 ## Applies loader policy to the scene: groups for roles, environment, directional shadows.
 static func _apply(root: Node3D, placement: Dictionary) -> void:
-	for key in ["screen", "spawn"]:
+	for key in ["screen", "spawn", "video_panel"]:
 		if placement[key] != null:
-			root.get_node(placement[key].path).add_to_group(GROUP_SCREEN if key == "screen" else GROUP_SPAWN)
+			root.get_node(placement[key].path).add_to_group({"screen": GROUP_SCREEN, "spawn": GROUP_SPAWN, "video_panel": GROUP_VIDEO_PANEL}[key])
 	for s in placement.speakers:
 		root.get_node(s.path).add_to_group(GROUP_SPEAKER)
 	var env: Dictionary = placement.environment

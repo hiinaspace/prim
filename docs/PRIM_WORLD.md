@@ -30,6 +30,7 @@ On a **node** (`nodes[i].extensions.PRIM_world`), one `role` per node:
 | `screen` | `width`, `height` (m); optional `light`: `{energy, range}` | the video surface; its mesh gets the picture; one per world. With `light`, the loader adds an `AreaLight3D` the size of the screen facing the room, and the video drives its `area_texture`, so the film lights the room |
 | `speaker` | `channel`: `left` or `right` | where that channel's audio is placed |
 | `spawn` | none | where a joining member starts; the node's -Z is the way they face |
+| `video_panel` | optional `width` (m, default 2.0) | where the video control panel (client/media/video_panel, docs/VIDEO_PANEL.md) hangs: the node is the centre of the panel, its +Z faces the people using it. One per world. A world with a screen and no marker gets the panel behind the audience, facing the screen |
 
 Lights use `KHR_lights_punctual`, materials use core glTF plus `KHR_materials_unlit` and
 `KHR_materials_emissive_strength`; nothing Prim-specific is needed for them.

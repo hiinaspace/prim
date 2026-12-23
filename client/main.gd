@@ -60,6 +60,7 @@ var menu # RoomMenu (ui/room_menu.gd)
 var xr_move # XrMove (xr_move.gd): sticks walk and snap-turn, headset only
 var world_sync # WorldSync (world/world_sync.gd): the room's current world
 var video # RoomVideo (media/room_video.gd): the screen's video, kept in step by prim-cowatch
+var video_panel # PanelHost (media/video_panel/panel_host.gd): the player panel in the room, when there is a screen
 var avatars # AvatarManager (avatar/avatar_manager.gd): remote members' heads and hands
 var mouth # Mouth (avatar/mouth.gd): the microphone's visemes on my avatar's face
 var local_body # LocalBody (avatar/local_body.gd): my own Alicia, its IK, the solved-body sender, tracking
@@ -143,6 +144,12 @@ func _ready() -> void:
 	add_child(menu)
 	menu.setup(session, video if video.available else null)
 	menu.voice_panel.worlds = self # the Worlds page
+	if video.available:
+		video_panel = preload("res://media/video_panel/panel_host.gd").new()
+		add_child(video_panel) # after the menu: its _input runs first when the mouse is on the panel
+		video_panel.setup(video, null if xr_active else camera, menu.vr if xr_active else null)
+		video_panel.visible = false
+		_place_video_panel() # the first world may have been shown (world_changed) before this panel existed
 	world_sync = preload("res://world/world_sync.gd").new()
 	add_child(world_sync)
 	world_sync.setup(client, func(): return session.phase == "in_room" and session.lifecycle == "open" and session.me != "")
@@ -410,8 +417,20 @@ func _on_world_replacing() -> void:
 ## A world is on screen (picked here or by the room): stand at its spawn point, and bind the video to its screen now.
 func _on_world_changed() -> void:
 	_place_at_spawn()
+	_place_video_panel()
 	if video != null:
 		video.world_changed()
+
+
+## The video panel goes where the world's marker says, else behind the audience facing the screen; a world with neither
+## (no screen) has no panel.
+func _place_video_panel() -> void:
+	if video_panel == null:
+		return
+	var pl: Dictionary = video_panel.placement_for(view.placement if view != null else {})
+	video_panel.visible = not pl.is_empty()
+	if not pl.is_empty():
+		video_panel.place(pl.xf, pl.width)
 
 
 ## The menu's Worlds page asks these (ui/voice_panel.gd); the room view may be reloaded under it, so ask it fresh each time.

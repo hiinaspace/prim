@@ -15,6 +15,10 @@ extends Node
 ## this client to play.
 
 signal changed
+## The file the machine loaded (`token`) played to its end. Once per load: the video panel advances its queue on it.
+signal ended(token: int, source: String)
+## The room's queue turned an edit of ours down, or this room cannot hold one (`text` is for the person).
+signal queue_notice(kind: String, text: String)
 
 var session
 var cowatch # PrimCowatch
@@ -35,6 +39,7 @@ var _finished := false
 var _seek_target := -1.0
 var _seek_issued_ms := 0
 var _last_pos := 0.0
+var _ended_token := -1
 var _screen: Node
 var _mat: StandardMaterial3D
 var _shown := false
@@ -43,6 +48,8 @@ var last_report := {}
 ## What the machine told the player to do, counted by kind and logged with wall-clock time, so a
 ## test can say "no seeks and no speed changes happened in this window".
 var cmd_counts := {}
+var mpv_loads := 0 # loads handed to mpv (the film-end oracle checks this is one per entry per client)
+var _loaded_frame := -1000 # the frame mpv said "file loaded" in, for this load
 var cmd_log: Array = []
 var last_age := 0.0
 var last_now := {}
@@ -50,7 +57,7 @@ var last_now := {}
 var pn_dur_max_us := 0
 ## Faults for the oracles (PRIM_VIDEO_FAULT): "no_correction" turns the drift correction off,
 ## "offset:S" also seeks S seconds past every target (so this screen runs S early, uncorrected),
-## "ignore_pause" drops pause requests from this client before they reach the machine,
+## "ignore_load", "ignore_volume" and "no_ended" drop a load, a volume change and the `ended` signal (the video panel tests); "ignore_pause" drops pause requests from this client before they reach the machine,
 ## "truncate_off" treats every end of stream as a clean finish, "stale_sample" reports the
 ## position from mpv's frame-drained property queue instead of reading it at report time,
 ## "no_start_gate" lets the film start the moment the room says play, before its first picture, and
@@ -65,6 +72,7 @@ var fault_offset := 0.0
 ## runs ahead of a picture that is still coming over the network. `START_WAIT_MS` bounds the wait: a stream that
 ## never shows a picture (sound only, or broken video) starts anyway.
 const START_WAIT_MS := 15000
+const END_SETTLE_FRAMES := 3
 const SOUND_ONLY_GRACE_MS := 2500
 var _want_play := false # the machine's last set_paused(false)
 var _start_gated := false # a load has not reached its first picture yet
@@ -104,7 +112,10 @@ func setup(s) -> void:
 	movie.changed.connect(func(): changed.emit())
 	player.file_loaded.connect(_on_file_loaded)
 	player.playback_error.connect(_on_error)
-	player.playback_finished.connect(func(): _finished = true)
+	# An end-of-file event that arrives while a load is pending belongs to the film being replaced.
+	player.playback_finished.connect(func():
+		if not _load_pending:
+			_finished = true)
 	cowatch = ClassDB.instantiate("PrimCowatch")
 	cowatch.name = "PrimCowatch"
 	add_child(cowatch)
@@ -137,13 +148,66 @@ func _session_changed() -> void:
 
 # ---- person commands (the menu and the test driver call these) ----------------------
 
+# ---- the room's queue (prim-cowatch, docs/VIDEO_QUEUE.md) -------------------------------------------
+
+## The member that holds the playback authority understands the shared queue. Otherwise the panel keeps its own.
+func queue_capable() -> bool:
+	return available and cowatch.is_ready() and bool(cowatch.view().get("queue_capable", false))
+
+
+func queue_stamp() -> int:
+	return cowatch.queue_stamp() if available and cowatch.is_ready() else 0
+
+
+func queue_view() -> Dictionary:
+	return cowatch.queue_view() if available and cowatch.is_ready() else {}
+
+
+func queue_add(url: String, next: bool, play: bool) -> void:
+	if play and fault == "ignore_load":
+		return # the seeded fault of the film oracle: the load never reaches the room
+	cowatch.queue_add(url, next, play)
+
+
+func queue_remove(id: int) -> void:
+	cowatch.queue_remove(id)
+
+
+func queue_move(id: int, after: int) -> void:
+	cowatch.queue_move(id, after)
+
+
+func queue_clear() -> void:
+	cowatch.queue_clear()
+
+
+func queue_play_at(id: int) -> void:
+	if fault == "ignore_load":
+		return
+	cowatch.queue_play_at(id)
+
+
+func queue_next() -> void:
+	cowatch.queue_next()
+
+
+func queue_previous() -> void:
+	cowatch.queue_previous()
+
+
+func queue_set_mode(repeat: int, shuffle: int) -> void:
+	cowatch.queue_set_mode(repeat, shuffle)
+
+
 func load_source(src: String) -> void:
-	if _blocked("Load"):
+	if _blocked("Load") or fault == "ignore_load":
 		return
 	cowatch.load_source(src)
 
 
 func toggle() -> void:
+	if fault == "ignore_pause" and not is_paused():
+		return # the fault drops a pause, from the toggle as well
 	if not _blocked("Play/Pause"):
 		cowatch.user_toggle()
 
@@ -205,7 +269,7 @@ func _media_bus() -> String:
 ## Media volume in percent (100 = as recorded), from the voice and audio menu.
 func set_media_volume(percent: float) -> void:
 	var i := AudioServer.get_bus_index("Media")
-	if i >= 0:
+	if i >= 0 and fault != "ignore_volume":
 		AudioServer.set_bus_volume_db(i, linear_to_db(maxf(percent, 0.0) / 100.0))
 
 
@@ -246,6 +310,7 @@ func _on_cmd(kind: String, a: Dictionary) -> void:
 			_errored = false
 			_finished = false
 			_seek_target = -1.0
+			mpv_loads += 1
 			_start_gated = not fault.contains("no_start_gate")
 			_load_ms = Time.get_ticks_msec()
 			_want_play = false
@@ -253,6 +318,9 @@ func _on_cmd(kind: String, a: Dictionary) -> void:
 			_gate_pos_ms = 0
 			player.set_playback_speed(1.0)
 			player.load(a.source)
+			if fault == "double_load":
+				mpv_loads += 1 # the seeded fault: the same file opened twice for one load
+				player.load(a.source)
 			player.set_paused(true)
 			status_text = "Loading…"
 		"seek":
@@ -318,6 +386,7 @@ func _try_open_start_gate() -> void:
 
 func _on_file_loaded() -> void:
 	_load_pending = false
+	_loaded_frame = Engine.get_process_frames()
 	player.set_paused(true) # the machine unpauses when the room is playing
 	_show_screen()
 	status_text = "Ready"
@@ -336,6 +405,9 @@ func _on_error(message: String) -> void:
 
 
 func _on_notice(kind: String, text: String) -> void:
+	if kind == "queue_refused" or kind == "queue_unavailable":
+		queue_notice.emit(kind, text)
+		return
 	notice_text = text
 	print("room-video: notice %s %s" % [kind, text])
 	changed.emit()
@@ -391,6 +463,12 @@ func _process(dt: float) -> void:
 		state = "seeking"
 	elif st.get("buffering", false):
 		state = "buffering"
+	if state == "ended" and Engine.get_process_frames() - _loaded_frame < END_SETTLE_FRAMES and fault != "stale_end":
+		# mpv's observed properties are drained once per frame: for a frame or two after "file loaded"
+		# eof and the position can still be the previous film's. The machine is not told it ended.
+		state = "ready"
+	if state == "ended" and fault == "no_ended":
+		state = "ready" # the seeded fault: the machine is never told the film ended
 	var paused_now: bool = bool(st.get("paused", true))
 	if _start_gated and _want_play and not _load_pending:
 		_try_open_start_gate()
@@ -402,6 +480,9 @@ func _process(dt: float) -> void:
 	var dur: float = 0.0 if state == "loading" else float(st.get("duration", 0.0))
 	last_report = {"token": token, "state": state, "position": pos, "duration": dur, "paused": paused_now}
 	cowatch.report(token, state, pos, dur, paused_now, sample_us)
+	if state == "ended" and token != _ended_token and current_source != "" and fault != "no_ended":
+		_ended_token = token
+		ended.emit(token, current_source)
 	_status_timer -= dt
 	if _status_timer <= 0.0:
 		_status_timer = 0.25

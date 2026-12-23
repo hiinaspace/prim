@@ -124,9 +124,11 @@ pub fn run(args: &dyn Flags) -> Result<ExitCode> {
     let mpv = mpv::Mpv::spawn(&mpv_exe, &ipc, &mpv_args)?;
     let player = player::Player::new(mpv);
 
-    let subs = host::attach(&client)?;
+    let shared_queue = host::shared_queue_enabled();
+    let subs = host::attach(&client, shared_queue)?;
 
     let mut cfg = Config::new(me, now_ms());
+    cfg.shared_queue = shared_queue;
     // Test hook: the correction loop off, to show the oracles can see an offset.
     if std::env::var("PRIM_WATCH_FAULT").as_deref() == Ok("no_correction") {
         cfg.faults.no_correction = true;

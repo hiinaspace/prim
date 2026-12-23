@@ -46,6 +46,14 @@ pub struct Player {
     pub loads: u32,
     pub seeks: u32,
     pub swallow_seeks: bool,
+    /// Every source this player was told to load, in order.
+    pub load_log: Vec<Vec<u8>>,
+    /// Every seek it was given: (source at the time, target).
+    pub seek_log: Vec<(Vec<u8>, f64)>,
+    /// After a load finishes, report `Ended` at the previous film's end for this long before the
+    /// real state (what mpv's observed properties can still say for a moment).
+    pub stale_end_ms: u64,
+    stale_until: Option<u64>,
 }
 
 impl Player {
@@ -70,6 +78,10 @@ impl Player {
             loads: 0,
             seeks: 0,
             swallow_seeks: false,
+            load_log: Vec::new(),
+            seek_log: Vec::new(),
+            stale_end_ms: 0,
+            stale_until: None,
         }
     }
 
@@ -79,9 +91,22 @@ impl Player {
         if let Some(t) = self.load_done {
             if now_us >= t {
                 self.load_done = None;
-                self.state = PlayerState::Ready;
                 self.pos = 0.0;
                 self.paused = true;
+                if self.stale_end_ms > 0 {
+                    self.state = PlayerState::Ended;
+                    self.pos = self.duration;
+                    self.stale_until = Some(now_us + self.stale_end_ms * 1000);
+                } else {
+                    self.state = PlayerState::Ready;
+                }
+            }
+        }
+        if let Some(t) = self.stale_until {
+            if now_us >= t {
+                self.stale_until = None;
+                self.state = PlayerState::Ready;
+                self.pos = 0.0;
             }
         }
         if let Some((t, to)) = self.seek_done {
@@ -113,6 +138,8 @@ impl Player {
                 self.token = *token;
                 self.src = source.clone();
                 self.loads += 1;
+                self.load_log.push(source.clone());
+                self.stale_until = None;
                 self.has_src = true;
                 self.seek_done = None;
                 self.speed = 1.0;
@@ -127,6 +154,7 @@ impl Player {
             }
             PlayerCmd::Seek(to) => {
                 self.seeks += 1;
+                self.seek_log.push((self.src.clone(), *to));
                 if self.swallow_seeks || self.state == PlayerState::Loading {
                     return;
                 }
@@ -184,6 +212,16 @@ pub struct Node {
 }
 
 pub struct World {
+    /// Nodes whose `playback` writes vanish on the way (a crash between two writes), though the machine is told they were taken.
+    pub lose_playback: std::collections::BTreeSet<usize>,
+    /// Nodes that never publish `cowqueue`: players that predate the shared queue.
+    pub no_qcap: std::collections::BTreeSet<usize>,
+    /// Machines are started with the shared queue on (the queue's tests) or off (the default of a real client).
+    pub shared_queue: bool,
+    /// What every machine asked its host to do: `write:<scope>:<name>` and `send:<control kind>`.
+    pub action_log: Vec<String>,
+    /// Nodes whose queue writes the daemon refuses (a stale view of who may write), while set.
+    pub refuse_queue: std::collections::BTreeSet<usize>,
     pub sim: Sim,
     pub nodes: Vec<Option<Node>>,
     pub faults: Faults,
@@ -211,6 +249,11 @@ impl World {
         }
         sim.run_for(15_000);
         World {
+            lose_playback: Default::default(),
+            no_qcap: Default::default(),
+            shared_queue: false,
+            action_log: Vec::new(),
+            refuse_queue: Default::default(),
             sim,
             nodes: (0..n).map(|_| None).collect(),
             faults: Faults::default(),
@@ -233,6 +276,7 @@ impl World {
         let me = self.sim.key(i).0;
         let mut cfg = prim_cowatch::Config::new(me, 1_800_000_000_000 + now / 1000);
         cfg.faults = self.faults;
+        cfg.shared_queue = self.shared_queue;
         let clk = self.clock_of(now, ppm, off_us);
         let (m, actions) = Cowatch::new(cfg, clk);
         self.nodes[i] = Some(Node {
@@ -259,6 +303,9 @@ impl World {
             (1u32, "room/playback"),
             (2, "member/*/playback"),
             (3, "member/*/cowatch"),
+            (4, "room/queue"),
+            (5, "member/*/queue"),
+            (6, "member/*/cowqueue"),
         ] {
             self.sim.subscribe(i, sub, pat);
         }
@@ -342,6 +389,19 @@ impl World {
                         WriteScope::Member => Scope::Member,
                     };
                     let name = name.to_string();
+                    self.action_log.push(format!("write:{}:{}", if scope == Scope::Room { "room" } else { "member" }, name));
+                    if name == "playback" && self.lose_playback.contains(&i) {
+                        q.push(Event::WriteResult { token, ok: true });
+                        continue;
+                    }
+                    if name == "cowqueue" && self.no_qcap.contains(&i) {
+                        q.push(Event::WriteResult { token, ok: true });
+                        continue;
+                    }
+                    if name == "queue" && self.refuse_queue.contains(&i) && !value.is_empty() {
+                        q.push(Event::WriteResult { token, ok: false });
+                        continue;
+                    }
                     let r = self.sim.request(i, |req| LocalCommand::Write {
                         req,
                         scope,
@@ -356,6 +416,7 @@ impl World {
                     });
                 }
                 Action::Send { token, to, payload } => {
+                    self.action_log.push(format!("send:{}", payload[0] & 15));
                     let to = match to {
                         Dest::Coordinator => To::Coordinator,
                         Dest::Member(k) => To::Member(RKey(k)),
@@ -486,7 +547,7 @@ impl World {
                 _ => {}
             }
         }
-        for sub in [1u32, 2, 3] {
+        for sub in [1u32, 2, 3, 4, 5, 6] {
             let ups: Vec<Update> = {
                 let n = self.nodes[i].as_mut().unwrap();
                 let all = self.sim.nodes[i]
@@ -499,6 +560,31 @@ impl World {
                 all[from..].to_vec()
             };
             for u in ups {
+                if sub >= 4 {
+                    // The queue's records (4 room, 5 member) and capability (6).
+                    match u {
+                        Update::Reset => q.push(match sub {
+                            6 => Event::QueueCapsReset,
+                            s => Event::QueueReset { room: s == 4 },
+                        }),
+                        Update::Value { writer, value, .. } => q.push(match (sub, value.is_empty()) {
+                            (6, true) => Event::QueueCapRemoved { writer: writer.0 },
+                            (6, false) => Event::QueueCap { writer: writer.0, value },
+                            (s, true) => Event::QueueRemoved { room: s == 4, writer: Some(writer.0) },
+                            (s, false) => Event::Queue { room: s == 4, writer: writer.0, value },
+                        }),
+                        Update::Removed { path } => {
+                            let w = path.split('/').nth(1).and_then(RKey::from_hex).map(|k| k.0);
+                            match (sub, w) {
+                                (6, Some(w)) => q.push(Event::QueueCapRemoved { writer: w }),
+                                (6, None) => {}
+                                (s, w) => q.push(Event::QueueRemoved { room: s == 4, writer: if s == 4 { None } else { w } }),
+                            }
+                        }
+                        Update::SnapshotDone => {}
+                    }
+                    continue;
+                }
                 match u {
                     Update::Reset => q.push(if sub == 3 {
                         Event::CapsReset
@@ -632,5 +718,32 @@ pub fn url(s: &str) -> UserCommand {
     UserCommand::Load {
         kind: SourceKind::Url,
         source: s.as_bytes().to_vec(),
+    }
+}
+
+impl World {
+    /// Hand node `i`'s machine an event directly (a crafted message, say).
+    pub fn inject(&mut self, i: usize, ev: Event) {
+        self.drain(i, vec![ev]);
+    }
+}
+
+impl World {
+    /// A write straight to the daemon as member `i`, bypassing its machine (a buggy or hostile peer).
+    pub fn raw_write(&mut self, i: usize, scope: WriteScope, name: &str, value: Vec<u8>) {
+        let scope = match scope {
+            WriteScope::Room => Scope::Room,
+            WriteScope::Member => Scope::Member,
+        };
+        let name = name.to_string();
+        let r = self.sim.request(i, |req| LocalCommand::Write {
+            req,
+            scope,
+            name,
+            class: Class::Durable,
+            lifetime: Lifetime::PresenceBound,
+            value,
+        });
+        assert_eq!(r, Reply::Ok, "the daemon refused the raw write");
     }
 }

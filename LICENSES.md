@@ -22,6 +22,7 @@ adapted material and include its notice with a contribution.
 | Alicia Solid and Vita VRMs | Separate model terms, **not Unlicense or a blanket CC0 grant**. See [exact-file attribution and license links](project/avatars/models/ATTRIBUTION.md) and [sample notice](project/avatars/models/LICENSE_SAMPLES.txt). Alicia has special use restrictions; Vita's embedded license URL permits redistribution/modification. |
 | `dependencies/godot-libmpv-zero/` | Wrapper under [Unlicense](dependencies/godot-libmpv-zero/LICENSE.md); its dependencies and patches retain their respective licenses. |
 | `dependencies/godot-network-audio/` | [WTFPL](dependencies/godot-network-audio/LICENSE); dependency licenses still apply. |
+| `client/media/video_panel/fonts/` | Comfortaa (Regular, Bold), SIL Open Font License 1.1, copyright Johan Aakerlund; [license](client/media/video_panel/fonts/OFL.txt). Used by the video panel; the font stays under the OFL (do not sell it by itself; the reserved font name applies to modified versions). |
 | Engine, Steam Audio, WayVR and other upstream patches | Patches modifying upstream material retain that material's license. Source pins/build recipes are under `build-support/` and the video dependency's `nix/` and `patches/` directories. |
 
 ## Built distributions

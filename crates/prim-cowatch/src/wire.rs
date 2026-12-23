@@ -9,6 +9,8 @@
 //! | requests and replies | app message channel [`CH_CONTROL`] (reliable) |
 //! | clock probes | app datagram channel [`CH_PROBE`] |
 
+use crate::queue::{QueueOp, Refusal};
+
 pub type Key = [u8; 32];
 
 /// App message channel carrying requests and replies. (Room chat uses 100.)
@@ -253,6 +255,15 @@ impl Body {
     }
 }
 
+/// A short name for a film, to say which one a seek or pause was meant for (FNV-1a).
+pub fn source_tag(kind: SourceKind, source: &[u8]) -> u32 {
+    let mut h: u32 = 0x811c_9dc5 ^ kind as u32;
+    for b in source {
+        h = (h ^ *b as u32).wrapping_mul(0x0100_0193);
+    }
+    h
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum ReplyStatus {
@@ -262,6 +273,48 @@ pub enum ReplyStatus {
     BadRequest = 2,
     /// `req_id` is older than one already applied from this sender.
     Stale = 3,
+}
+
+/// The answer to a queue request. The first four values are [`ReplyStatus`]'s; 4..=8 are a
+/// [`crate::queue::Refusal`] (the queue is untouched).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QueueStatus {
+    Applied,
+    WrongAuthority,
+    BadRequest,
+    /// `req_id` is not above the last applied from this sender; `rev` carries that one.
+    Stale,
+    Refused(Refusal),
+    /// The record in the room is of a newer version than this authority reads; it changed nothing.
+    Newer,
+}
+
+impl QueueStatus {
+    pub fn code(self) -> u8 {
+        match self {
+            QueueStatus::Applied => 0,
+            QueueStatus::WrongAuthority => 1,
+            QueueStatus::BadRequest => 2,
+            QueueStatus::Stale => 3,
+            QueueStatus::Refused(r) => r as u8,
+            QueueStatus::Newer => 9,
+        }
+    }
+    pub fn from_code(c: u8) -> Option<Self> {
+        Some(match c {
+            0 => QueueStatus::Applied,
+            1 => QueueStatus::WrongAuthority,
+            2 => QueueStatus::BadRequest,
+            3 => QueueStatus::Stale,
+            4 => QueueStatus::Refused(Refusal::Full),
+            5 => QueueStatus::Refused(Refusal::TooLarge),
+            6 => QueueStatus::Refused(Refusal::BadLink),
+            7 => QueueStatus::Refused(Refusal::NoSuchEntry),
+            8 => QueueStatus::Refused(Refusal::Nothing),
+            9 => QueueStatus::Newer,
+            _ => return None,
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -276,16 +329,44 @@ pub enum Control {
         status: ReplyStatus,
         rev: u32,
     },
+    /// Kind 5: a request that changes nothing about which film plays (a seek, a pause), made against
+    /// the film `tag` names ([`source_tag`]). The authority drops it when another film plays by now.
+    /// Only sent to an authority that publishes `cowqueue` (it knows the kind).
+    RequestFor {
+        req_id: u32,
+        key: AuthKey,
+        tag: u32,
+        body: Body,
+    },
+    /// Kind 3: an edit of the shared queue (`queue.rs`). A client that predates the queue rejects
+    /// the unknown kind and ignores the message; it never sends one.
+    QueueRequest {
+        req_id: u32,
+        key: AuthKey,
+        op: QueueOp,
+    },
+    /// Kind 4: the answer. `id` is the entry an add created (else 0), `rev` the queue revision
+    /// after the request (for `Stale`: the last request id applied from this sender).
+    QueueReply {
+        req_id: u32,
+        status: QueueStatus,
+        rev: u32,
+        id: u32,
+    },
 }
 
 impl Control {
     pub fn encode(&self) -> Vec<u8> {
         let mut o = Vec::new();
         match self {
-            Control::Request { req_id, key, body } => {
-                o.push(VER << 4 | 1);
+            Control::Request { req_id, key, body } | Control::RequestFor { req_id, key, body, .. } => {
+                let tag = if let Control::RequestFor { tag, .. } = self { Some(*tag) } else { None };
+                o.push(VER << 4 | if tag.is_some() { 5 } else { 1 });
                 o.extend_from_slice(&req_id.to_le_bytes());
                 key.put(&mut o);
+                if let Some(t) = tag {
+                    o.extend_from_slice(&t.to_le_bytes());
+                }
                 let flags = u8::from(body.source.is_some())
                     | (u8::from(body.paused.is_some()) << 1)
                     | (u8::from(body.paused == Some(true)) << 2)
@@ -309,6 +390,19 @@ impl Control {
                 o.push(*status as u8);
                 o.extend_from_slice(&rev.to_le_bytes());
             }
+            Control::QueueRequest { req_id, key, op } => {
+                o.push(VER << 4 | 3);
+                o.extend_from_slice(&req_id.to_le_bytes());
+                key.put(&mut o);
+                op.encode(&mut o);
+            }
+            Control::QueueReply { req_id, status, rev, id } => {
+                o.push(VER << 4 | 4);
+                o.extend_from_slice(&req_id.to_le_bytes());
+                o.push(status.code());
+                o.extend_from_slice(&rev.to_le_bytes());
+                o.extend_from_slice(&id.to_le_bytes());
+            }
         }
         o
     }
@@ -320,9 +414,10 @@ impl Control {
             return Err(DecodeError::Version);
         }
         let v = match h & 15 {
-            1 => {
+            k @ (1 | 5) => {
                 let req_id = r.u32()?;
                 let key = AuthKey::get(&mut r)?;
+                let tag = if k == 5 { Some(r.u32()?) } else { None };
                 let flags = r.u8()?;
                 if flags & !0xf != 0 || (flags & 4 != 0 && flags & 2 == 0) {
                     return Err(DecodeError::Field("flags"));
@@ -343,14 +438,15 @@ impl Control {
                     None
                 };
                 let paused = (flags & 2 != 0).then_some(flags & 4 != 0);
-                Control::Request {
-                    req_id,
-                    key,
-                    body: Body {
-                        source,
-                        paused,
-                        seek_ms,
-                    },
+                let body = Body {
+                    source,
+                    paused,
+                    seek_ms,
+                };
+                match tag {
+                    Some(tag) if body.source.is_none() => Control::RequestFor { req_id, key, tag, body },
+                    Some(_) => return Err(DecodeError::Field("tagged load")),
+                    None => Control::Request { req_id, key, body },
                 }
             }
             2 => {
@@ -367,6 +463,18 @@ impl Control {
                     status,
                     rev: r.u32()?,
                 }
+            }
+            3 => {
+                let req_id = r.u32()?;
+                let key = AuthKey::get(&mut r)?;
+                let op = QueueOp::decode_from(r.0)?;
+                r.0 = &[];
+                Control::QueueRequest { req_id, key, op }
+            }
+            4 => {
+                let req_id = r.u32()?;
+                let status = QueueStatus::from_code(r.u8()?).ok_or(DecodeError::Field("status"))?;
+                Control::QueueReply { req_id, status, rev: r.u32()?, id: r.u32()? }
             }
             _ => return Err(DecodeError::Kind),
         };
