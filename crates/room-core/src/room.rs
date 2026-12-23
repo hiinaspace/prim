@@ -2352,7 +2352,11 @@ impl Room {
                     return Err(ErrorCode::NotCoordinator);
                 }
                 let mine = self.store.max_room_seq(epoch, self.my_key);
-                let s = self.room_seq.entry(epoch).or_insert(0);
+                // A restarted coordinator keeps its claim but not its presence-bound room records, so
+                // the store does not know the sequence numbers it already used at this epoch. Start each
+                // run above every number an earlier run (a lower incarnation) can have used.
+                let base = u64::from(self.cfg.member_incarnation) << 32;
+                let s = self.room_seq.entry(epoch).or_insert(base);
                 *s = (*s).max(mine).checked_add(1).ok_or(ErrorCode::Unknown)?;
                 Version {
                     generation: epoch.generation,
