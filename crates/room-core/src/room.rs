@@ -639,6 +639,18 @@ impl Room {
     pub fn visible_state(&self) -> &BTreeMap<String, Vis> {
         &self.published
     }
+    /// The signed bytes of the best stored durable `room/<name>` record (tests and tools: replaying
+    /// a record into another node in a chosen order).
+    pub fn room_record_bytes(&self, name: &str) -> Option<Vec<u8>> {
+        self.store
+            .best(&crate::state::Slot {
+                scope: Scope::Room,
+                writer: Key::ZERO,
+                name: name.to_string(),
+                class: Class::Durable,
+            })
+            .map(|r| r.bytes.clone())
+    }
     pub fn stats(&self) -> &Stats {
         &self.stats
     }
