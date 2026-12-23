@@ -80,7 +80,7 @@ func setup(s, v = null, sock := "") -> void:
 	voice_panel.hud.view_override = view_override
 	_hint = Label.new()
 	_hint.name = "Hint"
-	_hint.text = "Esc  menu"
+	_hint.text = "V  mic        Esc  menu"
 	_hint.modulate = Color(1, 1, 1, 0.45)
 	_hint.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	_hint.set_anchors_preset(Control.PRESET_BOTTOM_RIGHT)
@@ -170,11 +170,17 @@ func view_size() -> Vector2:
 func _process(_dt: float) -> void:
 	if open:
 		_layout()
+	elif _hint != null and session != null and "voice" in session:
+		# the microphone, in words, where the menu's hint always is (the mouse is the game's while the menu is closed, so V is the button)
+		var mic := bool(session.voice.get("mic", false))
+		_hint.text = "Mic %s   (V)        Esc  menu" % ("LIVE" if mic else "MUTED")
+		_hint.add_theme_font_size_override("font_size", 20)
+		_hint.modulate = Color(0.6, 1.0, 0.7, 0.9) if mic else Color(1.0, 0.55, 0.5, 0.95)
 
 
 func _session_changed() -> void:
 	# A client with no room has nothing to look at but this menu: open it once, on the Room page.
-	if _first and session.phase in ["choose", "removed"]:
+	if _first and (session.phase in ["choose", "removed"] or (session.phase == "in_room" and session.solo and session.members.size() <= 1)):
 		_first = false
 		set_open(true)
 	elif session.phase == "in_room":

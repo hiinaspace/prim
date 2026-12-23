@@ -118,8 +118,8 @@ fn activate(ui: &mut UiState, r: &Reports, id: &str, out: &mut Vec<Intent>) {
         return;
     }
     match id {
-        "voice.mic" | "voice.deaf" => {
-            let c = if id == "voice.mic" { Control::Mic } else { Control::Deaf };
+        "voice.mic" | "quick.mic" | "voice.deaf" => {
+            let c = if id != "voice.deaf" { Control::Mic } else { Control::Deaf };
             // When the owner's state is not known (it is not answering) the microphone may be
             // live: a press means mute, the safe way, never unmute.
             if c == Control::Mic && matches!(node.value, Value::Unknown) {

@@ -67,8 +67,8 @@ var logical_size := Vector2.ZERO
 ## In the headset the fields are read-only Controls: pressing one asks the headset menu for its
 ## keyboard (`field_edit_requested`), and the text it commits comes back through `commit_field`.
 var vr_mode := false
-const BODY_FONT := 12 # logical font sizes: labels, notices; and everything else
-const CONTROL_FONT := 14
+const BODY_FONT := 14 # logical font sizes: labels, notices; and everything else
+const CONTROL_FONT := 16
 
 var _controls := {} # node id -> Control
 var _roles := {} # node id -> role
@@ -129,6 +129,13 @@ func _set_theme() -> void:
 	var th := Theme.new()
 	th.default_font_size = roundi(CONTROL_FONT * ui_scale)
 	theme = th
+
+
+func _flat(c: Color) -> StyleBoxFlat:
+	var sb := StyleBoxFlat.new()
+	sb.bg_color = c
+	sb.set_corner_radius_all(6)
+	return sb
 
 
 ## A logical length in the panel's pixels.
@@ -569,6 +576,22 @@ func _make(n: Dictionary) -> Control:
 			b.pressed.connect(func():
 				_flush_fields()
 				_do(menu.activate(id)))
+			if n["role"] == "tab" and id.begins_with("tab."): # (sketch C) rail buttons: left aligned, the open one filled
+				b.alignment = HORIZONTAL_ALIGNMENT_LEFT
+				b.add_theme_stylebox_override("normal", _flat(Color(0.12, 0.13, 0.17)))
+				b.add_theme_stylebox_override("hover", _flat(Color(0.2, 0.22, 0.29)))
+				b.add_theme_stylebox_override("pressed", _flat(Color(0.2, 0.42, 0.8)))
+				b.add_theme_stylebox_override("hover_pressed", _flat(Color(0.24, 0.46, 0.84)))
+			elif id == "quick.mic": # the microphone: green when live, red when muted, the biggest target in the bar
+				b.add_theme_font_size_override("font_size", roundi(20 * ui_scale))
+				b.add_theme_stylebox_override("normal", _flat(Color(0.62, 0.16, 0.16)))
+				b.add_theme_stylebox_override("hover", _flat(Color(0.72, 0.22, 0.22)))
+				b.add_theme_stylebox_override("pressed", _flat(Color(0.14, 0.5, 0.26)))
+				b.add_theme_stylebox_override("hover_pressed", _flat(Color(0.18, 0.58, 0.3)))
+				b.add_theme_color_override("font_color", Color.WHITE)
+				b.add_theme_color_override("font_pressed_color", Color.WHITE)
+				b.add_theme_color_override("font_hover_color", Color.WHITE)
+				b.add_theme_color_override("font_hover_pressed_color", Color.WHITE)
 			b.gui_input.connect(func(e): _disabled_press(e, b, id))
 			if n["role"] == "toggle":
 				# a request is outstanding: a bar along the bottom edge, shown until it is answered
@@ -674,7 +697,14 @@ func _make(n: Dictionary) -> Control:
 			nxt.gui_input.connect(func(e): _disabled_press(e, nxt, id))
 			c.add_child(nxt)
 			return c
-	var g := Control.new() # group
+	var g: Control = Control.new() # group
+	if id in ["voice.tabs", "voice.quick"]: # (sketch C) the rail and the quick bar have a backing of their own
+		var pn := Panel.new()
+		var sbx := StyleBoxFlat.new()
+		sbx.bg_color = Color(0.08, 0.09, 0.12) if id == "voice.tabs" else Color(0.17, 0.19, 0.25)
+		sbx.set_corner_radius_all(6)
+		pn.add_theme_stylebox_override("panel", sbx)
+		g = pn
 	g.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	return g
 
@@ -714,7 +744,8 @@ func _update(n: Dictionary) -> void:
 				pend.size = Vector2(c.size.x - _k(8), _k(3))
 				c.set_meta("unknown", n["value"]["t"] == "unknown")
 				c.set_pressed_no_signal(n["value"]["t"] == "bool" and n["value"]["v"] == true)
-				c.add_theme_color_override("font_color", _tone(str(n["tone"])))
+				if n["id"] != "quick.mic":
+					c.add_theme_color_override("font_color", _tone(str(n["tone"])))
 			"tab":
 				c.text = str(n["label"])
 				c.disabled = not on

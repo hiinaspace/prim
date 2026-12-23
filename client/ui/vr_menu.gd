@@ -33,10 +33,10 @@ extends Node3D
 ## text to the panel (`commit_field`), Cancel, closing the menu, or the field's page going away
 ## drops the edit.
 
-const DIST := 0.6 # metres ahead of the head when it opens
+const DIST := 0.65 # metres ahead of the head when it opens
 const MAX_PITCH := deg_to_rad(30.0) # how far above or below the head's height it may open
 const RESUMMON := 1.5 # metres of head distance after which it comes back
-const WIDTH_M := 0.75
+const WIDTH_M := 0.9 # (sketch C) a 44 unit row is 44 mm: 3.9 degrees at 0.65 m (it was 2.8)
 const PX_PER_UNIT := 2.0 # texture pixels per logical unit of the panel (about 2140 px per metre)
 const PRESS := 0.5
 const RELEASE := 0.4
@@ -115,7 +115,7 @@ func setup(r, p, owner_menu) -> void:
 	name = "VrMenu"
 	var logical: Vector2 = panel.logical_size
 	if logical.x <= 0.0:
-		logical = Vector2(830, 564)
+		logical = Vector2(900, 678)
 	viewport = SubViewport.new()
 	viewport.name = "MenuViewport"
 	viewport.size = Vector2i(roundi(logical.x * PX_PER_UNIT), roundi(logical.y * PX_PER_UNIT))
@@ -163,11 +163,11 @@ func setup(r, p, owner_menu) -> void:
 		var h: Hand = hands[side]
 		h.side = side
 		h.laser = _glow_mesh(BoxMesh.new(), Color(0.55, 0.8, 1.0, 0.85))
-		(h.laser.mesh as BoxMesh).size = Vector3(0.004, 0.004, 1.0)
+		(h.laser.mesh as BoxMesh).size = Vector3(0.006, 0.006, 1.0)
 		h.laser.name = "Laser_" + side
 		h.dot = _glow_mesh(SphereMesh.new(), Color(1, 1, 1, 0.95))
-		(h.dot.mesh as SphereMesh).radius = 0.007
-		(h.dot.mesh as SphereMesh).height = 0.014
+		(h.dot.mesh as SphereMesh).radius = 0.012
+		(h.dot.mesh as SphereMesh).height = 0.024
 		h.dot.name = "Dot_" + side
 		add_child(h.laser)
 		add_child(h.dot)

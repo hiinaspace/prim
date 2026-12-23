@@ -76,6 +76,7 @@ func setup(m, desktop: bool, in_room := false) -> void:
 		hud.add_theme_font_size_override("font_size", 22)
 		hud.add_theme_color_override("font_outline_color", Color.BLACK)
 		hud.add_theme_constant_override("outline_size", 6)
+		hud.visible = board_wanted() # debug text: off until F3 (or PRIM_DEBUG_BOARD=1)
 		layer.add_child(hud)
 		add_child(layer)
 
@@ -89,7 +90,8 @@ static func board_wanted() -> bool:
 func _adopt(p: Dictionary) -> void:
 	world = switcher.world
 	placement = p
-	world.add_child(ScaleMarks.build(placement.scale_marks)) # freed with the world
+	# The metre labels are a developer's aid: off unless PRIM_SCALE_MARKS=1 (menu sketch C)
+	world.add_child(ScaleMarks.build(placement.scale_marks if OS.get_environment("PRIM_SCALE_MARKS") == "1" else {})) # freed with the world
 	# above the screen (falls back to the old fixed spot without one)
 	board.position = (placement.screen.pos + Vector3(0, 1.45, 0.1)) if placement.get("screen") != null else Vector3(0, 2.6, -1.9)
 
@@ -193,6 +195,13 @@ func leave_room() -> void:
 	if str(want.id) != switcher.current_id or switcher.state == "loading":
 		switcher.request(want)
 	switcher.state_changed.emit()
+
+
+func _unhandled_key_input(ev: InputEvent) -> void:
+	# F3 shows or hides the debug text (daemon state, member keys) at the top left
+	if ev is InputEventKey and ev.pressed and not ev.echo and ev.physical_keycode == KEY_F3 and hud != null:
+		hud.visible = not hud.visible
+		board.visible = hud.visible and board_wanted() or hud.visible
 
 
 func _process(_dt: float) -> void:
