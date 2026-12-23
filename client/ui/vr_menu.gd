@@ -115,7 +115,7 @@ func setup(r, p, owner_menu) -> void:
 	name = "VrMenu"
 	var logical: Vector2 = panel.logical_size
 	if logical.x <= 0.0:
-		logical = Vector2(900, 678)
+		logical = Vector2(900, 672)
 	viewport = SubViewport.new()
 	viewport.name = "MenuViewport"
 	viewport.size = Vector2i(roundi(logical.x * PX_PER_UNIT), roundi(logical.y * PX_PER_UNIT))

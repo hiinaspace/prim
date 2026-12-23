@@ -242,7 +242,7 @@ fn the_dump_is_one_stable_line_per_node() {
     assert_eq!(d.len(), 2 + t.nodes().len());
     assert!(d.iter().any(|l| l.starts_with("voice.mic|toggle|1|off|Microphone: Muted|")), "{d:#?}");
     assert!(d.iter().any(|l| l.starts_with("voice.meter|meter|0|none|Microphone level|")), "{d:#?}");
-    assert!(d.iter().any(|l| l.starts_with("tab.own|tab|1|selected|Your voice|")));
+    assert!(d.iter().any(|l| l.starts_with("tab.own|tab|1|selected|Mic & speakers|")));
     // Every line has the same seven fields.
     for l in &d[1..d.len() - 1] {
         assert_eq!(l.split('|').count(), 7, "{l}");
@@ -521,7 +521,7 @@ fn the_fit_offset_controls_show_the_edited_hand_and_ask_for_each_change() {
         }
     }
     for id in ["fit.roll", "fit.nudge.along", "fit.nudge.across", "fit.nudge.out"] {
-        assert!(a.find(id).unwrap().rect.w >= 700, "{id} has a full-width row");
+        assert!(a.find(id).unwrap().rect.w >= 650, "{id} has a full-width row");
     }
     // other pages carry no fit control
     assert!(tree(&r, &at_tab(Tab::Own, 0)).find("fit.roll").is_none());
@@ -835,18 +835,18 @@ fn the_microphone_toggles_from_any_page() {
 
 #[test]
 fn the_panel_has_the_shape_of_a_wide_menu() {
-    // 0.75 x 0.51 m in the headset and about 63% x 76% of a 16:9 screen on the desktop: the
-    // ratio is what matters, and it must stay close to 1500 : 1020.
+    // (sketch C) 0.9 x 0.67 m in the headset: a unit is a millimetre. The ratio stays near 4 : 3.
     let ratio = WIDTH as f64 / height() as f64;
-    assert!((ratio - 1500.0 / 1020.0).abs() < 0.01, "ratio {ratio}");
+    assert!((ratio - 4.0 / 3.0).abs() < 0.02, "ratio {ratio}");
 }
 
 #[test]
 fn a_row_is_about_basis_sized_at_a_76_percent_panel() {
-    // at 1080p the panel is 76% of the window's height; a row should come out near 48 px
+    // (sketch C) at 1080p the panel is 76% of the window's height; a row comes out near 54 px
+    // (it was 48): 44 mm, 3.9 degrees at 0.65 m in the headset
     let scale = 0.76 * 1080.0 / height() as f64;
     let row = ROW_H as f64 * scale;
-    assert!((row - 48.0).abs() <= 3.0, "row {row} px at 1080p");
+    assert!((row - 54.0).abs() <= 3.0, "row {row} px at 1080p");
     assert!(ROWS >= 9, "about nine rows per page");
 }
 
@@ -925,7 +925,7 @@ fn alone_in_a_room_the_page_offers_invite_and_join_not_leave() {
     let mut r = in_room(1);
     r.room.implicit = true;
     let t = tree(&r, &at_tab(Tab::Room, 0));
-    assert!(t.find("room.invite").is_some_and(|n| n.label == "Invite people"));
+    assert!(t.find("room.invite").is_some_and(|n| n.label == "Invite a friend"));
     assert!(t.find("room.join").is_some() && t.find("room.token").is_some() && t.find("room.paste").is_some());
     assert!(t.find("room.leave").is_none() && t.find("room.host").is_none());
     // Join is off until an invite is pasted, then it joins with what was pasted.

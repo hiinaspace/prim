@@ -964,7 +964,7 @@ pub fn view(r: &Reports, ui: &UiState) -> UiTree {
                 people_slice = &r.people[from.min(r.people.len())..to];
             }
             if page == 0 {
-                let mut media = slider("volume.media", "Film volume", ui.settings.media, 100.0, vec![]);
+                let mut media = slider("volume.media", "Media volume", ui.settings.media, 100.0, vec![]);
                 disable(&mut media, unwired(r, "media_volume"));
                 let mut voice_vol = slider("volume.voice", "Voices volume", ui.settings.voice, 200.0, vec![100.0]);
                 disable(&mut voice_vol, unwired(r, "voice_volume").or(dev_block.clone()));
