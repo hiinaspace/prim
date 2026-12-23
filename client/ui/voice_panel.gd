@@ -588,6 +588,8 @@ func _make(n: Dictionary) -> Control:
 				b.add_theme_stylebox_override("hover", _flat(Color(0.72, 0.22, 0.22)))
 				b.add_theme_stylebox_override("pressed", _flat(Color(0.14, 0.5, 0.26)))
 				b.add_theme_stylebox_override("hover_pressed", _flat(Color(0.18, 0.58, 0.3)))
+				b.add_theme_stylebox_override("disabled", _flat(Color(0.4, 0.14, 0.14)))
+				b.add_theme_color_override("font_disabled_color", Color(1, 1, 1, 0.75))
 				b.add_theme_color_override("font_color", Color.WHITE)
 				b.add_theme_color_override("font_pressed_color", Color.WHITE)
 				b.add_theme_color_override("font_hover_color", Color.WHITE)
@@ -721,6 +723,10 @@ func _update(n: Dictionary) -> void:
 		match str(n["role"]):
 			"label", "notice":
 				c.text = str(n["text"])
+				if n["id"] == "quick.title": # inset, and larger: it is the bar's heading
+					c.position.x += _k(16)
+					c.size.x -= _k(16)
+					c.add_theme_font_size_override("font_size", roundi(17 * ui_scale))
 				# However long the text, it keeps to its slot: whole lines that fit, then an
 				# ellipsis; the full text is on the tooltip.
 				c.max_lines_visible = maxi(1, int(c.size.y / maxf(float(c.get_line_height()), 1.0)))
@@ -747,6 +753,9 @@ func _update(n: Dictionary) -> void:
 				if n["id"] != "quick.mic":
 					c.add_theme_color_override("font_color", _tone(str(n["tone"])))
 			"tab":
+				if str(n["id"]).begins_with("tab."):
+					for st in ["normal", "hover", "pressed", "hover_pressed"]:
+						(c.get_theme_stylebox(st) as StyleBoxFlat).content_margin_left = _k(16)
 				c.text = str(n["label"])
 				c.disabled = not on
 				c.set_pressed_no_signal(n["value"]["t"] == "bool" and n["value"]["v"] == true)
@@ -790,8 +799,8 @@ func _update_slider(c: Control, n: Dictionary, on: bool) -> void:
 	var dec: Button = c.get_node("Dec")
 	var inc: Button = c.get_node("Inc")
 	var bar: ProgressBar = c.get_node("Bar")
-	if str(n["id"]).begins_with("fit.") and w > _k(500):
-		# The Fit offsets have a row each: the label and number on the left, then - bar +, all at the row's height.
+	if w > _k(500):
+		# A full-width slider (the Fit offsets, the volumes) has a row each: the label and number on the left, then - bar +, all at the row's height.
 		var lw := _k(250)
 		txt.position = Vector2(0, 0)
 		txt.size = Vector2(lw, h)
