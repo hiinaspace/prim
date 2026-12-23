@@ -21,6 +21,7 @@ prim-sys = { path = "../prim-sys" }
 prim-client = { path = "../prim-client" }
 room-core = { path = "../room-core" }
 prim-room = { path = "../prim-room" }
+prim-watch = { path = "../prim-watch" }
 getrandom = "0.4"
 serde_json = "1"
 

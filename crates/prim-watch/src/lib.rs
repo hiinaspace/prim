@@ -5,6 +5,7 @@
 //! `prim_cowatch::Cowatch` and its actions back out. Single thread; 10 ms granularity,
 //! a report and tick every 100 ms.
 
+pub mod arbiter;
 pub mod host;
 pub mod mpv;
 pub mod player;

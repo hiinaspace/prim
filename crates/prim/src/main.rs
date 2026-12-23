@@ -28,6 +28,7 @@ fn usage() -> ExitCode {
          prim ctl [--socket PATH] <status|invite|grant|revoke|retire|close|reopen|leave|write|sub|send|listen> ...\n\
          prim voice [track] [options]\n       \
          prim watch [URL-or-file]   cowatch a video in mpv\n\
+         prim cowatch-arbiter [--socket PATH]   the film's writer beside a daemon with no session (tests)\n\
          prim session [--socket PATH] [--no-voice]   the supervisor: keeps the room daemon and voice running\n\
          prim open [--client EXE ...]   show the room window (starting the session if needed)
          prim play [--xr] [--profile NAME] [--no-update] [-- client args]   start the room client from an installed copy\n\
@@ -81,6 +82,7 @@ fn main() -> ExitCode {
         "ctl" => rt.block_on(ctl::run(rest)),
         "voice" => voice::run(rest),
         "watch" => watch::run(rest),
+        "cowatch-arbiter" => watch::run_arbiter(rest),
         "session" => session::run(rest),
         "open" => open::run(rest),
         #[cfg(unix)]

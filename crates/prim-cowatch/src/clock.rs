@@ -50,6 +50,11 @@ impl Estimator {
         self.key
     }
 
+    /// Start probe ids here (two estimators that share a probe channel on one node keep apart).
+    pub fn set_id_base(&mut self, base: u32) {
+        self.next_id = base;
+    }
+
     /// Start a probe; returns the ping to send, if there is a key.
     pub fn ping(&mut self, now_us: u64) -> Option<Probe> {
         let key = self.key?;

@@ -93,6 +93,7 @@ fn notice_kind(n: Notice) -> &'static str {
         Notice::QueueRefused(_) => "queue_refused",
         Notice::QueueUnavailable => "queue_unavailable",
         Notice::QueueNewer => "queue_unavailable",
+        Notice::Reconciled => "reconciled",
     }
 }
 
@@ -271,7 +272,7 @@ impl PrimCowatch {
         true
     }
 
-    /// Retract our capability record and drop the connection.
+    /// Say this player shows nothing any more, and drop the connection.
     #[func]
     fn stop(&mut self) {
         if let Some(mut h) = self.host.take() {
@@ -394,14 +395,18 @@ impl PrimCowatch {
         self.command(UserCommand::Queue(QueueOp::SetMode { repeat, shuffle }));
     }
 
-    /// Changes whenever the record, who wrote it (two writers can hold the same revision after a fork)
+    /// Changes whenever the record (its daemon version: every write has a new one, whoever wrote it)
     /// or the list of edits waiting for an answer does.
     #[func]
     fn queue_stamp(&self) -> i64 {
         let Some(h) = &self.host else { return 0 };
-        h.cw.queue_view().map_or(0, |q| {
-            ((q.rev as i64) << 24) | ((q.writer[0] as i64) << 16) | ((q.writer[1] as i64) << 8) | (q.pending.len().min(254) as i64 + 1)
-        })
+        let Some(q) = h.cw.queue_view() else { return 0 };
+        let v = h.cw.queue_version().unwrap_or_default();
+        let mut x: u64 = 0xcbf2_9ce4_8422_2325;
+        for n in [v.generation as u64, v.term as u64, v.seq, q.pending.len() as u64 + 1] {
+            x = (x ^ n).wrapping_mul(0x0100_0000_01b3);
+        }
+        (x >> 2) as i64 | 1
     }
 
     /// The queue as the room holds it: {rev, cur, repeat, shuffle, entries: [{id, url}], pending: [{kind, url|id}]}.
@@ -475,7 +480,7 @@ impl PrimCowatch {
         let mut d = VarDictionary::new();
         let Some(h) = &self.host else { return d };
         let v = h.cw.view(mono_us());
-        put(&mut d, "is_authority", v.is_authority);
+        put(&mut d, "is_authority", h.cw.is_authority());
         put(&mut d, "has_authority", v.authority.is_some());
         put(&mut d, "clock_ready", v.clock_ready);
         put(&mut d, "loaded", v.loaded);
@@ -486,6 +491,19 @@ impl PrimCowatch {
         put(&mut d, "queue_capable", v.queue_capable);
         put(&mut d, "drift_s", v.drift_s.unwrap_or(f64::NAN));
         put(&mut d, "rtt_ms", v.rtt_ms.unwrap_or(f64::NAN));
+        // Is everyone seeing the same film (docs/VIDEO_QUEUE.md, "Seeing the same film").
+        put(&mut d, "sync_ok", v.sync.ok());
+        put(&mut d, "sync_room", GString::from(v.sync.room));
+        put(&mut d, "sync_own", GString::from(v.sync.own));
+        let keys = |ks: &[[u8; 32]]| {
+            let mut a = VarArray::new();
+            for k in ks {
+                a.push(&GString::from(k.iter().map(|b| format!("{b:02x}")).collect::<String>().as_str()).to_variant());
+            }
+            a
+        };
+        put(&mut d, "sync_different", keys(&v.sync.different));
+        put(&mut d, "sync_unreachable", keys(&v.sync.unreachable));
         d
     }
 

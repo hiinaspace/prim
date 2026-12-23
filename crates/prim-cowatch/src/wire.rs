@@ -17,13 +17,22 @@ pub type Key = [u8; 32];
 pub const CH_CONTROL: u16 = 101;
 /// App datagram channel carrying clock probes.
 pub const CH_PROBE: u16 = 102;
+/// The arbiter's channel (2026-12-23): requests and clock pings to the coordinator's arbiter, and
+/// the probes arbiters trade among themselves. Players send here and listen on [`CH_CONTROL`] and
+/// [`CH_PROBE`]. A send that comes back `NoChannel` means the coordinator runs no arbiter: no one
+/// orders the room's film, and the client says so.
+pub const CH_ARBITER: u16 = 103;
 
 pub const NAME_PLAYBACK: &str = "playback";
 pub const NAME_CAP: &str = "cowatch";
+/// `member/<me>/cowseen`: what this member's player shows ([`Seen`]).
+pub const NAME_SEEN: &str = "cowseen";
 
 /// Longest source string. A durable record may hold 4096 B; the rest is header.
 pub const MAX_SOURCE: usize = 3000;
 const VER: u8 = 1;
+/// The intent record's current version: version 1 plus `film` (2026-12-23). Version 1 still decodes (film 0).
+const INTENT_VER: u8 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DecodeError {
@@ -136,11 +145,15 @@ pub struct Intent {
     pub duration_ms: u64,
     pub kind: SourceKind,
     pub source: Vec<u8>,
+    /// Which playing of a film this is: a fresh id per load, chosen by the coordinator that wrote the
+    /// load (0: none, or a version-1 record). Members report the end of a film by this id, so a
+    /// late or repeated report, or one about the same link played again, never ends the wrong one.
+    pub film: u64,
 }
 
 impl Intent {
     pub fn encode(&self) -> Vec<u8> {
-        let mut o = vec![VER];
+        let mut o = vec![INTENT_VER];
         o.extend_from_slice(&self.rev.to_le_bytes());
         o.push(self.paused as u8 | (self.live as u8) << 1);
         o.extend_from_slice(&self.rate_milli.to_le_bytes());
@@ -149,12 +162,14 @@ impl Intent {
         o.extend_from_slice(&self.duration_ms.to_le_bytes());
         o.push(self.kind as u8);
         put_bytes16(&mut o, &self.source);
+        o.extend_from_slice(&self.film.to_le_bytes());
         o
     }
 
     pub fn decode(b: &[u8]) -> Result<Self, DecodeError> {
         let mut r = R(b);
-        if r.u8()? != VER {
+        let ver = r.u8()?;
+        if ver != VER && ver != INTENT_VER {
             return Err(DecodeError::Version);
         }
         let rev = r.u32()?;
@@ -176,11 +191,13 @@ impl Intent {
             _ => return Err(DecodeError::Field("source kind")),
         };
         let source = r.bytes16()?;
+        let film = if ver == INTENT_VER { r.u64()? } else { 0 };
         r.end()?;
         if (kind == SourceKind::None) != source.is_empty() {
             return Err(DecodeError::Field("source/kind"));
         }
         Ok(Self {
+            film,
             rev,
             paused: flags & 1 != 0,
             live: flags & 2 != 0,
@@ -218,6 +235,92 @@ impl Cap {
         }
         r.end()?;
         Ok(Self { since_ms })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// What a member sees (`member/<me>/cowseen`)
+// ---------------------------------------------------------------------------
+
+/// A room record's version as the daemon delivered it: `(generation, term, seq)`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Ver {
+    pub generation: u32,
+    pub term: u32,
+    pub seq: u64,
+}
+
+impl Ver {
+    /// The coordinator epoch that wrote it.
+    pub fn epoch(&self) -> (u32, u32) {
+        (self.generation, self.term)
+    }
+}
+
+/// What this member's player shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum SeenState {
+    /// No player here (a member that only listens), or nothing loaded.
+    Idle = 0,
+    Loading = 1,
+    /// Showing the room's film (playing or paused, following the record).
+    Showing = 2,
+    /// The film ended cleanly here.
+    Ended = 3,
+    /// This player gave up on the film (reloads used up).
+    Failed = 4,
+}
+
+/// `member/<me>/cowseen` (presence-bound, written on change): the room records this member's player
+/// follows and what it shows. The coordinator's arbiter reads it for ends of films; every client
+/// reads it to tell people when someone sees something else.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Seen {
+    pub film: u64,
+    /// The `room/playback` version applied (all zero: none).
+    pub playback: Ver,
+    /// The `room/queue` version applied (all zero: none).
+    pub queue: Ver,
+    pub state: SeenState,
+    /// What this player found the film's duration to be (0 unknown).
+    pub duration_ms: u64,
+}
+
+impl Seen {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut o = vec![VER];
+        o.extend_from_slice(&self.film.to_le_bytes());
+        for v in [self.playback, self.queue] {
+            o.extend_from_slice(&v.generation.to_le_bytes());
+            o.extend_from_slice(&v.term.to_le_bytes());
+            o.extend_from_slice(&v.seq.to_le_bytes());
+        }
+        o.push(self.state as u8);
+        o.extend_from_slice(&self.duration_ms.to_le_bytes());
+        o
+    }
+
+    pub fn decode(b: &[u8]) -> Result<Self, DecodeError> {
+        let mut r = R(b);
+        if r.u8()? != VER {
+            return Err(DecodeError::Version);
+        }
+        let film = r.u64()?;
+        let mut ver = || -> Result<Ver, DecodeError> { Ok(Ver { generation: r.u32()?, term: r.u32()?, seq: r.u64()? }) };
+        let playback = ver()?;
+        let queue = ver()?;
+        let state = match r.u8()? {
+            0 => SeenState::Idle,
+            1 => SeenState::Loading,
+            2 => SeenState::Showing,
+            3 => SeenState::Ended,
+            4 => SeenState::Failed,
+            _ => return Err(DecodeError::Field("seen state")),
+        };
+        let duration_ms = r.u64()?;
+        r.end()?;
+        Ok(Self { film, playback, queue, state, duration_ms })
     }
 }
 

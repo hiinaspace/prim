@@ -8,6 +8,7 @@
 //! Design and operating notes: `reports/prim-architecture-2026-11/tactical/p1-cowatch.md`
 //! in S's vault; wire formats in [`wire`].
 
+pub mod arbiter;
 pub mod clock;
 pub mod correct;
 pub mod machine;

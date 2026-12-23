@@ -10,7 +10,7 @@ use anyhow::{bail, Result};
 use data_encoding::{BASE64, HEXLOWER};
 use prim_client::wire::{Event as W, ReplyJson, UpdateJson};
 use prim_client::{Client, ClientEvent};
-use prim_cowatch::wire::{Key, CH_CONTROL, CH_PROBE};
+use prim_cowatch::wire::{Key, Ver, CH_ARBITER, CH_CONTROL, CH_PROBE};
 use prim_cowatch::{
     Action, CoordState, CoordView, Cowatch, Dest, Event, MemberState, Notice, PlayerCmd, SendOutcome,
     WriteScope,
@@ -30,42 +30,83 @@ pub fn notice_text(n: Notice) -> Option<String> {
         Notice::Failed => Some("Could not keep the video going".to_string()),
         Notice::ControlUnavailable => Some("Nobody in the room can take control right now".to_string()),
         Notice::QueueRefused(_) | Notice::QueueUnavailable | Notice::QueueNewer => None,
+        Notice::Reconciled => Some("The room reconnected: the film is what the other side chose".to_string()),
     }
 }
 
-/// Register the cowatch channels and subscriptions on a connected client.
-/// Whether this client uses the room's shared queue (experimental, off by default). On when the environment has
-/// `PRIM_SHARED_QUEUE=1` (or `true`), or the settings file `<config dir>/prim/experiments.conf` has the line
-/// `shared_queue = true`. With it off the client speaks exactly the playback protocol it spoke before the queue:
-/// no `cowqueue`, no `queue` records, no queue or tagged requests, and the queue's subscriptions are not made.
+/// Whether this client uses the room's shared queue. On by default (2026-12-23); `PRIM_SHARED_QUEUE=0` (or `false`) in
+/// the environment, or the line `shared_queue = false` in `<config dir>/prim/experiments.conf`, turns it off: the panel then
+/// keeps its own list and this client neither subscribes to `room/queue` nor sends queue edits. The environment wins.
 pub fn shared_queue_enabled() -> bool {
-    let on = |v: &str| matches!(v.trim(), "1" | "true" | "yes" | "on");
-    if let Ok(v) = std::env::var("PRIM_SHARED_QUEUE") {
-        return on(&v);
+    let val = |v: &str| match v.trim() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    };
+    if let Some(on) = std::env::var("PRIM_SHARED_QUEUE").ok().and_then(|v| val(&v)) {
+        return on;
     }
     let dir = std::env::var_os("XDG_CONFIG_HOME")
         .filter(|v| !v.is_empty())
         .map(std::path::PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config")));
-    let Some(dir) = dir else { return false };
-    let Ok(text) = std::fs::read_to_string(dir.join("prim/experiments.conf")) else { return false };
-    text.lines().any(|l| {
+    let Some(dir) = dir else { return true };
+    let Ok(text) = std::fs::read_to_string(dir.join("prim/experiments.conf")) else { return true };
+    let mut on = true;
+    for l in text.lines() {
         let l = l.split('#').next().unwrap_or("");
-        l.split_once('=').is_some_and(|(k, v)| k.trim() == "shared_queue" && on(v))
-    })
+        if let Some((k, v)) = l.split_once('=') {
+            if k.trim() == "shared_queue" {
+                if let Some(b) = val(v) {
+                    on = b;
+                }
+            }
+        }
+    }
+    on
 }
 
+/// Register the cowatch channels and the follower's subscriptions on a connected client.
 pub fn attach(client: &Client, shared_queue: bool) -> Result<HashMap<u32, &'static str>> {
     for ch in [CH_CONTROL, CH_PROBE] {
         client.register_channel(ch)?;
     }
     let mut subs = HashMap::new();
-    let base = [("room/playback", "room"), ("member/*/playback", "member"), ("member/*/cowatch", "cap")];
-    let queue = [("room/queue", "qroom"), ("member/*/queue", "qmember"), ("member/*/cowqueue", "qcap")];
+    let base = [("room/playback", "room"), ("member/*/cowseen", "seen")];
+    let queue = [("room/queue", "qroom")];
     for (pat, kind) in base.into_iter().chain(queue.into_iter().filter(|_| shared_queue)) {
         subs.insert(client.subscribe(pat)?, kind);
     }
     Ok(subs)
+}
+
+pub fn ver(v: &prim_client::wire::VersionJson) -> Ver {
+    Ver { generation: v.generation, term: v.term, seq: v.seq }
+}
+
+/// What a subscription update means to cowatch (the follower and the arbiter read the same records).
+pub enum Rec {
+    Value { kind: &'static str, writer: Key, version: Ver, value: Vec<u8> },
+    Removed { kind: &'static str, writer: Option<Key> },
+    Reset(&'static str),
+    SnapshotDone(&'static str),
+}
+
+pub fn rec_of(kind: &'static str, u: UpdateJson) -> Option<Rec> {
+    Some(match u {
+        UpdateJson::Reset => Rec::Reset(kind),
+        UpdateJson::SnapshotDone => Rec::SnapshotDone(kind),
+        UpdateJson::Value { writer, version, value, .. } => {
+            let writer = hex_key(&writer)?;
+            let value = BASE64.decode(value.as_bytes()).ok()?;
+            if value.is_empty() {
+                Rec::Removed { kind, writer: Some(writer) }
+            } else {
+                Rec::Value { kind, writer, version: ver(&version), value }
+            }
+        }
+        UpdateJson::Removed { path } => Rec::Removed { kind, writer: path.split('/').nth(1).and_then(hex_key) },
+    })
 }
 
 pub fn hex_key(s: &str) -> Option<Key> {
@@ -192,7 +233,7 @@ impl<P: Sink> Host<P> {
                         Dest::Coordinator => "coordinator".to_string(),
                         Dest::Member(k) => hex(&k),
                     };
-                    match self.client.send(&to, CH_CONTROL, true, &payload) {
+                    match self.client.send(&to, CH_ARBITER, true, &payload) {
                         Ok(req) => {
                             self.pending.insert(req, Pending::Send(token));
                         }
@@ -200,7 +241,7 @@ impl<P: Sink> Host<P> {
                     }
                 }
                 Action::Datagram { to, payload } => {
-                    let _ = self.client.send_datagram(&hex(&to), CH_PROBE, &payload, 500);
+                    let _ = self.client.send_datagram(&hex(&to), CH_ARBITER, &payload, 500);
                 }
                 Action::Player(c) => {
                     if self.verbose {
@@ -307,70 +348,26 @@ impl<P: Sink> Host<P> {
     }
 
     fn update(&mut self, kind: &'static str, u: UpdateJson) {
-        if kind.starts_with('q') {
-            return self.update_queue(kind, u);
-        }
-        let room = kind == "room";
-        match u {
-            UpdateJson::Reset => self.feed(if kind == "cap" {
-                Event::CapsReset
-            } else {
-                Event::PlaybackReset { room }
-            }),
-            UpdateJson::Value { writer, value, .. } => {
-                let (Some(writer), Ok(value)) = (hex_key(&writer), BASE64.decode(value.as_bytes())) else {
-                    return;
-                };
-                self.feed(match (kind, value.is_empty()) {
-                    ("cap", true) => Event::CapRemoved { writer },
-                    ("cap", false) => Event::Cap { writer, value },
-                    (_, true) => Event::PlaybackRemoved { room, writer: Some(writer) },
-                    (_, false) => Event::Playback { room, writer, value },
-                });
-            }
-            UpdateJson::Removed { path } => {
-                let w = path.split('/').nth(1).and_then(hex_key);
-                self.feed(match (kind, w) {
-                    ("cap", Some(writer)) => Event::CapRemoved { writer },
-                    ("cap", None) => return,
-                    _ => Event::PlaybackRemoved { room, writer: if room { None } else { w } },
-                });
-            }
-            UpdateJson::SnapshotDone => self.snapshot_done(kind),
-        }
-    }
-
-    /// The queue's records. Their snapshots count towards "synced" (see `snapshot_done`).
-    fn update_queue(&mut self, kind: &'static str, u: UpdateJson) {
-        let room = kind == "qroom";
-        match u {
-            UpdateJson::Reset => self.feed(if kind == "qcap" { Event::QueueCapsReset } else { Event::QueueReset { room } }),
-            UpdateJson::Value { writer, value, .. } => {
-                let (Some(writer), Ok(value)) = (hex_key(&writer), BASE64.decode(value.as_bytes())) else { return };
-                self.feed(match (kind, value.is_empty()) {
-                    ("qcap", true) => Event::QueueCapRemoved { writer },
-                    ("qcap", false) => Event::QueueCap { writer, value },
-                    (_, true) => Event::QueueRemoved { room, writer: Some(writer) },
-                    (_, false) => Event::Queue { room, writer, value },
-                });
-            }
-            UpdateJson::Removed { path } => {
-                let w = path.split('/').nth(1).and_then(hex_key);
-                match (kind, w) {
-                    ("qcap", Some(writer)) => self.feed(Event::QueueCapRemoved { writer }),
-                    ("qcap", None) => {}
-                    _ => self.feed(Event::QueueRemoved { room, writer: if room { None } else { w } }),
-                }
-            }
-            UpdateJson::SnapshotDone => self.snapshot_done(kind),
-        }
+        let Some(r) = rec_of(kind, u) else { return };
+        let ev = match r {
+            Rec::SnapshotDone(k) => return self.snapshot_done(k),
+            Rec::Reset("room") => Event::PlaybackReset,
+            Rec::Reset("qroom") => Event::QueueReset,
+            Rec::Reset(_) => Event::SeenReset,
+            Rec::Value { kind: "room", writer, version, value } => Event::Playback { writer, version, value },
+            Rec::Value { kind: "qroom", writer, version, value } => Event::Queue { writer, version, value },
+            Rec::Value { writer, value, .. } => Event::Seen { writer, value },
+            Rec::Removed { kind: "room", .. } => Event::PlaybackRemoved,
+            Rec::Removed { kind: "qroom", .. } => Event::QueueRemoved,
+            Rec::Removed { writer: Some(writer), .. } => Event::SeenRemoved { writer },
+            Rec::Removed { .. } => return,
+        };
+        self.feed(ev);
     }
 
     fn snapshot_done(&mut self, kind: &'static str) {
         self.snaps.insert(kind);
-        // The queue's snapshots count only when the queue is subscribed (it is an opt-in).
-        let queue_ready = !self.subs.values().any(|k| *k == "qroom") || ["qroom", "qmember", "qcap"].iter().all(|k| self.snaps.contains(k));
-        if !self.synced && queue_ready && ["room", "member", "cap"].iter().all(|k| self.snaps.contains(k)) {
+        if !self.synced && self.subs.values().all(|k| self.snaps.contains(k)) {
             self.synced = true;
             self.feed(Event::Synced);
         }
