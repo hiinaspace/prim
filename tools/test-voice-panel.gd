@@ -440,7 +440,7 @@ func _audio_checks(panel) -> void:
 	# 6. The mute hint row.
 	panel.inject(JSON.stringify(_ints(_with(few))), JSON.stringify({"tab": "volumes"}))
 	var hint: Control = _node(panel, "volume.hint")
-	check(hint != null and hint.text.ends_with("Mute hint: on") and hint.button_pressed, "the Volumes page has the mute hint row, on by default: %s" % (hint.text if hint != null else "(missing)"))
+	check(hint != null and hint.text == "Mute hint: on" and hint.button_pressed, "the Volumes page has the mute hint row, on by default: %s" % (hint.text if hint != null else "(missing)"))
 	check(JSON.parse_string(panel.menu.tree_json())["hud"]["monitor"] == true, "on: the hint holds the microphone lease while muted")
 	panel.activate("volume.hint")
 	check(_node(panel, "volume.hint").text.ends_with("Mute hint: off") and not _node(panel, "volume.hint").button_pressed, "pressing it turns it off")
