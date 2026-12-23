@@ -156,7 +156,7 @@ def lichen_tile(res=2048, tile_m=1.0, seed=9, base=(0.15, 0.19, 0.15)):
     yy, xx = np.mgrid[0:res, 0:res].astype(np.float32) + 0.5
     G = np.stack([xx.ravel(), yy.ravel()], 1)
     # areolae
-    na = int((tile_m / 0.0065) ** 2)
+    na = int((tile_m / 0.011) ** 2)
     A = rng.random((na, 2)) * res
     offs = np.array([[i, j] for i in (-1, 0, 1) for j in (-1, 0, 1)], np.float32) * res
     AA = (A[None] + offs[:, None]).reshape(-1, 2)
@@ -170,10 +170,10 @@ def lichen_tile(res=2048, tile_m=1.0, seed=9, base=(0.15, 0.19, 0.15)):
     for kx, ky in [(2, 1), (1, 3), (3, -2), (4, 1), (-2, 5), (6, 3), (5, -6), (8, 2)]:
         T += np.sin(2 * np.pi * (kx * G[:, 0] + ky * G[:, 1]) / res + rng.uniform(0, 2 * np.pi)) / np.hypot(kx, ky) ** 0.6
     T = T / T.std()
-    crk = smoothstep(0.8, 2.4, crack)
+    crk = smoothstep(0.5, 1.6, crack)
     crand = rng.random(na)[cell]
     thick = smoothstep(-0.9, 0.9, T)
-    dens = (0.70 + 0.30 * thick) * (0.82 + 0.18 * crand) * (0.30 + 0.70 * crk)
+    dens = (0.62 + 0.38 * thick) * (0.82 + 0.18 * crand) * (0.30 + 0.70 * crk)
     col = thick
     base = np.array(base)
     tone = (0.80 + 0.30 * crand) * (0.45 + 0.55 * crk) * (0.85 + 0.15 * dome) * (0.85 + 0.25 * thick)
