@@ -78,6 +78,8 @@ pub struct ArbFaults {
     pub ignore_daemon_sync: bool,
     /// Keep no playback acks in the record (dedupe from this arbiter's memory only).
     pub no_playback_acks: bool,
+    /// At a heal, keep the winning claim's film whatever most members were watching (no vote).
+    pub no_heal_vote: bool,
 }
 
 #[derive(Clone, Debug)]
