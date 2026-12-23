@@ -4,7 +4,7 @@
 //! seeded fault (`Faults` / `ArbFaults`) and asserts the oracle notices.
 mod common;
 use common::*;
-use prim_cowatch::arbiter::ArbFaults;
+use prim_cowatch::arbiter::{ArbEvent, ArbFaults};
 use prim_cowatch::queue::*;
 use prim_cowatch::wire::*;
 use prim_cowatch::*;
@@ -677,4 +677,152 @@ fn a_seek_retried_across_a_takeover_is_applied_once() {
 fn red_without_the_records_acks_the_retried_seek_lands_twice() {
     let pos = retried_seek(ArbFaults { no_playback_acks: true, ..ArbFaults::default() });
     assert!(pos < 200.0, "the oracle did not notice the retried seek taking the room back (at {pos:.1} s)");
+}
+
+// -------------------------------------------------------------------------------------------------
+// Heal policy (d), S 2026-12-23: at a heal the room converges on the film most members were watching
+// -------------------------------------------------------------------------------------------------
+
+/// How long after the network heals every member must be playing the one film the room settled on.
+const HEAL_BOUND_MS: u64 = 15_000;
+
+struct Heal {
+    /// The node whose claim won the heal.
+    winner: Option<usize>,
+    /// Sim ms from the heal until every member played `want`, if within the bound.
+    settled_ms: Option<u64>,
+    /// After settling, a player loaded something other than `want`, or the room stopped agreeing.
+    stray_after: bool,
+    srcs: Vec<String>,
+    /// Loads of something other than `want` between the heal and settling, summed over members
+    /// (the brief flicker of a side that first followed the winning claim's film).
+    detours: usize,
+}
+
+/// `sides[0]` holds node 0 (the founder's coordinator); `sides[1]` elects its own coordinator.
+/// `cmd[s]` asks a film change on side `s` during the split (node, film n). The room must end on
+/// film `want` within [`HEAL_BOUND_MS`] and stay there.
+fn heal(seed: u64, sides: [&[usize]; 2], cmd: [(usize, u32); 2], want: u32, arb: ArbFaults, faults: Faults) -> Heal {
+    let n = sides[0].len() + sides[1].len();
+    let all: Vec<usize> = (0..n).collect();
+    let mut w = World::new(seed, n, net(5, 20));
+    w.arb_faults = arb;
+    w.faults = faults;
+    start_all(&mut w, &all, 3600.0);
+    w.command(1, film_url(1));
+    assert!(w.run_until(10_000, |w| w.all_playing(&all) && agree(w, &all)).is_some(), "seed {seed}: never started");
+    w.run(2_000);
+    assert_eq!(coordinator(&w, 1), Some(0), "seed {seed}: node 0 should be the founder's coordinator");
+    w.sim.partition(&[sides[0], sides[1]]);
+    let b = sides[1];
+    assert!(w.run_until(40_000, |w| coordinator(w, b[0]).is_some_and(|c| b.contains(&c))).is_some(), "seed {seed}: no second coordinator");
+    w.run(3_000);
+    for (node, f) in cmd {
+        w.command(node, film_url(f));
+    }
+    w.run(15_000);
+    let want_src = link(want);
+    w.sim.heal();
+    let loads: Vec<usize> = all.iter().map(|&i| w.n(i).p.load_log.len()).collect();
+    let settled_ms = w.run_until(HEAL_BOUND_MS, |w| {
+        w.all_playing(&all) && agree(w, &all) && all.iter().all(|&i| w.n(i).p.src == want_src)
+    });
+    let winner = coordinator(&w, 0).filter(|&c| all.iter().all(|&i| coordinator(&w, i) == Some(c)));
+    let detours = all.iter().map(|&i| w.n(i).p.load_log[loads[i]..].iter().filter(|s| **s != want_src).count()).sum();
+    let at: Vec<usize> = all.iter().map(|&i| w.n(i).p.load_log.len()).collect();
+    let mut stray_after = false;
+    if settled_ms.is_some() {
+        for _ in 0..(30_000 / STEP_MS) {
+            w.step();
+            if all.iter().any(|&i| w.n(i).p.src != want_src) {
+                stray_after = true;
+            }
+        }
+        stray_after |= all.iter().any(|&i| w.n(i).p.load_log[at[i]..].iter().any(|s| *s != want_src)) || !agree(&w, &all);
+    }
+    let srcs = srcs(&w, &all);
+    println!("seed {seed}: winner {winner:?}, settled {settled_ms:?} ms, detour loads {detours}, stray after {stray_after}, srcs {srcs:?}");
+    Heal { winner, settled_ms, stray_after, srcs, detours }
+}
+
+/// Three members with the founder's coordinator, one cut off alone. The lone member claims the
+/// next term, so its claim wins the heal; the room must still end on the film the three watched.
+#[test]
+fn a_lone_member_that_wins_the_heal_takes_the_majoritys_film() {
+    for seed in SEEDS {
+        let h = heal(seed, [&[0, 1, 2], &[3]], [(1, 2), (3, 3)], 2, ArbFaults::default(), Faults::default());
+        assert_eq!(h.winner, Some(3), "seed {seed}: the premise (the lone member's claim wins the heal) does not hold");
+        assert!(h.settled_ms.is_some(), "seed {seed}: the room was not on the majority's film within {HEAL_BOUND_MS} ms: {:?}", h.srcs);
+        assert!(!h.stray_after, "seed {seed}: a member played another film after the room settled: {:?}", h.srcs);
+        assert_eq!(h.detours, 0, "seed {seed}: the majority loaded the lone member's film before the vote took it back");
+    }
+}
+
+/// Two against two: no majority. The claim that won keeps its film (one side switches, as before
+/// policy (d); the tie-break is deterministic).
+#[test]
+fn a_two_two_heal_keeps_the_winning_claims_film() {
+    for seed in SEEDS {
+        let h = heal(seed, [&[0, 3], &[1, 2]], [(3, 3), (2, 2)], 2, ArbFaults::default(), Faults::default());
+        assert!(h.winner.is_some_and(|c| c == 1 || c == 2), "seed {seed}: the premise (the side that elected wins) does not hold");
+        assert!(h.settled_ms.is_some(), "seed {seed}: the room was not on one film within {HEAL_BOUND_MS} ms: {:?}", h.srcs);
+        assert!(!h.stray_after, "seed {seed}: a member played another film after the room settled: {:?}", h.srcs);
+        assert_eq!(h.detours, 0, "seed {seed}: a tie made someone load a film it then left");
+    }
+}
+
+/// The majority's coordinator is the one cut off alone: its claim loses, and the three that elected
+/// a new coordinator keep their film (the lone member switches).
+#[test]
+fn a_lone_coordinator_that_loses_the_heal_takes_the_majoritys_film() {
+    for seed in SEEDS {
+        let h = heal(seed, [&[0], &[1, 2, 3]], [(0, 3), (2, 2)], 2, ArbFaults::default(), Faults::default());
+        assert!(h.winner.is_some_and(|c| c != 0), "seed {seed}: the premise (the elected side wins) does not hold");
+        assert!(h.settled_ms.is_some() && !h.stray_after, "seed {seed}: {:?}", h.srcs);
+    }
+}
+
+#[test]
+fn red_without_the_heal_vote_the_lone_members_film_wins() {
+    let h = heal(1, [&[0, 1, 2], &[3]], [(1, 2), (3, 3)], 2, ArbFaults { no_heal_vote: true, ..ArbFaults::default() }, Faults::default());
+    assert!(h.settled_ms.is_none(), "the oracle did not notice the lone member's film overriding the majority's: {:?}", h.srcs);
+}
+
+#[test]
+fn red_without_the_hold_the_majority_loads_the_losing_film_first() {
+    let h = heal(1, [&[0, 1, 2], &[3]], [(1, 2), (3, 3)], 2, ArbFaults::default(), Faults { no_heal_hold: true, ..Faults::default() });
+    assert!(h.settled_ms.is_some(), "the vote should still settle the room: {:?}", h.srcs);
+    assert!(h.detours > 0, "the oracle did not notice the majority loading the lone member's film");
+}
+
+/// A report from a former holder that names members who stayed with the new coordinator (a node
+/// that slept through a takeover and woke with an old view, or a forged report) moves nothing:
+/// only members the new coordinator saw away count for another side.
+#[test]
+fn a_branch_report_naming_members_who_stayed_moves_nothing() {
+    for seed in SEEDS {
+        let all = [0, 1, 2, 3];
+        let live = [1, 2, 3];
+        let mut w = World::new(seed, 4, net(5, 20));
+        start_all(&mut w, &all, 3600.0);
+        w.command(1, film_url(1));
+        assert!(w.run_until(10_000, |w| w.all_playing(&all) && agree(w, &all)).is_some(), "seed {seed}: never started");
+        w.run(2_000);
+        w.kill(0, true);
+        assert!(w.run_until(40_000, |w| coordinator(w, 1).is_some_and(|c| c != 0)).is_some(), "seed {seed}: no takeover");
+        w.run(5_000);
+        let c = coordinator(&w, 1).unwrap();
+        let (epoch, _) = w.sim.status(c).coordinator.unwrap();
+        let f = film(&w, 1);
+        let everyone: Vec<Key> = all.iter().map(|&i| w.sim.key(i).0).collect();
+        let stale = Intent { film: 0x77, source: link(9), ..w.arb(c).playback().expect("the room's film").clone() };
+        for from in [0, 2] {
+            let key = AuthKey { generation: epoch.generation, term: epoch.term - 1, holder: w.sim.key(from).0 };
+            let payload = Control::Branch { key, film: stale.encode(), members: everyone.clone() }.encode();
+            w.inject_arb(c, ArbEvent::Message { from: w.sim.key(from).0, payload });
+            w.run(5_000);
+        }
+        let back = live.iter().any(|&i| w.n(i).p.load_log.iter().any(|s| *s == link(9)));
+        assert!(!back && film(&w, 1) == f && agree(&w, &live), "seed {seed}: a stale branch report moved the room: {:?}", srcs(&w, &live));
+    }
 }

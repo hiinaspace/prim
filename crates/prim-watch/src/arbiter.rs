@@ -17,7 +17,7 @@ use prim_client::transport::LocalTransport;
 use prim_client::wire::{Event as W, ReplyJson, Request};
 use prim_client::{Client, ClientEvent};
 use prim_cowatch::arbiter::{ArbConfig, ArbEvent, Arbiter};
-use prim_cowatch::wire::{CH_ARBITER, CH_CONTROL};
+use prim_cowatch::wire::CH_ARBITER;
 use prim_cowatch::{Action, CoordState, CoordView, Dest, MemberState};
 
 use crate::host::{hex_key, mono_us, now_ms, rec_of, status_coord, Rec};
@@ -183,7 +183,7 @@ impl ArbHost {
                             Dest::Coordinator => "coordinator".to_string(),
                             Dest::Member(k) => HEXLOWER.encode(&k),
                         };
-                        let _ = self.client.send(&to, CH_CONTROL, true, &payload);
+                        let _ = self.client.send(&to, prim_cowatch::wire::message_channel(&payload), true, &payload);
                     }
                     Action::Datagram { to, payload } => {
                         let ch = prim_cowatch::arbiter::datagram_channel(&payload);

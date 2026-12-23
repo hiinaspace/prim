@@ -14,7 +14,7 @@
 //!
 //! The follower half (the player, the correction loop, requests out) is [`crate::machine::Cowatch`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::clock::Estimator;
 use crate::correct::target_position;
@@ -30,6 +30,12 @@ const END_SLACK_S: f64 = 4.0;
 const PING_ID_BASE: u32 = 0x4000_0000;
 /// How long an arbiter waits for its daemon to resync with a peer before it acts anyway.
 const UNSYNCED_GRACE_US: u64 = 10_000_000;
+/// A [`Control::Branch`] older than this is no longer evidence of what the other side watches.
+const BRANCH_MAX_AGE_US: u64 = 60_000_000;
+/// Most branch reports held at once (a heal of more sides than this is not a private room).
+const MAX_BRANCHES: usize = 8;
+/// How long a former holder keeps sending its branch report.
+const BRANCH_RESEND_US: u64 = 15_000_000;
 
 #[derive(Clone, Debug)]
 pub enum ArbEvent {
@@ -78,6 +84,8 @@ pub struct ArbFaults {
     pub ignore_daemon_sync: bool,
     /// Keep no playback acks in the record (dedupe from this arbiter's memory only).
     pub no_playback_acks: bool,
+    /// At a heal, keep the winning claim's film whatever most members were watching (no vote).
+    pub no_heal_vote: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -142,6 +150,28 @@ pub struct Arbiter {
     adopt_since: Option<u64>,
     /// Films whose end this arbiter already acted on (a replay of the same reports does nothing).
     ended_films: Vec<u64>,
+    // ----- heal policy (d): the room ends on the film most members were watching -----
+    /// While acting: the epoch, the record we wrote last, and the members watching its film. Sent to
+    /// the new holder if a greater claim overtakes ours (a heal).
+    branch_snap: Option<(AuthKey, Intent, Vec<Key>)>,
+    /// The epoch whose film we already reported.
+    branch_sent: Option<AuthKey>,
+    /// The report in flight: (to, message, next send, last send). Sent again every second for
+    /// `BRANCH_RESEND_US` (right after a heal the link to the new holder may not be up yet; the
+    /// holder counts one report per sender and epoch).
+    branch_out: Option<(Key, Vec<u8>, u64, u64)>,
+    /// Reports already counted: (sender, its epoch).
+    voted: BTreeSet<(Key, AuthKey)>,
+    /// Members seen away (not online) while acting under `away_key`: only they can have watched
+    /// another side's film. A member who stayed with us cannot count for the other side.
+    away: BTreeSet<Key>,
+    away_key: Option<AuthKey>,
+    /// Branch reports waiting for us to act: (sender, its epoch, its film, its members, when heard).
+    branches: Vec<(Key, AuthKey, Intent, Vec<Key>, u64)>,
+    /// The film a heal vote switched us to, and the members counted for it.
+    adopted: Option<(u64, BTreeSet<Key>)>,
+    /// The next playback write is a heal vote's switch ([`Intent::healed`]).
+    heal_next: bool,
 }
 
 impl Arbiter {
@@ -173,6 +203,15 @@ impl Arbiter {
             next_probe_us: 0,
             adopt_since: None,
             ended_films: Vec::new(),
+            branch_snap: None,
+            branch_sent: None,
+            branch_out: None,
+            voted: BTreeSet::new(),
+            away: BTreeSet::new(),
+            away_key: None,
+            branches: Vec::new(),
+            adopted: None,
+            heal_next: false,
         }
     }
 
@@ -207,8 +246,14 @@ impl Arbiter {
             ArbEvent::DaemonSynced(false) => {
                 self.daemon_unsynced_since.get_or_insert(now_us);
             }
-            ArbEvent::Coordinator(c) => self.coord = c,
+            ArbEvent::Coordinator(c) => {
+                self.coord = c;
+                self.report_branch(now_us, c, &mut out);
+            }
             ArbEvent::Member { key, state } => {
+                if state != MemberState::Online {
+                    self.away.insert(key);
+                }
                 self.members.insert(key, state);
             }
             ArbEvent::Synced => self.synced = true,
@@ -362,6 +407,7 @@ impl Arbiter {
         if self.est.set_key(self.clock_key()) {
             self.next_probe_us = now_us;
         }
+        self.resend_branch(now_us, out);
         if self.est.key().is_some() && now_us >= self.next_probe_us {
             if let (Some(k), Some(p)) = (self.est.key(), self.est.ping(now_us)) {
                 out.push(Action::Datagram { to: k.holder, payload: p.encode() });
@@ -373,10 +419,153 @@ impl Arbiter {
             self.adopt_since = None;
             return;
         };
+        if self.away_key != Some(key) {
+            self.away_key = Some(key);
+            self.away = self.members.iter().filter(|(_, s)| **s != MemberState::Online).map(|(k, _)| *k).collect();
+            self.adopted = None;
+            self.branch_snap = None;
+            self.voted.clear();
+        }
         if self.anchored != Some(key) && !self.takeover(now_us, key, out) {
             return;
         }
+        self.heal_vote(now_us, key, out);
+        self.note_branch(key);
         self.maintain(now_us, out);
+    }
+
+    // ----- heal policy (d) -------------------------------------------------------------------------
+
+    /// Who watches the film `film` with us: present members whose player reports it.
+    fn watching(&self, film: u64) -> BTreeSet<Key> {
+        self.seen
+            .iter()
+            .filter(|(k, s)| self.present(k) && s.film == film && matches!(s.state, SeenState::Loading | SeenState::Showing | SeenState::Ended))
+            .map(|(k, _)| *k)
+            .collect()
+    }
+
+    /// While acting, remember what we would tell a claim that overtakes ours.
+    fn note_branch(&mut self, key: AuthKey) {
+        let Some((w, _, rec)) = self.playback.as_ref() else { return };
+        if *w != self.cfg.me || rec.film == 0 || rec.kind == SourceKind::None {
+            return;
+        }
+        let mut members: Vec<Key> = self.watching(rec.film).into_iter().collect();
+        members.truncate(MAX_BRANCH_MEMBERS);
+        self.branch_snap = Some((key, rec.clone(), members));
+    }
+
+    /// The claim moved from us to a greater one while we were acting (the other side of a healed
+    /// partition): tell its holder which film our side watched, and who watched it.
+    fn report_branch(&mut self, now_us: u64, c: Option<CoordView>, out: &mut Vec<Action>) {
+        let Some(c) = c else { return };
+        let Some((k, rec, members)) = self.branch_snap.as_ref() else { return };
+        if c.holder == self.cfg.me || (c.generation, c.term) <= (k.generation, k.term) || self.branch_sent == Some(*k) {
+            return;
+        }
+        let (k, mut rec, members) = (*k, rec.clone(), members.clone());
+        self.branch_snap = None;
+        self.branch_sent = Some(k);
+        if self.cfg.faults.no_heal_vote {
+            return;
+        }
+        // We wrote the record, so its timeline is in our clock: project it to now.
+        let mut pos = target_position(rec.position_ms as f64 / 1000.0, rec.ref_us as f64 / 1e6, now_us as f64 / 1e6, rec.paused, rec.rate_milli as f64 / 1000.0);
+        if rec.duration_ms > 0 {
+            pos = pos.min(rec.duration_ms as f64 / 1000.0);
+        }
+        rec.position_ms = (pos.max(0.0) * 1000.0).round() as u64;
+        rec.ref_us = now_us;
+        let payload = Control::Branch { key: k, film: rec.encode(), members }.encode();
+        self.branch_out = Some((c.holder, payload, now_us, now_us + BRANCH_RESEND_US));
+        self.resend_branch(now_us, out);
+    }
+
+    fn resend_branch(&mut self, now_us: u64, out: &mut Vec<Action>) {
+        let Some((to, payload, next, until)) = self.branch_out.as_mut() else { return };
+        // Stop when the window is over, or when the claim moved on from the holder we report to.
+        if now_us > *until || self.coord.is_some_and(|c| c.holder != *to) {
+            self.branch_out = None;
+            return;
+        }
+        if now_us >= *next {
+            *next = now_us + 1_000_000;
+            self.next_token += 1;
+            out.push(Action::Send { token: self.next_token, to: Dest::Member(*to), payload: payload.clone() });
+        }
+    }
+
+    fn on_branch(&mut self, now_us: u64, from: Key, key: AuthKey, film: &[u8], members: Vec<Key>) {
+        if self.cfg.faults.no_heal_vote || key.holder != from {
+            return;
+        }
+        let Ok(rec) = Intent::decode(film) else { return };
+        if rec.kind == SourceKind::None || rec.film == 0 || rec.source.is_empty() || rec.source.len() > MAX_SOURCE {
+            return;
+        }
+        self.branches.retain(|b| b.0 != from);
+        if self.branches.len() >= MAX_BRANCHES {
+            self.branches.remove(0);
+        }
+        self.branches.push((from, key, rec, members, now_us));
+    }
+
+    /// A former holder told us what its side watched: switch the room to that film if more members
+    /// were watching it than ours. Only members we saw away count for the other side (a stale report
+    /// from a node that slept cannot take people who stayed with us); a tie keeps our film.
+    fn heal_vote(&mut self, now_us: u64, key: AuthKey, out: &mut Vec<Action>) {
+        for (from, bkey, rec, members, heard) in std::mem::take(&mut self.branches) {
+            if now_us.saturating_sub(heard) > BRANCH_MAX_AGE_US || (bkey.generation, bkey.term) >= (key.generation, key.term) {
+                continue;
+            }
+            let Some((_, _, cur)) = self.playback.clone() else { continue };
+            if cur.film == rec.film || !self.away.contains(&from) || !self.voted.insert((from, bkey)) {
+                continue;
+            }
+            let theirs: BTreeSet<Key> = members.into_iter().filter(|k| self.away.contains(k) && *k != self.cfg.me).collect();
+            let mut ours = self.watching(cur.film);
+            if let Some((f, m)) = &self.adopted {
+                if *f == cur.film {
+                    ours.extend(m.iter().copied());
+                }
+            }
+            ours.retain(|k| !theirs.contains(k));
+            if theirs.len() <= ours.len() {
+                continue;
+            }
+            // Switch: their film, at their position carried on since we heard it, under our epoch.
+            let mut pos = rec.position_ms as f64 / 1000.0;
+            if !rec.paused {
+                pos += now_us.saturating_sub(heard) as f64 / 1e6 * rec.rate_milli as f64 / 1000.0;
+            }
+            if rec.duration_ms > 0 {
+                pos = pos.min(rec.duration_ms as f64 / 1000.0);
+            }
+            if self.cfg.shared_queue && !self.queue_newer {
+                if let Some((_, _, q)) = self.queue.clone() {
+                    if q.cur != 0 {
+                        let mut nq = q;
+                        nq.cur = 0;
+                        nq.cur_film = 0;
+                        self.write_queue(nq, None, out);
+                    }
+                }
+            }
+            // Requests either side applied stay applied (a retry is answered, not applied again).
+            if let Some(p) = self.playback.as_mut() {
+                for (k, id) in &rec.acks {
+                    if p.2.last_applied(k).is_none_or(|l| l < *id) {
+                        p.2.ack(*k, *id);
+                    }
+                }
+            }
+            self.rev = self.rev.max(rec.rev);
+            let (film, paused) = (rec.film, rec.paused);
+            self.heal_next = true;
+            self.write_playback(now_us, rec, pos, paused, film, None, out);
+            self.adopted = Some((film, theirs));
+        }
     }
 
     /// This node just got the claim (or the view became synced under it): continue the room's film
@@ -550,7 +739,9 @@ impl Arbiter {
     fn write_playback(&mut self, now_us: u64, base: Intent, pos_s: f64, paused: bool, film: u64, reply: Option<(Key, u8, u32)>, out: &mut Vec<Action>) -> u64 {
         self.rev = self.rev.wrapping_add(1).min(ID_LIMIT - 1);
         let duration_ms = if base.film == film && base.duration_ms == 0 {
-            (self.duration_s() * 1000.0) as u64
+            let cur = self.playback.as_ref().is_some_and(|p| p.2.film == film);
+            let seen = || self.seen.values().filter(|s| s.film == film).map(|s| s.duration_ms).max().unwrap_or(0) as f64 / 1000.0;
+            (if cur { self.duration_s() } else { seen() } * 1000.0) as u64
         } else if base.film == film {
             base.duration_ms
         } else {
@@ -569,6 +760,7 @@ impl Arbiter {
             film,
             // The acks travel with the room's record whatever is written over it.
             acks: self.playback.as_ref().map(|p| p.2.acks.clone()).unwrap_or_default(),
+            healed: std::mem::take(&mut self.heal_next),
         };
         let mut rec = rec;
         if let Some((sender, 1, req_id)) = reply {
@@ -631,6 +823,7 @@ impl Arbiter {
             Control::Request { req_id, key, body } => self.on_request(now_us, from, req_id, key, None, body, out),
             Control::RequestFor { req_id, key, tag, body } => self.on_request(now_us, from, req_id, key, Some(tag), body, out),
             Control::QueueRequest { req_id, key, op } if self.cfg.shared_queue => self.on_queue_request(now_us, from, req_id, key, op, out),
+            Control::Branch { key, film, members } => self.on_branch(now_us, from, key, &film, members),
             // The queue is switched off here: say so, so the sender shows it rather than waiting.
             Control::QueueRequest { req_id, key, .. } if self.accepts(key) => {
                 let c = Control::QueueReply { req_id, status: QueueStatus::BadRequest, rev: 0, id: 0 };
@@ -826,6 +1019,7 @@ fn blank(kind: SourceKind, source: &[u8], now_us: u64) -> Intent {
         source: source.to_vec(),
         film: 0,
         acks: Vec::new(),
+        healed: false,
     }
 }
 

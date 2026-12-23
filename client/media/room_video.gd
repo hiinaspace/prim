@@ -156,6 +156,10 @@ func _session_changed() -> void:
 func sync_text() -> String:
 	if not available or not cowatch.is_ready():
 		return ""
+	# Someone dropped (or just left): said first, by name, so the room can decide to wait for them.
+	var people: String = session.people_notice() if session != null and session.has_method("people_notice") else ""
+	if people != "":
+		return people
 	var v: Dictionary = cowatch.view()
 	if bool(v.get("sync_ok", true)):
 		return ""

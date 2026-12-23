@@ -50,6 +50,7 @@ fn intent(film: u64) -> Intent {
         source: b"ab".to_vec(),
         film,
         acks: Vec::new(),
+        healed: false,
     }
 }
 
@@ -287,6 +288,7 @@ fn decoders_are_strict() {
         source: vec![],
         film: 0,
         acks: Vec::new(),
+        healed: false,
     }
     .encode();
     assert!(Intent::decode(&i).is_ok());
@@ -296,7 +298,7 @@ fn decoders_are_strict() {
         assert_eq!(Intent::decode(&b), Err(DecodeError::Version), "version {v}");
     }
     let mut b = i.clone();
-    b[5] = 4;
+    b[5] = 8;
     assert!(Intent::decode(&b).is_err());
     let mut b = i.clone();
     b[6] = 0;
@@ -337,4 +339,44 @@ fn control_request_for_v1() {
     let mut load = cat(&[&[0x15], &[2, 0, 0, 0], &key_bytes(), &[0, 0, 0, 0], &[0b0001]]);
     load.extend_from_slice(&[1, 1, 0, b'x']);
     assert_eq!(Control::decode(&load), Err(DecodeError::Field("tagged load")));
+}
+
+#[test]
+fn intent_v2_healed_flag() {
+    // Flag bit 2: the write that switched the room to the film most members watched before a heal.
+    let i = Intent { healed: true, ..intent(0x0102_0304_0506_0708) };
+    let mut body = intent_body();
+    body[4] = 0b101; // flags: paused | healed
+    let want = cat(&[&[2], &body, &[8, 7, 6, 5, 4, 3, 2, 1], &[0]]);
+    assert_eq!(i.encode(), want);
+    assert_eq!(Intent::decode(&want).unwrap(), i);
+    // A version-1 record has no such flag.
+    let v1 = cat(&[&[1], &body]);
+    assert_eq!(Intent::decode(&v1), Err(DecodeError::Field("flags")));
+}
+
+#[test]
+fn control_branch_v1() {
+    // Kind 6, arbiter to arbiter: the overtaken claim, its film record, the members watching it.
+    let film = intent(7).encode();
+    let m1 = [0x11; 32];
+    let m2 = [0x22; 32];
+    let c = Control::Branch { key: key(), film: film.clone(), members: vec![m1, m2] };
+    let len = (film.len() as u16).to_le_bytes();
+    let want = cat(&[&[0x16], &key_bytes(), &len, &film, &[2], &m1, &m2]);
+    assert_eq!(c.encode(), want);
+    assert_eq!(Control::decode(&want).unwrap(), c);
+    assert_eq!(message_channel(&want), CH_ARBITER);
+    assert_eq!(message_channel(&Control::Reply { req_id: 1, status: ReplyStatus::Applied, rev: 0 }.encode()), CH_CONTROL);
+    for n in 0..want.len() {
+        assert!(Control::decode(&want[..n]).is_err(), "branch prefix {n}");
+    }
+    let mut long = want.clone();
+    long.push(0);
+    assert!(Control::decode(&long).is_err(), "trailing byte");
+    let mut many = cat(&[&[0x16], &key_bytes(), &len, &film, &[(MAX_BRANCH_MEMBERS + 1) as u8]]);
+    for _ in 0..=MAX_BRANCH_MEMBERS {
+        many.extend_from_slice(&m1);
+    }
+    assert_eq!(Control::decode(&many), Err(DecodeError::Field("members")));
 }

@@ -758,6 +758,82 @@ fn e_left_vs_unresponsive_and_no_coordinator() {
     assert!(no_coord_checks > 0, "never caught the unresponsive window");
 }
 
+/// How a member went away, as the others' daemons tell it (2026-12-23, S: a dropped connection
+/// should look different from someone leaving). A clean leave signs presence offline: `Offline`,
+/// and the status says not online. A process killed outright (kill -9) or a network cut leaves the
+/// signed presence online and lets it go stale: `Unresponsive`, and the status says online but not
+/// fresh, until the member is heard again (`Online`).
+#[test]
+fn e_member_left_vs_dropped() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Way {
+        Leave,
+        Kill,
+        Cut,
+    }
+    for seed in 0..seeds().min(20) {
+        for way in [Way::Leave, Way::Kill, Way::Cut] {
+            let n = 4;
+            let mut sim = Sim::bootstrap(seed, n);
+            let c = coordinator_idx(&sim, 0).unwrap();
+            // The one who goes: not the coordinator (its own events are another test's).
+            let m = (c + 1 + (seed as usize % (n - 1))) % n;
+            let mk = sim.key(m);
+            let others: Vec<usize> = (0..n).filter(|&i| i != m).collect();
+            for i in 0..n {
+                sim.take_events(i);
+            }
+            match way {
+                Way::Leave => {
+                    assert_eq!(sim.request(m, |req| LocalCommand::Leave { req }), Reply::Ok);
+                    sim.stop(m, false);
+                }
+                Way::Kill => sim.stop(m, true),
+                Way::Cut => sim.partition(&[&[m], &others]),
+            }
+            sim.run_for(60_000);
+            let evs = |sim: &Sim, i: usize| -> Vec<MemberEvent> {
+                sim.nodes[i]
+                    .events
+                    .iter()
+                    .filter_map(|e| match e {
+                        LocalEvent::Member { key, event } if *key == mk => Some(event.clone()),
+                        _ => None,
+                    })
+                    .collect()
+            };
+            for &i in &others {
+                let e = evs(&sim, i);
+                let info = sim.status(i).members.into_iter().find(|x| x.key == mk).expect("still a member");
+                let online = info.presence.is_some();
+                match way {
+                    Way::Leave => {
+                        assert!(e.contains(&MemberEvent::Offline) && !e.contains(&MemberEvent::Unresponsive), "seed {seed} n{i} {way:?}: {e:?}");
+                        assert!(!online, "seed {seed} n{i} {way:?}: status still says online");
+                    }
+                    Way::Kill | Way::Cut => {
+                        assert!(e.contains(&MemberEvent::Unresponsive) && !e.contains(&MemberEvent::Offline), "seed {seed} n{i} {way:?}: {e:?}");
+                        assert!(online && !info.fresh, "seed {seed} n{i} {way:?}: status online {online} fresh {}", info.fresh);
+                    }
+                }
+            }
+            if way == Way::Cut {
+                // Back on the network: heard again, online and fresh.
+                for i in 0..n {
+                    sim.take_events(i);
+                }
+                sim.heal();
+                sim.run_for(60_000);
+                for &i in &others {
+                    let info = sim.status(i).members.into_iter().find(|x| x.key == mk).unwrap();
+                    assert!(evs(&sim, i).contains(&MemberEvent::Online), "seed {seed} n{i}: no Online after the heal");
+                    assert!(info.presence.is_some() && info.fresh, "seed {seed} n{i}: not fresh after the heal");
+                }
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // f. restart
 // ---------------------------------------------------------------------------

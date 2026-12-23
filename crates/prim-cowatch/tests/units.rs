@@ -46,6 +46,7 @@ fn intent(rev: u32, pos_s: u64, ref_us: u64) -> Intent {
         source: b"https://x.test/v".to_vec(),
         film: 1,
         acks: Vec::new(),
+        healed: false,
     }
 }
 fn room_rec(who: u8, ver: Ver, i: &Intent) -> Event {

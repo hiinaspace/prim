@@ -522,8 +522,10 @@ impl Room {
                     let line = match what.as_str() {
                         "joined" if named => Some(format!("{name} joined the room")),
                         "online" if named => Some(format!("{name} is online")),
-                        "offline" => Some(format!("{name} went offline")),
-                        "unresponsive" => Some(format!("{name} stopped responding")),
+                        // A signed offline is a clean leave (quit, Leave room); a presence that went
+                        // stale is a dropped connection (a crash, a killed process, a network cut).
+                        "offline" => Some(format!("{name} left")),
+                        "unresponsive" => Some(format!("{name} dropped — connection lost")),
                         "removed" => Some(format!("{name} was removed")),
                         _ => None,
                     };
