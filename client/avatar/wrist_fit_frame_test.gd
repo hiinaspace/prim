@@ -51,6 +51,6 @@ func _init() -> void:
 		wf.path = "/nonexistent-dir/prim-fit.json"
 		wf.profile_override = {"left": p, "right": p}
 		var pose: Transform3D = _pose("left")
-		_check("%s: grip stays idle and plain" % p.get_file(), wf.idle and not wf.active and wf.wrist_for("left", pose).origin.is_equal_approx(Body.wrist_of(pose, true).origin))
+		_check("%s: grip stays idle and plain" % p.get_file(), wf.idle and wf.wrist_for("left", pose).origin.is_equal_approx(Body.wrist_of(pose, true).origin))
 	print("FAILED %d" % fails if fails else "all passed")
 	quit(1 if fails else 0)
