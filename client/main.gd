@@ -324,15 +324,26 @@ var desk_dx := 0.0 # this desktop client's sideways offset from the spawn point
 var xr_origin: XROrigin3D
 
 
-func _member_slot() -> Vector3:
-	if session == null:
-		return Vector3.ZERO
-	return SpawnSlots.offset(session.members.keys(), session.me)
+## Where in the spawn's frame this member stands: {slot, multi}. Alone: the spawn point (multi=false). With others in the
+## room: the nearest slot none of their heads is near (SpawnSlots), by rank when no head has been seen.
+func _member_slot(sp: Transform3D) -> Dictionary:
+	if session == null or session.members.size() < 2:
+		return {"slot": Vector3.ZERO, "multi": false}
+	var others := []
+	var missing := false
+	for k in session.members.keys():
+		if k == session.me:
+			continue
+		if model.poses.has(k):
+			others.append(model.poses[k]["pos"])
+		else:
+			missing = true
+	return {"slot": SpawnSlots.pick(sp, null if others.is_empty() and missing else others, session.members.keys(), session.me), "multi": true}
 
 
 var _seen_me := "" # the member identity last seen: a different one means I moved into another room (a join)
 var _slot_pending := false
-
+var _slot_wait := 0.0 # seconds a pending placement has waited for the other members' poses
 
 
 ## Stands the viewer on the world's spawn point (set once the room view has loaded the world): the
@@ -340,11 +351,14 @@ var _slot_pending := false
 func _place_at_spawn() -> void:
 	_slot_pending = false
 	var sp: Transform3D = view.spawn_transform()
-	var slot := _member_slot()
+	var ms := _member_slot(sp)
+	var slot: Vector3 = ms["slot"]
 	if xr_active:
 		xr_origin.transform = sp * Transform3D(Basis.IDENTITY, slot)
 	else:
-		camera.global_transform = sp * Transform3D(Basis.IDENTITY, Vector3(desk_dx, local_body.avatar_eye_height() if local_body != null else 1.7, 0.0) + slot) # facing the spawn's -Z, eyes at the avatar's eyes
+		var eye: float = local_body.avatar_eye_height() if local_body != null else 1.7
+		var at := Vector3(slot.x, eye, slot.z) if ms["multi"] else Vector3(desk_dx, eye, 0.0)
+		camera.global_transform = sp * Transform3D(Basis.IDENTITY, at) # facing the spawn's -Z, eyes at the avatar's eyes
 		mover.setup(camera) # re-read the look angles
 
 
@@ -502,7 +516,13 @@ func _process(dt: float) -> void:
 			_slot_pending = true
 		_seen_me = session.me
 		if _slot_pending and view != null and session.members.size() > 1:
-			_place_at_spawn() # I joined somebody's room: stand at my own slot, not inside the host
+			_slot_wait += dt
+			var seen := 0
+			for k in session.members.keys():
+				seen += 1 if k == session.me or model.poses.has(k) else 0
+			if seen >= session.members.size() or _slot_wait >= 1.0: # the others' heads are known (or we gave up waiting: by rank)
+				_slot_wait = 0.0
+				_place_at_spawn() # I joined somebody's room: stand at my own slot, not inside the host
 	var us := Time.get_ticks_usec()
 	if _fps_prev_us != 0:
 		_fps_max_gap_ms = maxi(_fps_max_gap_ms, int((us - _fps_prev_us) / 1000))
