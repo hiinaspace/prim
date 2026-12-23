@@ -192,7 +192,11 @@ impl Arbiter {
                     }
                 }
             }
-            ArbEvent::PlaybackRemoved | ArbEvent::PlaybackReset => self.playback = None,
+            ArbEvent::PlaybackRemoved => self.playback = None,
+            // A restarted subscription: its snapshot follows. Keep the record in force until it
+            // does; an edit or a pass in between must not see "no film" (and restart the queue's
+            // film from 0) or "no queue" (and replace the room's queue with a queue of one).
+            ArbEvent::PlaybackReset => {}
             ArbEvent::Queue { writer, version, value } => match QueueRec::decode(&value) {
                 Ok(q) => {
                     self.queue_newer = false;
@@ -206,10 +210,11 @@ impl Arbiter {
                 Err(DecodeError::Version) => self.queue_newer = true,
                 Err(_) => {}
             },
-            ArbEvent::QueueRemoved | ArbEvent::QueueReset => {
+            ArbEvent::QueueRemoved => {
                 self.queue = None;
                 self.queue_newer = false;
             }
+            ArbEvent::QueueReset => {}
             ArbEvent::Seen { writer, value } => {
                 if let Ok(s) = Seen::decode(&value) {
                     self.seen.insert(writer, s);
