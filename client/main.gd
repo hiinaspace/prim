@@ -356,7 +356,7 @@ func _place_at_spawn() -> void:
 	if xr_active:
 		xr_origin.transform = sp * Transform3D(Basis.IDENTITY, slot)
 	else:
-		var eye := local_body.avatar_eye_height() if local_body != null else 1.7
+		var eye: float = local_body.avatar_eye_height() if local_body != null else 1.7
 		var at := Vector3(slot.x, eye, slot.z) if ms["multi"] else Vector3(desk_dx, eye, 0.0)
 		camera.global_transform = sp * Transform3D(Basis.IDENTITY, at) # facing the spawn's -Z, eyes at the avatar's eyes
 		mover.setup(camera) # re-read the look angles
