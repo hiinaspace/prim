@@ -21,8 +21,8 @@ RGB = (0.25, 0.55, 1.0)
 COLS, ROWS = 3, 2
 # cell -> kind: 0 crozier, 1-2 bipinnate, 3-5 tripinnate
 KINDS = ["crozier", "bi", "bi", "tri", "tri", "tri"]
-LEAF = (0.10, 0.20, 0.17)       # linear-ish leaf body (dark green-teal)
-VEIN_ALB = (0.30, 0.48, 0.52)
+LEAF = (0.05, 0.10, 0.085)       # linear-ish leaf body (dark green-teal)
+VEIN_ALB = (0.12, 0.20, 0.22)
 SEG = 4
 G = np.array([0.0, -1.0, 0.0])
 
@@ -182,21 +182,28 @@ def make_atlas(res=2048, seed=71, ss=2):
 
 # ------------------------------------------------------------------------------------------------ geometry
 def _pick_centres(surf, cand_ids, n, min_dist, rng):
-    """Farthest-point sampling over a subsample of the candidates, stopped at n or when the spacing falls below min_dist."""
+    """Clumped layout (a review read even spacing as placed): parent sites by jittered farthest-point sampling ~2 m apart, then a
+    skewed number of child clusters (0-6) within 0.25-0.9 m of each parent, so colonies bunch and leave bare stretches."""
     ids = cand_ids if len(cand_ids) <= 30000 else rng.choice(cand_ids, 30000, replace=False)
     P = surf.pos[ids]
     first = int(rng.integers(len(ids)))
-    out = [first]
+    par = [first]
     dmin = np.linalg.norm(P - P[first], axis=1)
-    while len(out) < n:
-        # jittered farthest point: pick among the top few so the layout is not a rigid lattice
+    while len(par) < max(3, n // 3):
         top = np.argpartition(-dmin, min(8, len(dmin) - 1))[:8]
         j = int(rng.choice(top))
-        if dmin[j] < min_dist:
+        if dmin[j] < 2.0 * min_dist:
             break
-        out.append(j)
+        par.append(j)
         dmin = np.minimum(dmin, np.linalg.norm(P - P[j], axis=1))
-    return ids[np.array(out)]
+    out = list(par)
+    for j in par:
+        k = int(min(6, rng.geometric(0.35) - 1))
+        d = np.linalg.norm(P - P[j], axis=1)
+        ring = np.nonzero((d > 0.25) & (d < 0.9))[0]
+        if len(ring):
+            out += list(rng.choice(ring, min(k, len(ring)), replace=False))
+    return ids[np.array(out[: int(n * 1.2)])]
 
 
 def _strip(p0, n0, s_dir, L, W, droop, out_bias, rng, seg=SEG, cross_mix=0.15):
@@ -243,7 +250,7 @@ def build_cards(surf, seed=71, region=None, n_clusters=40, cards_per_cluster=(4,
     nv = 0
     cell_aspect = (cells[0][2] - cells[0][0]) / (cells[0][3] - cells[0][1])
     for c in centres:
-        sz = int(rng.integers(cards_per_cluster[0], cards_per_cluster[1] + 1))
+        sz = int(np.clip(rng.lognormal(np.log(5.0), 0.6), 2, 14))
         rad = rng.uniform(0.10, 0.28)
         near = np.array(surf.tree.query_ball_point(surf.pos[c], rad), int)
         near = near[cand[near]] if len(near) else near
@@ -288,7 +295,7 @@ def build_cards(surf, seed=71, region=None, n_clusters=40, cards_per_cluster=(4,
     push = np.clip(0.003 - sd, 0, 0.30)
     pos = (pos + nn * push[:, None]).astype(np.float32)
     pal = (np.full((4, 4, 3), 255, np.uint8), np.zeros((4, 4, 3), np.uint8))
-    part = dict(name="Vines_cards", pos=pos, nrm=nrm, uv=uv, idx=idx, pal=pal, emis_factor=(1.4, 1.4, 1.4), rough=0.55, double=True,
+    part = dict(name="Vines_cards", pos=pos, nrm=nrm, uv=uv, idx=idx, pal=pal, emis_factor=(2.4, 2.4, 2.4), rough=0.55, double=True,
                 alpha=0.5, extra={"albedo": alb, "emis": emis})
     cpts = surf.pos[centres]
     return dict(part=part, emit=(np.array(emit_p), np.array(emit_n), np.array(emit_c)), pts=np.array(bases), centres=cpts,
