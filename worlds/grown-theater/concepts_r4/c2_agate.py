@@ -35,7 +35,7 @@ def bands(seed=3, n=2048):
     return np.concatenate([np.sqrt(np.clip(c, 0, 1)), gl[i][:, None]], 1)
 
 
-def build(g, args):
+def build(g, args, record=None, from_rim=False):
     s = surface(g, 2048, args.cache)
     P, N, ao = s["P"], s["N"], s["ao"]
     lm = g.image(g.markup["lichen_mask"])[..., 0].astype(np.float32) / 255
@@ -65,7 +65,9 @@ def build(g, args):
     lim = np.where(lim > 0.02, lim + 0.05, 0.0)
     cov = lim - val
     print("agate cover pct", 100 * float((cov > 0).mean()))
+    if from_rim:            # count bands inward from the rim, so the rim of every colony is the same moment
+        val = DMAX - np.maximum(cov, 0)
     hi, lo = pack16(val / DMAX)
     t_v = g.texture(to_image(s, [hi, lo, np.clip((cov / 0.2 + 0.5) * 255, 0, 255).astype(np.uint8)]))
-    t_b = g.texture(np.repeat((np.clip(bands()[None], 0, 1) * 255).astype(np.uint8), 4, 0))
+    t_b = g.texture(np.repeat((np.clip((bands() if record is None else record)[None], 0, 1) * 255).astype(np.uint8), 4, 0))
     return dict(use_lichen=False, c_front={"tex": t_v, "mips": False}, c_bands={"tex": t_b}, c_glow=0.028)

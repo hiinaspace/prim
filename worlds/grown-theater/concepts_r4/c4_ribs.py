@@ -8,8 +8,8 @@ from scipy import ndimage
 from scipy.spatial import cKDTree
 from common import surface, smoothstep
 
-H = 0.105
-VOL, ITERS = 0.045, 50
+H = 0.13
+VOL, ITERS = 0.085, 45
 
 
 def ke_h8(nu=0.3):
@@ -45,10 +45,10 @@ def build(g, args):
     d, i = tree.query(G, workers=-1)
     side = np.sum((G - P[i]) * N[i], 1)
     x, y, z = G.T
-    depth = 0.34 + 0.26 * smoothstep(2.4, 3.6, y)
-    act = (side > -0.16) & (d < depth)
+    depth = 0.42 + 0.30 * smoothstep(2.4, 3.6, y)
+    act = (side > -0.10) & (d < depth)
     act &= ~((z < -4.3) & (np.abs(x) < 3.3) & (y < 4.2))
-    act &= ~((d > 0.30) & (y < 2.1))
+    act &= ~((d > 0.34) & (y < 2.1))
     act = act.reshape(n)
     lab, k = ndimage.label(act); act = lab == (np.argmax(np.bincount(lab.ravel())[1:]) + 1)
     el = np.argwhere(act); ne = len(el)
@@ -65,7 +65,7 @@ def build(g, args):
     c = c[np.argsort(P[c, 1] + 0.25 * np.random.default_rng(3).random(len(c)))]
     pts = []
     for q in c[::3]:
-        if all(np.sum((P[q] - p) ** 2) > 0.95 ** 2 for p in pts):
+        if all(np.sum((P[q] - p) ** 2) > 0.85 ** 2 for p in pts):
             pts.append(P[q])
     pts = np.array(pts)
     F = np.zeros(nd)
@@ -127,7 +127,7 @@ def finish(g, args, el, rho, lo, n, dirv, work, tree, N, P):
     solid = np.zeros(n + 4, bool); solid[tuple((el + 2).T)] = True
     G = (np.argwhere(~solid) - 1.5) * h + lo; d, i = tree.query(G, workers=-1)
     inside = np.zeros(n + 4, bool); inside[~solid] = (np.sum((G - P[i]) * N[i], 1) < 0) & (d < 0.6)
-    for _ in range(3):
+    for _ in range(1):
         grown = ndimage.maximum_filter(vol, 3); vol = np.where(inside, np.maximum(vol, grown * 0.97), vol)
     vol[:, :2] = vol[:, 2:3]
     up = 4

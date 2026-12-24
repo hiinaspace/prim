@@ -7,7 +7,7 @@ import argparse, importlib, json, time
 from pathlib import Path
 from common import Glb, surface
 
-NAMES = dict(c1="c1_varves", c2="c2_agate", c3="c3_stereom", c4="c4_ribs", c5="c5_shelves", c6="c6_scutes")
+NAMES = dict(c1="c1_varves", c2="c2_agate", c3="c3_stereom", c4="c4_ribs", c5="c5_shelves", c6="c6_scutes", c7="c7_filmagate")
 ap = argparse.ArgumentParser()
 ap.add_argument("--rock", required=True); ap.add_argument("--out", required=True); ap.add_argument("concepts", nargs="+")
 a = ap.parse_args()

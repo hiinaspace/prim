@@ -21,4 +21,4 @@ def build(g, args):
     m = np.where(screen_keepout(P) > 0.6, m, -1) - 0.8 * (P[:, 1] < 0.12)
     print("stereom cover pct", 100 * float((m > 0).mean()))
     t = g.texture(to_image(s, [np.clip((m * 0.5 + 0.5) * 255, 0, 255).astype(np.uint8), (ao * 255).astype(np.uint8), np.zeros(len(P), np.uint8)]))
-    return dict(use_lichen=False, c_pore={"tex": t}, c_glow=0.06, c_cell=0.115)
+    return dict(use_lichen=False, c_pore={"tex": t}, c_glow=0.035, c_cell=0.115)
