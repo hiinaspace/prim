@@ -152,7 +152,7 @@ class StrataShell:
         Db = self.d_bed[ib] + (_hash(ib, jub, jvb, 1).astype(np.float32) - 0.45) * 0.10
         return Cs.astype(np.float32), nf.astype(np.float32), Db.astype(np.float32)
 
-    def _union(self, Q, s, e):
+    def _union(self, Q, s, e, surf=0.0):
         """r3t: the rock as a union of blocks, each = its (s, u, v) box intersected with the half-space behind its facet plane, over the
         block containing Q and its six neighbours (next bed up/down at the same u, v; next joint cell either way). The field is then
         continuous across block boundaries (the r3/r3s field jumped there, and marching cubes turned each jump into voxel stair-steps),
@@ -177,7 +177,7 @@ class StrataShell:
         fu = None
         for k, (ic, ju, jv, pu, pv) in enumerate(cand):
             ii = inv[k * n:(k + 1) * n]
-            fpl = np.sum((Q - Cs[ii]) * nf[ii], 1) + Db[ii]
+            fpl = np.sum((Q - Cs[ii]) * nf[ii], 1) + Db[ii] + surf
             q = np.stack([np.abs(s - (self.bounds[ic] + 0.5 * self.th[ic])) - 0.5 * self.th[ic],
                           np.abs(pu - (ju + 0.5) * self.L[ic]) - 0.5 * self.L[ic],
                           np.abs(pv - (jv + 0.5) * self.M[ic]) - 0.5 * self.M[ic]], 1)
@@ -185,8 +185,8 @@ class StrataShell:
             fk = -_smin(-fbox, -fpl, 0.015)
             fu = fk if fu is None else _smin(fu, fk, 0.008)
             if k == 0:
-                nf_self = nf[ii]
-        return fu, nf_self
+                nf_self, fpl_self = nf[ii], fpl
+        return fu, nf_self, fpl_self
 
     def eval(self, P, fine=False, extra=False):
         """f > 0 in the room, f < 0 in rock. extra: also (bed index, joint groove depth G normalised, slab hash)."""
@@ -225,7 +225,10 @@ class StrataShell:
             ib, jub, jvb = i[first], ju[first], jv[first]
             Cs, nf, Db = self._planes(ib, jub, jvb)
             if self.union:
-                f_plane, nf_q = self._union(Q, s, e)
+                f_plane, nf_q, fpl_s = self._union(Q, s, e, surf=SURF_IN)
+                # well behind its own facet the rock is solid whatever the box faces say (otherwise the union is only as deep as the
+                # distance to the nearest box face, and any offset opens sheets of air along the box faces inside the rock)
+                f_plane = np.minimum(f_plane, fpl_s + 0.10)
             else:
                 f_plane = np.sum((Q - Cs[inv]) * nf[inv], 1) + Db[inv]
                 nf_q = nf[inv]
@@ -236,7 +239,9 @@ class StrataShell:
                                    gu * np.clip(1 - eu / 0.028, 0, 1),
                                    gv * np.clip(1 - ev / 0.024, 0, 1)])
             avail = np.minimum.reduce([Q[:, 0] - GRID_LO[0], GRID_HI[0] - Q[:, 0], GRID_HI[1] - Q[:, 1], Q[:, 2] - GRID_LO[2], GRID_HI[2] - Q[:, 2]])
-            raw_d = SURF_IN + D
+            raw_d = D if self.union else SURF_IN + D
+            if self.union:  # grooves only near the surface, never as slots of air along box faces inside the rock
+                G = G * np.clip((fpl_s + 0.35) / 0.30, 0.0, 1.0)
             self.last_clamped = np.zeros(len(P), bool)
             self.last_clamped[np.nonzero(band)[0]] = (raw_d < -0.32) | (raw_d > 0.9)  # surface falls back to the curved host here
             self.last_lo = np.zeros(len(P), bool)
