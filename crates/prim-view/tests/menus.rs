@@ -77,11 +77,12 @@ fn alone_the_quick_menu_leads_with_join_a_friend_and_invite_a_friend() {
 }
 
 #[test]
-fn with_people_the_quick_menu_has_mic_invite_join_and_leave() {
+fn with_people_the_quick_menu_has_mic_invite_and_leave() {
+    // No Join here: the daemon joins only from the room you start in.
     let r = full(room(3, false));
     let t = tree(&r, &quick());
     let tiles = node(&t, "quick.tiles");
-    assert_eq!(ids_in(&tiles.children[0]), ["voice.mic", "quick.invite", "quick.join", "quick.leave"]);
+    assert_eq!(ids_in(&tiles.children[0]), ["voice.mic", "quick.invite", "quick.leave"]);
     assert_eq!(ids_in(&tiles.children[1]), ["quick.avatars", "quick.worlds", "quick.film", "quick.settings"]);
     assert_eq!(node(&t, "voice.mic").text, "Muted");
     assert_tidy(&t);
@@ -89,6 +90,19 @@ fn with_people_the_quick_menu_has_mic_invite_join_and_leave() {
     let t = tree(&room(3, false), &quick());
     assert_eq!(ids_in(&node(&t, "quick.tiles").children[1]), ["quick.settings"]);
     assert_tidy(&t);
+}
+
+#[test]
+fn pressing_invite_alone_keeps_the_tiles_in_place_and_join_becomes_leave() {
+    // Invite makes the room you start in an ordinary one (kept, and a Join there is refused): the Invite tile stays
+    // where it was pressed, and the tile beside it turns into Leave.
+    let before = tree(&full(room(1, true)), &quick());
+    let after = tree(&full(room(1, false)), &quick());
+    assert_eq!(node(&before, "quick.invite").rect, node(&after, "quick.invite").rect);
+    assert_eq!(node(&after, "quick.leave").rect, node(&before, "quick.join").rect);
+    assert!(after.find("quick.join").is_none());
+    assert_eq!(node(&before, "voice.mic").rect, node(&after, "voice.mic").rect);
+    assert_tidy(&after);
 }
 
 #[test]
@@ -132,7 +146,8 @@ fn quick_tiles_do_what_they_say() {
     let r = full(room(3, false));
     let press = |id: &str| click(quick(), &r, id);
     assert_eq!(press("quick.invite").1, vec![Intent::RoomInviteCopy], "one press makes the invite and copies it");
-    assert_eq!(press("quick.join").1, vec![Intent::RoomPasteJoin], "one press joins what is on the clipboard");
+    let alone = full(room(1, true));
+    assert_eq!(click(quick(), &alone, "quick.join").1, vec![Intent::RoomPasteJoin], "one press joins what is on the clipboard");
     assert_eq!(press("quick.leave").1, vec![Intent::RoomLeave]);
     assert!(matches!(press("voice.mic").1.as_slice(), [Intent::SetMic { on: true, .. }]));
     assert!(press("voice.mic").0.quick, "the microphone keeps the Quick Menu open");

@@ -770,7 +770,12 @@ fn tile(id: &str, label: &str) -> Node {
 fn quick_view(r: &Reports, ui: &UiState, ph: &Phase) -> (Node, Node) {
     let room = &r.room;
     let in_room = room.phase == "in_room";
-    let alone = !in_room || (room.implicit && room.members.len() <= 1);
+    // Alone: the room you start in, or one you made an invite for and nobody has come yet. The layout depends only
+    // on whether anyone else is here, so pressing Invite never moves the tile under your finger.
+    let alone = !in_room || room.members.len() <= 1;
+    // The daemon joins only from the room you start in (a room you invited from or joined is kept: a Join there is
+    // refused), so in any other room the first tile is Leave.
+    let can_join = !in_room || room.implicit;
     let mut join = tile("quick.join", "Join a friend");
     join.tone = Tone::Live;
     let mut second = if in_room {
@@ -803,14 +808,14 @@ fn quick_view(r: &Reports, ui: &UiState, ph: &Phase) -> (Node, Node) {
     }
     pages.push(tile("quick.settings", "Settings"));
     let mic = mic_node(r, ui, ph);
+    let mut leave = tile("quick.leave", "Leave");
+    leave.tone = Tone::Warn;
     let (top, bottom) = if alone {
         let mut bottom = vec![(mic, 1)];
         bottom.extend(pages.into_iter().map(|p| (p, 1)));
-        (vec![(join, 1), (second, 1)], bottom)
+        (vec![(if can_join { join } else { leave }, 1), (second, 1)], bottom)
     } else {
-        let mut leave = tile("quick.leave", "Leave");
-        leave.tone = Tone::Warn;
-        (vec![(mic, 1), (second, 1), (join, 1), (leave, 1)], pages.into_iter().map(|p| (p, 1)).collect())
+        (vec![(mic, 1), (second, 1), (leave, 1)], pages.into_iter().map(|p| (p, 1)).collect())
     };
     let tiles = group("quick.tiles", "Tiles", vec![row(0, top), row(1, bottom)]);
     // One line: what the last press did, or what went wrong.
