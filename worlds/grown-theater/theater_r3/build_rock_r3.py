@@ -87,7 +87,7 @@ def _hash(*ints):
 
 
 class StrataShell:
-    def __init__(self, variant="a", seed=2031, union=False, fine_amp=None, fine_kmax=6.0):
+    def __init__(self, variant="a", seed=2031, union=False, fine_amp=None, fine_kmax=6.0, wide_grooves=None):
         cfg = VARIANTS[variant]
         self.host_src = r3.FullCaveRockField.__new__(r3.FullCaveRockField)
         self.host_src.ch = make_theater_chamber()
@@ -122,6 +122,7 @@ class StrataShell:
         self.w_chip = plane_noise(seed + 3, 12, 8.0, 30.0)    # (unused since r3s: a sum of 12 plane waves reads as a woven hatch)
         self.fine_map = make_fine_relief(seed=seed + 977, k_max=fine_kmax)
         self.union = union
+        self.wide_grooves = union if wide_grooves is None else wide_grooves
         self.fine_amp = FINE_AMP if fine_amp is None else fine_amp
         self.lam_l = rng.uniform(0.045, 0.095, nb).astype(np.float32)        # lamination spacing per bed
 
@@ -235,9 +236,17 @@ class StrataShell:
             D = f_plane - f_host[band]
             gu = (0.025 + 0.09 * h3) * np.where(h3 > 0.86, 2.0, 1.0)
             gv = (0.02 + 0.07 * h4) * np.where(h4 > 0.9, 2.0, 1.0)
-            G = np.maximum.reduce([self.g_bed[i] * np.clip(1 - es / 0.022, 0, 1),
-                                   gu * np.clip(1 - eu / 0.028, 0, 1),
-                                   gv * np.clip(1 - ev / 0.024, 0, 1)])
+            if self.wide_grooves:
+                # r3t: a V no steeper than 3:1 and at least 4.5 cm wide each side, so marching cubes at 2.5 cm samples it (the 2.2-2.8 cm
+                # slots up to 20 cm deep fell between voxels and came out as stair-steps along every joint)
+                gb = self.g_bed[i]
+                G = np.maximum.reduce([gb * np.clip(1 - es / np.maximum(0.045, gb / 3), 0, 1),
+                                       gu * np.clip(1 - eu / np.maximum(0.045, gu / 3), 0, 1),
+                                       gv * np.clip(1 - ev / np.maximum(0.045, gv / 3), 0, 1)])
+            else:
+                G = np.maximum.reduce([self.g_bed[i] * np.clip(1 - es / 0.022, 0, 1),
+                                       gu * np.clip(1 - eu / 0.028, 0, 1),
+                                       gv * np.clip(1 - ev / 0.024, 0, 1)])
             avail = np.minimum.reduce([Q[:, 0] - GRID_LO[0], GRID_HI[0] - Q[:, 0], GRID_HI[1] - Q[:, 1], Q[:, 2] - GRID_LO[2], GRID_HI[2] - Q[:, 2]])
             raw_d = D if self.union else SURF_IN + D
             if self.union:  # grooves only near the surface, never as slots of air along box faces inside the rock

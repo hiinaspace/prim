@@ -113,12 +113,12 @@ def main():
     a = ap.parse_args()
     out = Path(a.out); out.mkdir(parents=True, exist_ok=True)
     (out / "CACHEDIR.TAG").write_text("Signature: 8a477f597d28d172789f06886806bc55\n")
-    cases = [("r3s field, 2.5 cm voxels, 1 Taubin pass (as built)", False, 0.025, 1),
-             ("r3s field, 1.25 cm voxels, 1 Taubin pass", False, 0.0125, 1),
-             ("r3t union field, 2.5 cm voxels, 1 Taubin pass", True, 0.025, 1),
-             ("r3t union field, 2.5 cm voxels, no Taubin", True, 0.025, 0)]
-    for k, (label, union, h, tb) in enumerate(cases):
-        V, F = mesh(b.StrataShell("b", union=union), h, tb, a.workers)
+    cases = [("r3s field, 2.5 cm voxels (as built)", False, False, 0.025, 1),
+             ("r3s field, 1.25 cm voxels", False, False, 0.0125, 1),
+             ("union field, narrow grooves, 2.5 cm voxels", True, False, 0.025, 1),
+             ("r3t: union field, wide grooves, 2.5 cm voxels", True, True, 0.025, 1)]
+    for k, (label, union, wide, h, tb) in enumerate(cases):
+        V, F = mesh(b.StrataShell("b", union=union, wide_grooves=wide), h, tb, a.workers)
         im = raster(V, F, f"{label}: {len(F)} tris")
         im.save(out / f"region-{k}.png")
         print(label, len(F), flush=True)
