@@ -746,6 +746,10 @@ func _update(n: Dictionary) -> void:
 				c.text = str(n["text"])
 				if n["id"] == "page.title":
 					c.add_theme_font_size_override("font_size", roundi(TITLE_FONT * ui_scale))
+				elif str(n["id"]).begins_with("person.") and str(n["id"]).ends_with(".name"):
+					# a person's name heads their row: as big as the row's controls
+					c.add_theme_font_size_override("font_size", roundi(CONTROL_FONT * ui_scale))
+					c.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
 				# However long the text, it keeps to its slot: whole lines that fit, then an
 				# ellipsis; the full text is on the tooltip.
 				c.max_lines_visible = maxi(1, int(c.size.y / maxf(float(c.get_line_height()), 1.0)))
@@ -894,7 +898,7 @@ func _update_slider(c: Control, n: Dictionary, on: bool) -> void:
 	var marks: Array = c.get_meta("marks", [])
 	while marks.size() < notches.size():
 		var m := ColorRect.new()
-		m.color = Color(1, 1, 1, 0.55)
+		m.color = Color(1, 1, 1, 0.9)
 		m.mouse_filter = Control.MOUSE_FILTER_IGNORE
 		m.name = "Mark%d" % marks.size()
 		c.add_child(m)
@@ -905,8 +909,9 @@ func _update_slider(c: Control, n: Dictionary, on: bool) -> void:
 		m.visible = i < notches.size()
 		if m.visible:
 			var mf := clampf((float(notches[i]) - bar.min_value) / (bar.max_value - bar.min_value), 0.0, 1.0)
-			m.position = Vector2(bar.position.x + mf * (bar.size.x - 2), bar.position.y)
-			m.size = Vector2(2, bar.size.y)
+			# taller than the bar and bright: on a 0-200 % slider "100 %" sits mid-bar, and the tick says that is normal
+			m.position = Vector2(bar.position.x + mf * (bar.size.x - _k(3)), bar.position.y - _k(4))
+			m.size = Vector2(_k(3), bar.size.y + _k(8))
 	dec.disabled = not on
 	inc.disabled = not on
 	c.set_meta("enabled", on)
@@ -930,7 +935,7 @@ func _update_meter(c: Control, n: Dictionary) -> void:
 	var marks: Array = c.get_meta("marks", [])
 	while marks.size() < notches.size():
 		var m := ColorRect.new()
-		m.color = Color(1, 1, 1, 0.55)
+		m.color = Color(1, 1, 1, 0.9)
 		m.mouse_filter = Control.MOUSE_FILTER_IGNORE
 		m.name = "Mark%d" % marks.size()
 		c.add_child(m)
