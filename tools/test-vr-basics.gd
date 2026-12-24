@@ -438,6 +438,7 @@ func _vr() -> void:
 	point_at(menu, "right", "quick.settings")
 	await frames()
 	check(not vr.hands["right"].hit, "the holding hand's ray is not on its own Quick Menu")
+	check(not vr.hands["right"].laser.visible, "and it draws no beam through the menu it holds")
 	var qpx := point_at(menu, "left", "quick.settings")
 	await frames()
 	check(vr.hands["left"].hit and vr.hands["left"].px.distance_to(qpx) < 1.5, "the other hand's laser is on the Settings tile")
