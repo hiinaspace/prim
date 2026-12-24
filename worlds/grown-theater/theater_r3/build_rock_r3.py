@@ -316,7 +316,10 @@ def main():
         po.blockAlign = True
         po.padding = 2
         po.resolution = a.res
-        vm, ind, uvs = xatlas.parametrize(V_lo, F_lo.astype(np.uint32), co, po)
+        atl = xatlas.Atlas()
+        atl.add_mesh(V_lo.astype(np.float32), F_lo.astype(np.uint32))
+        atl.generate(chart_options=co, pack_options=po)
+        vm, ind, uvs = atl[0]
         print(f"  xatlas ({time.time() - t0:.0f}s)", flush=True)
         pos, nrm, uv, idx = V_lo[vm].astype(np.float32), vn[vm].astype(np.float32), uvs.astype(np.float32), ind.astype(np.int32)
         tan = np.zeros((len(pos), 4), np.float32)
