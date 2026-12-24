@@ -221,6 +221,55 @@ def _bake_worker(args):
     return n.astype(np.float32), ao.astype(np.float32), curv.astype(np.float32), J, bi, hs, P1.astype(np.float32)
 
 
+def _xatlas_chunk(args):
+    V, F, res = args
+    po = xatlas.PackOptions()
+    po.padding = 3
+    po.resolution = res
+    atl = xatlas.Atlas()
+    atl.add_mesh(V, F)
+    atl.generate(pack_options=po)
+    return atl[0]
+
+
+def tiled_unwrap(V, F, res, workers, grid=4):
+    """xatlas packs thousands of small strata charts very slowly, so the mesh is cut into grid*grid spatially coherent groups of equal area
+    (Morton order of the triangle centroids), each unwrapped on its own in parallel into one tile of the atlas. Texel density stays uniform."""
+    tri = V[F]
+    c = tri.mean(1)
+    q = ((c - c.min(0)) / (np.ptp(c, 0).max() + 1e-6) * 1023).astype(np.uint64)
+    code = np.zeros(len(F), np.uint64)
+    for bit in range(10):
+        for ax in range(3):
+            code |= ((q[:, ax] >> np.uint64(bit)) & np.uint64(1)) << np.uint64(3 * bit + ax)
+    order = np.argsort(code)
+    ar = 0.5 * np.linalg.norm(np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]), axis=1)[order]
+    cum = np.cumsum(ar) / ar.sum()
+    n = grid * grid
+    grp = np.minimum((cum * n).astype(np.int64), n - 1)
+    tile = res // grid
+    jobs, maps = [], []
+    for k in range(n):
+        fk = F[order[grp == k]]
+        uvi, inv = np.unique(fk.ravel(), return_inverse=True)
+        jobs.append((V[uvi].astype(np.float32), inv.reshape(-1, 3).astype(np.uint32), tile))
+        maps.append(uvi)
+    with Pool(workers) as pool:
+        outs = pool.map(_xatlas_chunk, jobs)
+    vm_all, ind_all, uv_all, off = [], [], [], 0
+    m = 4.0 / res
+    for k, ((vm, ind, uv), uvi) in enumerate(zip(outs, maps)):
+        tx, ty = k % grid, k // grid
+        uv2 = np.empty_like(uv)
+        uv2[:, 0] = (tx + m * grid + uv[:, 0] * (1 - 2 * m * grid)) / grid
+        uv2[:, 1] = (ty + m * grid + uv[:, 1] * (1 - 2 * m * grid)) / grid
+        vm_all.append(uvi[vm])
+        ind_all.append(ind.astype(np.int64) + off)
+        uv_all.append(uv2)
+        off += len(vm)
+    return np.concatenate(vm_all), np.concatenate(ind_all), np.concatenate(uv_all).astype(np.float32)
+
+
 def wall_of(c, lo, hi):
     d = np.stack([c[:, 0] - lo[0], c[:, 2] - lo[2], hi[0] - c[:, 0], hi[2] - c[:, 2]], 1)
     w = np.argmin(d, 1)
@@ -309,17 +358,7 @@ def main():
         g.markup = {}
         stats["rock_tris"] = int(len(F_lo))
     else:
-        co = xatlas.ChartOptions()
-        co.max_iterations = 1
-        co.max_cost = a.chart_cost
-        po = xatlas.PackOptions()
-        po.blockAlign = True
-        po.padding = 2
-        po.resolution = a.res
-        atl = xatlas.Atlas()
-        atl.add_mesh(V_lo.astype(np.float32), F_lo.astype(np.uint32))
-        atl.generate(chart_options=co, pack_options=po)
-        vm, ind, uvs = atl[0]
+        vm, ind, uvs = tiled_unwrap(V_lo, F_lo, a.res, a.workers)
         print(f"  xatlas ({time.time() - t0:.0f}s)", flush=True)
         pos, nrm, uv, idx = V_lo[vm].astype(np.float32), vn[vm].astype(np.float32), uvs.astype(np.float32), ind.astype(np.int32)
         tan = np.zeros((len(pos), 4), np.float32)
