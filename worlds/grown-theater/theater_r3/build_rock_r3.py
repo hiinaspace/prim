@@ -97,12 +97,13 @@ class StrataShell:
         self.bounds = (np.concatenate([[0.0], np.cumsum(th)]) - 14.0).astype(np.float32)
         nb = len(th)
         self.th = th.astype(np.float32)
-        self.d_bed = np.clip(rng.normal(0.05, 0.075, nb), -0.08, 0.24).astype(np.float32)
-        self.d_bed[massive] = rng.uniform(-0.06, 0.02, size=massive.sum())  # massive beds stand proud
-        self.k_bed = (rng.uniform(-1, 1, nb) * 0.32).astype(np.float32)       # wedge: dD/da (sawtooth profile)
-        self.L = rng.uniform(1.4, 4.5, nb).astype(np.float32)
+        self.d_bed = np.clip(rng.normal(0.10, 0.11, nb), -0.06, 0.38).astype(np.float32)
+        self.d_bed[massive] = rng.uniform(-0.06, 0.04, size=massive.sum())  # massive beds stand proud
+        self.beta = rng.uniform(0.0, 0.75, nb).astype(np.float32)             # how far a bed's faces turn toward the bedding plane
+        self.btilt = rng.normal(size=(nb, 3)).astype(np.float32) * 0.10       # a bed-wide facet tilt
+        self.L = rng.uniform(1.1, 3.4, nb).astype(np.float32)
         self.Lph = rng.uniform(0, 5, nb).astype(np.float32)
-        self.M = rng.uniform(1.8, 5.0, nb).astype(np.float32)
+        self.M = rng.uniform(1.2, 3.2, nb).astype(np.float32)
         self.Mph = rng.uniform(0, 5, nb).astype(np.float32)
         self.g_bed = (rng.uniform(0.03, 0.10, nb) * np.where(rng.random(nb) < 0.18, 2.0, 1.0)).astype(np.float32)
         pal = np.array([[1.0, 1.0, 1.0], [0.95, 0.99, 1.05], [1.07, 1.02, 0.93], [0.92, 0.98, 0.93], [1.02, 0.98, 0.98]], np.float32)
@@ -112,7 +113,7 @@ class StrataShell:
         self.w_bed = plane_noise(seed + 1, 8, 0.12, 0.45)     # bed bending (m of s)
         self.w_edge = plane_noise(seed + 2, 10, 2.0, 6.0)     # ragged bed and joint edges
         self.w_chip = plane_noise(seed + 3, 12, 8.0, 30.0)    # bake-only chips
-        self.lam_k = (2 * np.pi / np.array([0.045, 0.071, 0.113], np.float32)).astype(np.float32)
+        self.lam_l = rng.uniform(0.045, 0.095, nb).astype(np.float32)        # lamination spacing per bed
 
     def relief_mask(self, P):
         x, y, z = P[:, 0], P[:, 1], P[:, 2]
@@ -147,21 +148,47 @@ class StrataShell:
             ev = np.minimum(pv - jv * self.M[i], (jv + 1) * self.M[i] - pv)
             es = np.minimum(a, t - a)
             h1 = _hash(i, ju, jv, 1).astype(np.float32)
-            h2 = _hash(i, ju, jv, 2).astype(np.float32)
             h3 = _hash(i, ju, 3).astype(np.float32)
             h4 = _hash(i, jv, 4).astype(np.float32)
-            D = self.d_bed[i] + (h1 - 0.45) * 0.13 + self.k_bed[i] * (a - 0.5 * t) + (h2 - 0.5) * 0.05 * ((pu - (ju + 0.5) * self.L[i]) / self.L[i])
+            # one plane per block (bed x joint box): fitted to the host wall at the block centre, turned toward the bedding plane by the
+            # bed's beta, tilted a little per bed and per block, and set back by the bed's recess. Planes, not the curved host, so the
+            # faces are flat facets and the steps between neighbours are risers.
+            key = (i.astype(np.int64) * 1000003 + (ju.astype(np.int64) + 5000) * 10007 + (jv.astype(np.int64) + 5000))
+            uk, inv = np.unique(key, return_inverse=True)
+            first = np.zeros(len(uk), np.int64)
+            first[inv] = np.arange(len(key))
+            ib, jub, jvb = i[first], ju[first], jv[first]
+            s_c = self.bounds[ib] + 0.5 * self.th[ib]
+            u_c = (jub + 0.5) * self.L[ib] - self.Lph[ib]
+            v_c = (jvb + 0.5) * self.M[ib] - self.Mph[ib]
+            C0 = (s_c[:, None] * self.n[None] + u_c[:, None] * self.u[None] + v_c[:, None] * self.v[None]).astype(np.float32)
+            hf = lambda X: -self.host_src.wall_ceil_sdf(X[:, 0], X[:, 1], X[:, 2])
+            f0 = hf(C0)
+            gr = np.stack([(hf(C0 + np.array(dd, np.float32)) - f0) / 0.05 for dd in ((0.05, 0, 0), (0, 0.05, 0), (0, 0, 0.05))], 1)
+            gn = gr / np.maximum(np.linalg.norm(gr, axis=1, keepdims=True), 1e-4)
+            Cs = C0 - np.clip(f0 / np.maximum(np.linalg.norm(gr, axis=1), 1e-3), -3.0, 3.0)[:, None] * gn
+            nb_t = self.n[None] - np.sum(self.n[None] * gn, 1, keepdims=True) * gn
+            nb_t *= np.sign(np.sum(self.n[None] * gn, 1, keepdims=True) + 1e-6)
+            hb = np.stack([_hash(ib, jub, jvb, 7 + k) for k in range(3)], 1).astype(np.float32) - 0.5
+            nf = gn + self.beta[ib, None] * nb_t + self.btilt[ib] + hb * 0.16
+            nf /= np.maximum(np.linalg.norm(nf, axis=1, keepdims=True), 1e-6)
+            Db = self.d_bed[ib] + (_hash(ib, jub, jvb, 1).astype(np.float32) - 0.45) * 0.10
+            f_plane = np.sum((Q - Cs[inv]) * nf[inv], 1) + Db[inv]
+            D = f_plane - f_host[band]
             gu = (0.025 + 0.09 * h3) * np.where(h3 > 0.86, 2.0, 1.0)
             gv = (0.02 + 0.07 * h4) * np.where(h4 > 0.9, 2.0, 1.0)
             G = np.maximum.reduce([self.g_bed[i] * np.clip(1 - es / 0.022, 0, 1),
                                    gu * np.clip(1 - eu / 0.028, 0, 1),
                                    gv * np.clip(1 - ev / 0.024, 0, 1)])
             avail = np.minimum.reduce([Q[:, 0] - GRID_LO[0], GRID_HI[0] - Q[:, 0], GRID_HI[1] - Q[:, 1], Q[:, 2] - GRID_LO[2], GRID_HI[2] - Q[:, 2]])
-            tot = np.minimum(SURF_IN + D + G, np.maximum(avail - 0.18, 0.0))
+            tot = np.minimum(np.clip(SURF_IN + D, -0.12, 0.75) + G, np.maximum(avail - 0.18, 0.0))
             fine_t = 0.0
             if fine:
-                lam = (np.sin(s[:, None] * self.lam_k[None] + self.lam_ph[i]) * np.array([0.0016, 0.0011, 0.0007], np.float32)).sum(1) * self.lam_amp[i]
-                fine_t = lam + 0.0018 * self.w_chip(Q)
+                # laminations: a small step every 4.5-9.5 cm (and a finer one) parallel to the bedding, so the beds read as layered close up
+                l1 = s / self.lam_l[i] + self.lam_ph[i, 0]
+                l2 = s / 0.023 + self.lam_ph[i, 1]
+                lam = (0.0026 * (l1 - np.floor(l1)) + 0.0009 * (l2 - np.floor(l2))) * self.lam_amp[i]
+                fine_t = lam + 0.0007 * self.w_chip(Q)
             f[band] = f_host[band] + rm[band] * (tot + fine_t)
             J[band] = G / np.maximum(0.06, 1e-3)
             bi_out[band] = i
@@ -410,7 +437,7 @@ def main():
             n1 = plane_noise(77, 9, 0.6, 1.8)(P1)
             n2 = plane_noise(78, 9, 2.5, 6.0)(P1)
             tread = smoothstep(0.35, 0.75, up) * (P1[:, 1] > 0.3) * (P1[:, 1] < 3.6)
-            raw = 2.4 * (0.62 - ao) + 0.55 * J + 0.30 * tread + 0.22 * n1 + 0.10 * n2 - 0.25 * smoothstep(0.55, 0.8, curv)
+            raw = 2.4 * (0.62 - ao) + 0.35 * J + 0.30 * tread + 0.35 * n1 + 0.10 * n2 - 0.25 * smoothstep(0.55, 0.8, curv)
             scr = (np.abs(P1[:, 0]) < 3.2) & (P1[:, 1] > 0.2) & (P1[:, 1] < 4.8) & (P1[:, 2] < -4.6)
             raw = np.where(scr | (P1[:, 1] < 0.12), raw - 5.0, raw)
             thr = np.percentile(raw, 100 * (1 - a.lichen))
