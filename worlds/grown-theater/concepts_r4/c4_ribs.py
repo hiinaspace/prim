@@ -1,6 +1,8 @@
 """c4 load-path ribs: a structural solver, not a stylist, places the ribs. The ceiling slabs hang as point loads, the floor line at the walls is the
 support, material may only grow in a shell close to the rock (never near the screen or over the seats), and topology optimisation (SIMP)
 keeps the little of it that carries weight. Vertex colour = main stress direction (rgb) and how hard the bone works there (a)."""
+import os
+
 import numpy as np
 from scipy import ndimage
 from scipy.spatial import cKDTree
@@ -33,6 +35,9 @@ def build(g, args):
     sel = np.random.default_rng(1).permutation(len(s["P"]))[:400000]
     P, N = s["P"][sel], s["N"][sel]
     tree = cKDTree(P)
+    if os.environ.get("C4_SOLUTION"):      # re-mesh a saved solve
+        q = np.load(os.environ["C4_SOLUTION"])
+        return finish(g, args, *[q[k] for k in ("el", "rho", "lo", "n", "dirv", "work")], tree, N, P)
     lo, hi = P.min(0) - 0.1, P.max(0) + 0.1
     lo[1] = 0.0
     n = np.ceil((hi - lo) / H).astype(int)
@@ -108,19 +113,27 @@ def build(g, args):
     T[:, 0, 1] = T[:, 1, 0] = sig[:, 3]; T[:, 1, 2] = T[:, 2, 1] = sig[:, 4]; T[:, 0, 2] = T[:, 2, 0] = sig[:, 5]
     w, V = np.linalg.eigh(T); k = np.argmax(np.abs(w), 1)
     dirv = V[np.arange(ne), :, k]; work = np.abs(w[np.arange(ne), k])
-    np.savez(args.out + "/c4_solution.npz", el=el, rho=rho, lo=lo, n=n, dirv=dirv, work=work)
-    return finish(g, args, el, rho, lo, n, dirv, work, tree, N)
+    np.savez(args.out + "/c4_solution.npz", h=H, el=el, rho=rho, lo=lo, n=n, dirv=dirv, work=work)
+    return finish(g, args, el, rho, lo, n, dirv, work, tree, N, P)
 
 
-def finish(g, args, el, rho, lo, n, dirv, work, tree, N):
+def finish(g, args, el, rho, lo, n, dirv, work, tree, N, P):
+    h = float((np.load(os.environ["C4_SOLUTION"])["h"] if "h" in np.load(os.environ["C4_SOLUTION"]) else 0.13) if os.environ.get("C4_SOLUTION") else H)
     import fast_simplification as fs
     import trimesh
     from skimage.measure import marching_cubes
     vol = np.zeros(n + 4); vol[tuple((el + 2).T)] = rho
+    # let the bone run on into the rock and the floor instead of ending in a rounded tip just short of them
+    solid = np.zeros(n + 4, bool); solid[tuple((el + 2).T)] = True
+    G = (np.argwhere(~solid) - 1.5) * h + lo; d, i = tree.query(G, workers=-1)
+    inside = np.zeros(n + 4, bool); inside[~solid] = (np.sum((G - P[i]) * N[i], 1) < 0) & (d < 0.6)
+    for _ in range(3):
+        grown = ndimage.maximum_filter(vol, 3); vol = np.where(inside, np.maximum(vol, grown * 0.97), vol)
+    vol[:, :2] = vol[:, 2:3]
     up = 4
     v = ndimage.zoom(vol, up, order=1); v = ndimage.gaussian_filter(v, 1.6)
-    V, Fc, _, _ = marching_cubes(v, 0.36, spacing=(H * (n[0] + 3) / (v.shape[0] - 1),) * 3)
-    V = V + lo - 1.5 * H
+    V, Fc, _, _ = marching_cubes(v, 0.36, spacing=(h * (n[0] + 3) / (v.shape[0] - 1),) * 3)
+    V = V + lo - 1.5 * h
     m = trimesh.Trimesh(V, Fc[:, ::-1], process=True)
     comps = m.split(only_watertight=False); m = trimesh.util.concatenate([c for c in comps if len(c.faces) > 1500])
     trimesh.smoothing.filter_taubin(m, 0.5, -0.52, 24)
@@ -130,7 +143,7 @@ def finish(g, args, el, rho, lo, n, dirv, work, tree, N):
         m.invert()
     vs = np.asarray(m.vertices, np.float32); vn = np.asarray(m.vertex_normals, np.float32)
     keep = vs[m.faces].min(1)[:, 1] > -0.4
-    _, j = cKDTree(el * H + lo + 0.5 * H).query(vs, k=6)
+    _, j = cKDTree(el * h + lo + 0.5 * h).query(vs, k=6)
     ref = dirv[j[:, 0]]; dd = dirv[j] * np.sign(np.sum(dirv[j] * ref[:, None], -1, keepdims=True)); dm = dd.mean(1); dm /= np.linalg.norm(dm, axis=1, keepdims=True) + 1e-9
     wk = work[j].mean(1); wk = np.clip(wk / np.percentile(wk, 97), 0, 1)
     dr, _ = tree.query(vs)

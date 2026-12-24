@@ -50,6 +50,6 @@ float lattice(vec3 p, float open) {
 						SPECULAR = 0.0;
 					}
 					ROUGHNESS = 0.8;
-					EMISSION += mix(vec3(0.75, 0.42, 0.20), vec3(0.30, 0.62, 0.58), smoothstep(0.2, 0.9, fd)) * c_glow * smoothstep(0.12, 0.85, fd) * smoothstep(0.0, 0.25, por);
+					EMISSION += mix(vec3(0.75, 0.42, 0.20), vec3(0.30, 0.62, 0.58), smoothstep(0.2, 0.9, fd)) * c_glow * smoothstep(0.35, 1.0, fd) * smoothstep(0.0, 0.35, por);
 				}
 			}

@@ -15,8 +15,8 @@ uniform float c_glow = 0.15;
 				float k = smoothstep(0.0, w * 1.5, cov);
 				vec3 col = b.rgb * b.rgb;
 				ALBEDO = mix(ALBEDO, col * 0.66 * mix(0.55, 1.0, smoothstep(0.0, 0.012, cov)), k);
-				ROUGHNESS = mix(ROUGHNESS, 0.36, k);
-				SPECULAR = mix(SPECULAR, 0.5, k);
+				ROUGHNESS = mix(ROUGHNESS, 0.62, k);
+				SPECULAR = mix(SPECULAR, 0.22, k);
 				EMISSION += mix(col, vec3(0.30, 0.52, 0.47), 0.55) * (0.35 + 0.65 * smoothstep(0.35, 0.8, b.r)) * smoothstep(0.0, 0.10, cov) * k * c_glow; // translucent stone lit from within: a soft fill, never an outline
 				n_w = normalize(mix(n_w, wn_geo, 0.55 * k));
 			}

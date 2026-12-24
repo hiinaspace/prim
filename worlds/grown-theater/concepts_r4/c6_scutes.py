@@ -93,7 +93,7 @@ def build(g, args):
     ptree = cKDTree(s["P"])
     for m, n in zip(fc, fc_n):
         n = n / np.linalg.norm(n); tri = g.pos[g.idx[m]]; c0 = np.average(tri.mean(1), 0, ar[m])
-        if screen_keepout(c0[None])[0] < 0.9 or c0[1] < 0.2: continue
+        if screen_keepout(c0[None])[0] < 0.9 or c0[1] < 0.2 or c0[2] < -4.0: continue
         g0 = wanted(c0[None])[0] + 0.45 * np.log(ar[m].sum() / 0.5)        # big faces first
         if g0 < 0.12: continue
         fill = rng.uniform(0.45, 0.95)
@@ -147,4 +147,4 @@ def build(g, args):
             C.append(np.tile([oc, rng.random(), old, 1], (len(X), 1)))
     F = np.concatenate(F); print("scutes", ntile, "tris", len(F))
     g.add_mesh("Scutes", np.concatenate(V), np.concatenate(NN), F, uv=np.concatenate(UV), col=np.concatenate(C))
-    return dict(use_lichen=False, c_glow=0.06)
+    return dict(use_lichen=False, c_glow=0.03)

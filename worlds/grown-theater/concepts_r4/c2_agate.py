@@ -68,4 +68,4 @@ def build(g, args):
     hi, lo = pack16(val / DMAX)
     t_v = g.texture(to_image(s, [hi, lo, np.clip((cov / 0.2 + 0.5) * 255, 0, 255).astype(np.uint8)]))
     t_b = g.texture(np.repeat((np.clip(bands()[None], 0, 1) * 255).astype(np.uint8), 4, 0))
-    return dict(use_lichen=False, c_front={"tex": t_v, "mips": False}, c_bands={"tex": t_b}, c_glow=0.036)
+    return dict(use_lichen=False, c_front={"tex": t_v, "mips": False}, c_bands={"tex": t_b}, c_glow=0.028)
