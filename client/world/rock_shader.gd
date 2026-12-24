@@ -33,6 +33,17 @@ uniform float ao_strength : hint_range(0.0, 1.0) = 0.92;
 uniform float ao_light_affect : hint_range(0.0, 1.0) = 0.84;
 uniform float edge_sheen : hint_range(0.0, 0.5) = 0.10;
 uniform float baked_light_strength : hint_range(0.0, 3.0) = 1.0;
+// Lichen layer (`lichen_mask` markup): a crust that grows on the rock surface itself, in the same pass. tex_lichen_mask (UV1) R = growth,
+// baked from crevice AO and curvature; tex_lichen (rgb albedo, a = crust height) and tex_lichen_emis tile in triplanar world space
+// (`lichen_tile` metres per repeat). Patch edges follow the crust's own areolae: coverage = growth pushed up or down by the crust height.
+uniform bool use_lichen = false;
+uniform sampler2D tex_lichen_mask : hint_default_black, filter_linear_mipmap, repeat_disable;
+uniform sampler2D tex_lichen : source_color, filter_linear_mipmap_anisotropic, repeat_enable;
+uniform sampler2D tex_lichen_emis : source_color, hint_default_black, filter_linear_mipmap_anisotropic, repeat_enable;
+uniform float lichen_tile : hint_range(0.05, 4.0) = 1.0;
+uniform float lichen_glow : hint_range(0.0, 4.0) = 1.0;
+uniform float lichen_bump : hint_range(0.0, 0.004) = 0.0008; // crust height range in metres, for the bump
+uniform float lichen_edge_mix : hint_range(0.0, 1.5) = 0.6;   // how far the crust height moves the patch edge
 uniform int debug_view = 0; // 0=Full Hybrid, 1=Macro Bake Only, 2=Raw Low-Poly Clay, 3=AO+Curvature, 4=World Normals
 
 varying vec3 v_world_pos;
@@ -135,6 +146,16 @@ vec3 micro_tex_perturb(vec3 wp, vec3 n) {
 	return w.x * vec3(0.0, tx.y, tx.x) + w.y * vec3(ty.x, 0.0, ty.y) + w.z * vec3(tz.x, tz.y, 0.0);
 }
 
+// Triplanar lichen sample at world position wp, normal n: rgba = albedo + height, returns emission in emis.
+vec4 lichen_sample(vec3 wp, vec3 n, out vec3 emis) {
+	vec3 w = pow(abs(n), vec3(4.0));
+	w /= (w.x + w.y + w.z);
+	float s = 1.0 / lichen_tile;
+	vec2 ux = wp.zy * s, uy = wp.xz * s + 0.37, uz = wp.xy * s + 0.71;
+	emis = w.x * texture(tex_lichen_emis, ux).rgb + w.y * texture(tex_lichen_emis, uy).rgb + w.z * texture(tex_lichen_emis, uz).rgb;
+	return w.x * texture(tex_lichen, ux) + w.y * texture(tex_lichen, uy) + w.z * texture(tex_lichen, uz);
+}
+
 void vertex() {
 	v_world_pos = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
 	v_world_nrm = normalize(MODEL_NORMAL_MATRIX * NORMAL);
@@ -193,6 +214,32 @@ void fragment() {
 			AO = ao;
 			AO_LIGHT_AFFECT = ao_light_affect;
 			EMISSION = baked_emis;
+			if (use_lichen && debug_view == 0) {
+				float g = texture(tex_lichen_mask, UV).r;
+				if (g > 0.003) {
+					vec3 l_emis;
+					vec4 l = lichen_sample(v_world_pos, wn_geo, l_emis);
+					float px = length(fwidth(v_world_pos));
+					// far away the areolae are below a pixel: the edge falls back to the growth mask alone
+					float detail = 1.0 - smoothstep(0.004, 0.02, px);
+					float t = g * 1.2 - 0.2 + (l.a - 0.55) * lichen_edge_mix * mix(0.35, 1.0, detail);
+					float cov = smoothstep(0.0, 0.07, t);
+					if (cov > 0.001) {
+						// bump from the crust height (surface-gradient form, screen-space derivatives), faded out where it would alias
+						vec3 dpx = dFdx(v_world_pos), dpy = dFdy(v_world_pos);
+						float dhx = dFdx(l.a), dhy = dFdy(l.a);
+						vec3 r1 = cross(dpy, n_w), r2 = cross(n_w, dpx);
+						float det = dot(dpx, r1);
+						vec3 sg = sign(det) * (dhx * r1 + dhy * r2) / max(abs(det), 1e-9);
+						vec3 n_l = normalize(n_w - sg * lichen_bump * detail);
+						n_w = normalize(mix(n_w, n_l, cov));
+						ALBEDO = mix(ALBEDO, l.rgb, cov);
+						ROUGHNESS = mix(ROUGHNESS, 0.93, cov);
+						SPECULAR = mix(SPECULAR, 0.18, cov);
+						EMISSION += l_emis * (cov * lichen_glow);
+					}
+				}
+			}
 			NORMAL = normalize((VIEW_MATRIX * vec4(n_w, 0.0)).xyz);
 		}
 	} else {
@@ -329,6 +376,25 @@ static func from_standard_material(std: BaseMaterial3D, cfg: Dictionary, mipped_
 			sm.set_shader_parameter("use_micro_tex", true)
 			sm.set_shader_parameter("micro_tile", float(cfg.get("micro_tile", 0.5)))
 			sm.set_shader_parameter("micro_tile_strength", float(cfg.get("micro_tile_strength", 0.55)))
+	# `lichen_mask` / `lichen_tex` / `lichen_emis`: glTF texture indices for the in-pass lichen layer (UV1 growth mask, triplanar crust tile)
+	var li := int(cfg.get("lichen_mask", -1))
+	var lt := int(cfg.get("lichen_tex", -1))
+	var le := int(cfg.get("lichen_emis", -1))
+	if li >= 0 and li < textures.size() and lt >= 0 and lt < textures.size():
+		var t_lm := mipped_cb.call(textures[li], false) as Texture2D
+		var t_lt := mipped_cb.call(textures[lt], false) as Texture2D
+		if t_lm != null and t_lt != null:
+			sm.set_shader_parameter("tex_lichen_mask", t_lm)
+			sm.set_shader_parameter("tex_lichen", t_lt)
+			if le >= 0 and le < textures.size():
+				var t_le := mipped_cb.call(textures[le], false) as Texture2D
+				if t_le != null:
+					sm.set_shader_parameter("tex_lichen_emis", t_le)
+			sm.set_shader_parameter("use_lichen", true)
+			sm.set_shader_parameter("lichen_tile", float(cfg.get("lichen_tile", 1.0)))
+			sm.set_shader_parameter("lichen_glow", float(cfg.get("lichen_glow", 1.0)))
+			sm.set_shader_parameter("lichen_bump", float(cfg.get("lichen_bump", 0.0008)))
+			sm.set_shader_parameter("lichen_edge_mix", float(cfg.get("lichen_edge_mix", 0.6)))
 	sm.set_shader_parameter("albedo_tint", std.albedo_color)
 	sm.set_shader_parameter("use_object_space_normal", is_obj_space)
 	sm.set_shader_parameter("macro_normal_scale", float(cfg.get("macro_normal_scale", std.normal_scale if std.normal_enabled else 1.0)))
