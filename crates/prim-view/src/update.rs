@@ -164,6 +164,7 @@ fn activate(ui: &mut UiState, r: &Reports, id: &str, out: &mut Vec<Intent>) {
         "fit.mirror" => out.push(Intent::FitMirror { on: !r.fit.as_ref().is_some_and(|f| f.mirror) }),
         "fit.overlay" => out.push(Intent::FitOverlay { on: !r.fit.as_ref().is_some_and(|f| f.overlay) }),
         "fit.probe" => out.push(Intent::FitProbe { on: !r.fit.as_ref().is_some_and(|f| f.probe_next) }),
+        "fit.handview" => out.push(Intent::FitHandView { on: !r.fit.as_ref().is_some_and(|f| f.hand_view) }),
         "fit.link" => out.push(Intent::FitLink { on: !r.fit.as_ref().is_some_and(|f| f.link) }),
         "fit.reset" => out.push(Intent::FitReset),
         // Measure now is one deliberate press, not a drag: it applies at once, and drops a pending slider value it replaces.

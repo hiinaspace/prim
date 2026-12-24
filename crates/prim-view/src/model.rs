@@ -237,6 +237,10 @@ pub struct FitInfo {
     /// The world scale now applied (avatar eye height over the standing height; 1 on the desktop) and the arm scale (1 = none).
     pub world_scale: f64,
     pub arm_scale: f64,
+    /// The hand-data view (client/avatar/hand_view.gd: the runtime's hand joints drawn over the avatar's hand) is on, and
+    /// its one line for the page (where each hand's joints come from).
+    pub hand_view: bool,
+    pub hand_view_text: String,
 }
 
 /// The range the Fit page's offset controls offer.
@@ -560,6 +564,8 @@ pub enum Intent {
     FitSource { source: String },
     /// The hand-data probe at the next start, on or off.
     FitProbe { on: bool },
+    /// The hand-data view (the runtime's hand joints over the avatar's hand), on or off.
+    FitHandView { on: bool },
     /// Which hand the offset controls edit.
     FitEditSide { side: String },
     /// Edit both hands at once (mirrored), or each on its own.

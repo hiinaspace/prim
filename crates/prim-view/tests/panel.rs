@@ -594,6 +594,31 @@ fn the_fit_page_has_two_pages_in_fixed_slots_and_reads_the_probe() {
 }
 
 #[test]
+fn the_fit_tools_page_has_the_hand_data_view_switch() {
+    let mut r = in_room(1);
+    r.fit = Some(fit_info());
+    let a = tree(&r, &at_tab(Tab::Fit, 1));
+    assert_eq!(prim_view::dump::text_of(a.find("fit.handview").unwrap()), "Hand data view: off");
+    assert_eq!(a.find("fit.handview.state").unwrap().text, "Hand data view off (F4, or both sticks held)");
+    assert!(a.find("fit.handview").unwrap().enabled, "needs no controller");
+    let ask = |id: &str, r: &Reports| update(at_tab(Tab::Fit, 1), r, Event::Activate { id: id.into() }).1;
+    assert_eq!(ask("fit.handview", &r), vec![Intent::FitHandView { on: true }]);
+    let mut f = fit_info();
+    f.hand_view = true;
+    f.hand_view_text = "L: controller (emulated), 26 joints   R: no hand tracker (hand probe off at start)".into();
+    r.fit = Some(f);
+    assert_eq!(ask("fit.handview", &r), vec![Intent::FitHandView { on: false }]);
+    let b = tree(&r, &at_tab(Tab::Fit, 1));
+    assert_eq!(b.find("fit.handview.state").unwrap().text, "L: controller (emulated), 26 joints   R: no hand tracker (hand probe off at start)");
+    assert_eq!(node(&b, "voice.page").children.len(), ROWS);
+    for id in ["fit.mirror", "fit.probe", "fit.handview", "fit.handview.state"] {
+        assert_eq!(a.find(id).unwrap().rect, b.find(id).unwrap().rect, "{id} moved");
+    }
+    // the intent is what the client's voice_panel.gd reads: {"t": "fit_hand_view", "on": ...}
+    assert_eq!(serde_json::to_value(Intent::FitHandView { on: true }).unwrap(), serde_json::json!({"t": "fit_hand_view", "on": true}));
+}
+
+#[test]
 fn the_worlds_page_lists_worlds_and_picking_one_asks_for_it() {
     let mut r = in_room(1);
     // no world list on this client: no tab, and a stale "worlds" tab falls back to the room page

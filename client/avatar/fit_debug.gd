@@ -31,6 +31,7 @@ extends Node
 const Body := preload("res://avatar/body.gd")
 const TestHook := preload("res://avatar/test_hook.gd")
 const WristFit := preload("res://avatar/wrist_fit.gd")
+const HandView := preload("res://avatar/hand_view.gd")
 
 const FIT_MIRROR := 1 << 16 # the mirror quad: drawn by the main camera, not by the mirror's own
 const OVERLAY_LAYERS := Body.LOCAL_FIRST | Body.LOCAL_THIRD
@@ -65,6 +66,7 @@ var probe_forced := false # test hook: poll the hand trackers although the exten
 var mirror_root: Node3D # the MirrorPlanar node; null until the mirror is first switched on
 var mirror_scale := 1.0 # the mirror's resolution scale, 0.5 to 1.0
 var overlay_root: Node3D
+var hand_view # hand_view.gd: the hand-data view (what the runtime reports per joint, over the avatar's hand)
 var _pose_nodes := {} # side -> pose -> XRController3D
 var _triads := {} # key -> Node3D
 var _axis_mats: Array[StandardMaterial3D] = []
@@ -102,6 +104,9 @@ func setup(r, lb) -> void:
 	wrist.watch() # profiles bound later, controllers coming and going
 	local_body.wrist_fit = wrist
 	local_body.fit_changed.connect(_on_fit_changed)
+	hand_view = HandView.new()
+	add_child(hand_view)
+	hand_view.setup(rig, local_body, debug_gate)
 	_on_wrist_source()
 	_wake()
 
@@ -244,6 +249,12 @@ func set_overlay(on: bool) -> void:
 	_wake()
 
 
+## The hand-data view (avatar/hand_view.gd), on or off. Also F4 on the desktop and both thumbsticks held down.
+func set_hand_view(on: bool) -> void:
+	if hand_view != null:
+		hand_view.set_on(on)
+
+
 func set_mirror(on: bool) -> void:
 	if on == mirror_on:
 		return
@@ -338,7 +349,8 @@ func _wake() -> void:
 ## Per hand: whether a pose arrives, the wrist target (driving pose plus today's wrist offset), the solved
 ## hand bone, and the distance and angle between them; the eye point against the tracked head.
 func report() -> Dictionary:
-	var out := {"source": source, "mirror": mirror_on, "overlay": overlay_on, "probe_next": probe_next(), "probe_now": probe_active(), "hands": {}}
+	var out := {"source": source, "mirror": mirror_on, "overlay": overlay_on, "probe_next": probe_next(), "probe_now": probe_active(), "hands": {},
+		"hand_view": hand_view != null and hand_view.on}
 	var body = local_body.body if local_body != null else null
 	for side in ["left", "right"]:
 		var h := {"tracked": false, "pos_cm": 0.0, "rot_deg": 0.0, "probe": _probe_text.get(side, "")}
@@ -395,6 +407,7 @@ func info() -> Dictionary:
 			if not h["tracked"] and (h["poses_present"] as Dictionary).values().has(true):
 				st = "No %s pose from the %s controller here (another pose arrives). Pick another source." % [source, side]
 	return {"mirror": mirror_on, "overlay": overlay_on, "source": source, "probe_next": r["probe_next"], "probe_now": r["probe_now"],
+		"hand_view": r["hand_view"], "hand_view_text": hand_view.summary() if hand_view != null else "",
 		"left": hands["left"], "right": hands["right"], "eye_tracked_m": eye["tracked_m"], "eye_avatar_m": eye["avatar_m"], "status": st,
 		"edit_side": wrist.edit_side, "link": wrist.link, "profile": wrist.profile_name(wrist.edit_side), "bound": wrist.is_bound(wrist.edit_side),
 		"roll_deg": u["roll"], "along_cm": u["along"], "across_cm": u["across"], "out_cm": u["out"],
