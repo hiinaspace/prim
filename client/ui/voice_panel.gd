@@ -414,6 +414,9 @@ func _exec(i: Dictionary) -> void:
 		"fit_probe":
 			if fit != null:
 				fit.set_probe_next(bool(i["on"]))
+		"fit_hand_view":
+			if fit != null:
+				fit.set_hand_view(bool(i["on"]))
 		"avatar_select":
 			if avatars != null:
 				avatars.select_avatar(str(i["id"]))

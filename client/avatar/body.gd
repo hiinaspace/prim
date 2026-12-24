@@ -33,6 +33,9 @@ const REMOTE := 1 << 19
 ## Menus, the keyboard, lasers, dots, HUD and status text: drawn by the player's own cameras, never in a mirror.
 const NO_MIRROR := 1 << 15
 const CURL_GAIN := 1.2 # radians of bend per unit curl, each joint of a finger
+## The thumb's per joint (metacarpal, proximal, distal): a thumb resting on a button (curl 0.7, local_body.gd) bends
+## about 20, 36 and 29 degrees toward the index finger's middle joint.
+const THUMB_GAIN := [0.5, 0.9, 0.7]
 ## Alicia's head-to-view offset (from the old client, Mainspring-style approximation), before scaling.
 const VIEW_OFFSET := Vector3(0, 0.023, -0.015)
 const FINGER_NAMES := ["Thumb", "Index", "Middle", "Ring", "Little"]
@@ -42,14 +45,58 @@ const FINGER_JOINTS := [["Metacarpal", "Proximal", "Distal"], ["Proximal", "Inte
 enum Mode { IK, SNAPSHOT }
 
 class FingerMod extends SkeletonModifier3D:
-	## Curl each finger: rest rotation, then a bend about the bone's own X axis per joint. The thumb's bones are
-	## oriented differently (found by scanning the axes against the thumb-to-index distance): its bend is about
-	## local Y, mirrored between hands.
+	## Curl each finger: rest rotation, then a bend per joint. The fingers bend about the bone's own X axis (every
+	## humanoid bone has the profile's rest orientation, rig_normalize.gd, godot-vrm's for Alicia: +Y along the bone, the
+	## fingers bend about +X toward the palm, +Z).
+	## The thumb bends about an axis worked out from the rig itself (`prepare`): perpendicular to each thumb bone's own
+	## direction at rest, turning it toward the palm side of the index finger's middle joint, the way a thumb resting on a
+	## face button flexes. A bend with no twist about the bone's length, whatever the rig's thumb geometry; Monado's
+	## controller hand simulation bends its thumb without twist too. The thumb used to bend about its local Y, the
+	## bone's own length: a twist, so a thumb on a button turned its nail toward the palm (S, Steam Frame, 2026-12-24;
+	## client/avatar/hand_test.gd measures it; PRIM_FAULT=thumb-twist keeps the old bend for that oracle).
 	var curls := PackedFloat32Array([0, 0, 0, 0, 0, 0, 0, 0, 0, 0]) # left thumb..little, right thumb..little
 	var bones: Array = [] # [hand 0/1][finger 0..4] -> PackedInt32Array of 3 bone indices
 	var gain := 1.2
+	var thumb_gain: Array = THUMB_GAIN
+	var thumb_axes: Array = [[Vector3.RIGHT, Vector3.RIGHT, Vector3.RIGHT], [Vector3.RIGHT, Vector3.RIGHT, Vector3.RIGHT]] # [hand][joint], bone-local
 	var mirror_fault := false # oracle fault: left and right curls swapped
 	var flip_fault := false # oracle fault (PRIM_FAULT=curl-flip): fingers bend backwards
+	var twist_fault := false # oracle fault (PRIM_FAULT=thumb-twist): the old thumb, a twist about its own length
+
+	## Work out each thumb bone's bend axis from the rest pose (call once the bones are assigned).
+	func prepare(sk: Skeleton3D) -> void:
+		for h in 2:
+			var th: PackedInt32Array = bones[h][0]
+			var idx: PackedInt32Array = bones[h][1]
+			if idx.size() < 2 or idx[0] < 0 or idx[1] < 0:
+				continue
+			var ip := sk.get_bone_global_rest(idx[0]) # index proximal
+			var pip := sk.get_bone_global_rest(idx[1]).origin # index middle joint
+			var palm := (ip.basis.orthonormalized() * Vector3.BACK).normalized() # the side a finger curls toward
+			var target := pip + palm * ip.origin.distance_to(pip) * 0.35
+			for j in th.size():
+				var b := th[j]
+				if b < 0:
+					continue
+				var g := sk.get_bone_global_rest(b)
+				var d := Vector3.ZERO
+				if j + 1 < th.size() and th[j + 1] >= 0:
+					d = sk.get_bone_global_rest(th[j + 1]).origin - g.origin
+				elif j > 0 and th[j - 1] >= 0:
+					d = g.origin - sk.get_bone_global_rest(th[j - 1]).origin
+				var axis := d.cross(target - g.origin)
+				if d.length_squared() < 1e-12 or axis.length_squared() < 1e-12:
+					continue
+				thumb_axes[h][j] = (g.basis.orthonormalized().inverse() * axis.normalized()).normalized()
+
+	## The rotation one joint gets for curl `c`, in the bone's own frame (after its rest rotation).
+	func bend(h: int, f: int, j: int, c: float) -> Quaternion:
+		var s := -1.0 if flip_fault else 1.0
+		if f != 0:
+			return Quaternion(Vector3.RIGHT, c * gain * s)
+		if twist_fault:
+			return Quaternion(Vector3.UP, c * gain * (1.0 if h == 0 else -1.0) * s)
+		return Quaternion(thumb_axes[h][j] as Vector3, c * float(thumb_gain[j]) * s)
 
 	func _process_modification_with_delta(_delta: float) -> void:
 		var sk := get_skeleton()
@@ -58,11 +105,13 @@ class FingerMod extends SkeletonModifier3D:
 		for h in 2:
 			for f in 5:
 				var c: float = curls[(1 - h if mirror_fault else h) * 5 + f]
-				for b in (bones[h][f] as PackedInt32Array):
+				var ids: PackedInt32Array = bones[h][f]
+				for j in ids.size():
+					var b := ids[j]
 					if b < 0:
 						continue
 					var rest := sk.get_bone_rest(b).basis.get_rotation_quaternion()
-					sk.set_bone_pose_rotation(b, rest * Quaternion(Vector3.UP if f == 0 else Vector3.RIGHT, c * gain * ((1.0 if h == 0 else -1.0) if f == 0 else 1.0) * (-1.0 if flip_fault else 1.0)))
+					sk.set_bone_pose_rotation(b, rest * bend(h, f, j, c))
 
 var model: Node3D
 var skeleton: Skeleton3D
@@ -238,6 +287,7 @@ func _build_ik(head_rest: Transform3D) -> void:
 	finger_mod = FingerMod.new()
 	finger_mod.gain = CURL_GAIN
 	finger_mod.flip_fault = TestHook.get_hook("PRIM_FAULT") == "curl-flip"
+	finger_mod.twist_fault = TestHook.get_hook("PRIM_FAULT") == "thumb-twist"
 	for h in 2:
 		var per_hand := []
 		for f in 5:
@@ -246,6 +296,7 @@ func _build_ik(head_rest: Transform3D) -> void:
 				ids.append(_bone(("Left" if h == 0 else "Right") + FINGER_NAMES[f] + j))
 			per_hand.append(ids)
 		finger_mod.bones.append(per_hand)
+	finger_mod.prepare(skeleton)
 	skeleton.add_child(finger_mod)
 	placement = Placement.new()
 	placement.armature_skeleton_path = NodePath("..")
@@ -492,7 +543,8 @@ func shown_curl(hand: int, finger: int) -> float:
 		return 0.0
 	var rest := skeleton.get_bone_rest(b).basis.get_rotation_quaternion()
 	var cur := _lpose(b).basis.get_rotation_quaternion()
-	return (rest.inverse() * cur).get_angle() / CURL_GAIN
+	var g: float = CURL_GAIN if finger != 0 or (finger_mod != null and finger_mod.twist_fault) else float(THUMB_GAIN[1])
+	return (rest.inverse() * cur).get_angle() / g
 
 
 ## The head position this body shows (the Head bone), room frame.

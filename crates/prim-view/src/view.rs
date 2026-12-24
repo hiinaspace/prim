@@ -593,6 +593,9 @@ fn fit_rows(r: &Reports, ui: &UiState, page: usize) -> Vec<Node> {
             "Hand-data probe off".to_string()
         };
         rows.push(row(4, vec![(on_off("fit.probe", "Hand probe (next start)", f.probe_next, Tone::Info), 1), (label_node("fit.probe.state", &probe_text, if f.probe_now { Tone::Info } else { Tone::Normal }), 1)]));
+        // The hand-data view: the runtime's joints (with the probe on at start) over the avatar's hand, labelled per hand.
+        let hv_text = if f.hand_view_text.is_empty() { "Hand data view off (F4, or both sticks held)".to_string() } else { f.hand_view_text.clone() };
+        rows.push(row(5, vec![(on_off("fit.handview", "Hand data view", f.hand_view, Tone::Live), 1), (label_node("fit.handview.state", &hv_text, Tone::Normal), 1)]));
         return rows;
     }
     // Page 2, wrist offsets: which hand, linked or not, the roll and the three nudges (one full-width row each, so no
