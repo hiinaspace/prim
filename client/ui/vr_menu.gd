@@ -3,16 +3,18 @@ extends Node3D
 ## SubViewport and shown on a quad in the room, with a laser pointer from either hand. It also owns
 ## the two controller buttons that are about the menu and the microphone.
 ##
-## Buttons (left controller): releasing B/Y toggles the menu; releasing A/X toggles the microphone,
-## unless that hand's laser is on the menu (then the press is the menu's business and the
-## microphone is left alone).
-##
-## Where it sits: when it opens it appears 0.6 m ahead of the head, facing the head, no more than 30
-## degrees above or below the head's own height, then stays where it is in the play space (it is a
-## child of the XR origin, so a turn or a walk with the sticks takes it along but a head movement
-## does not). If the head ends up further than 1.5 m away (walked away for real), it comes back
-## to the head. 0.75 x 0.51 m. The numbers follow what Basis's headset menu is known to use; the
-## code is ours.
+## Two menus, as in VRChat and ChilloutVR (the tree says which is showing, `panel.mode`):
+## - The Quick Menu: releasing B/Y on either controller opens it on THAT hand, 6 cm above it and turned
+##   to face the head; it goes where the hand goes, and the other hand's laser presses its tiles (the
+##   holding hand's own ray is ignored on it). 0.36 m wide (0.6 mm per unit: a tile is 78 mm tall, about
+##   10 degrees at a forearm's 0.45 m). B/Y again (either hand) closes it.
+## - The Main Menu (a Quick tile that names a page opens it): 0.65 m ahead of the head, facing the head,
+##   no more than 30 degrees above or below the head's own height, then it stays where it is in the play
+##   space (it is a child of the XR origin, so a turn or a walk with the sticks takes it along but a head
+##   movement does not). If the head ends up further than 1.5 m away (walked away for real), it comes
+##   back to the head. 0.9 x 0.63 m: a 40-unit row is 43 mm, 3.8 degrees.
+## Releasing A/X on the left controller toggles the microphone, unless that hand's laser is on the menu
+## (then the press is the menu's business and the microphone is left alone).
 ##
 ## Pointer: a ray from each hand's aim pose, drawn as a thin line, with a dot where it meets the
 ## menu. The trigger is the click: pressed at 0.5, released at 0.4. It becomes mouse motion and the
@@ -33,10 +35,15 @@ extends Node3D
 ## text to the panel (`commit_field`), Cancel, closing the menu, or the field's page going away
 ## drops the edit.
 
-const DIST := 0.6 # metres ahead of the head when it opens
+const DIST := 0.65 # metres ahead of the head when the Main Menu opens
+const QUICK_DIST := 0.5 # the Quick Menu with no hand to hold it (first run): this far ahead of the head
+const QUICK_WIDTH_M := 0.36 # the Quick Menu's width (600 units: 0.6 mm per unit)
+const QUICK_ABOVE := 0.06 # metres between the holding hand and the Quick Menu's lower edge
 const MAX_PITCH := deg_to_rad(30.0) # how far above or below the head's height it may open
 const RESUMMON := 1.5 # metres of head distance after which it comes back
-const WIDTH_M := 0.75
+const WIDTH_M := 0.9 # the Main Menu's width (830 units: 1.08 mm per unit)
+const DOT_R := 0.011 # the pointer dot's radius (was 7 mm)
+const LASER_W := 0.005 # the beam's thickness (was 4 mm)
 const PX_PER_UNIT := 2.0 # texture pixels per logical unit of the panel (about 2140 px per metre)
 const PRESS := 0.5
 const RELEASE := 0.4
@@ -100,6 +107,9 @@ var kb_target = null # the panel host whose field the keyboard is editing (null:
 var _hovering := false
 var _hover_surf: Surf
 var summons := 0 # how many times it has been placed (tests)
+## The hand holding the Quick Menu ("left" or "right"; "" with the Quick Menu ahead of the head). Set before it opens.
+var quick_side := ""
+var _mode := "" # the panel's mode the quad was last sized for
 var _k := 1.0 # the world scale of the tracked space now (the origin's): the menu, keyboard and laser are drawn k times as big and as far, so they look the same to the person whatever the avatar's size
 ## The Avatars page's turntable: a second quad beside the menu quad (a child of it, so it goes where the menu goes). Plain
 ## geometry in the room like the menu, not a composition layer; it takes no pointer.
@@ -115,7 +125,7 @@ func setup(r, p, owner_menu) -> void:
 	name = "VrMenu"
 	var logical: Vector2 = panel.logical_size
 	if logical.x <= 0.0:
-		logical = Vector2(830, 564)
+		logical = Vector2(830, 580)
 	viewport = SubViewport.new()
 	viewport.name = "MenuViewport"
 	viewport.size = Vector2i(roundi(logical.x * PX_PER_UNIT), roundi(logical.y * PX_PER_UNIT))
@@ -129,7 +139,7 @@ func setup(r, p, owner_menu) -> void:
 	viewport.add_child(panel)
 	panel.set_ui_scale(PX_PER_UNIT)
 	var q := QuadMesh.new()
-	q.size = Vector2(WIDTH_M, WIDTH_M * logical.y / logical.x)
+	q.size = _quad_size(logical, str(panel.get("mode")))
 	quad = MeshInstance3D.new()
 	quad.name = "MenuQuad"
 	quad.mesh = q
@@ -163,11 +173,11 @@ func setup(r, p, owner_menu) -> void:
 		var h: Hand = hands[side]
 		h.side = side
 		h.laser = _glow_mesh(BoxMesh.new(), Color(0.55, 0.8, 1.0, 0.85))
-		(h.laser.mesh as BoxMesh).size = Vector3(0.004, 0.004, 1.0)
+		(h.laser.mesh as BoxMesh).size = Vector3(LASER_W, LASER_W, 1.0)
 		h.laser.name = "Laser_" + side
 		h.dot = _glow_mesh(SphereMesh.new(), Color(1, 1, 1, 0.95))
-		(h.dot.mesh as SphereMesh).radius = 0.007
-		(h.dot.mesh as SphereMesh).height = 0.014
+		(h.dot.mesh as SphereMesh).radius = DOT_R
+		(h.dot.mesh as SphereMesh).height = DOT_R * 2.0
 		h.dot.name = "Dot_" + side
 		add_child(h.laser)
 		add_child(h.dot)
@@ -229,6 +239,7 @@ func set_open(on: bool) -> void:
 	quad.visible = on
 	viewport.render_target_update_mode = SubViewport.UPDATE_ALWAYS if on else SubViewport.UPDATE_DISABLED
 	if on:
+		_sync_size(false)
 		summon()
 	else:
 		if owner_side != "":
@@ -265,9 +276,9 @@ func _follow_scale() -> void:
 	kb.quad.scale = Vector3.ONE * k
 	for side in hands:
 		var h: Hand = hands[side]
-		(h.laser.mesh as BoxMesh).size = Vector3(0.004 * k, 0.004 * k, 1.0)
-		(h.dot.mesh as SphereMesh).radius = 0.007 * k
-		(h.dot.mesh as SphereMesh).height = 0.014 * k
+		(h.laser.mesh as BoxMesh).size = Vector3(LASER_W * k, LASER_W * k, 1.0)
+		(h.dot.mesh as SphereMesh).radius = DOT_R * k
+		(h.dot.mesh as SphereMesh).height = DOT_R * 2.0 * k
 	if open:
 		summon()
 
@@ -276,9 +287,67 @@ func toggle() -> void:
 	menu_owner.set_open(not open)
 
 
-## Put the menu 0.6 m ahead of the head (in the play space's own coordinates), facing it, at most
-## 30 degrees above or below the head's height.
+## The quad's size in metres for a panel of `logical` units in `mode`.
+func _quad_size(logical: Vector2, mode: String) -> Vector2:
+	var w := QUICK_WIDTH_M if mode == "quick" else WIDTH_M
+	return Vector2(w, w * logical.y / maxf(logical.x, 1.0))
+
+
+func is_quick() -> bool:
+	return str(panel.get("mode")) == "quick"
+
+
+## The panel changed menus (or size): the texture and the quad follow it, and the menu goes where that menu goes
+## (the Quick Menu to its hand, the Main Menu ahead of the head).
+func _sync_size(place := true) -> void:
+	var lg: Vector2 = panel.logical_size
+	if lg.x <= 0.0:
+		return
+	var mode := str(panel.get("mode"))
+	var want := Vector2i(roundi(lg.x * PX_PER_UNIT), roundi(lg.y * PX_PER_UNIT))
+	var changed := mode != _mode
+	if viewport.size != want:
+		viewport.size = want
+		panel.size = Vector2(want)
+		changed = true
+	if changed:
+		(quad.mesh as QuadMesh).size = _quad_size(lg, mode)
+		var first := _mode == ""
+		_mode = mode
+		if open and not first and place:
+			if owner_side != "":
+				_cancel()
+			summon()
+
+
+## The Quick Menu on its hand: its lower edge QUICK_ABOVE over the hand, turned to face the head.
+func _place_quick() -> bool:
+	var node := _node(quick_side)
+	if node == null or not node.get_has_tracking_data():
+		return false
+	var origin: Node3D = get_parent()
+	var inv := origin.global_transform.affine_inverse()
+	var hand: Vector3 = inv * node.global_position
+	var head: Vector3 = inv * rig.xr_camera.global_position
+	var qh: float = (quad.mesh as QuadMesh).size.y * _k
+	var pos := hand + Vector3.UP * (qh / 2.0 + QUICK_ABOVE * _k)
+	var z := head - pos
+	if z.length() < 0.01:
+		return false
+	z = z.normalized()
+	var x := Vector3.UP.cross(z)
+	x = x.normalized() if x.length() > 0.001 else Vector3.RIGHT
+	var y := z.cross(x)
+	quad.transform = Transform3D(Basis(x, y, z).scaled(Vector3.ONE * _k), pos)
+	return true
+
+
+## Put the menu where it goes: the Quick Menu on its hand; the Main Menu (or a Quick Menu with no hand) ahead of
+## the head, facing it (in the play space's own coordinates), at most 30 degrees above or below the head's height.
 func summon() -> void:
+	if is_quick() and quick_side != "" and _place_quick():
+		summons += 1
+		return
 	var origin: Node3D = get_parent()
 	var inv := origin.global_transform.affine_inverse()
 	var cam: Node3D = rig.xr_camera
@@ -292,15 +361,18 @@ func summon() -> void:
 	flat = flat.normalized() if flat.length() > 0.001 else Vector3.FORWARD
 	var pitch := clampf(asin(clampf(f.normalized().y, -1.0, 1.0)), -MAX_PITCH, MAX_PITCH)
 	var dir := flat * cos(pitch) + Vector3.UP * sin(pitch)
-	var pos := head + dir * DIST * _k
+	var pos := head + dir * (QUICK_DIST if is_quick() else DIST) * _k
 	var z := (head - pos).normalized()
 	var x := Vector3.UP.cross(z).normalized()
 	var y := z.cross(x)
 	quad.transform = Transform3D(Basis(x, y, z).scaled(Vector3.ONE * _k), pos)
 	# Crouched or looking down, the keyboard under the menu would hang below the floor: the menu
 	# and the keyboard go up together (the keyboard's place is kept for it even while closed).
-	var low := _kb_low(_kb_transform(quad.transform, head))
-	if low < FLOOR_CLEAR * _k:
+	# (lifting it tilts the keyboard a little differently toward the head, so settle it in a few steps)
+	for _i in 4:
+		var low := _kb_low(_kb_transform(quad.transform, head))
+		if low >= FLOOR_CLEAR * _k - 0.001:
+			break
 		quad.position.y += FLOOR_CLEAR * _k - low
 	summons += 1
 	if kb.open:
@@ -405,9 +477,12 @@ func _process(_dt: float) -> void:
 		return
 	_follow_scale()
 	if open:
+		_sync_size()
 		var origin: Node3D = get_parent()
 		var head: Vector3 = origin.global_transform.affine_inverse() * rig.xr_camera.global_position
-		if head.distance_to(quad.position) > RESUMMON * _k:
+		if is_quick() and quick_side != "":
+			_place_quick() # it goes where the hand goes
+		elif head.distance_to(quad.position) > RESUMMON * _k:
 			summon()
 		if kb.open and kb_target == null and not _field_present(kb.field_id):
 			kb.close() # the page changed under it
@@ -489,6 +564,8 @@ func _pointers() -> void:
 		var best := INF
 		var nearest := INF
 		for sf in _live():
+			if sf == menu_surf and side == quick_side and is_quick():
+				continue # the hand holding the Quick Menu does not point at it: the other hand presses
 			var r := ray_hit(tf.origin, dir, sf)
 			if r.is_empty():
 				continue
@@ -629,16 +706,25 @@ func _send_button(sf: Surf, px: Vector2, pressed: bool) -> void:
 		sf.viewport.push_input(ev, true)
 
 
-## The left controller's two buttons.
+## The controllers' buttons: B/Y on either hand opens the Quick Menu on that hand (or closes the menu); A/X on the left
+## toggles the microphone.
 func _buttons() -> void:
+	for side in ["left", "right"]:
+		var n := _node(side)
+		var hb: Hand = hands[side]
+		if n == null:
+			continue
+		var b := n.is_button_pressed("by_button")
+		if hb.by_prev and not b:
+			if open:
+				menu_owner.set_open(false)
+			else:
+				menu_owner.set_open(true, "quick", side)
+		hb.by_prev = b
 	var node := _node("left")
 	var h: Hand = hands["left"]
 	if node == null:
 		return
-	var by := node.is_button_pressed("by_button")
-	if h.by_prev and not by:
-		toggle()
-	h.by_prev = by
 	var ax := node.is_button_pressed("ax_button")
 	if ax and not h.ax_prev:
 		h.ax_blocked = open and h.hit # pressed while pointing at the menu: not the microphone's
