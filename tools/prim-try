@@ -910,6 +910,31 @@ def xr_glibc_needs(engine_exe: Path) -> tuple[Path, list, list] | None:
 
 
 def xr_loader_plan(engine_exe: Path) -> dict | None:
+    """How to start the engine for VR, or None when it can start as it is. Two separate needs:
+      - the active runtime needs a newer glibc than the engine has: run the engine on the
+        runtime's own glibc (xr_glibc_plan);
+      - the engine opens its own Vulkan loader by absolute store path: preload that loader, so
+        the runtime's libvulkan.so.1 (and the one libmpv-zero/libplacebo asks for by soname)
+        resolve to it and only one loader runs. This is needed whatever the glibc versions: on
+        the GPU desktop (2026-12-23) WiVRn and the engine both had glibc 2.44, so there was no
+        glibc plan, no preload, and every `prim-try --xr` window crashed (signal 11 in
+        libplacebo's vk_cmdpool_create) right after its XR session began."""
+    glibc = xr_glibc_plan(engine_exe)
+    vulkan = None if os.environ.get("PRIM_TRY_NO_VULKAN_PRELOAD") else engine_vulkan_loader(engine_exe)
+    if glibc:
+        return glibc | {"vulkan": vulkan}
+    if not vulkan:
+        return None
+    try:
+        ld = elf_interp(engine_exe)
+    except OSError:
+        ld = None
+    if ld is None or not ld.exists():
+        return None
+    return {"ld": ld, "dirs": [], "glibc": None, "runtime": None, "vulkan": vulkan}
+
+
+def xr_glibc_plan(engine_exe: Path) -> dict | None:
     """When the active runtime needs a newer glibc than the engine has: how to start the engine
     on the runtime's own glibc (its loader, library dirs, version), if that glibc really is new
     enough. None when nothing is needed or no usable loader exists."""
@@ -931,8 +956,7 @@ def xr_loader_plan(engine_exe: Path) -> dict | None:
         return None
     if not provided or max(provided) < max(needs):
         return None
-    return {"ld": ld, "dirs": dirs, "glibc": max(provided), "runtime": lib_path,
-            "vulkan": engine_vulkan_loader(engine_exe)}
+    return {"ld": ld, "dirs": dirs, "glibc": max(provided), "runtime": lib_path}
 
 
 VULKAN_LOADER_RE = re.compile(rb"/nix/store/[0-9a-z]{32}-vulkan-loader-[^/\x00]+/lib/libvulkan\.so(?=\x00)")
@@ -960,19 +984,25 @@ def xr_loader_note(engine_exe: Path) -> str | None:
     plan = xr_loader_plan(engine_exe)
     if not plan:
         return None
+    if not plan.get("glibc"):
+        return (f"engine will run with its own Vulkan loader preloaded ({plan['vulkan']}), so the OpenXR "
+                f"runtime cannot bring a second one")
     vk = " and its own Vulkan loader" if plan.get("vulkan") else ""
     return f"engine will run under the runtime's glibc {fmt_version(plan['glibc'])}{vk} ({plan['ld']})"
 
 
 def write_engine_wrapper(build: Path, engine_exe: Path, plan: dict) -> Path:
-    """A launcher the bundle's PRIM_GODOT can point at: the engine started through the runtime's
-    glibc loader, whose --library-path comes before the engine's own RUNPATH, so the newer libc
-    (and libstdc++) win. --argv0 keeps the engine's own path as its executable path."""
+    """A launcher the bundle's PRIM_GODOT can point at: the engine started through a glibc loader
+    (the runtime's, whose --library-path comes before the engine's own RUNPATH so the newer libc
+    and libstdc++ win; or the engine's own when only the Vulkan loader must be preloaded).
+    --argv0 keeps the engine's own path as its executable path."""
     w = build / ".prim-try-xr-engine"
     libs = ":".join(map(str, plan["dirs"]))
     pre = f"--preload {shlex.quote(str(plan['vulkan']))} " if plan.get("vulkan") else ""
-    w.write_text("#!/bin/sh\n# written by prim-try: the engine on the OpenXR runtime's glibc\n"
-                 f"exec {shlex.quote(str(plan['ld']))} {pre}--library-path {shlex.quote(libs)} "
+    lp = f"--library-path {shlex.quote(libs)} " if libs else ""
+    what = "the OpenXR runtime's glibc" if plan.get("glibc") else "its own Vulkan loader preloaded"
+    w.write_text(f"#!/bin/sh\n# written by prim-try: the engine on {what}\n"
+                 f"exec {shlex.quote(str(plan['ld']))} {pre}{lp}"
                  f"--argv0 {shlex.quote(str(engine_exe))} {shlex.quote(str(engine_exe))} \"$@\"\n")
     w.chmod(0o755)
     return w
@@ -980,7 +1010,7 @@ def write_engine_wrapper(build: Path, engine_exe: Path, plan: dict) -> Path:
 
 def xr_runtime_problem(engine_exe: Path) -> str | None:
     """None when the engine can load the active OpenXR runtime (or there is none to check, or
-    xr_loader_plan can run it on a newer glibc), otherwise a plain explanation.
+    xr_glibc_plan can run it on a newer glibc), otherwise a plain explanation.
     PRIM_TRY_IGNORE_XR_GLIBC=1 skips the check."""
     if os.environ.get("PRIM_TRY_IGNORE_XR_GLIBC"):
         return None
@@ -998,7 +1028,7 @@ def xr_runtime_problem(engine_exe: Path) -> str | None:
     lib_path, needs, have = got
     if max(needs) <= max(have):
         return None
-    if xr_loader_plan(engine_exe):
+    if xr_glibc_plan(engine_exe):
         return None
     return (f"the engine's glibc is {fmt_version(max(have))} but the OpenXR runtime {lib_path.name} "
             f"(from {manifest_path}) needs {fmt_version(max(needs))}, no loader with a glibc that new was "
@@ -1329,6 +1359,114 @@ def client_log_path(env: dict) -> Path:
     return PROFILES.parent / "client.log"
 
 
+XR_CRASH_RE = re.compile(r"handle_crash: Program crashed with signal (\d+)")
+XR_REFUSED_RE = re.compile(r"prim: VR was requested but (.*)")
+SIGNAL_NAMES = {4: "SIGILL", 6: "SIGABRT", 7: "SIGBUS", 8: "SIGFPE", 11: "SIGSEGV"}
+
+
+def session_client_log(env: dict) -> Path:
+    """Where the session (`prim open`) writes the window's engine output: the Godot log of a
+    prim-try run, which prim-try itself does not print (prim-client paths::log_dir)."""
+    base = env.get("XDG_STATE_HOME") or str(Path.home() / ".local/state")
+    return Path(base) / "prim/session/client.log"
+
+
+def xr_failure_in(text: str) -> str | None:
+    """A readable sentence when this engine output shows the VR window failing, else None."""
+    for l in text.splitlines():
+        m = XR_CRASH_RE.search(l)
+        if m:
+            n = int(m.group(1))
+            return f"the VR window crashed (signal {n}, {SIGNAL_NAMES.get(n, 'signal')})"
+        m = XR_REFUSED_RE.search(l)
+        if m:
+            return "the VR window could not start OpenXR: " + m.group(1).split(". Check")[0].strip().rstrip(".")
+    return None
+
+
+def notify_desktop(summary: str, body: str) -> None:
+    """A desktop notification, best effort and never blocking: notify-send, else the
+    org.freedesktop.Notifications call through systemd's busctl."""
+    cmds = []
+    if shutil.which("notify-send"):
+        cmds.append(["notify-send", "-u", "critical", "-a", "Prim", summary, body])
+    if shutil.which("busctl"):
+        cmds.append(["busctl", "--user", "call", "org.freedesktop.Notifications", "/org/freedesktop/Notifications",
+                     "org.freedesktop.Notifications", "Notify", "susssasa{sv}i", "Prim", "0", "", summary, body,
+                     "0", "1", "urgency", "y", "2", "0"])
+    for c in cmds:
+        try:
+            if subprocess.run(c, capture_output=True, timeout=5).returncode == 0:
+                return
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+
+class XrWatch:
+    """Watches the session's engine log while a VR window runs, and says so plainly when the
+    window crashes or refuses to start OpenXR: in this terminal, in prim-try's own client.log
+    and as a desktop notification. Without it the window just closed and the tray stayed, with
+    the reason only in a log prim-try never mentioned (2026-12-23)."""
+
+    def __init__(self, env: dict, sink, retry: str):
+        self.path, self.sink, self.retry = session_client_log(env), sink, retry
+        try:
+            self.start = self.path.stat().st_size
+        except OSError:
+            self.start = 0
+        self.reported = None
+        self.stop = threading.Event()
+        self.t = threading.Thread(target=self._run, daemon=True)
+        self.t.start()
+
+    def _new_text(self) -> str:
+        try:
+            with open(self.path, "rb") as f:
+                size = os.fstat(f.fileno()).st_size
+                if size < self.start:
+                    self.start = 0  # the session rotated its log (client.log -> client.log.1)
+                f.seek(self.start)
+                return f.read().decode("utf-8", "replace")
+        except OSError:
+            return ""
+
+    def _run(self) -> None:
+        while not self.stop.wait(0.5):
+            text = self._new_text()
+            why = xr_failure_in(text)
+            if why:
+                self.stop.wait(1.0)  # let the backtrace finish
+                self.report(why, self._new_text())
+                return
+
+    def report(self, why: str, text: str) -> None:
+        self.reported = why
+        keep = [l for l in text.splitlines() if l.strip() and not l.startswith(("Unicode parsing error", "\t"))]
+        at = next((i for i, l in enumerate(keep) if XR_CRASH_RE.search(l) or XR_REFUSED_RE.search(l)), len(keep))
+        tail = [l[:200] for l in keep[max(0, at - 6):at + 8] if not l.startswith("=====")]
+        lines = [f"PRIM VR DID NOT START: {why}.",
+                 f"engine log: {self.path} (this run starts at byte {self.start})",
+                 *[f"  | {l}" for l in tail],
+                 "a core dump, if one was kept: coredumpctl list godot",
+                 f"the session and its tray may still be running (Quit is in the tray menu). Desktop instead: {self.retry}"]
+        bar = "prim-try: " + "=" * 72
+        msg = "\n".join([bar, *(f"prim-try: {l}" for l in lines), bar]) + "\n"
+        try:
+            sys.stderr.write(msg)
+            sys.stderr.flush()
+        except OSError:
+            pass
+        try:
+            self.sink.write(("".join(f"# {l}\n" for l in lines)).encode())
+        except (OSError, ValueError):
+            pass
+        notify_desktop("Prim: VR did not start", f"{why}.\nDetails: {self.path}")
+
+    def close(self) -> None:
+        self.stop.set()
+        self.t.join(timeout=3)
+
+
 class LoggedClient:
     """A client whose stdout and stderr go both to this terminal and to a log file (the previous
     run's log is kept as client.log.1), and whose exit code is written at the end of the log and,
@@ -1343,6 +1481,7 @@ class LoggedClient:
         self.f = open(self.log, "ab", buffering=0)
         self.f.write((f"# prim-try {time.strftime('%Y-%m-%d %H:%M:%S %z')} xr={int(xr)} "
                       f"XR_RUNTIME_JSON={env.get('XR_RUNTIME_JSON', '')}\n# {' '.join(cmd)}\n").encode())
+        self.watch = XrWatch(env, self.f, f"prim-try {cwd.name[:12]}") if xr else None
         self.p = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         self.t = threading.Thread(target=self._copy, daemon=True)
         self.t.start()
@@ -1367,6 +1506,8 @@ class LoggedClient:
             self.p.terminate()
             code = self.p.wait()
         self.t.join(timeout=5)
+        if self.watch:
+            self.watch.close()
         self.f.write(f"# exit {code}\n".encode())
         self.f.close()
         ev = self.env.get("PRIM_EVENT_LOG")
