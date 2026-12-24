@@ -182,8 +182,13 @@ class StrataShell:
             q = np.stack([np.abs(s - (self.bounds[ic] + 0.5 * self.th[ic])) - 0.5 * self.th[ic],
                           np.abs(pu - (ju + 0.5) * self.L[ic]) - 0.5 * self.L[ic],
                           np.abs(pv - (jv + 0.5) * self.M[ic]) - 0.5 * self.M[ic]], 1)
+            q = q - 0.03  # boxes overlap 3 cm, so the faces between buried blocks are solid by a margin, not by a hair
             fbox = np.linalg.norm(np.maximum(q, 0), axis=1) + np.minimum(q.max(1), 0)
-            fk = -_smin(-fbox, -fpl, 0.015)
+            # joints and bed partings: a chamfer where the block's box meets its facet, so neighbouring blocks part in a V at the surface
+            # and nowhere inside the rock (an additive groove opened slots of air along buried box faces)
+            hc = _hash(ic, ju, jv, 11).astype(np.float32)
+            cham = (fbox + fpl) * 0.7071 + (0.035 + 0.05 * hc * hc + np.where(hc > 0.88, 0.04, 0.0))
+            fk = -_smin(-np.maximum(fbox, cham), -fpl, 0.015)
             fu = fk if fu is None else _smin(fu, fk, 0.008)
             if k == 0:
                 nf_self, fpl_self = nf[ii], fpl
@@ -195,7 +200,9 @@ class StrataShell:
         f_host = (-self.host_src.wall_ceil_sdf(P[:, 0], P[:, 1], P[:, 2])).astype(np.float32)
         rm = self.relief_mask(P)
         f = f_host.copy()
-        band = np.abs(f_host) < 0.9
+        # r3t: the band must be wider than the deepest recess (0.9 m); at 0.9 a fully recessed facet sat exactly on the band edge, where
+        # the field jumps back to the host, and marching cubes terraced the whole facet
+        band = np.abs(f_host) < (1.5 if self.union else 0.9)
         J = np.zeros(len(P), np.float32)
         bi_out = np.zeros(len(P), np.int32)
         hs_out = np.zeros(len(P), np.float32)
@@ -229,7 +236,6 @@ class StrataShell:
                 f_plane, nf_q, fpl_s = self._union(Q, s, e, surf=SURF_IN)
                 # well behind its own facet the rock is solid whatever the box faces say (otherwise the union is only as deep as the
                 # distance to the nearest box face, and any offset opens sheets of air along the box faces inside the rock)
-                f_plane = np.minimum(f_plane, fpl_s + 0.10)
             else:
                 f_plane = np.sum((Q - Cs[inv]) * nf[inv], 1) + Db[inv]
                 nf_q = nf[inv]
@@ -249,8 +255,9 @@ class StrataShell:
                                        gv * np.clip(1 - ev / 0.024, 0, 1)])
             avail = np.minimum.reduce([Q[:, 0] - GRID_LO[0], GRID_HI[0] - Q[:, 0], GRID_HI[1] - Q[:, 1], Q[:, 2] - GRID_LO[2], GRID_HI[2] - Q[:, 2]])
             raw_d = D if self.union else SURF_IN + D
-            if self.union:  # grooves only near the surface, never as slots of air along box faces inside the rock
-                G = G * np.clip((fpl_s + 0.35) / 0.30, 0.0, 1.0)
+            J_src = G
+            if self.union:  # the union field cuts its joints itself (chamfers); G only marks them for the albedo and lichen
+                G = np.zeros_like(G)
             self.last_clamped = np.zeros(len(P), bool)
             self.last_clamped[np.nonzero(band)[0]] = (raw_d < -0.32) | (raw_d > 0.9)  # surface falls back to the curved host here
             self.last_lo = np.zeros(len(P), bool)
@@ -265,7 +272,7 @@ class StrataShell:
                 rel = pb.triplanar_relief(Q, np.abs(nf_q), np.zeros(3, np.float32), self.fine_map, self.fine_map, 4.0)
                 fine_t = lam + self.fine_amp * (rel - 0.5) * 2.0
             f[band] = f_host[band] + rm[band] * (tot + fine_t)
-            J[band] = G / np.maximum(0.06, 1e-3)
+            J[band] = J_src / np.maximum(0.06, 1e-3)
             bi_out[band] = i
             hs_out[band] = h1
         f = np.minimum(f, P[:, 1])
