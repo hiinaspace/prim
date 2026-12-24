@@ -147,7 +147,8 @@ func _ready() -> void:
 	menu.rig = self # in the headset the menu is a quad in the room (ui/vr_menu.gd)
 	add_child(menu)
 	menu.setup(session, video if video.available else null)
-	menu.voice_panel.worlds = self # the Worlds page
+	menu.voice_panel.worlds = self # the Worlds page (and the debug text: set_debug_text)
+	set_debug_text(menu.voice_panel.debug_text())
 	if video.available:
 		video_panel = preload("res://media/video_panel/panel_host.gd").new()
 		add_child(video_panel) # after the menu: its _input runs first when the mouse is on the panel
@@ -429,6 +430,7 @@ func _load_view() -> void:
 	view.name = "RoomView"
 	view.set_script(script)
 	add_child(view)
+	view.debug_text = debug_text
 	view.setup(model, not xr_active, world_sync != null and world_sync.is_in_room())
 	if world_sync != null:
 		view.sync_ok = world_sync.room_synced
@@ -437,6 +439,16 @@ func _load_view() -> void:
 	if world_sync != null and world_sync.announced != "":
 		view.follow_room_world(world_sync.announced) # a reloaded view lands where the room is
 	_snapshot_mtimes()
+
+
+## The developer's text in the room (Settings > Advanced > Debug text, or F3): off unless turned on; saved with the menu.
+var debug_text := false
+
+
+func set_debug_text(on: bool) -> void:
+	debug_text = on
+	if view != null and view.has_method("set_debug"):
+		view.set_debug(on)
 
 
 ## The old world is about to be freed: the screen, speakers and spawn it held must not be used again.

@@ -20,6 +20,8 @@ extends Control
 ## option)` do what a click does, and `inject(reports_json)` shows one fixed state.
 
 signal volume_changed(kind: String, id: String, percent: float)
+## The tree switched between the Quick Menu and the Main Menu ("quick" or "main").
+signal mode_changed(mode: String)
 
 const SETTINGS_PATH := "user://prim-menu.json"  # where there is no profile directory to use
 
@@ -57,18 +59,29 @@ var fit # FitDebug (avatar/fit_debug.gd) or null: the Fit page is absent without
 var avatars # AvatarPicker (avatar/avatar_picker.gd) or null: the Avatars page is absent without it
 var worlds # main.gd (worlds_report(), choose_world(id)) or null: the Worlds page is absent without it
 
-## Everything the tree lays out is in logical units (830 x 564); the Controls are drawn `ui_scale`
+## Everything the tree lays out is in logical units (the Main Menu is 830 x 580, the Quick Menu 600 x 328); the Controls are drawn `ui_scale`
 ## times bigger, so text stays sharp at any size (a Control's own `scale` would blur it). The dump
 ## reports logical units whatever the scale. Desktop: the window's height decides it
 ## (room_menu.gd); headset: the texture's size does (vr_menu.gd).
 var ui_scale := 1.0
 ## The panel's size in logical units, from the tree.
 var logical_size := Vector2.ZERO
+## The Main Menu's size in logical units, in both modes: the desktop works its scale out from this, so the Quick
+## Menu's tiles are drawn at the Main Menu's size per unit.
+var ref_size := Vector2(830, 580)
+## "main" or "quick", from the tree.
+var mode := ""
+var _pages := 1 # how many pages the tab has: the pager is drawn only when there is more than one
+## One press of "Invite a friend": a new invite is asked for, and copied the moment the session has it.
+var _invite_wait := 0.0
 ## In the headset the fields are read-only Controls: pressing one asks the headset menu for its
 ## keyboard (`field_edit_requested`), and the text it commits comes back through `commit_field`.
 var vr_mode := false
-const BODY_FONT := 12 # logical font sizes: labels, notices; and everything else
-const CONTROL_FONT := 14
+const BODY_FONT := 13 # logical font sizes: labels, notices; and everything else
+const CONTROL_FONT := 16
+const TILE_FONT := 24 # the Quick Menu's tiles
+const MIC_FONT := 20 # the microphone button in the tab bar
+const TITLE_FONT := 20 # a page's title over its rows
 
 var _controls := {} # node id -> Control
 var _roles := {} # node id -> role
@@ -155,6 +168,14 @@ func _process(dt: float) -> void:
 		if want != _monitor_sent or _lease <= 0.0:
 			_lease = LEASE_S
 			_leases(want)
+	if _invite_wait > 0.0:
+		_invite_wait -= dt
+		if session != null and str(session.invite) != "":
+			_invite_wait = 0.0
+			DisplayServer.clipboard_set(str(session.invite))
+			menu.note("Invite copied. Send it to your friend.")
+		elif _invite_wait <= 0.0:
+			menu.note("Could not make an invite. Try again.")
 	if session != null:
 		_hud_lease -= dt
 		var hw: bool = menu.hud_monitor()
@@ -313,6 +334,26 @@ func _exec(i: Dictionary) -> void:
 			session.cancel_start()
 		"room_invite":
 			session.make_invite()
+		"room_invite_copy":
+			# One press: a fresh invite (the session clears the old one first), on the clipboard as soon as it exists.
+			if session != null:
+				session.make_invite()
+				_invite_wait = 8.0
+				menu.note("Making an invite...")
+		"room_paste_join":
+			# One press: join the room whose invite is on the clipboard; with none there, the Room page's join row says
+			# what to do.
+			var clip := DisplayServer.clipboard_get().strip_edges() if DisplayServer.has_feature(DisplayServer.FEATURE_CLIPBOARD) else ""
+			if clip.begins_with("prim1") and session != null:
+				_clear_stale_room_error("room.token")
+				_do(menu.event(JSON.stringify({"t": "set_text", "id": "room.token", "text": clip})))
+				session.join_room(clip)
+			else:
+				_do(menu.activate("menu.join"))
+		"set_debug_text":
+			_save_settings()
+			if worlds != null and worlds.has_method("set_debug_text"):
+				worlds.set_debug_text(bool(i["on"]))
 		"room_copy_invite":
 			DisplayServer.clipboard_set(str(i["text"]))
 			menu.note("Invite copied.")
@@ -496,6 +537,13 @@ func _apply() -> void:
 		_rebuild(t)
 		_shape = shape
 	logical_size = Vector2(int(t["width"]), int(t["height"]))
+	if t.has("ref_height"):
+		ref_size = Vector2(int(t["ref_width"]), int(t["ref_height"]))
+	_pages = int(t.get("pages", 1))
+	var m := str(t.get("mode", "main"))
+	if m != mode:
+		mode = m
+		mode_changed.emit(m)
 	var sz := logical_size * ui_scale
 	if size != sz:
 		custom_minimum_size = sz
@@ -574,6 +622,8 @@ func _make(n: Dictionary) -> Control:
 				_flush_fields()
 				_do(menu.activate(id)))
 			b.gui_input.connect(func(e): _disabled_press(e, b, id))
+			if n["role"] == "tab":
+				_tab_style(b)
 			if n["role"] == "toggle":
 				# a request is outstanding: a bar along the bottom edge, shown until it is answered
 				var pend := ColorRect.new()
@@ -690,11 +740,19 @@ func _update(n: Dictionary) -> void:
 		c.position = Vector2(int(r["x"]), int(r["y"])) * ui_scale
 		c.size = Vector2(int(r["w"]), int(r["h"])) * ui_scale
 		var on: bool = n["enabled"]
+		if str(n["id"]).begins_with("pager."):
+			c.visible = _pages > 1 # a one-page tab has no pager: nothing to explain
 		var tip: String = "" if on else str(n.get("disabled_reason", ""))
 		c.tooltip_text = tip
 		match str(n["role"]):
 			"label", "notice":
 				c.text = str(n["text"])
+				if n["id"] == "page.title":
+					c.add_theme_font_size_override("font_size", roundi(TITLE_FONT * ui_scale))
+				elif str(n["id"]).begins_with("person.") and str(n["id"]).ends_with(".name"):
+					# a person's name heads their row: as big as the row's controls
+					c.add_theme_font_size_override("font_size", roundi(CONTROL_FONT * ui_scale))
+					c.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
 				# However long the text, it keeps to its slot: whole lines that fit, then an
 				# ellipsis; the full text is on the tooltip.
 				c.max_lines_visible = maxi(1, int(c.size.y / maxf(float(c.get_line_height()), 1.0)))
@@ -704,6 +762,10 @@ func _update(n: Dictionary) -> void:
 			"button":
 				c.text = str(n["label"])
 				c.disabled = not on
+				if str(n["id"]).begins_with("quick."):
+					c.add_theme_font_size_override("font_size", roundi(TILE_FONT * ui_scale))
+					c.add_theme_color_override("font_color", _tone(str(n["tone"])))
+					c.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 				var pr: ProgressBar = c.get_node("Progress")
 				pr.visible = n["secondary"] != null
 				pr.position = Vector2(_k(4), c.size.y - _k(8))
@@ -711,6 +773,10 @@ func _update(n: Dictionary) -> void:
 				pr.value = float(n["secondary"]) if n["secondary"] != null else 0.0
 			"toggle":
 				c.text = "%s: %s" % [n["label"], n["text"]]
+				if n["id"] == "voice.mic":
+					# the microphone button (tab bar, quick tile): big, its state on a line of its own
+					c.text = "%s\n%s" % [n["label"], n["text"]]
+					c.add_theme_font_size_override("font_size", roundi((TILE_FONT if mode == "quick" else MIC_FONT) * ui_scale))
 				c.disabled = not on
 				var pend: ColorRect = c.get_node("Pending")
 				pend.visible = bool(n["pending"])
@@ -719,6 +785,8 @@ func _update(n: Dictionary) -> void:
 				c.set_meta("unknown", n["value"]["t"] == "unknown")
 				c.set_pressed_no_signal(n["value"]["t"] == "bool" and n["value"]["v"] == true)
 				c.add_theme_color_override("font_color", _tone(str(n["tone"])))
+				if n["id"] == "voice.mic":
+					_mic_style(c, n)
 			"tab":
 				c.text = str(n["label"])
 				c.disabled = not on
@@ -742,6 +810,44 @@ func _update(n: Dictionary) -> void:
 		_update(k)
 
 
+## A tab (the bar down the left, the Settings sections): the selected one is lit, the others are plain.
+func _tab_style(b: Button) -> void:
+	var cols := {"normal": Color(0.18, 0.19, 0.23), "hover": Color(0.24, 0.26, 0.31), "pressed": Color(0.27, 0.36, 0.55),
+		"hover_pressed": Color(0.31, 0.40, 0.60), "disabled": Color(0.15, 0.15, 0.17)}
+	for st in cols:
+		var sb := StyleBoxFlat.new()
+		sb.bg_color = cols[st]
+		sb.set_corner_radius_all(4)
+		sb.content_margin_left = 10
+		b.add_theme_stylebox_override(st, sb)
+	b.add_theme_color_override("font_pressed_color", Color(1, 1, 1))
+	b.add_theme_color_override("font_hover_pressed_color", Color(1, 1, 1))
+
+
+## The microphone button is coloured by its state, so it reads at a glance: green live, red muted, grey unknown.
+func _mic_style(c: Button, n: Dictionary) -> void:
+	var v: Dictionary = n["value"]
+	var col := Color(0.30, 0.31, 0.34)
+	if v["t"] == "bool":
+		col = Color(0.13, 0.42, 0.24) if v["v"] else Color(0.50, 0.16, 0.16)
+	for fc in ["font_color", "font_pressed_color", "font_hover_color", "font_hover_pressed_color", "font_disabled_color"]:
+		c.add_theme_color_override(fc, Color(1, 1, 1) if fc != "font_disabled_color" else Color(1, 1, 1, 0.6))
+	var key := "%s" % col
+	if c.get_meta("mic_col", "") == key and c.get_meta("mic_k", 0.0) == ui_scale:
+		return
+	c.set_meta("mic_col", key)
+	c.set_meta("mic_k", ui_scale)
+	for st in ["normal", "hover", "pressed", "hover_pressed", "disabled", "focus"]:
+		var sb := StyleBoxFlat.new()
+		sb.bg_color = col.lightened(0.12) if st.begins_with("hover") else col
+		if st == "disabled":
+			sb.bg_color = col.darkened(0.25)
+		sb.set_corner_radius_all(roundi(_k(6)))
+		if st == "focus":
+			sb.draw_center = false
+		c.add_theme_stylebox_override(st, sb)
+
+
 func _tone(tone: String) -> Color:
 	match tone:
 		"warn":
@@ -763,9 +869,10 @@ func _update_slider(c: Control, n: Dictionary, on: bool) -> void:
 	var dec: Button = c.get_node("Dec")
 	var inc: Button = c.get_node("Inc")
 	var bar: ProgressBar = c.get_node("Bar")
-	if str(n["id"]).begins_with("fit.") and w > _k(500):
-		# The Fit offsets have a row each: the label and number on the left, then - bar +, all at the row's height.
-		var lw := _k(250)
+	if w > _k(240):
+		# A slider has a row of its own: the label and number on the left, then - bar +, all at the row's height
+		# (so - and + are as big a target as any other row's button).
+		var lw := minf(_k(250), w * 0.38)
 		txt.position = Vector2(0, 0)
 		txt.size = Vector2(lw, h)
 		txt.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
@@ -794,7 +901,7 @@ func _update_slider(c: Control, n: Dictionary, on: bool) -> void:
 	var marks: Array = c.get_meta("marks", [])
 	while marks.size() < notches.size():
 		var m := ColorRect.new()
-		m.color = Color(1, 1, 1, 0.55)
+		m.color = Color(1, 1, 1, 0.9)
 		m.mouse_filter = Control.MOUSE_FILTER_IGNORE
 		m.name = "Mark%d" % marks.size()
 		c.add_child(m)
@@ -805,8 +912,9 @@ func _update_slider(c: Control, n: Dictionary, on: bool) -> void:
 		m.visible = i < notches.size()
 		if m.visible:
 			var mf := clampf((float(notches[i]) - bar.min_value) / (bar.max_value - bar.min_value), 0.0, 1.0)
-			m.position = Vector2(bar.position.x + mf * (bar.size.x - 2), bar.position.y)
-			m.size = Vector2(2, bar.size.y)
+			# taller than the bar and bright: on a 0-200 % slider "100 %" sits mid-bar, and the tick says that is normal
+			m.position = Vector2(bar.position.x + mf * (bar.size.x - _k(3)), bar.position.y - _k(4))
+			m.size = Vector2(_k(3), bar.size.y + _k(8))
 	dec.disabled = not on
 	inc.disabled = not on
 	c.set_meta("enabled", on)
@@ -830,7 +938,7 @@ func _update_meter(c: Control, n: Dictionary) -> void:
 	var marks: Array = c.get_meta("marks", [])
 	while marks.size() < notches.size():
 		var m := ColorRect.new()
-		m.color = Color(1, 1, 1, 0.55)
+		m.color = Color(1, 1, 1, 0.9)
 		m.mouse_filter = Control.MOUSE_FILTER_IGNORE
 		m.name = "Mark%d" % marks.size()
 		c.add_child(m)
@@ -1010,6 +1118,34 @@ func toggle_mic() -> void:
 		_do(menu.activate("voice.mic"))
 
 
+## Show the Quick Menu ("quick") or the Main Menu on a tab ("room", "own", "volumes", "theater", "fit", "worlds",
+## "avatars"; "main" keeps the tab it was on).
+func show_menu(where: String) -> void:
+	if menu == null:
+		return
+	if where == "quick":
+		_do(menu.activate("menu.quick"))
+	elif where == "main" or where == "":
+		_do(menu.activate("menu.main"))
+	else:
+		_do(menu.activate("tab." + where))
+	_apply() # the shell sizes and places the menu from this tree at once (hidden or not)
+
+
+## The debug text in the room, on or off (F3; also Settings > Advanced).
+func toggle_debug_text() -> void:
+	if menu != null:
+		_do(menu.activate("settings.debug"))
+
+
+## Whether the saved settings have the debug text on.
+func debug_text() -> bool:
+	if menu == null:
+		return false
+	var s = JSON.parse_string(menu.settings_json())
+	return typeof(s) == TYPE_DICTIONARY and bool(s.get("debug_text", false))
+
+
 func set_slider(id: String, value: float) -> void:
 	_do(menu.set_value(id, value))
 	if id == "fit.height" and fit != null and TestHook.get_hook("PRIM_FAULT") == "fit-height-live": # test-only fault (debug builds): the slider applies as it moves
@@ -1060,6 +1196,8 @@ func dump() -> PackedStringArray:
 			var m := rx.search(c.text)
 			if m != null:
 				pages = "%s/%s" % [m.get_string(1), m.get_string(2)]
+	if tab == "" and mode == "quick":
+		tab = "quick"
 	out.append("panel|%dx%d|%s|%s|bg=%.2f" % [roundi(size.x / ui_scale), roundi(size.y / ui_scale), tab, pages, _bg_alpha()])
 	for c in get_children():
 		if not c.has_meta("id"):
@@ -1091,7 +1229,7 @@ func _line(c: Control) -> String:
 			text = c.text
 		"toggle":
 			enabled = not c.disabled
-			text = c.text
+			text = c.text.replace("\n", ": ") # the mic button puts its state on a second line
 			value = "unknown" if c.get_meta("unknown", false) else ("on" if c.button_pressed else "off")
 		"tab":
 			enabled = not c.disabled
