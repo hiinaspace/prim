@@ -63,15 +63,27 @@ func _run() -> void:
 		_finish("OpenXR did not start")
 		return
 	root.use_xr = true
-	_scene()
+	var skip := OS.get_environment("HANDXR_SKIP") # debugging the harness: "body" (no LocalBody/FitDebug), "crop"
+	_scene(skip.contains("body"))
 	probe = XRProbe.new()
 	root.add_child(probe)
-	probe.attach(rig.camera)
-	crop = EyeCrop.new()
-	var fx: Array[CompositorEffect] = rig.camera.compositor.compositor_effects
-	fx.append(crop)
-	rig.camera.compositor.compositor_effects = fx
-	out["boot"] = await probe.boot_check()
+	if not skip.contains("attach"):
+		probe.attach(rig.camera)
+	if not skip.contains("crop"):
+		crop = EyeCrop.new()
+		var fx: Array[CompositorEffect] = rig.camera.compositor.compositor_effects
+		fx.append(crop)
+		rig.camera.compositor.compositor_effects = fx
+	print("hand-xr: rig built, skip=[%s]" % skip)
+	if skip.contains("attach"):
+		for _i in 120:
+			await process_frame
+		print("hand-xr: 120 frames without the eye probe")
+	out["boot"] = await probe.boot_check() if not skip.contains("attach") else false
+	print("hand-xr: boot check done")
+	if skip != "":
+		_finish("skip " + skip)
+		return
 	# the runtime's hand joints (Monado's remote driver simulates them from the controllers' curls)
 	var t0 := Time.get_ticks_msec()
 	while Time.get_ticks_msec() - t0 < 15000 and not (_have("left") and _have("right")):
@@ -115,7 +127,7 @@ func _tracker_info(side: String) -> Dictionary:
 		"wrist": [w.origin.x, w.origin.y, w.origin.z]}
 
 
-func _scene() -> void:
+func _scene(no_body := false) -> void:
 	var env := WorldEnvironment.new()
 	var e := Environment.new()
 	e.background_mode = Environment.BG_SKY
@@ -160,6 +172,8 @@ func _scene() -> void:
 		c.tracker = hand
 		origin.add_child(c)
 		rig.hand_nodes[hand.trim_suffix("_hand")] = c
+	if no_body:
+		return
 	LocalAvatar.reset()
 	lb = LocalBody.new()
 	root.add_child(lb)

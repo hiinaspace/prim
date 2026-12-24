@@ -33,7 +33,10 @@ def main():
     ap.add_argument("--fault", choices=["handview-off"])
     ap.add_argument("--bundle", default=str(ROOT))
     ap.add_argument("--out", default=None)
-    ap.add_argument("--xrprobe", default=os.environ.get("XRPROBE", str(Path.home() / "code/godot-xrprobe")))
+    ap.add_argument("--xrprobe", default=os.environ.get("XRPROBE", str(Path.home() / "code/xrprobe")))
+    ap.add_argument("--gd", help="use this hand_xr_test.gd in the scratch copy instead of the bundle's (debugging)")
+    ap.add_argument("--app-env", action="append", default=[], help="KEY=VALUE for the app")
+    ap.add_argument("--ext", default="hand_tracking,hand_tracking_controller_data_source", help="openxr/extensions/* keys to turn on")
     a = ap.parse_args()
     out = Path(a.out or f"/tmp/hand-xr-{a.fault or 'green'}-{os.getpid()}")
     out.mkdir(parents=True)
@@ -52,15 +55,17 @@ def main():
     godot = str(Path(json.loads((bundle / "prim-try.json").read_text())["engine"]) / "bin/godot")
     client = out / "client"
     shutil.copytree(bundle / "client", client, symlinks=True)
-    (client / "override.cfg").write_text('[xr]\nopenxr/extensions/hand_tracking=true\nopenxr/extensions/hand_tracking_controller_data_source=true\n')
+    if a.gd:
+        shutil.copy(a.gd, client / "avatar/hand_xr_test.gd")
+    (client / "override.cfg").write_text("[xr]\n" + "".join(f"openxr/extensions/{k}=true\n" for k in a.ext.split(",") if k))
     xp = Path(a.xrprobe)
     env = os.environ.copy()
     if (xp / ".local/monado-5b133708").exists() and "MONADO" not in env:
         env["MONADO"] = str(xp / ".local/monado-5b133708")
     d = out / "app"
-    envs = ["--env", f"XDG_DATA_HOME={out / 'data'}", "--env", f"PRIM_FAULT={a.fault or ''}"]
+    envs = ["--env", f"XDG_DATA_HOME={out / 'data'}", "--env", f"PRIM_FAULT={a.fault or ''}"] + [x for kv in a.app_env for x in ("--env", kv)]
     cmd = ["uv", "run", "--project", str(xp), "xrprobe-run", "--project", str(client), "--godot", godot, "--timeout", "150",
-           "--out", str(out / "xrprobe"), "--scenario", str(ROOT / "tools/hand_xr_scenario.py"), *envs,
+           "--out", str(out / "xrprobe"), "--scenario", str(Path(__file__).resolve().parent / "hand_xr_scenario.py"), *envs,
            "--", "-s", "res://avatar/hand_xr_test.gd", "--", "--hand-xr-dir", str(d)]
     p = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=300)
     (out / "xrprobe.log").write_text(p.stdout + p.stderr)
