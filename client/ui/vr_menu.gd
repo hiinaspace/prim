@@ -583,7 +583,7 @@ func _pointers() -> void:
 				h.dot.global_position = r["point"] + n * 0.004
 		# with the menu closed a laser shows only while it is on a panel; the hand holding the Quick Menu shows none
 		# unless it is on a panel (its beam would only cut through the menu it holds)
-		var holding := side == quick_side and is_quick()
+		var holding: bool = side == quick_side and is_quick()
 		h.laser.visible = tracked and ((open and not holding) or h.hit)
 		if h.hit:
 			length = best
