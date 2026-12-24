@@ -313,11 +313,14 @@ pub fn pages_of(tab: Tab, r: &Reports) -> usize {
         Tab::Own => 1,
         Tab::Volumes => volume_pages(r.people.len()),
         Tab::Theater => 1,
-        Tab::Fit => 3, // page 1: standing height and scale; page 2: the tools and readouts; page 3: the wrist offsets
+        // Settings > Advanced. Page 1: the debug text and (with the fit tools) standing height and scale; page 2: the tools and
+        // readouts; page 3: the wrist offsets. A client without the fit tools has page 1 only.
+        Tab::Fit => if r.fit.is_some() { 3 } else { 1 },
         Tab::Worlds => r.worlds.as_ref().map_or(1, |w| w.entries.len().div_ceil(WORLDS_PER_PAGE).max(1)),
         Tab::Avatars => r.avatars.as_ref().map_or(1, |a| a.entries.len().div_ceil(AVATARS_PER_PAGE).max(1)),
         Tab::Room => {
-            if r.room.phase == "in_room" && !r.room.members.is_empty() && rule!(room_pages) {
+            // Who is here, from page 2: only when there is someone besides you.
+            if r.room.phase == "in_room" && r.room.members.len() > 1 && rule!(room_pages) {
                 1 + r.room.members.len().div_ceil(MEMBERS_PER_PAGE)
             } else {
                 1
@@ -357,55 +360,53 @@ fn typed(ui: &UiState, id: &str, default: &str) -> String {
 fn room_rows(r: &Reports, ui: &UiState, page: usize) -> Vec<Node> {
     let room = &r.room;
     let mut rows: Vec<Node> = vec![];
-    let quit = button("room.quit", "Quit Prim (ends the room session and voice)");
-    let name_row = |label_on_row: bool| {
-        let _ = label_on_row;
-        let mut f = field("room.name", "Display name", typed(ui, "room.name", &room.name), true);
-        f.weight = 5;
-        let mut b = button("room.setname", "Set name");
-        b.weight = 2;
-        vec![(f, 5u8), (b, 2u8)]
+    let name_row = |i: usize| {
+        let f = field("room.name", "Your name", typed(ui, "room.name", &room.name), true);
+        row(i, vec![(f, 5), (button("room.setname", "Set name"), 2)])
+    };
+    // The way in: paste what a friend sent, press Join. The first row whenever you are not with anyone.
+    let join_row = |i: usize| {
+        let token = typed(ui, "room.token", "");
+        let mut join = button("room.join", "Join a friend");
+        join.tone = Tone::Live;
+        disable(&mut join, token.trim().is_empty().then(|| "Paste the invite your friend sent first.".to_string()));
+        if !join.enabled {
+            join.tone = Tone::Normal;
+        }
+        row(i, vec![(field("room.token", "Paste your friend's invite", token, true), 5), (button("room.paste", "Paste"), 2), (join, 3)])
     };
     match room.phase.as_str() {
         "choose" | "removed" if page == 0 => {
-            rows.push(row(0, name_row(false)));
-            rows.push(row(1, vec![(button("room.host", "Host a room"), 1)]));
-            rows.push(row(2, vec![(label_node("room.joinhint", "Join a friend's room: paste the invite they sent you", Tone::Normal), 1)]));
-            let token = typed(ui, "room.token", "");
-            let mut join = button("room.join", "Join");
-            disable(&mut join, token.trim().is_empty().then(|| "Paste an invite first.".to_string()));
-            rows.push(row(3, vec![(field("room.token", "prim1...", token, true), 5), (button("room.paste", "Paste"), 2), (join, 2)]));
-            rows.push(empty_row(4));
-            rows.push(row(5, vec![(quit, 1)]));
+            rows.push(join_row(0));
+            rows.push(row(1, vec![(button("room.host", "Start a room"), 1)]));
+            rows.push(empty_row(2));
+            rows.push(name_row(3));
         }
         "pending" if page == 0 => {
             rows.push(row(0, vec![(button("room.cancel", "Cancel"), 1)]));
-            for i in 1..5 {
-                rows.push(empty_row(i));
-            }
-            rows.push(row(5, vec![(quit, 1)]));
         }
         "in_room" if page == 0 => {
-            let you = if room.name.is_empty() { "unnamed".to_string() } else { room.name.clone() };
-            rows.push(row(0, vec![(label_node("room.you", &format!("You are {you}  (id {})", room.my_id), Tone::Normal), 1)]));
-            rows.push(row(1, name_row(true)));
-            let mut inv = button("room.invite", "Invite people");
+            let mut inv = button("room.invite", "Invite a friend");
             disable(&mut inv, (room.lifecycle != "open").then(|| "The room is not open for invites right now.".to_string()));
-            rows.push(row(2, vec![(inv, 1)]));
             let mut copy = button("room.copy", "Copy");
             disable(&mut copy, room.invite.is_empty().then(|| "Make an invite first.".to_string()));
-            rows.push(row(3, vec![(field("room.invitetext", "one-time invite appears here", room.invite.clone(), false), 5), (copy, 2)]));
-            if room.implicit && room.members.len() <= 1 {
-                // Alone in the implicit room (the one you start in): nothing to leave, but another room to join. Joining
-                // leaves this one; if it does not work out you are back in a room of your own.
-                let token = typed(ui, "room.token", "");
-                let mut join = button("room.join", "Join a room");
-                disable(&mut join, token.trim().is_empty().then(|| "Paste an invite first.".to_string()));
-                rows.push(row(4, vec![(field("room.token", "or paste an invite to join a room: prim1...", token, true), 5), (button("room.paste", "Paste"), 2), (join, 3)]));
-            } else {
-                rows.push(row(4, vec![(button("room.leave", "Leave room"), 1)]));
+            let alone = room.implicit && room.members.len() <= 1;
+            // Alone in the room you start in: nothing to leave, a friend to join. Joining leaves this room; if it does not
+            // work out you are back in one of your own.
+            let mut i = 0;
+            if alone {
+                rows.push(join_row(i));
+                i += 1;
             }
-            rows.push(row(5, vec![(quit, 1)]));
+            rows.push(row(i, vec![(inv, 1)]));
+            rows.push(row(i + 1, vec![(field("room.invitetext", "Your invite appears here", room.invite.clone(), false), 5), (copy, 2)]));
+            i += 2;
+            if !alone {
+                rows.push(row(i, vec![(button("room.leave", "Leave room"), 1)]));
+                i += 1;
+            }
+            rows.push(empty_row(i));
+            rows.push(name_row(i + 1));
         }
         "in_room" => {
             let from = (page - 1) * MEMBERS_PER_PAGE;
@@ -418,16 +419,12 @@ fn room_rows(r: &Reports, ui: &UiState, page: usize) -> Vec<Node> {
                     "dropped" => ("connection lost", Tone::Warn),
                     _ => ("offline", Tone::Normal),
                 };
-                let text = format!("{who}{}  ({})  {state}", if m.me { " (you)" } else { "" }, m.id);
+                let text = format!("{who}{}   {state}", if m.me { " (you)" } else { "" });
                 rows.push(row(i, vec![(label_node(&format!("member.{}", m.id), &text, tone), 1)]));
             }
         }
         _ => {
-            // connecting (or a session that never answered): nothing to do but quit
-            for i in 0..5 {
-                rows.push(empty_row(i));
-            }
-            rows.push(row(5, vec![(quit, 1)]));
+            // connecting (or a session that never answered): nothing to do yet
         }
     }
     rows
@@ -436,7 +433,7 @@ fn room_rows(r: &Reports, ui: &UiState, page: usize) -> Vec<Node> {
 fn theater_rows(r: &Reports, ui: &UiState) -> Vec<Node> {
     let w = r.watch.clone().unwrap_or_default();
     let mut rows = vec![];
-    rows.push(row(0, vec![(field("theater.source", "video URL or file path", typed(ui, "theater.source", ""), true), 5), (button("theater.load", "Load"), 2)]));
+    rows.push(row(0, vec![(field("theater.source", "Video link or file", typed(ui, "theater.source", ""), true), 5), (button("theater.load", "Play for everyone"), 3)]));
     rows.push(row(
         1,
         vec![
@@ -715,7 +712,7 @@ fn avatars_rows(r: &Reports, page: usize) -> Vec<Node> {
     rows.push(row(AVATARS_PER_PAGE, vec![(label_node("avatar.hint", &a.hint, Tone::Normal), 1)]));
     rows.push(folder_row(AVATARS_PER_PAGE + 1, "avatars.open_folder", "avatars.folder", &a.folder));
     let sel = a.entries.iter().find(|e| e.id == a.selected);
-    let mut wear = button("avatar.wear", "Wear this avatar");
+    let mut wear = button("avatar.wear", "Wear");
     let why = match sel {
         None => Some("Select an avatar first."),
         Some(e) if e.id == a.worn => Some("You are already wearing this avatar."),
@@ -735,13 +732,133 @@ fn avatars_rows(r: &Reports, page: usize) -> Vec<Node> {
     rows
 }
 
+/// The worlds page is offered when there is a choice to make (or a folder to put worlds in).
+fn has_worlds(r: &Reports) -> bool {
+    r.worlds.as_ref().is_some_and(|w| w.entries.len() > 1 || !w.folder.is_empty())
+}
+
+/// The microphone button: in the Main Menu's tab bar and on the Quick Menu, one press on every page.
+fn mic_node(r: &Reports, ui: &UiState, ph: &Phase) -> Node {
+    let unavailable = matches!(ph, Phase::Unavailable(_));
+    let v = r.voice.clone().unwrap_or_default();
+    let mic_slot = ui.slot(Control::Mic);
+    let mic_value = if unavailable { Value::Unknown } else { Value::Bool(v.mic) };
+    let mut mic = toggle("voice.mic", "Mic", mic_value, ("Live", "Muted"), &mic_slot, true);
+    if matches!(mic.value, Value::Bool(true)) {
+        mic.tone = Tone::Live;
+    }
+    // A live microphone can always be closed, and one whose state is not known may be
+    // live: muting stays offered then. Opening it needs the devices.
+    let mic_block = if rule!(mute_unavailable) && unavailable {
+        None
+    } else if v.mic && !unavailable && *ph != Phase::Ready && !matches!(ph, Phase::Off(_) | Phase::Restarting(_)) {
+        None
+    } else {
+        blocked(ph, true, "The microphone")
+    };
+    disable(&mut mic, mic_block);
+    mic
+}
+
+fn tile(id: &str, label: &str) -> Node {
+    button(id, label)
+}
+
+/// The Quick Menu: big one-press tiles. Alone (or in no room) the top row is the two ways to get together with a
+/// friend, as two wide tiles; with people here it is the microphone and the room's actions. The bottom row opens
+/// the Main Menu on a page.
+fn quick_view(r: &Reports, ui: &UiState, ph: &Phase) -> (Node, Node) {
+    let room = &r.room;
+    let in_room = room.phase == "in_room";
+    let alone = !in_room || (room.implicit && room.members.len() <= 1);
+    let mut join = tile("quick.join", "Join a friend");
+    join.tone = Tone::Live;
+    let mut second = if in_room {
+        let mut inv = tile("quick.invite", "Invite a friend");
+        disable(&mut inv, (room.lifecycle != "open").then(|| "The room is not open for invites right now.".to_string()));
+        inv
+    } else if room.phase == "pending" {
+        tile("quick.cancel", "Cancel")
+    } else {
+        tile("quick.host", "Start a room")
+    };
+    if room.phase == "pending" {
+        disable(&mut join, Some("Already joining: wait, or press Cancel.".into()));
+    } else if !matches!(room.phase.as_str(), "in_room" | "choose" | "removed") {
+        disable(&mut join, Some("Prim is still starting.".into()));
+        disable(&mut second, Some("Prim is still starting.".into()));
+    }
+    if !join.enabled {
+        join.tone = Tone::Normal;
+    }
+    let mut pages = vec![];
+    if r.avatars.is_some() {
+        pages.push(tile("quick.avatars", "Avatar"));
+    }
+    if has_worlds(r) {
+        pages.push(tile("quick.worlds", "Worlds"));
+    }
+    if r.watch.is_some() {
+        pages.push(tile("quick.film", "Film"));
+    }
+    pages.push(tile("quick.settings", "Settings"));
+    let mic = mic_node(r, ui, ph);
+    let (top, bottom) = if alone {
+        let mut bottom = vec![(mic, 1)];
+        bottom.extend(pages.into_iter().map(|p| (p, 1)));
+        (vec![(join, 1), (second, 1)], bottom)
+    } else {
+        let mut leave = tile("quick.leave", "Leave");
+        leave.tone = Tone::Warn;
+        (vec![(mic, 1), (second, 1), (join, 1), (leave, 1)], pages.into_iter().map(|p| (p, 1)).collect())
+    };
+    let tiles = group("quick.tiles", "Tiles", vec![row(0, top), row(1, bottom)]);
+    // One line: what the last press did, or what went wrong.
+    let (text, tone) = if !room.error.is_empty() {
+        (room.error.clone(), Tone::Error)
+    } else {
+        match &ui.notice {
+            Some(t) if r.now_ms < t.until_ms => (t.text.clone(), Tone::Info),
+            _ if room.phase == "pending" && room.joining => ("Joining your friend's room...".into(), Tone::Info),
+            _ if room.phase == "pending" => ("Starting the room...".into(), Tone::Info),
+            _ => match ph {
+                Phase::DeviceError(e) => (format!("Audio device problem: {}.", e.trim_end_matches('.')), Tone::Error),
+                Phase::Unavailable(_) => ("Voice is not answering. You can still mute.".into(), Tone::Warn),
+                _ => (String::new(), Tone::Normal),
+            },
+        }
+    };
+    let status = group("quick.status", "Status", vec![notice("notice.action", &text, tone, 1)]);
+    (tiles, status)
+}
+
 pub fn view(r: &Reports, ui: &UiState) -> UiTree {
     let ph = phase(r);
+    if ui.quick {
+        let (tiles, status) = quick_view(r, ui, &ph);
+        let mut t = UiTree {
+            schema: 3,
+            phase: ph.name().into(),
+            tab: "quick".into(),
+            page: 0,
+            pages: 1,
+            monitor: !rule!(monitor),
+            mode: "quick".into(),
+            width: 0,
+            height: 0,
+            ref_width: 0,
+            ref_height: 0,
+            background: if rule!(opaque) { 1.0 } else { 0.85 },
+            hud: crate::hud::view(r, ui),
+            root: group("voice", "Quick Menu", vec![tiles, status]),
+        };
+        crate::layout::apply(&mut t);
+        return t;
+    }
     let unavailable = matches!(ph, Phase::Unavailable(_));
     let v = r.voice.clone().unwrap_or_default();
     let tab = match ui.tab {
         Tab::Theater if r.watch.is_none() => Tab::Room,
-        Tab::Fit if r.fit.is_none() => Tab::Room,
         Tab::Worlds if r.worlds.is_none() => Tab::Room,
         Tab::Avatars if r.avatars.is_none() => Tab::Room,
         t => t,
@@ -767,10 +884,10 @@ pub fn view(r: &Reports, ui: &UiState) -> UiTree {
     let (text, tone, action_note, action_tone) = if tab == Tab::Room {
         let room = &r.room;
         let (t, tn) = match room.phase.as_str() {
-            "choose" => ("No room yet.".to_string(), Tone::Normal),
-            "pending" if room.joining => ("Joining the room... Cancel stops waiting.".to_string(), Tone::Info),
+            "choose" => (String::new(), Tone::Normal),
+            "pending" if room.joining => ("Joining your friend's room... Cancel stops waiting.".to_string(), Tone::Info),
             "pending" => ("Starting the room...".to_string(), Tone::Info),
-            "in_room" => (format!("In the room ({}){}", room.lifecycle, if room.attached { "  - attached to a running daemon" } else { "" }), Tone::Live),
+            "in_room" => (String::new(), Tone::Normal),
             "removed" => ("You are not in a room.".to_string(), Tone::Warn),
             _ => ("Looking for a running room...".to_string(), Tone::Info),
         };
@@ -810,28 +927,48 @@ pub fn view(r: &Reports, ui: &UiState) -> UiTree {
         },
     );
 
-    // tabs
-    let tab_node = |id: &str, label: &str, me: Tab| {
+    // The tab bar down the left. Settings stands for its three sections (Voice, Volumes, Advanced), which are the
+    // tabs of the header strip while it is lit.
+    let settings = matches!(tab, Tab::Own | Tab::Volumes | Tab::Fit);
+    let tab_node = |id: &str, label: &str, on: bool| {
         let mut n = Node::new(id, Role::Tab, label);
         n.actions = vec![Action::Activate];
-        n.value = Value::Bool(tab == me);
-        n.tone = if tab == me { Tone::Info } else { Tone::Normal };
+        n.value = Value::Bool(on);
+        n.tone = if on { Tone::Info } else { Tone::Normal };
         n
     };
-    let mut tab_nodes = vec![tab_node("tab.room", "Room", Tab::Room), tab_node("tab.own", "Your voice", Tab::Own), tab_node("tab.volumes", "Volumes", Tab::Volumes)];
-    if r.watch.is_some() {
-        tab_nodes.push(tab_node("tab.theater", "Theater", Tab::Theater));
-    }
-    if r.fit.is_some() {
-        tab_nodes.push(tab_node("tab.fit", "Fit", Tab::Fit));
-    }
-    if r.worlds.as_ref().is_some_and(|w| w.entries.len() > 1 || !w.folder.is_empty()) {
-        tab_nodes.push(tab_node("tab.worlds", "Worlds", Tab::Worlds));
-    }
+    let mut tab_nodes = vec![tab_node("tab.room", "Room", tab == Tab::Room)];
     if r.avatars.is_some() {
-        tab_nodes.push(tab_node("tab.avatars", "Avatars", Tab::Avatars));
+        tab_nodes.push(tab_node("tab.avatars", "Avatar", tab == Tab::Avatars));
     }
+    if has_worlds(r) {
+        tab_nodes.push(tab_node("tab.worlds", "Worlds", tab == Tab::Worlds));
+    }
+    if r.watch.is_some() {
+        tab_nodes.push(tab_node("tab.theater", "Film", tab == Tab::Theater));
+    }
+    tab_nodes.push(tab_node("tab.settings", "Settings", settings));
     let tabs = group("voice.tabs", "Tabs", tab_nodes);
+    let micbar = group("voice.micbar", "Microphone", vec![mic_node(r, ui, &ph)]);
+    // The header strip: the Settings sections, or the page's title.
+    let head = if settings {
+        group(
+            "voice.head",
+            "Sections",
+            vec![tab_node("tab.own", "Voice", tab == Tab::Own), tab_node("tab.volumes", "Volumes", tab == Tab::Volumes), tab_node("tab.fit", "Advanced", tab == Tab::Fit)],
+        )
+    } else {
+        let title = match tab {
+            Tab::Room => "Room",
+            Tab::Avatars => "Avatar",
+            Tab::Worlds => "Worlds",
+            Tab::Theater => "Film",
+            _ => "",
+        };
+        let mut l = label_node("page.title", title, Tone::Normal);
+        l.role = Role::Label;
+        group("voice.head", "Title", vec![l])
+    };
 
     // the dev block shared by the volume and device controls
     let dev_block = match &ph {
@@ -844,28 +981,21 @@ pub fn view(r: &Reports, ui: &UiState) -> UiTree {
     match tab {
         Tab::Room => rows = room_rows(r, ui, page),
         Tab::Theater => rows = theater_rows(r, ui),
-        Tab::Fit => rows = fit_rows(r, ui, page),
+        Tab::Fit => {
+            rows = if r.fit.is_some() { fit_rows(r, ui, page) } else { vec![] };
+            if page == 0 {
+                // The developer's text in the room, on the first page of Advanced, in the last row.
+                while rows.len() < ROWS - 1 {
+                    rows.push(empty_row(rows.len()));
+                }
+                rows.push(row(ROWS - 1, vec![(on_off("settings.debug", "Debug text", ui.settings.debug_text, Tone::Info), 1)]));
+            }
+        }
         Tab::Worlds => rows = worlds_rows(r, page),
         Tab::Avatars => rows = avatars_rows(r, page),
         Tab::Own => {
-            // mic
-            let mic_slot = ui.slot(Control::Mic);
+            // the microphone itself is in the tab bar, on every page
             let deaf_slot = ui.slot(Control::Deaf);
-            let mic_value = if unavailable { Value::Unknown } else { Value::Bool(v.mic) };
-            let mut mic = toggle("voice.mic", "Microphone", mic_value, ("Live", "Muted"), &mic_slot, true);
-            if matches!(mic.value, Value::Bool(true)) {
-                mic.tone = Tone::Live;
-            }
-            // A live microphone can always be closed, and one whose state is not known may be
-            // live: muting stays offered then. Opening it needs the devices.
-            let mic_block = if rule!(mute_unavailable) && unavailable {
-                None
-            } else if v.mic && !unavailable && ph != Phase::Ready && !matches!(ph, Phase::Off(_) | Phase::Restarting(_)) {
-                None
-            } else {
-                blocked(&ph, true, "The microphone")
-            };
-            disable(&mut mic, mic_block);
             let deaf_value = if unavailable { Value::Unknown } else { Value::Bool(v.deaf) };
             let mut deaf = toggle("voice.deaf", "Deafen", deaf_value, ("Deafened", "Hearing"), &deaf_slot, true);
             disable(&mut deaf, blocked(&ph, true, "Hearing people"));
@@ -924,12 +1054,15 @@ pub fn view(r: &Reports, ui: &UiState) -> UiTree {
             disable(&mut input, unw.clone().or(dev_block.clone()).or_else(|| devs.inputs.is_empty().then(|| "No microphones found.".to_string())));
             disable(&mut output, unw.or(dev_block.clone()).or_else(|| devs.outputs.is_empty().then(|| "No speakers found.".to_string())));
 
-            rows.push(row(0, vec![(mic, 1)]));
-            rows.push(row(1, vec![(deaf, 1)]));
-            rows.push(row(2, vec![(meter, 1)]));
-            rows.push(row(3, vec![(test, 2), (test_note, 3)]));
-            rows.push(row(4, vec![(input, 1)]));
-            rows.push(row(5, vec![(output, 1)]));
+            rows.push(row(0, vec![(deaf, 1)]));
+            rows.push(row(1, vec![(meter, 1)]));
+            rows.push(row(2, vec![(test, 2), (test_note, 3)]));
+            rows.push(row(3, vec![(input, 1)]));
+            rows.push(row(4, vec![(output, 1)]));
+            while rows.len() < ROWS - 1 {
+                rows.push(empty_row(rows.len()));
+            }
+            rows.push(row(ROWS - 1, vec![(button("room.quit", "Quit Prim"), 1)]));
         }
         Tab::Volumes => {
             let mut people_slice: &[Person] = &r.people;
@@ -1008,7 +1141,7 @@ pub fn view(r: &Reports, ui: &UiState) -> UiTree {
     pager.children[1].weight = 3;
     pager.children[2].weight = 2;
 
-    let mut slots = vec![status, tabs, pg, pager];
+    let mut slots = vec![tabs, micbar, head, pg, status, pager];
     if !rule!(slots) {
         // The mutant drops what is empty, so the layout moves with the state.
         for s in &mut slots {
@@ -1020,14 +1153,17 @@ pub fn view(r: &Reports, ui: &UiState) -> UiTree {
     }
     let monitor = !rule!(monitor) || (tab == Tab::Own && matches!(ph, Phase::Ready));
     let mut t = UiTree {
-        schema: 2,
+        schema: 3,
         phase: ph.name().into(),
         tab: tab.name().into(),
         page: page as u32,
         pages: pages as u32,
         monitor,
+        mode: "main".into(),
         width: 0,
         height: 0,
+        ref_width: 0,
+        ref_height: 0,
         background: if rule!(opaque) { 1.0 } else { 0.85 },
         hud: crate::hud::view(r, ui),
         root: group("voice", "Menu", slots),

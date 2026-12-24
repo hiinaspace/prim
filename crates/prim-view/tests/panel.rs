@@ -240,9 +240,10 @@ fn the_dump_is_one_stable_line_per_node() {
     assert_eq!(d[0], format!("panel|{}x{}|own|1/1|bg=1.00", WIDTH, height()));
     assert_eq!(d.last().unwrap(), "hud|mute|0|0.00||", "the hint is the last line");
     assert_eq!(d.len(), 2 + t.nodes().len());
-    assert!(d.iter().any(|l| l.starts_with("voice.mic|toggle|1|off|Microphone: Muted|")), "{d:#?}");
+    assert!(d.iter().any(|l| l.starts_with("voice.mic|toggle|1|off|Mic: Muted|")), "{d:#?}");
     assert!(d.iter().any(|l| l.starts_with("voice.meter|meter|0|none|Microphone level|")), "{d:#?}");
-    assert!(d.iter().any(|l| l.starts_with("tab.own|tab|1|selected|Your voice|")));
+    assert!(d.iter().any(|l| l.starts_with("tab.own|tab|1|selected|Voice|")), "the Settings section");
+    assert!(d.iter().any(|l| l.starts_with("tab.settings|tab|1|selected|Settings|")), "and the tab bar's Settings, lit");
     // Every line has the same seven fields.
     for l in &d[1..d.len() - 1] {
         assert_eq!(l.split('|').count(), 7, "{l}");
@@ -298,8 +299,9 @@ fn rule_the_menu_background_is_opaque() {
 
 #[test]
 fn rule_the_room_lists_its_members_on_pages() {
-    // 1 action page + ceil(n / ROWS) member pages; every page has the same slots
-    for (n, pages) in [(1, 2), (9, 2), (10, 3), (19, 4)] {
+    // 1 action page + ceil(n / ROWS) member pages (none when you are the only one); every page has the same slots
+    assert_eq!(tree(&in_room(1), &at_tab(Tab::Room, 0)).pages, 1, "a list of only you is not a page");
+    for (n, pages) in [(2, 2), (9, 2), (10, 3), (19, 4)] {
         let r = in_room(n);
         let t = tree(&r, &at_tab(Tab::Room, 0));
         assert_eq!(t.pages as usize, pages, "{n} members");
@@ -314,14 +316,16 @@ fn rule_the_room_lists_its_members_on_pages() {
 fn the_room_page_follows_the_room_phase() {
     let mut r = ready();
     for (phase, has, hasnt) in [
-        ("choose", "room.host", "room.leave"),
-        ("pending", "room.cancel", "room.host"),
-        ("in_room", "room.invite", "room.host"),
-        ("connecting", "room.quit", "room.host"),
+        ("choose", Some("room.host"), "room.leave"),
+        ("pending", Some("room.cancel"), "room.host"),
+        ("in_room", Some("room.invite"), "room.host"),
+        ("connecting", None, "room.host"),
     ] {
         r.room.phase = phase.into();
         let t = tree(&r, &at_tab(Tab::Room, 0));
-        assert!(t.find(has).is_some(), "{phase}: {has}");
+        if let Some(has) = has {
+            assert!(t.find(has).is_some(), "{phase}: {has}");
+        }
         assert!(t.find(hasnt).is_none(), "{phase}: not {hasnt}");
         // the panel keeps its size and slots whatever the phase says
         assert_eq!((t.width, t.height), (WIDTH, height()));
@@ -405,9 +409,10 @@ fn worlds_info(current: &str, loading: &str, status: &str) -> WorldsInfo {
 #[test]
 fn the_fit_page_shows_the_tools_and_each_control_asks_for_its_change() {
     let mut r = in_room(1);
-    // no fit tools on this client: no tab, and a stale "fit" tab falls back to the room page
-    assert!(tree(&r, &UiState::default()).find("tab.fit").is_none());
-    assert_eq!(tree(&r, &at_tab(Tab::Fit, 1)).tab, "room");
+    // no fit tools on this client: Advanced (the "fit" section) is one page with the debug text and no fit control
+    let t = tree(&r, &at_tab(Tab::Fit, 1));
+    assert_eq!((t.tab.as_str(), t.page, t.pages), ("fit", 0, 1));
+    assert!(t.find("fit.mirror").is_none() && t.find("fit.height").is_none() && t.find("settings.debug").is_some());
     let mut bound = fit_info();
     bound.bound = true;
     r.fit = Some(bound);
@@ -521,7 +526,7 @@ fn the_fit_offset_controls_show_the_edited_hand_and_ask_for_each_change() {
         }
     }
     for id in ["fit.roll", "fit.nudge.along", "fit.nudge.across", "fit.nudge.out"] {
-        assert!(a.find(id).unwrap().rect.w >= 700, "{id} has a full-width row");
+        assert_eq!(a.find(id).unwrap().rect.w, CONTENT_W, "{id} has a full-width row");
     }
     // other pages carry no fit control
     assert!(tree(&r, &at_tab(Tab::Own, 0)).find("fit.roll").is_none());
@@ -834,19 +839,19 @@ fn the_microphone_toggles_from_any_page() {
 }
 
 #[test]
-fn the_panel_has_the_shape_of_a_wide_menu() {
-    // 0.75 x 0.51 m in the headset and about 63% x 76% of a 16:9 screen on the desktop: the
-    // ratio is what matters, and it must stay close to 1500 : 1020.
+fn the_main_menu_has_the_shape_of_a_wide_menu() {
+    // 830 x 580: Basis's 1500 : 1020 with a header strip; wider than tall, and it fits a 16:10 window at 76% of its height.
     let ratio = WIDTH as f64 / height() as f64;
-    assert!((ratio - 1500.0 / 1020.0).abs() < 0.01, "ratio {ratio}");
+    assert!((1.35..1.5).contains(&ratio), "ratio {ratio}");
+    assert!(0.76 * 900.0 / height() as f64 * WIDTH as f64 <= 1440.0 * 0.95, "fits 1440 x 900");
 }
 
 #[test]
-fn a_row_is_about_basis_sized_at_a_76_percent_panel() {
-    // at 1080p the panel is 76% of the window's height; a row should come out near 48 px
+fn a_row_on_the_desktop_is_bigger_than_the_old_48_px() {
+    // at 1080p the Main Menu is 76% of the window's height; a row comes out near 57 px (the old menu's was 48)
     let scale = 0.76 * 1080.0 / height() as f64;
     let row = ROW_H as f64 * scale;
-    assert!((row - 48.0).abs() <= 3.0, "row {row} px at 1080p");
+    assert!((52.0..62.0).contains(&row), "row {row} px at 1080p");
     assert!(ROWS >= 9, "about nine rows per page");
 }
 
@@ -925,7 +930,9 @@ fn alone_in_a_room_the_page_offers_invite_and_join_not_leave() {
     let mut r = in_room(1);
     r.room.implicit = true;
     let t = tree(&r, &at_tab(Tab::Room, 0));
-    assert!(t.find("room.invite").is_some_and(|n| n.label == "Invite people"));
+    assert!(t.find("room.invite").is_some_and(|n| n.label == "Invite a friend"));
+    // the way in comes first
+    assert_eq!(t.find("room.join").unwrap().rect.y, t.find("voice.page").unwrap().rect.y, "Join a friend is the top row");
     assert!(t.find("room.join").is_some() && t.find("room.token").is_some() && t.find("room.paste").is_some());
     assert!(t.find("room.leave").is_none() && t.find("room.host").is_none());
     // Join is off until an invite is pasted, then it joins with what was pasted.
