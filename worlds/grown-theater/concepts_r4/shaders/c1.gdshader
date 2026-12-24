@@ -10,7 +10,7 @@ uniform float c_glow = 0.05;
 				float k = inside * cm.r;
 				vec3 pig = rec.rgb * rec.rgb;
 				float lum = dot(alb, vec3(0.333)) / 0.155;
-				ALBEDO = mix(ALBEDO, pig * 0.62 * mix(0.7, lum, 0.6), k * 0.88);
+				ALBEDO = mix(ALBEDO, pig * mix(0.75, lum, 0.7), k);
 				float hard = texture(c_rel, vec2(UV2.x, 0.5)).r;
 				float px = length(fwidth(v_world_pos));
 				float det = 1.0 - smoothstep(0.004, 0.014, px);
@@ -21,5 +21,5 @@ uniform float c_glow = 0.05;
 				vec3 sg = sign(dt) * (dFdx(h) * r1 + dFdy(h) * r2) / max(abs(dt), 1e-9);
 				n_w = normalize(n_w - clamp(sg, vec3(-0.8), vec3(0.8)) * k * det);
 				ROUGHNESS = mix(ROUGHNESS, 0.72 + 0.2 * hard, k);
-				EMISSION += mix(pig, vec3(dot(pig, vec3(0.333))), 0.25) * rec.a * (k * c_glow) * mix(0.4, 1.0, cm.g);
+				EMISSION += mix(pig * 2.2, vec3(0.62, 0.50, 0.36), smoothstep(0.35, 0.9, rec.a)) * rec.a * (inside * smoothstep(0.0, 0.5, cm.r) * c_glow) * mix(0.4, 1.0, cm.g);
 			}

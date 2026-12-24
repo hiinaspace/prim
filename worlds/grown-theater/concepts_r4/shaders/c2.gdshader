@@ -10,15 +10,13 @@ uniform float c_glow = 0.15;
 				float w = max(px, 0.002);
 				// fine wobble so the bands are not machine-smooth
 				vec4 nz = noised3(v_world_pos * 23.0);
-				float dd = d + (nz.x - 0.5) * 0.010 / 0.40 + (noised3(v_world_pos * 71.0).x - 0.5) * 0.003 / 0.40;
+				float dd = d + (nz.x - 0.5) * 0.006 / 0.40 + (noised3(v_world_pos * 71.0).x - 0.5) * 0.003 / 0.40;
 				vec4 b = textureGrad(c_bands, vec2(dd, 0.5), vec2(min(fwidth(d), 0.02), 0.0), vec2(0.0));
 				float k = smoothstep(0.0, w * 1.5, cov);
 				vec3 col = b.rgb * b.rgb;
-				ALBEDO = mix(ALBEDO, col * 0.42, k);
-				ROUGHNESS = mix(ROUGHNESS, 0.42, k);
+				ALBEDO = mix(ALBEDO, col * 0.66 * mix(0.55, 1.0, smoothstep(0.0, 0.012, cov)), k);
+				ROUGHNESS = mix(ROUGHNESS, 0.36, k);
 				SPECULAR = mix(SPECULAR, 0.5, k);
-				// slightly domed: the front lifts at its rim
-				float rim = k * (1.0 - smoothstep(0.0, 0.014, cov));
-				EMISSION += (vec3(0.30, 0.62, 0.60) * b.a * 0.55 + vec3(0.42, 0.85, 0.74) * rim * 0.8) * k * c_glow;
+				EMISSION += mix(col, vec3(0.30, 0.52, 0.47), 0.55) * (0.35 + 0.65 * smoothstep(0.35, 0.8, b.r)) * smoothstep(0.0, 0.10, cov) * k * c_glow; // translucent stone lit from within: a soft fill, never an outline
 				n_w = normalize(mix(n_w, wn_geo, 0.55 * k));
 			}

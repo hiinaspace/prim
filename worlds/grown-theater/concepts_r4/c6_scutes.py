@@ -6,7 +6,7 @@ import numpy as np
 from scipy.spatial import cKDTree
 from common import BED_N, plane_noise, screen_keepout, smoothstep, surface
 
-EDGE = 0.036
+EDGE = 0.050
 R3 = np.sqrt(3) / 2
 SP = np.array([(0, 0), (1, 0), (1.5, -R3), (1.5 + R3, 0.5 - R3), (1.5 + R3, 1.5 - R3), (2.5 + R3, 1.5 - R3), (3 + R3, 1.5), (3, 2), (3 - R3, 1.5), (2.5 - R3, 1.5 + R3),
                (1.5 - R3, 1.5 + R3), (0.5 - R3, 1.5 + R3), (-R3, 1.5), (0, 1)])
@@ -94,9 +94,9 @@ def build(g, args):
     for m, n in zip(fc, fc_n):
         n = n / np.linalg.norm(n); tri = g.pos[g.idx[m]]; c0 = np.average(tri.mean(1), 0, ar[m])
         if screen_keepout(c0[None])[0] < 0.9 or c0[1] < 0.2: continue
-        g0 = wanted(c0[None])[0]
-        if g0 < 0.15: continue
-        fill = smoothstep(0.15, 1.1, g0) * rng.uniform(0.5, 1.0)
+        g0 = wanted(c0[None])[0] + 0.45 * np.log(ar[m].sum() / 0.5)        # big faces first
+        if g0 < 0.12: continue
+        fill = rng.uniform(0.45, 0.95)
         u = np.cross(BED_N, n); u = u / np.linalg.norm(u) if np.linalg.norm(u) > 0.1 else np.cross([0, 0, 1.0], n) / np.linalg.norm(np.cross([0, 0, 1.0], n)); v = np.cross(n, u)
         # facet samples in its own plane
         k = np.maximum((ar[m] / 0.00018).astype(int), 1); r = np.repeat(np.arange(len(m)), k); b = rng.random((len(r), 2)); fl = b.sum(1) > 1; b[fl] = 1 - b[fl]
@@ -109,7 +109,7 @@ def build(g, args):
         for i in cand:
             p = ((out @ T[i][:2, :2].T + T[i][:2, 2]) - shift) @ Rm.T * EDGE
             d, j = tr.query(np.concatenate([p, p.mean(0)[None]]))
-            if d.max() < 0.016 and np.ptp(h[j]) < 0.035:
+            if d.max() < 0.022 and np.ptp(h[j]) < 0.05:
                 ok[i] = (p, h[j])
         if len(ok) < 4: continue
         ids = list(ok); pc = np.array([ok[i][0].mean(0) for i in ids]); nb = cKDTree(pc).query_ball_point(pc, 4.1 * EDGE)
@@ -124,7 +124,7 @@ def build(g, args):
                 if age[j] < 0: heapq.heappush(q, (tt + rng.exponential(1.0), j))
         for k in np.nonzero(age >= 0)[0]:
             p, hh = ok[ids[k]]; old = 1 - age[k] / max(step, 1)
-            size = 0.60 + 0.36 * smoothstep(0.0, 0.35, old); rise = 0.003 + 0.013 * smoothstep(0, 0.8, old)
+            size = 0.66 + 0.31 * smoothstep(0.0, 0.35, old); rise = 0.003 + 0.013 * smoothstep(0, 0.8, old)
             c2 = p.mean(0); rings = ((size, -0.004), (size * 0.965, rise * 0.62), (size * 0.80, rise * 0.95)); X = []
             hc = hh[-1]
             for sc, z in rings:
@@ -139,7 +139,7 @@ def build(g, args):
                 ff += [np.stack([a + i0, a + i1, b2 + i1], 1), np.stack([a + i0, b2 + i1, b2 + i0], 1)]
             ff.append(np.stack([2 * no + i0, 2 * no + i1, np.full(no, 3 * no)], 1)); ff = np.concatenate(ff)
             nf = np.cross(X[ff[0, 1]] - X[ff[0, 0]], X[ff[0, 2]] - X[ff[0, 0]])
-            if np.sum(np.cross(X[ff[-1, 1]] - X[ff[-1, 0]], X[ff[-1, 2]] - X[ff[-1, 0]]) * n) > 0: ff = ff[:, ::-1]
+            if np.sum(np.cross(X[ff[-1, 1]] - X[ff[-1, 0]], X[ff[-1, 2]] - X[ff[-1, 0]]) * n) < 0: ff = ff[:, ::-1]
             V.append(X); NN.append(nr); F.append(ff + base); base += len(X); ntile += 1
             edge = np.concatenate([np.zeros(no), np.full(no, 0.35), np.full(no, 0.7), [1.0]])
             UV.append(np.stack([edge, np.full(len(X), old)], 1))

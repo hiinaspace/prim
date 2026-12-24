@@ -1,11 +1,11 @@
 """c5 shelves: a colony that feeds on the film. Every plate sits in a crevice that can see the screen, is as wide as the light it gets there (area-light
-form factor, occlusion ray-cast against the rock), and has turned its face toward the screen. Nobody placed or aimed them."""
+form factor, occlusion ray-cast against the rock), and leans a little toward it. Nobody placed them. The gills underneath give the light back."""
 import numpy as np
 import trimesh
 from scipy.spatial import cKDTree
 from common import SCREEN_C, SCREEN_H, SCREEN_W, plane_noise, screen_keepout, smoothstep, surface
 
-NA, NR = 10, 4
+NA, NR = 15, 4
 
 
 def build(g, args):
@@ -15,8 +15,8 @@ def build(g, args):
     lm = g.image(g.markup["lichen_mask"])[..., 0].astype(np.float32) / 255
     f = lm.shape[0] / 2048
     lv = lm[(s["y"] * f).astype(int), (s["x"] * f).astype(int)]
-    c = np.nonzero((lv > 0.12) & (ao > 0.25) & (P[:, 1] > 0.35) & (P[:, 1] < 4.6) & (N[:, 1] > -0.75) & (screen_keepout(P) > 0.7))[0]
-    c = rng.permutation(c)[:60000]
+    c = np.nonzero((lv > 0.06) & (ao > 0.2) & (P[:, 1] > 0.35) & (P[:, 1] < 4.6) & (N[:, 1] > -0.75) & (screen_keepout(P) > 0.7))[0]
+    c = rng.permutation(c)[:120000]
     mesh = trimesh.Trimesh(g.pos, g.idx, process=False)
     # light at each site: 6 rays to points on the screen
     E = np.zeros(len(c)); Ldir = np.zeros((len(c), 3))
@@ -35,20 +35,21 @@ def build(g, args):
     c, E, Ldir = c[lit], E[lit], Ldir[lit]
     q = np.clip((E / np.percentile(E, 92)) ** 0.55, 0.12, 1.15)
     col = plane_noise(66, 9, 0.35, 1.0)(P[c])
-    ok = col > 0.05
+    ok = col > 0.0
     c, q, Ldir, col = c[ok], q[ok], Ldir[ok], col[ok]
-    R = (0.030 + 0.125 * q) * np.exp(rng.normal(0, 0.28, len(c))) * smoothstep(0.0, 0.9, col) ** 0.5
+    R = (0.035 + 0.15 * q) * np.exp(rng.normal(0, 0.38, len(c))) * smoothstep(-0.4, 0.8, col) ** 0.5
     order = np.argsort(-R * rng.uniform(0.6, 1.0, len(c)))
-    acc, tree_pts = [], []
+    acc = []; up0 = np.array([0, 1.0, 0])
     grid = {}
     for i in order:
-        if R[i] < 0.022:
+        if R[i] < 0.028:
             continue
-        k = tuple((P[c[i]] / 0.18).astype(int)); bad = False
+        k = tuple((P[c[i]] / 0.45).astype(int)); bad = False
         for dx in np.ndindex(3, 3, 3):
             for j in grid.get((k[0] + dx[0] - 1, k[1] + dx[1] - 1, k[2] + dx[2] - 1), ()):
                 dd = P[c[i]] - P[c[j]]
-                if dd @ dd < (0.42 * (R[i] + R[j])) ** 2:
+                hv = dd - up0 * dd[1]                                    # tiers: close above each other, spread sideways
+                if (hv @ hv) / (0.44 * (R[i] + R[j])) ** 2 + dd[1] ** 2 / (0.012 + 0.15 * (R[i] + R[j])) ** 2 < 1:
                     bad = True; break
             if bad: break
         if not bad:
@@ -61,7 +62,7 @@ def build(g, args):
     base = 0
     for i in acc:
         p, n, L, r = P[c[i]], N[c[i]], Ldir[i], R[i]
-        pn = 0.62 * up + 0.80 * L + rng.normal(0, 0.05, 3); pn /= np.linalg.norm(pn)       # the plate's upper face
+        pn = 1.0 * up + 0.30 * L + rng.normal(0, 0.05, 3); pn /= np.linalg.norm(pn)       # the plate's upper face
         o = n - pn * (n @ pn)
         if np.linalg.norm(o) < 0.15:
             o = L - pn * (L @ pn)
@@ -71,7 +72,7 @@ def build(g, args):
         lobe = 1 + 0.10 * np.sin(3 * a + ph[0]) + 0.07 * np.sin(5 * a + ph[1])
         A, Q = np.meshgrid(a, rr, indexing="ij")
         rad = Q * lobe[:, None] * r
-        cup = r * (0.16 * Q ** 2 + 0.05 * np.sin(4 * A + ph[2]) * Q ** 2 - 0.12 * Q ** 6)
+        cup = r * (0.10 * Q ** 2 + 0.05 * np.sin(4 * A + ph[2]) * Q ** 2 - 0.12 * Q ** 6)
         X = p - n * 0.012 + (np.cos(A) * rad)[..., None] * o + (np.sin(A) * rad)[..., None] * t + cup[..., None] * pn
         du = np.gradient(X, axis=0); dv = np.gradient(X, axis=1); nn = np.cross(dv, du); nn /= np.linalg.norm(nn, axis=-1, keepdims=True) + 1e-9
         nn[:, 0] = pn

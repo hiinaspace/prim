@@ -44,6 +44,8 @@ func _go() -> void:
 				code = code.replace(a, layer[1] + "\n" + a).replace("void vertex() {", layer[0] + "\nvoid vertex() {")
 				(m as ShaderMaterial).shader = _shader(code)
 				_apply_params(m, params, texs)
+			elif m is ShaderMaterial and params.has("use_lichen"):
+				(m as ShaderMaterial).set_shader_parameter("use_lichen", params.use_lichen)
 			var ms: Dictionary = job.get("meshes", {})
 			if ms.has(str(mi.name)):
 				var sm := ShaderMaterial.new()
