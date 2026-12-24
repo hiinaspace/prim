@@ -181,7 +181,12 @@ class StrataShell:
                                    gu * np.clip(1 - eu / 0.028, 0, 1),
                                    gv * np.clip(1 - ev / 0.024, 0, 1)])
             avail = np.minimum.reduce([Q[:, 0] - GRID_LO[0], GRID_HI[0] - Q[:, 0], GRID_HI[1] - Q[:, 1], Q[:, 2] - GRID_LO[2], GRID_HI[2] - Q[:, 2]])
-            tot = np.minimum(np.clip(SURF_IN + D, -0.12, 0.75) + G, np.maximum(avail - 0.18, 0.0))
+            raw_d = SURF_IN + D
+            self.last_clamped = np.zeros(len(P), bool)
+            self.last_clamped[np.nonzero(band)[0]] = (raw_d < -0.32) | (raw_d > 0.9)  # surface falls back to the curved host here
+            self.last_lo = np.zeros(len(P), bool)
+            self.last_lo[np.nonzero(band)[0]] = raw_d < -0.32
+            tot = np.minimum(np.clip(raw_d, -0.32, 0.9) + G, np.maximum(avail - 0.18, 0.0))
             fine_t = 0.0
             if fine:
                 # laminations: a small step every 4.5-9.5 cm (and a finer one) parallel to the bedding, so the beds read as layered close up
