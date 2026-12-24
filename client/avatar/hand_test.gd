@@ -326,6 +326,17 @@ func _arm_sweep() -> Dictionary:
 	_check("arm: the hands stay on their targets over the sweep (within 5 cm)", reach <= 5.0, {"worst_cm": reach})
 	for side in ["left", "right"]:
 		_check("arm: %s wrist twist never jumps more than 40 deg between 15 deg roll steps" % side, jump[side] <= 40.0, {"worst": jump[side]})
+	# trial gates (claude/arm-twist-try): the wrist stays nearly straight at every roll, and with the palm down (the T pose's own
+	# forearm roll) the hand is not twisted against the forearm
+	var worst_bend := 0.0
+	for row in rows:
+		for side in ["left", "right"]:
+			worst_bend = maxf(worst_bend, float(row[side]["wrist_bend"]))
+	_check("arm: the wrist bends under 15 deg at every roll of the sweep", worst_bend < 15.0, {"worst": worst_bend})
+	for row in rows:
+		if int(row["roll"]) == 0:
+			for side in ["left", "right"]:
+				_check("arm: %s hand twisted under 15 deg against the forearm with the palm down" % side, absf(float(row[side]["wrist_twist"])) < 15.0, row[side])
 	_forward_hands(0.0)
 	await _frames(10)
 	return {"rows": rows, "jump": jump}

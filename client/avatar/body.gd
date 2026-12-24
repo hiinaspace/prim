@@ -328,6 +328,13 @@ func _add_limb(index: int, leg: bool) -> void:
 	else:
 		limb.dynamic_pole_root_bone = "Hips"
 		limb.dynamic_pole_head_bone = "Head"
+		if TestHook.get_hook("PRIM_FAULT") != "arm-renik-defaults": # trial (claude/arm-twist-try): see hand_test.gd's arm sweep
+			# RenIK's dynamic pole (0.5) moves the elbow with the hand's orientation: with the palm down it bent the wrist 31-44 deg
+			# (6-8 deg at every other roll); off, 6-8 deg at every roll.
+			limb.dynamic_pole_spine_length = 0.0
+			# -90 left the hand twisted 40-50 deg against the forearm with the palm down; -110 brings that to 2-7 deg, and a palm
+			# turned up to 63-68 (the forearm and upper arm take the rest).
+			limb.lower_twist_offset = deg_to_rad(-110.0)
 	skeleton.add_child(limb)
 	limbs.append(limb)
 

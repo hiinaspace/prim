@@ -19,7 +19,7 @@ import argparse, json, os, shutil, subprocess, sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-FAULTS = {"thumb-twist": "thumb: ", "handview-stale": "view: the joints follow the tracker every frame"}
+FAULTS = {"thumb-twist": "thumb: ", "handview-stale": "view: the joints follow the tracker every frame", "arm-renik-defaults": "arm: "}
 ap = argparse.ArgumentParser()
 ap.add_argument("--fault", choices=["control", *FAULTS])
 ap.add_argument("--godot")
