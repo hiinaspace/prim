@@ -87,7 +87,7 @@ def _hash(*ints):
 
 
 class StrataShell:
-    def __init__(self, variant="a", seed=2031, union=False, fine_amp=None, fine_kmax=6.0, wide_grooves=None):
+    def __init__(self, variant="a", seed=2031, union=False, fine_amp=None, fine_kmax=6.0, wide_grooves=None, hard=False):
         cfg = VARIANTS[variant]
         self.host_src = r3.FullCaveRockField.__new__(r3.FullCaveRockField)
         self.host_src.ch = make_theater_chamber()
@@ -122,6 +122,8 @@ class StrataShell:
         self.w_chip = plane_noise(seed + 3, 12, 8.0, 30.0)    # (unused since r3s: a sum of 12 plane waves reads as a woven hatch)
         self.fine_map = make_fine_relief(seed=seed + 977, k_max=fine_kmax)
         self.union = union
+        self.hard = hard
+        self.diag = False
         self.wide_grooves = union if wide_grooves is None else wide_grooves
         self.fine_amp = FINE_AMP if fine_amp is None else fine_amp
         self.lam_l = rng.uniform(0.045, 0.095, nb).astype(np.float32)        # lamination spacing per bed
@@ -176,6 +178,7 @@ class StrataShell:
         Cs, nf, Db = self._planes(allc[0][first], allc[1][first], allc[2][first])
         n = len(Q)
         fu = None
+        fks, terms = [], []
         for k, (ic, ju, jv, pu, pv) in enumerate(cand):
             ii = inv[k * n:(k + 1) * n]
             fpl = np.sum((Q - Cs[ii]) * nf[ii], 1) + Db[ii] + surf
@@ -188,10 +191,24 @@ class StrataShell:
             # and nowhere inside the rock (an additive groove opened slots of air along buried box faces)
             hc = _hash(ic, ju, jv, 11).astype(np.float32)
             cham = (fbox + fpl) * 0.7071 + (0.035 + 0.05 * hc * hc + np.where(hc > 0.88, 0.04, 0.0))
-            fk = -_smin(-np.maximum(fbox, cham), -fpl, 0.015)
-            fu = fk if fu is None else _smin(fu, fk, 0.008)
+            side = np.maximum(fbox, cham)
+            if self.hard:  # r3t-h: hard intersection and union; only the chamfer itself bevels the edge
+                fk = np.maximum(side, fpl)
+                fu = fk if fu is None else np.minimum(fu, fk)
+            else:
+                fk = -_smin(-side, -fpl, 0.015)
+                fu = fk if fu is None else _smin(fu, fk, 0.008)
+            if self.diag:
+                fks.append(fk)
+                terms.append(np.where(fpl >= side, 0, np.where(cham > fbox, 2, 1)))  # 0 facet plane, 1 box face, 2 chamfer
             if k == 0:
                 nf_self, fpl_self = nf[ii], fpl
+        if self.diag:
+            fks, terms = np.stack(fks, 1), np.stack(terms, 1)
+            kmin = np.argmin(fks, 1)
+            srt = np.sort(fks, 1)
+            self.union_diag = dict(term=terms[np.arange(n), kmin], winner=kmin, n_near=(fks < srt[:, :1] + 0.01).sum(1),
+                                   gap=srt[:, 1] - srt[:, 0], side_gap=np.abs(fks[np.arange(n), kmin]))
         return fu, nf_self, fpl_self
 
     def eval(self, P, fine=False, extra=False):
@@ -234,6 +251,8 @@ class StrataShell:
             Cs, nf, Db = self._planes(ib, jub, jvb)
             if self.union:
                 f_plane, nf_q, fpl_s = self._union(Q, s, e, surf=SURF_IN)
+                if self.diag:
+                    self.diag_band = np.nonzero(band)[0]
                 # well behind its own facet the rock is solid whatever the box faces say (otherwise the union is only as deep as the
                 # distance to the nearest box face, and any offset opens sheets of air along the box faces inside the rock)
             else:
@@ -408,6 +427,7 @@ def main():
     ap.add_argument("--energy", type=float, default=14.0)
     ap.add_argument("--preview", action="store_true")
     ap.add_argument("--union", action="store_true", help="r3t: continuous union-of-blocks field (no stair-steps at block boundaries)")
+    ap.add_argument("--hard", action="store_true", help="r3t-h: hard max/min in the union (the smooth min left rounded pits); only the chamfers bevel")
     ap.add_argument("--fine-amp", type=float, default=None)
     ap.add_argument("--fine-kmax", type=float, default=6.0, help="stone relief band limit, cycles per 25 cm tile")
     ap.add_argument("--taubin", type=int, default=1)
@@ -420,7 +440,7 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     (out / "CACHEDIR.TAG").write_text("Signature: 8a477f597d28d172789f06886806bc55\n")
     t0 = time.time()
-    _F = StrataShell(a.variant, union=a.union, fine_amp=a.fine_amp, fine_kmax=a.fine_kmax)
+    _F = StrataShell(a.variant, union=a.union, fine_amp=a.fine_amp, fine_kmax=a.fine_kmax, hard=a.hard)
     if a.mesh_from:
         sys.path.insert(0, str(HERE.parent / 'vines_r1'))
         from glbread import load_rock
