@@ -347,7 +347,7 @@ def main():
         sys.path.insert(0, str(HERE.parent / 'vines_r1'))
         from glbread import load_rock
         rk = load_rock(a.mesh_from)
-        mesh_in = (rk['pos'].astype(np.float32), rk['nrm'].astype(np.float32), rk['uv'].astype(np.float32), rk['idx'].reshape(-1).astype(np.int32))
+        mesh_in = (rk['pos'].astype(np.float32), rk['nrm'].astype(np.float32), rk['uv'].astype(np.float32), rk['idx'].reshape(-1, 3).astype(np.int32))
         tri = mesh_in[0][mesh_in[3].reshape(-1, 3)]
         area = float(0.5 * np.linalg.norm(np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]), axis=1).sum())
         raw_tris = 0
