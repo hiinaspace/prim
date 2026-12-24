@@ -15,7 +15,7 @@ import numpy as np
 
 import build_rock_r3 as b
 
-KW = {"r3s": {}, "r3t": dict(union=True), "r3t-hard": dict(union=True, hard=True)}
+KW = {"r3s": {}, "r3t": dict(union=True), "r3t-hard": dict(union=True, hard=True), "r3t-calm": dict(union=True, calm_faces=True)}
 
 
 def main():

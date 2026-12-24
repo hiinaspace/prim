@@ -87,7 +87,7 @@ def _hash(*ints):
 
 
 class StrataShell:
-    def __init__(self, variant="a", seed=2031, union=False, fine_amp=None, fine_kmax=6.0, wide_grooves=None, hard=False):
+    def __init__(self, variant="a", seed=2031, union=False, fine_amp=None, fine_kmax=6.0, wide_grooves=None, hard=False, calm_faces=False):
         cfg = VARIANTS[variant]
         self.host_src = r3.FullCaveRockField.__new__(r3.FullCaveRockField)
         self.host_src.ch = make_theater_chamber()
@@ -119,6 +119,12 @@ class StrataShell:
         self.lam_amp = rng.uniform(0.2, 1.0, nb).astype(np.float32)
         self.w_bed = plane_noise(seed + 1, 8, 0.12, 0.45)     # bed bending (m of s)
         self.w_edge = plane_noise(seed + 2, 10, 2.0, 6.0)     # ragged bed and joint edges
+        # r3t-c: the edge warp also bends the box faces, and where a box face is the exposed surface (a riser seen at a grazing angle)
+        # 2 cm at 17-50 cm wavelength tilts it by up to ~30 degrees: an egg-crate of dimples. Calm faces: 1.5 cm at 0.7-2 m, no s warp.
+        self.calm_faces = calm_faces
+        if calm_faces:
+            self.w_edge = plane_noise(seed + 4, 8, 0.5, 1.5)
+        self.e_uv, self.e_s = (0.015, 0.0) if calm_faces else (0.02, 0.005)
         self.w_chip = plane_noise(seed + 3, 12, 8.0, 30.0)    # (unused since r3s: a sum of 12 plane waves reads as a woven hatch)
         self.fine_map = make_fine_relief(seed=seed + 977, k_max=fine_kmax)
         self.union = union
@@ -165,8 +171,8 @@ class StrataShell:
         cand = []
         for di, du, dv in ((0, 0, 0), (1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)):
             ic = np.clip(i0 + di, 0, nbed - 1)
-            pu = Q @ self.u + 0.02 * e + self.Lph[ic]
-            pv = Q @ self.v - 0.02 * e + self.Mph[ic]
+            pu = Q @ self.u + self.e_uv * e + self.Lph[ic]
+            pv = Q @ self.v - self.e_uv * e + self.Mph[ic]
             ju = np.floor(pu / self.L[ic]) + du
             jv = np.floor(pv / self.M[ic]) + dv
             cand.append((ic, ju, jv, pu, pv))
@@ -226,12 +232,12 @@ class StrataShell:
         if np.any(band):
             Q = P[band]
             e = self.w_edge(Q)
-            s = Q @ self.n + 0.12 * self.w_bed(Q) + 0.005 * e
+            s = Q @ self.n + 0.12 * self.w_bed(Q) + self.e_s * e
             i = np.clip(np.searchsorted(self.bounds, s, side="right") - 1, 0, len(self.th) - 1)
             a = s - self.bounds[i]
             t = self.th[i]
-            pu = Q @ self.u + 0.02 * e + self.Lph[i]
-            pv = Q @ self.v - 0.02 * e + self.Mph[i]
+            pu = Q @ self.u + self.e_uv * e + self.Lph[i]
+            pv = Q @ self.v - self.e_uv * e + self.Mph[i]
             ju = np.floor(pu / self.L[i])
             jv = np.floor(pv / self.M[i])
             eu = np.minimum(pu - ju * self.L[i], (ju + 1) * self.L[i] - pu)
@@ -427,6 +433,7 @@ def main():
     ap.add_argument("--energy", type=float, default=14.0)
     ap.add_argument("--preview", action="store_true")
     ap.add_argument("--union", action="store_true", help="r3t: continuous union-of-blocks field (no stair-steps at block boundaries)")
+    ap.add_argument("--calm-faces", action="store_true", help="r3t-c: box faces bent 1.5 cm at 0.7-2 m, not 2 cm at 17-50 cm (exposed risers read as dimples)")
     ap.add_argument("--hard", action="store_true", help="r3t-h: hard max/min in the union (the smooth min left rounded pits); only the chamfers bevel")
     ap.add_argument("--fine-amp", type=float, default=None)
     ap.add_argument("--fine-kmax", type=float, default=6.0, help="stone relief band limit, cycles per 25 cm tile")
@@ -440,7 +447,7 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     (out / "CACHEDIR.TAG").write_text("Signature: 8a477f597d28d172789f06886806bc55\n")
     t0 = time.time()
-    _F = StrataShell(a.variant, union=a.union, fine_amp=a.fine_amp, fine_kmax=a.fine_kmax, hard=a.hard)
+    _F = StrataShell(a.variant, union=a.union, fine_amp=a.fine_amp, fine_kmax=a.fine_kmax, hard=a.hard, calm_faces=a.calm_faces)
     if a.mesh_from:
         sys.path.insert(0, str(HERE.parent / 'vines_r1'))
         from glbread import load_rock

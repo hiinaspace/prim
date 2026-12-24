@@ -158,6 +158,7 @@ def main():
     allc = {"r3s": ("r3s field, 2.5 cm voxels (as built)", dict(), 0.025),
             "r3s-fine": ("r3s field, 1.25 cm voxels", dict(), 0.0125),
             "r3t": ("r3t: union, smooth min 0.8 cm / max 1.5 cm, 2.5 cm voxels", dict(union=True), 0.025),
+            "r3t-calm": ("r3t-c: union, calm box faces, 2.5 cm voxels", dict(union=True, calm_faces=True), 0.025),
             "r3t-hard": ("r3t-h: union, hard min/max, chamfers only, 2.5 cm voxels", dict(union=True, hard=True), 0.025)}
     for name in a.cases.split(","):
         label, kw, h = allc[name]
