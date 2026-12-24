@@ -244,6 +244,7 @@ def main():
     ap.add_argument("--no-lichen", action="store_true")
     ap.add_argument("--energy", type=float, default=14.0)
     ap.add_argument("--preview", action="store_true")
+    ap.add_argument("--chart-cost", type=float, default=6.0, help="xatlas max chart cost (higher: fewer, larger charts, faster packing)")
     ap.add_argument("--workers", type=int, default=int(os.environ.get("CC_JOB_CPU", "6")))
     a = ap.parse_args()
     out = Path(a.out)
@@ -308,7 +309,15 @@ def main():
         g.markup = {}
         stats["rock_tris"] = int(len(F_lo))
     else:
-        vm, ind, uvs = xatlas.parametrize(V_lo, F_lo.astype(np.uint32))
+        co = xatlas.ChartOptions()
+        co.max_iterations = 1
+        co.max_cost = a.chart_cost
+        po = xatlas.PackOptions()
+        po.blockAlign = True
+        po.padding = 2
+        po.resolution = a.res
+        vm, ind, uvs = xatlas.parametrize(V_lo, F_lo.astype(np.uint32), co, po)
+        print(f"  xatlas ({time.time() - t0:.0f}s)", flush=True)
         pos, nrm, uv, idx = V_lo[vm].astype(np.float32), vn[vm].astype(np.float32), uvs.astype(np.float32), ind.astype(np.int32)
         tan = np.zeros((len(pos), 4), np.float32)
         tan[:, 0] = 1
