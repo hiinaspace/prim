@@ -42,7 +42,7 @@ import build_theater_r3 as r3  # noqa: E402
 from build_theater_r2 import make_theater_chamber, taubin_smooth  # noqa: E402
 from build_theater_r1 import make_tile_floor, make_micro_normal, make_fine_relief  # noqa: E402
 import paris_blocks as pb  # noqa: E402
-FINE_AMP = 0.005
+FINE_AMP = 0.003
 from glb3_out import Glb3  # noqa: E402
 from build_r2 import lichen_tile  # noqa: E402
 
