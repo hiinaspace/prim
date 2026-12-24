@@ -101,9 +101,9 @@ class StrataShell:
         self.d_bed[massive] = rng.uniform(-0.06, 0.04, size=massive.sum())  # massive beds stand proud
         self.beta = rng.uniform(0.0, 0.75, nb).astype(np.float32)             # how far a bed's faces turn toward the bedding plane
         self.btilt = rng.normal(size=(nb, 3)).astype(np.float32) * 0.10       # a bed-wide facet tilt
-        self.L = rng.uniform(1.1, 3.4, nb).astype(np.float32)
+        self.L = rng.uniform(1.0, 3.0, nb).astype(np.float32)
         self.Lph = rng.uniform(0, 5, nb).astype(np.float32)
-        self.M = rng.uniform(1.2, 3.2, nb).astype(np.float32)
+        self.M = rng.uniform(1.1, 2.6, nb).astype(np.float32)
         self.Mph = rng.uniform(0, 5, nb).astype(np.float32)
         self.g_bed = (rng.uniform(0.03, 0.10, nb) * np.where(rng.random(nb) < 0.18, 2.0, 1.0)).astype(np.float32)
         pal = np.array([[1.0, 1.0, 1.0], [0.95, 0.99, 1.05], [1.07, 1.02, 0.93], [0.92, 0.98, 0.93], [1.02, 0.98, 0.98]], np.float32)
@@ -136,12 +136,12 @@ class StrataShell:
         if np.any(band):
             Q = P[band]
             e = self.w_edge(Q)
-            s = Q @ self.n + 0.12 * self.w_bed(Q) + 0.012 * e
+            s = Q @ self.n + 0.12 * self.w_bed(Q) + 0.005 * e
             i = np.clip(np.searchsorted(self.bounds, s, side="right") - 1, 0, len(self.th) - 1)
             a = s - self.bounds[i]
             t = self.th[i]
-            pu = Q @ self.u + 0.03 * e + self.Lph[i]
-            pv = Q @ self.v - 0.03 * e + self.Mph[i]
+            pu = Q @ self.u + 0.02 * e + self.Lph[i]
+            pv = Q @ self.v - 0.02 * e + self.Mph[i]
             ju = np.floor(pu / self.L[i])
             jv = np.floor(pv / self.M[i])
             eu = np.minimum(pu - ju * self.L[i], (ju + 1) * self.L[i] - pu)
@@ -187,7 +187,7 @@ class StrataShell:
                 # laminations: a small step every 4.5-9.5 cm (and a finer one) parallel to the bedding, so the beds read as layered close up
                 l1 = s / self.lam_l[i] + self.lam_ph[i, 0]
                 l2 = s / 0.023 + self.lam_ph[i, 1]
-                lam = (0.0026 * (l1 - np.floor(l1)) + 0.0009 * (l2 - np.floor(l2))) * self.lam_amp[i]
+                lam = (0.0016 * (l1 - np.floor(l1)) + 0.0005 * (l2 - np.floor(l2))) * self.lam_amp[i]
                 fine_t = lam + 0.0007 * self.w_chip(Q)
             f[band] = f_host[band] + rm[band] * (tot + fine_t)
             J[band] = G / np.maximum(0.06, 1e-3)
@@ -425,7 +425,7 @@ def main():
         m_rock = g.material("TheaterRock", base_tex=t_alb, normal_tex=t_nrm, normal_scale=1.0, orm_tex=t_orm, rough=1.0, metal=0.0)
         meshes.append(("TheaterRock", g.mesh("TheaterRock", pos, nrm, idx, m_rock, uv=uv)))
         markup = {"shader": "rock_fracture", "normal_space": "object", "macro_normal_scale": 1.0, "micro_normal_strength": 0.0,
-                  "micro_scale": 14.0, "micro_normal": t_micro, "micro_tile": 0.5, "micro_tile_strength": 0.45,
+                  "micro_scale": 14.0, "micro_normal": t_micro, "micro_tile": 0.5, "micro_tile_strength": 0.28,
                   "ao_strength": 0.90, "ao_light_affect": 0.70, "edge_sheen": 0.08, "baked_light_strength": 1.0}
         # walls
         lo_b, hi_b = P1.min(0), P1.max(0)
