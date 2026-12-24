@@ -5,7 +5,7 @@
 # ///
 """The hand-data view in a real OpenXR session's eye buffers (GPU desktop only, never S's VR session).
 
-  tools/test-hand-xr.py [--fault handview-off] [--bundle DIR] [--out DIR] [--xrprobe DIR]
+  tools/test-hand-xr.py [--fault handview-off] [--bundle DIR] [--out DIR] [--xrprobe DIR] [--monado DIR]
 
 client/avatar/hand_xr_test.gd under xrprobe-run (private Monado, remote driver with simulated hand tracking, null
 compositor, private headless Weston) with tools/hand_xr_scenario.py driving the body. A scratch copy of the bundle's client
@@ -13,9 +13,12 @@ gets an override.cfg turning on XR_EXT_hand_tracking and its data source. Checks
   the runtime reports 26 valid joints per hand; the view's labels name the source and the right label shows A/X touched;
   in BOTH eyes the view changes >= 0.3% of the crop's pixels between off and on, and some changed pixels are the dots'
   white and the axes' red, green and blue.  --fault handview-off: the view is never drawn (must FAIL the pixel checks).
+Runtime: the Monado in ~/code/godot-xrprobe/.local/monado (--monado, or MONADO=). Monado 5b133708 (xrprobe's
+.local/monado-5b133708) segfaults this engine at XR start. The engine starts with its own Vulkan loader preloaded, as
+`prim-try --xr` does (c2b2e03): otherwise Monado brings in a second libvulkan.so.1 and the process crashes.
 Gates: flock /tmp/prim-gpu.lock, no client on the real Monado socket, >= 8 GiB VRAM free, Xid count unchanged.
 """
-import argparse, fcntl, json, os, shutil, subprocess, sys
+import argparse, fcntl, importlib.machinery, importlib.util, json, os, shlex, shutil, subprocess, sys
 from pathlib import Path
 import numpy as np
 from PIL import Image
@@ -28,11 +31,36 @@ def xids():
     return sum(1 for ln in r.stdout.splitlines() if "Xid" in ln)
 
 
+def prim_try():
+    """tools/prim-try as a module, for its engine Vulkan-loader lookup (one copy of that logic)."""
+    path = Path(__file__).resolve().parent / "prim-try"
+    loader = importlib.machinery.SourceFileLoader("prim_try", str(path))
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("prim_try", loader))
+    loader.exec_module(mod)
+    return mod
+
+
+def engine_launcher(engine: Path, out: Path) -> tuple[Path, str]:
+    """A wrapper that starts the engine with its own Vulkan loader preloaded (as prim-try --xr does), so the
+    OpenXR runtime cannot load a second libvulkan.so.1 into the process. The engine itself when it opens none."""
+    pt = prim_try()
+    vk = pt.engine_vulkan_loader(engine)
+    ld = pt.elf_interp(engine) if vk else None
+    if not vk or ld is None or not ld.exists():
+        return engine, "no Vulkan loader preload (the engine names none)"
+    w = out / "godot-xr"
+    w.write_text(f"#!/bin/sh\nexec {shlex.quote(str(ld))} --preload {shlex.quote(str(vk))} "
+                 f"--argv0 {shlex.quote(str(engine))} {shlex.quote(str(engine))} \"$@\"\n")
+    w.chmod(0o755)
+    return w, f"engine Vulkan loader preloaded: {vk}"
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--fault", choices=["handview-off"])
     ap.add_argument("--bundle", default=str(ROOT))
     ap.add_argument("--out", default=None)
+    ap.add_argument("--monado", default=os.environ.get("MONADO", str(Path.home() / "code/godot-xrprobe/.local/monado")))
     ap.add_argument("--xrprobe", default=os.environ.get("XRPROBE", str(Path.home() / "code/xrprobe")))
     ap.add_argument("--gd", help="use this hand_xr_test.gd in the scratch copy instead of the bundle's (debugging)")
     ap.add_argument("--app-env", action="append", default=[], help="KEY=VALUE for the app")
@@ -52,7 +80,10 @@ def main():
         sys.exit("refusing: under 8 GiB VRAM free")
     base = xids()
     bundle = Path(a.bundle)
-    godot = str(Path(json.loads((bundle / "prim-try.json").read_text())["engine"]) / "bin/godot")
+    engine = Path(json.loads((bundle / "prim-try.json").read_text())["engine"]) / "bin/godot"
+    godot_path, note = engine_launcher(engine.resolve(), out)
+    godot = str(godot_path)
+    print(f"hand-xr: {note}", flush=True)
     client = out / "client"
     shutil.copytree(bundle / "client", client, symlinks=True)
     if a.gd:
@@ -60,8 +91,13 @@ def main():
     (client / "override.cfg").write_text("[xr]\n" + "".join(f"openxr/extensions/{k}=true\n" for k in a.ext.split(",") if k))
     xp = Path(a.xrprobe)
     env = os.environ.copy()
-    if (xp / ".local/monado-5b133708").exists() and "MONADO" not in env:
-        env["MONADO"] = str(xp / ".local/monado-5b133708")
+    monado = Path(a.monado).resolve()
+    if not (monado / "bin/monado-service").exists():
+        sys.exit(f"refusing: no monado-service under {monado}")
+    if "5b133708" in monado.name:
+        sys.exit(f"refusing: {monado} is Monado 5b133708, which segfaults this engine at XR start")
+    env["MONADO"] = str(monado)
+    print(f"hand-xr: Monado {monado}", flush=True)
     d = out / "app"
     envs = ["--env", f"XDG_DATA_HOME={out / 'data'}", "--env", f"PRIM_FAULT={a.fault or ''}"] + [x for kv in a.app_env for x in ("--env", kv)]
     cmd = ["uv", "run", "--project", str(xp), "xrprobe-run", "--project", str(client), "--godot", godot, "--timeout", "150",
@@ -109,4 +145,5 @@ def main():
     sys.exit(0 if not bad else 1)
 
 
-main()
+if __name__ == "__main__":
+    main()
