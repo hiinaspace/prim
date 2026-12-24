@@ -72,6 +72,11 @@ def plane_noise(seed, n, kmin, kmax):
     return lambda p: (np.sin(p @ k.T + ph).sum(1) / np.sqrt(n / 2.0)).astype(np.float32)
 
 
+def _smin(a, b, k):
+    h = np.clip(0.5 + 0.5 * (b - a) / k, 0.0, 1.0)
+    return b + (a - b) * h - k * h * (1.0 - h)
+
+
 def _hash(*ints):
     h = np.uint64(1469598103934665603)
     out = np.full(np.broadcast(*ints).shape, h, np.uint64)
@@ -82,7 +87,7 @@ def _hash(*ints):
 
 
 class StrataShell:
-    def __init__(self, variant="a", seed=2031):
+    def __init__(self, variant="a", seed=2031, union=False, fine_amp=None, fine_kmax=6.0):
         cfg = VARIANTS[variant]
         self.host_src = r3.FullCaveRockField.__new__(r3.FullCaveRockField)
         self.host_src.ch = make_theater_chamber()
@@ -115,7 +120,9 @@ class StrataShell:
         self.w_bed = plane_noise(seed + 1, 8, 0.12, 0.45)     # bed bending (m of s)
         self.w_edge = plane_noise(seed + 2, 10, 2.0, 6.0)     # ragged bed and joint edges
         self.w_chip = plane_noise(seed + 3, 12, 8.0, 30.0)    # (unused since r3s: a sum of 12 plane waves reads as a woven hatch)
-        self.fine_map = make_fine_relief(seed=seed + 977)
+        self.fine_map = make_fine_relief(seed=seed + 977, k_max=fine_kmax)
+        self.union = union
+        self.fine_amp = FINE_AMP if fine_amp is None else fine_amp
         self.lam_l = rng.uniform(0.045, 0.095, nb).astype(np.float32)        # lamination spacing per bed
 
     def relief_mask(self, P):
@@ -125,6 +132,61 @@ class StrataShell:
         dz = np.maximum(z - SCR_Z, 0.0)
         d = np.sqrt(dx * dx + dy * dy + dz * dz)
         return (0.16 + 0.84 * smoothstep(0.12, 0.95, d)).astype(np.float32)
+
+    def _planes(self, ib, jub, jvb):
+        """Facet plane of block (bed ib, joint cells jub, jvb): point Cs, normal nf (into the room), setback Db."""
+        s_c = self.bounds[ib] + 0.5 * self.th[ib]
+        u_c = (jub + 0.5) * self.L[ib] - self.Lph[ib]
+        v_c = (jvb + 0.5) * self.M[ib] - self.Mph[ib]
+        C0 = (s_c[:, None] * self.n[None] + u_c[:, None] * self.u[None] + v_c[:, None] * self.v[None]).astype(np.float32)
+        hf = lambda X: -self.host_src.wall_ceil_sdf(X[:, 0], X[:, 1], X[:, 2])
+        f0 = hf(C0)
+        gr = np.stack([(hf(C0 + np.array(dd, np.float32)) - f0) / 0.05 for dd in ((0.05, 0, 0), (0, 0.05, 0), (0, 0, 0.05))], 1)
+        gn = gr / np.maximum(np.linalg.norm(gr, axis=1, keepdims=True), 1e-4)
+        Cs = C0 - np.clip(f0 / np.maximum(np.linalg.norm(gr, axis=1), 1e-3), -3.0, 3.0)[:, None] * gn
+        nb_t = self.n[None] - np.sum(self.n[None] * gn, 1, keepdims=True) * gn
+        nb_t *= np.sign(np.sum(self.n[None] * gn, 1, keepdims=True) + 1e-6)
+        hb = np.stack([_hash(ib, jub, jvb, 7 + k) for k in range(3)], 1).astype(np.float32) - 0.5
+        nf = gn + self.beta[ib, None] * nb_t + self.btilt[ib] + hb * 0.16
+        nf /= np.maximum(np.linalg.norm(nf, axis=1, keepdims=True), 1e-6)
+        Db = self.d_bed[ib] + (_hash(ib, jub, jvb, 1).astype(np.float32) - 0.45) * 0.10
+        return Cs.astype(np.float32), nf.astype(np.float32), Db.astype(np.float32)
+
+    def _union(self, Q, s, e):
+        """r3t: the rock as a union of blocks, each = its (s, u, v) box intersected with the half-space behind its facet plane, over the
+        block containing Q and its six neighbours (next bed up/down at the same u, v; next joint cell either way). The field is then
+        continuous across block boundaries (the r3/r3s field jumped there, and marching cubes turned each jump into voxel stair-steps),
+        with soft convex edges (smooth max, 1.5 cm) and small fillets (smooth min, 0.8 cm)."""
+        nbed = len(self.th)
+        i0 = np.clip(np.searchsorted(self.bounds, s, side="right") - 1, 0, nbed - 1)
+        cand = []
+        for di, du, dv in ((0, 0, 0), (1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)):
+            ic = np.clip(i0 + di, 0, nbed - 1)
+            pu = Q @ self.u + 0.02 * e + self.Lph[ic]
+            pv = Q @ self.v - 0.02 * e + self.Mph[ic]
+            ju = np.floor(pu / self.L[ic]) + du
+            jv = np.floor(pv / self.M[ic]) + dv
+            cand.append((ic, ju, jv, pu, pv))
+        keys = np.concatenate([c[0].astype(np.int64) * 1000003 + (c[1].astype(np.int64) + 5000) * 10007 + (c[2].astype(np.int64) + 5000) for c in cand])
+        uk, inv = np.unique(keys, return_inverse=True)
+        first = np.zeros(len(uk), np.int64)
+        first[inv] = np.arange(len(keys))
+        allc = [np.concatenate([c[k] for c in cand]) for k in range(3)]
+        Cs, nf, Db = self._planes(allc[0][first], allc[1][first], allc[2][first])
+        n = len(Q)
+        fu = None
+        for k, (ic, ju, jv, pu, pv) in enumerate(cand):
+            ii = inv[k * n:(k + 1) * n]
+            fpl = np.sum((Q - Cs[ii]) * nf[ii], 1) + Db[ii]
+            q = np.stack([np.abs(s - (self.bounds[ic] + 0.5 * self.th[ic])) - 0.5 * self.th[ic],
+                          np.abs(pu - (ju + 0.5) * self.L[ic]) - 0.5 * self.L[ic],
+                          np.abs(pv - (jv + 0.5) * self.M[ic]) - 0.5 * self.M[ic]], 1)
+            fbox = np.linalg.norm(np.maximum(q, 0), axis=1) + np.minimum(q.max(1), 0)
+            fk = -_smin(-fbox, -fpl, 0.015)
+            fu = fk if fu is None else _smin(fu, fk, 0.008)
+            if k == 0:
+                nf_self = nf[ii]
+        return fu, nf_self
 
     def eval(self, P, fine=False, extra=False):
         """f > 0 in the room, f < 0 in rock. extra: also (bed index, joint groove depth G normalised, slab hash)."""
@@ -161,22 +223,12 @@ class StrataShell:
             first = np.zeros(len(uk), np.int64)
             first[inv] = np.arange(len(key))
             ib, jub, jvb = i[first], ju[first], jv[first]
-            s_c = self.bounds[ib] + 0.5 * self.th[ib]
-            u_c = (jub + 0.5) * self.L[ib] - self.Lph[ib]
-            v_c = (jvb + 0.5) * self.M[ib] - self.Mph[ib]
-            C0 = (s_c[:, None] * self.n[None] + u_c[:, None] * self.u[None] + v_c[:, None] * self.v[None]).astype(np.float32)
-            hf = lambda X: -self.host_src.wall_ceil_sdf(X[:, 0], X[:, 1], X[:, 2])
-            f0 = hf(C0)
-            gr = np.stack([(hf(C0 + np.array(dd, np.float32)) - f0) / 0.05 for dd in ((0.05, 0, 0), (0, 0.05, 0), (0, 0, 0.05))], 1)
-            gn = gr / np.maximum(np.linalg.norm(gr, axis=1, keepdims=True), 1e-4)
-            Cs = C0 - np.clip(f0 / np.maximum(np.linalg.norm(gr, axis=1), 1e-3), -3.0, 3.0)[:, None] * gn
-            nb_t = self.n[None] - np.sum(self.n[None] * gn, 1, keepdims=True) * gn
-            nb_t *= np.sign(np.sum(self.n[None] * gn, 1, keepdims=True) + 1e-6)
-            hb = np.stack([_hash(ib, jub, jvb, 7 + k) for k in range(3)], 1).astype(np.float32) - 0.5
-            nf = gn + self.beta[ib, None] * nb_t + self.btilt[ib] + hb * 0.16
-            nf /= np.maximum(np.linalg.norm(nf, axis=1, keepdims=True), 1e-6)
-            Db = self.d_bed[ib] + (_hash(ib, jub, jvb, 1).astype(np.float32) - 0.45) * 0.10
-            f_plane = np.sum((Q - Cs[inv]) * nf[inv], 1) + Db[inv]
+            Cs, nf, Db = self._planes(ib, jub, jvb)
+            if self.union:
+                f_plane, nf_q = self._union(Q, s, e)
+            else:
+                f_plane = np.sum((Q - Cs[inv]) * nf[inv], 1) + Db[inv]
+                nf_q = nf[inv]
             D = f_plane - f_host[band]
             gu = (0.025 + 0.09 * h3) * np.where(h3 > 0.86, 2.0, 1.0)
             gv = (0.02 + 0.07 * h4) * np.where(h4 > 0.9, 2.0, 1.0)
@@ -196,8 +248,8 @@ class StrataShell:
                 # r3s: laminations as a smooth wave at 4.5-9.5 cm (6+ texels per period; the 2.3 cm sawtooth aliased into a hatch) and
                 # r1's band-limited stone relief (min wavelength about 4 cm), projected on the block's own facet normal so it has no seams
                 lam = 0.0011 * np.sin(2 * np.pi * (s / self.lam_l[i] + self.lam_ph[i, 0])) * self.lam_amp[i]
-                rel = pb.triplanar_relief(Q, np.abs(nf[inv]), np.zeros(3, np.float32), self.fine_map, self.fine_map, 4.0)
-                fine_t = lam + FINE_AMP * (rel - 0.5) * 2.0
+                rel = pb.triplanar_relief(Q, np.abs(nf_q), np.zeros(3, np.float32), self.fine_map, self.fine_map, 4.0)
+                fine_t = lam + self.fine_amp * (rel - 0.5) * 2.0
             f[band] = f_host[band] + rm[band] * (tot + fine_t)
             J[band] = G / np.maximum(0.06, 1e-3)
             bi_out[band] = i
@@ -334,6 +386,11 @@ def main():
     ap.add_argument("--no-lichen", action="store_true")
     ap.add_argument("--energy", type=float, default=14.0)
     ap.add_argument("--preview", action="store_true")
+    ap.add_argument("--union", action="store_true", help="r3t: continuous union-of-blocks field (no stair-steps at block boundaries)")
+    ap.add_argument("--fine-amp", type=float, default=None)
+    ap.add_argument("--fine-kmax", type=float, default=6.0, help="stone relief band limit, cycles per 25 cm tile")
+    ap.add_argument("--taubin", type=int, default=1)
+    ap.add_argument("--tag", default="")
     ap.add_argument("--mesh-from", default="", help="re-bake on the rock mesh and UVs of an earlier r3 glb (same shell, new textures)")
     ap.add_argument("--chart-cost", type=float, default=6.0, help="xatlas max chart cost (higher: fewer, larger charts, faster packing)")
     ap.add_argument("--workers", type=int, default=int(os.environ.get("CC_JOB_CPU", "6")))
@@ -342,7 +399,7 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     (out / "CACHEDIR.TAG").write_text("Signature: 8a477f597d28d172789f06886806bc55\n")
     t0 = time.time()
-    _F = StrataShell(a.variant)
+    _F = StrataShell(a.variant, union=a.union, fine_amp=a.fine_amp, fine_kmax=a.fine_kmax)
     if a.mesh_from:
         sys.path.insert(0, str(HERE.parent / 'vines_r1'))
         from glbread import load_rock
@@ -378,7 +435,7 @@ def main():
         V[np.abs(V[:, 1]) < 0.018, 1] = 0.0
         V, F = rb.weld_and_clean(V, F)
         raw_tris = len(F)
-        V = taubin_smooth(V, F, iters=1, lam=0.33, mu=-0.35)
+        V = taubin_smooth(V, F, iters=a.taubin, lam=0.33, mu=-0.35) if a.taubin > 0 else V
         tris = 60000 if a.preview else a.tris
         v_s, f_s = V.astype(np.float32), F.astype(np.uint32)
         for _ in range(8):
@@ -494,7 +551,7 @@ def main():
         g.markup = {"TheaterRock": markup}
     meshes.append(("Floor", g.mesh("Floor", fpos, np.array([[0, 1, 0]] * 4, np.float32), np.array([[0, 1, 2], [0, 2, 3]], np.int32), m_floor, uv=fuv)))
     g.build(meshes, screen_light={"energy": a.energy, "range": 14.0}, ssr=True, ambient=(0.24, 0.24, 0.27), ambient_energy=0.16)
-    name = f"theater_r3_{a.variant}{'_preview' if a.preview else ''}"
+    name = f"theater_r3{a.tag}_{a.variant}{'_preview' if a.preview else ''}"
     total = g.write(out / f"{name}.glb", f"TheaterR3{a.variant}")
     stats.update(glb_mb=round(total / 2**20, 2), seconds=round(time.time() - t0, 1))
     (out / f"{name}.json").write_text(json.dumps(stats, indent=2))
