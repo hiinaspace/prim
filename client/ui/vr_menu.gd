@@ -93,6 +93,10 @@ var owner_surf: Surf # the surface that press went down on
 var kb # VrKeyboard
 var menu_surf := Surf.new()
 var kb_surf := Surf.new()
+## World panels (the video panel, media/video_panel/panel_host.gd): quads in the room with a SubViewport behind them,
+## pointed at by the same lasers with or without the menu open. Hosts register through `add_world_surface`.
+var panels: Array = [] # [{host, surf}]
+var kb_target = null # the panel host whose field the keyboard is editing (null: the menu's own)
 var _hovering := false
 var _hover_surf: Surf
 var summons := 0 # how many times it has been placed (tests)
@@ -169,6 +173,39 @@ func setup(r, p, owner_menu) -> void:
 		add_child(h.dot)
 
 
+## A panel in the room joins the pointer: its quad and SubViewport take the laser from now on, menu open or not.
+## The quad must stay where it is (world-space transform is read each frame) and the viewport must be a plain
+## SubViewport whose size is the panel's pixels. Returns the Surf (tests use it to aim).
+func add_world_surface(host: Node, panel_quad: MeshInstance3D, panel_viewport: SubViewport) -> Surf:
+	var sf := Surf.new()
+	sf.quad = panel_quad
+	sf.viewport = panel_viewport
+	panels.append({"host": host, "surf": sf})
+	return sf
+
+
+func remove_world_surface(host: Node) -> void:
+	for i in range(panels.size() - 1, -1, -1):
+		if panels[i].host == host:
+			var sf: Surf = panels[i].surf
+			if owner_surf == sf:
+				_cancel()
+			if _hover_surf == sf:
+				_hovering = false
+				_hover_surf = null
+			panels.remove_at(i)
+	if kb_target == host:
+		kb_target = null
+		kb.close()
+
+
+## The keyboard for a field on a world panel: the text comes back through `host.commit_field(id, text)`.
+func request_text(host: Node, id: String, label: String, text: String) -> void:
+	kb_target = host
+	kb.open_for("panel:" + id, label, text)
+	_place_keyboard()
+
+
 func _glow_mesh(mesh: Mesh, color: Color) -> MeshInstance3D:
 	var mi := MeshInstance3D.new()
 	mi.mesh = mesh
@@ -196,7 +233,8 @@ func set_open(on: bool) -> void:
 	else:
 		if owner_side != "":
 			_cancel()
-		kb.close() # the edit in it is dropped
+		if kb_target == null:
+			kb.close() # the edit in it is dropped
 		_hovering = false
 		for side in hands:
 			var h: Hand = hands[side]
@@ -291,6 +329,20 @@ func _kb_low(kt: Transform3D) -> float:
 func _place_keyboard() -> void:
 	var origin: Node3D = get_parent()
 	var head: Vector3 = origin.global_transform.affine_inverse() * rig.xr_camera.global_position
+	if kb_target != null:
+		# a world panel's field: the keyboard comes to the hands, 0.5 m ahead of the head and 0.35 m down, tilted at the head
+		# (the panel itself stays where the world put it; its lower edge may be near the floor)
+		var f: Vector3 = origin.global_transform.affine_inverse().basis * (-rig.xr_camera.global_basis.z)
+		var flat := Vector3(f.x, 0.0, f.z)
+		flat = flat.normalized() if flat.length() > 0.001 else Vector3.FORWARD
+		var pos := head + flat * 0.5 * _k + Vector3.DOWN * 0.35 * _k
+		var z := (head - pos).normalized()
+		var x := Vector3.UP.cross(z).normalized()
+		var y := z.cross(x)
+		var low := (kb.quad.mesh as QuadMesh).size.y * _k * 0.5
+		pos.y = maxf(pos.y, FLOOR_CLEAR * _k + low)
+		kb.quad.transform = Transform3D(Basis(x, y, z).scaled(Vector3.ONE * _k), pos)
+		return
 	kb.quad.transform = _kb_transform(quad.transform, head)
 	kb.quad.scale = Vector3.ONE * _k
 
@@ -298,11 +350,17 @@ func _place_keyboard() -> void:
 func _field_requested(id: String, label: String, text: String) -> void:
 	if not open:
 		return
+	kb_target = null
 	kb.open_for(id, label, text)
 	_place_keyboard()
 
 
 func _kb_committed(id: String, text: String) -> void:
+	if id.begins_with("panel:"):
+		if kb_target != null and is_instance_valid(kb_target):
+			kb_target.panel.commit_field(id.substr(6), text)
+		kb_target = null
+		return
 	panel.commit_field(id, text)
 
 
@@ -330,7 +388,15 @@ func ray_hit(origin: Vector3, dir: Vector3, surf: Surf = null) -> Dictionary:
 
 ## The surfaces that take the pointer now.
 func _live() -> Array:
-	return [menu_surf, kb_surf] if kb.open else [menu_surf]
+	var out := []
+	if open:
+		out.append(menu_surf)
+	if kb.open:
+		out.append(kb_surf)
+	for p in panels:
+		if is_instance_valid(p.host) and p.surf.quad.is_visible_in_tree():
+			out.append(p.surf)
+	return out
 
 
 func _process(_dt: float) -> void:
@@ -343,8 +409,11 @@ func _process(_dt: float) -> void:
 		var head: Vector3 = origin.global_transform.affine_inverse() * rig.xr_camera.global_position
 		if head.distance_to(quad.position) > RESUMMON * _k:
 			summon()
-		if kb.open and not _field_present(kb.field_id):
+		if kb.open and kb_target == null and not _field_present(kb.field_id):
 			kb.close() # the page changed under it
+	if kb.open and kb_target != null and not is_instance_valid(kb_target):
+		kb_target = null
+		kb.close()
 	_pointers()
 	_buttons()
 
@@ -395,7 +464,7 @@ func _pointers() -> void:
 	for side in hands:
 		var h: Hand = hands[side]
 		var node := _node(side)
-		var tracked := open and node != null and node.get_has_tracking_data()
+		var tracked := (open or not panels.is_empty()) and node != null and node.get_has_tracking_data()
 		var trig := node.get_float("trigger") if node != null else 0.0
 		var was := h.down
 		if not h.down and trig >= PRESS:
@@ -435,12 +504,13 @@ func _pointers() -> void:
 				h.dot.visible = true
 				var n: Vector3 = sf.quad.global_basis.z
 				h.dot.global_position = r["point"] + n * 0.004
+		h.laser.visible = tracked and (open or h.hit) # with the menu closed a laser shows only while it is on a panel
 		if h.hit:
 			length = best
 		elif h.valid:
 			length = minf(nearest, STUB * _k)
 		_place_laser(h, tf.origin, dir, length)
-	if not open:
+	if not open and panels.is_empty():
 		return
 	# 2. one hand owns the pointer from its press to its release; the other's trigger is ignored
 	if owner_side == "":
@@ -544,7 +614,8 @@ func _send_motion(sf: Surf, px: Vector2, held: bool) -> void:
 	ev.relative = px - sf.last_px if sf.last_px.x >= 0.0 else Vector2.ZERO
 	ev.button_mask = MOUSE_BUTTON_MASK_LEFT if held else 0
 	sf.last_px = px
-	sf.viewport.push_input(ev, true)
+	if sf.viewport.is_inside_tree():
+		sf.viewport.push_input(ev, true)
 
 
 func _send_button(sf: Surf, px: Vector2, pressed: bool) -> void:
@@ -554,7 +625,8 @@ func _send_button(sf: Surf, px: Vector2, pressed: bool) -> void:
 	ev.button_index = MOUSE_BUTTON_LEFT
 	ev.pressed = pressed
 	ev.button_mask = MOUSE_BUTTON_MASK_LEFT if pressed else 0
-	sf.viewport.push_input(ev, true)
+	if sf.viewport.is_inside_tree():
+		sf.viewport.push_input(ev, true)
 
 
 ## The left controller's two buttons.

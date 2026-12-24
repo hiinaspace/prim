@@ -1,20 +1,28 @@
-//! The state machine. See the crate docs and the P1 report for the design.
+//! The follower: a member's player kept on the room's film. See the crate docs.
 //!
-//! Roles
-//! - **Authority**: the one member whose `Intent` record counts. Normally the room
-//!   coordinator, writing `room/playback` ([`Mode::Coordinator`]), provided it runs a
-//!   player (advertised by `member/<k>/cowatch`). If the coordinator has no player or is
-//!   unreachable, the lowest-ranked member that runs one acts instead and writes
-//!   `member/<me>/playback` ([`Mode::Acting`]). Every member derives the same answer
-//!   from the same records, so there is no election traffic.
-//! - **Follower**: everyone else, and also the authority's own player: every player,
-//!   the authority's included, follows the record through the same correction loop.
+//! Roles (2026-12-23, "the coordinator is the only writer")
+//! - **Arbiter** ([`crate::arbiter::Arbiter`]): runs beside the room daemon of every member and
+//!   writes `room/playback` and `room/queue` while its node holds the coordinator claim. It is the
+//!   only writer; the daemon fences room records by `(generation, term)`.
+//! - **Follower** (this machine): every member's player, the coordinator's own included. It follows
+//!   `room/playback` through the correction loop, sends the person's commands to the coordinator as
+//!   requests, reports what it shows in `member/<me>/cowseen`, and works out whether everyone sees
+//!   the same film ([`SyncView`]).
+//!
+//! There is no acting leader: with no coordinator, or one whose arbiter does not answer, nobody
+//! writes; players keep following the last record and the person is told.
 
 use std::collections::BTreeMap;
 
+use crate::arbiter::film_tag;
 use crate::clock::Estimator;
 use crate::correct::{correct, target_position, Inputs, Params};
 use crate::wire::*;
+
+mod qmachine;
+pub use qmachine::QueueView;
+use qmachine::QState;
+use crate::queue::{QueueOp, Refusal, ID_LIMIT};
 
 // ---------------------------------------------------------------------------
 // Inputs
@@ -99,6 +107,8 @@ pub enum UserCommand {
     Toggle,
     SeekTo(f64),
     SeekBy(f64),
+    /// An edit of the shared queue (`crate::queue`).
+    Queue(QueueOp),
 }
 
 #[derive(Clone, Debug)]
@@ -109,36 +119,36 @@ pub enum Event {
         key: Key,
         state: MemberState,
     },
-    /// A value of `room/playback` (`room: true`) or `member/<writer>/playback`.
+    /// A value of `room/playback`, with the version the daemon delivered it at.
     Playback {
-        room: bool,
+        writer: Key,
+        version: Ver,
+        value: Vec<u8>,
+    },
+    PlaybackRemoved,
+    /// The `room/playback` subscription restarted; a full snapshot follows.
+    PlaybackReset,
+    /// A value of `room/queue`.
+    Queue {
+        writer: Key,
+        version: Ver,
+        value: Vec<u8>,
+    },
+    QueueRemoved,
+    QueueReset,
+    /// `member/<writer>/cowseen`.
+    Seen {
         writer: Key,
         value: Vec<u8>,
     },
-    PlaybackRemoved {
-        room: bool,
-        writer: Option<Key>,
-    },
-    Cap {
-        writer: Key,
-        value: Vec<u8>,
-    },
-    CapRemoved {
+    SeenRemoved {
         writer: Key,
     },
-    /// A playback subscription restarted (`room/playback` if `room`, else
-    /// `member/*/playback`); a full snapshot of values follows.
-    PlaybackReset {
-        room: bool,
-    },
-    /// The `member/*/cowatch` subscription restarted.
-    CapsReset,
-    /// The first snapshot of all three subscriptions (`room/playback`,
-    /// `member/*/playback`, `member/*/cowatch`) has been delivered. Until then user
-    /// commands are held: this process may be the restart of an earlier one with the same
-    /// member key, whose records are still in the room and are not in our view yet. Send
-    /// it once per process, after the last `SnapshotDone`. A host that never sends it
-    /// has its commands released after [`Config::sync_wait_ms`].
+    SeenReset,
+    /// The first snapshot of every subscription has been delivered. Until then user commands are
+    /// held and nothing is loaded: this process may be the restart of an earlier one with the same
+    /// member key, and our view is not the room's yet. Send it once per process, after the last
+    /// `SnapshotDone`.
     Synced,
     Message {
         from: Key,
@@ -200,18 +210,26 @@ pub enum Notice {
     Reloading { attempt: u32, of: u32, in_ms: u64 },
     /// Reloads exhausted.
     Failed,
-    /// A request ran out of time without a reachable authority.
+    /// A request ran out of time without a coordinator that answered.
     ControlUnavailable,
-    /// Nobody in the room runs a player.
+    /// The room has no coordinator (or it is not answering): nobody can change the film.
     NoAuthority,
-    /// An authority exists again.
+    /// A coordinator is back.
     AuthorityFound,
+    /// The queue refused an edit of this member's (the record is untouched).
+    QueueRefused(Refusal),
+    /// The shared queue is off here, or the coordinator's does not take queue edits.
+    QueueUnavailable,
+    /// The room's queue was written by a newer version of Prim: this one leaves it alone.
+    QueueNewer,
+    /// The room's film record went back to an earlier version (the other side of a healed
+    /// partition won): what this side did in the meantime is gone.
+    Reconciled,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Action {
-    /// Write a durable record. `name` is [`NAME_PLAYBACK`] or [`NAME_CAP`]; an empty
-    /// value deletes. Answer with `Event::WriteResult { token }`.
+    /// Write a durable record (an empty value deletes). Answer with `Event::WriteResult { token }`.
     Write {
         token: u64,
         scope: WriteScope,
@@ -247,26 +265,46 @@ pub struct Faults {
     pub always_reload: bool,
     /// Never tell the player to seek or change speed.
     pub no_correction: bool,
+    /// An end state is believed the moment it is reported, whatever load it was read under.
+    pub queue_ended_unsettled: bool,
+    /// A seek or pause is sent untagged (applied whatever film it was made against).
+    pub queue_stale_request: bool,
+    /// Never say that someone sees something else, nor that the room's film service is gone
+    /// unless a request bounced.
+    pub sync_blind: bool,
+    /// A pending request is not re-sent when the coordinator changes (only on its timer).
+    pub no_reroute: bool,
+    /// A reply is believed from anyone.
+    pub reply_from_anyone: bool,
+    /// Another claim's film is played the moment it arrives (no hold for the heal vote).
+    pub no_heal_hold: bool,
 }
 
 #[derive(Clone, Debug)]
 pub struct Config {
     pub me: Key,
-    /// Unix ms when this player started; ranks acting leaders (lowest wins).
+    /// Unix ms when this player started (seeds request ids).
     pub since_ms: u64,
     pub params: Params,
     /// An end of stream this far before the known duration is an early EOF.
     pub early_eof_slack_s: f64,
     pub reload_backoff_ms: Vec<u64>,
     pub request_ttl_ms: u64,
-    /// How long user commands wait for [`Event::Synced`].
-    pub sync_wait_ms: u64,
     pub probe_interval_ms: u64,
     pub correct_interval_ms: u64,
-    pub block_ms: u64,
     /// A drift above this for `persist_after_ms` is corrected by a seek, not by speed.
     pub persist_drift_s: f64,
     pub persist_after_ms: u64,
+    /// How long another member may show a different film (or the record an older epoch than the
+    /// coordinator's) before [`SyncView`] says so.
+    pub diverge_after_ms: u64,
+    /// How long a film from another claim waits before it replaces ours (heal policy (d)): at a heal
+    /// the winning claim's film arrives first, and its arbiter may switch the room back to the film
+    /// most members (perhaps this side) were watching a moment later. Holding it spares this side a
+    /// load of a film it would leave again.
+    pub heal_hold_ms: u64,
+    /// The room's shared queue (`crate::queue`). On by default (2026-12-23); `PRIM_SHARED_QUEUE=0` turns it off.
+    pub shared_queue: bool,
     pub faults: Faults,
 }
 
@@ -279,35 +317,50 @@ impl Config {
             early_eof_slack_s: 3.0,
             reload_backoff_ms: vec![500, 1_000, 2_000, 4_000, 8_000, 16_000],
             request_ttl_ms: 30_000,
-            sync_wait_ms: 3_000,
             probe_interval_ms: 1_000,
             correct_interval_ms: 250,
-            block_ms: 30_000,
             persist_drift_s: 0.25,
             persist_after_ms: 2_000,
+            diverge_after_ms: 3_000,
+            heal_hold_ms: 2_500,
+            shared_queue: true,
             faults: Faults::default(),
         }
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Mode {
-    Coordinator,
-    Acting,
-}
-
+/// The coordinator's epoch and holder (what requests are addressed to).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Auth {
     pub key: AuthKey,
-    pub mode: Mode,
+}
+
+/// Is everyone seeing the same film? What a UI shows when not.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct SyncView {
+    /// "ok", "no_coordinator" (none, or it left), "coordinator_unresponsive", "no_film_service" (its
+    /// arbiter does not answer), "taking_over" (a new coordinator has not written the film yet).
+    pub room: &'static str,
+    /// Present members whose player shows another film than ours (for longer than a moment).
+    pub different: Vec<Key>,
+    /// Members in the room that are not answering (they may be seeing something else).
+    pub unreachable: Vec<Key>,
+    /// This player: "none" (nothing to show), "loading", "ok", "failed".
+    pub own: &'static str,
+}
+
+impl SyncView {
+    pub fn ok(&self) -> bool {
+        self.room == "ok" && self.different.is_empty() && self.unreachable.is_empty() && self.own != "failed"
+    }
 }
 
 /// Snapshot for UI and tests.
 #[derive(Clone, Debug, PartialEq)]
 pub struct View {
     pub authority: Option<Auth>,
-    pub is_authority: bool,
     pub rev: Option<u32>,
+    pub film: Option<u64>,
     pub drift_s: Option<f64>,
     pub clock_ready: bool,
     pub rtt_ms: Option<f64>,
@@ -318,29 +371,28 @@ pub struct View {
     pub reload_attempts: u32,
     pub failed: bool,
     pub request_pending: bool,
+    /// Queue edits go to the room's queue (the switch is on and there is a coordinator).
+    pub queue_capable: bool,
+    pub sync: SyncView,
 }
 
 // ---------------------------------------------------------------------------
 // The machine
 // ---------------------------------------------------------------------------
 
+/// How long an `Ended` report under a load the player has not yet shown alive must stand.
+const ENDED_SETTLE_US: u64 = 400_000;
+
 struct Pending {
     body: Body,
+    /// The film a seek or pause was made against (None: it carries its own source).
+    tag: Option<u32>,
     req_id: u32,
     deadline_us: u64,
     next_try_us: u64,
     attempt: usize,
-}
-
-struct WriteMeta {
-    scope: WriteScope,
-    prev: Option<(Key, Intent)>,
-    rev: u32,
-    body: Body,
-}
-
-struct Cap1 {
-    since_ms: u64,
+    /// The coordinator it was last sent to: a new one gets it at once.
+    sent_to: Option<AuthKey>,
 }
 
 const REQ_BACKOFF_MS: [u64; 5] = [250, 500, 1_000, 2_000, 2_000];
@@ -351,33 +403,38 @@ pub struct Cowatch {
 
     coord: Option<CoordView>,
     members: BTreeMap<Key, MemberState>,
-    caps: BTreeMap<Key, Cap1>,
-    blocked: BTreeMap<Key, (u64, u32)>,
-    fails: BTreeMap<Key, u32>,
-    ghost: Option<(Key, Intent)>,
-    /// Retest pings in flight to blocked members: member -> probe id.
-    retests: BTreeMap<Key, u32>,
-    next_retest_id: u32,
-    room_rec: Option<(Key, Intent)>,
-    acting: BTreeMap<Key, Intent>,
-    last_written_rev: u32,
-
-    auth: Option<Auth>,
-    carry: Option<(f64, bool)>,
+    room_rec: Option<(Key, Ver, Intent)>,
+    /// Another claim's film, held for `heal_hold_ms` before it replaces ours: (writer, version,
+    /// record, since).
+    heal_hold: Option<(Key, Ver, Intent, u64)>,
+    /// Others' `cowseen` (ours is `seen_written`).
+    seen: BTreeMap<Key, Seen>,
+    seen_written: Option<Seen>,
+    seen_at_us: u64,
+    seen_tokens: u64,
+    /// Since when each member has shown another film than ours.
+    differs_since: BTreeMap<Key, u64>,
+    /// Since when the record's epoch has been older than the coordinator's.
+    behind_since: Option<u64>,
+    /// The coordinator's daemon answered `no_channel` (no arbiter registered) and nothing since.
+    service_missing: bool,
 
     pending: Option<Pending>,
     next_req: u32,
     next_token: u64,
     in_flight: BTreeMap<u64, u32>,
-    writes: BTreeMap<u64, WriteMeta>,
-    last_from: BTreeMap<Key, (u32, ReplyStatus, u32)>,
+    /// The shared queue (`qmachine.rs`).
+    q: QState,
 
     next_probe_us: u64,
     burst_left: u8,
+    probe_since_us: u64,
 
     // player
     player: Option<PlayerReport>,
     player_src: Option<(SourceKind, Vec<u8>)>,
+    /// The film id the player was loaded for.
+    player_film: u64,
     load_token: u32,
     loaded: bool,
     loaded_at_us: u64,
@@ -390,6 +447,12 @@ pub struct Cowatch {
     drift_s: Option<f64>,
     seen_rev: Option<u32>,
     finished: bool,
+    /// A report under the current load token showed the player in a live state (not loading, not
+    /// ended, not failed): from then on an `Ended` is the film's own.
+    armed: bool,
+    /// Since when `Ended` has been reported without the token being armed (a stale end state read
+    /// under a fresh token vanishes within a report or two; a short film that really ended stays).
+    ended_since_us: Option<u64>,
     reload_attempts: u32,
     reload_at: Option<(u64, f64)>,
     failed: bool,
@@ -405,64 +468,43 @@ pub struct Cowatch {
     pub last_seek_why: String,
     drift_over_since_us: Option<u64>,
     now_us: u64,
-    probe_since_us: u64,
-    adopt_since: Option<u64>,
-    started_us: u64,
     synced: bool,
     /// Commands from the person that arrived before [`Event::Synced`].
     held: Vec<UserCommand>,
-    /// The latest record this process wrote, to restate it if a predecessor's record
-    /// (same writer key, higher revision) overwrites it in our view.
-    last_own: Option<(WriteScope, Intent)>,
-}
-
-fn is_live_url(s: &[u8]) -> bool {
-    [&b"rtsp://"[..], b"rtsps://", b"rtmp://", b"rtmps://"]
-        .iter()
-        .any(|p| s.starts_with(p))
 }
 
 impl Cowatch {
-    /// Create the machine. The returned actions advertise this player.
+    /// Create the machine. The returned actions say what this player shows (nothing yet).
     pub fn new(cfg: Config, now_us: u64) -> (Self, Vec<Action>) {
+        let seed = ((cfg.since_ms / 10) as u32 & 0x3fff_ffff).max(1);
         let mut est = Estimator::default();
         est.ignore_epoch = cfg.faults.probe_ignores_epoch;
-        let mut caps = BTreeMap::new();
-        caps.insert(
-            cfg.me,
-            Cap1 {
-                since_ms: cfg.since_ms,
-            },
-        );
-        let mut m = Self {
+        let m = Self {
             est,
             coord: None,
             members: BTreeMap::new(),
-            caps,
-            blocked: BTreeMap::new(),
-            fails: BTreeMap::new(),
-            ghost: None,
-            retests: BTreeMap::new(),
-            next_retest_id: 0x8000_0000,
             room_rec: None,
-            acting: BTreeMap::new(),
-            last_written_rev: 0,
-            auth: None,
-            carry: None,
+            heal_hold: None,
+            seen: BTreeMap::new(),
+            seen_written: None,
+            seen_at_us: 0,
+            seen_tokens: 0,
+            differs_since: BTreeMap::new(),
+            behind_since: None,
+            service_missing: false,
             pending: None,
-            // Request ids must not repeat across restarts of the same member key: the
-            // authority dedupes by (sender, id). Seed from the start time (10 ms units);
-            // an id that still lands behind the authority's is answered `Stale` and
-            // re-sent above it.
-            next_req: ((cfg.since_ms / 10) as u32 & 0x7fff_ffff).max(1),
+            // Request ids must not repeat across restarts of the same member key: the coordinator
+            // dedupes by (sender, id). Seed from the start time (10 ms units), below the id limit.
+            next_req: seed,
             next_token: 1,
             in_flight: BTreeMap::new(),
-            writes: BTreeMap::new(),
-            last_from: BTreeMap::new(),
+            q: QState { next_req: seed, ..Default::default() },
             next_probe_us: now_us,
             burst_left: 0,
+            probe_since_us: now_us,
             player: None,
             player_src: None,
+            player_film: 0,
             load_token: 0,
             loaded: false,
             loaded_at_us: 0,
@@ -475,6 +517,8 @@ impl Cowatch {
             drift_s: None,
             seen_rev: None,
             finished: false,
+            armed: false,
+            ended_since_us: None,
             reload_attempts: 0,
             reload_at: None,
             failed: false,
@@ -488,39 +532,18 @@ impl Cowatch {
             last_seek_why: String::new(),
             drift_over_since_us: None,
             now_us,
-            probe_since_us: now_us,
-            adopt_since: None,
-            started_us: now_us,
             synced: false,
             held: Vec::new(),
-            last_own: None,
             cfg,
         };
-        let mut out = Vec::new();
-        let tok = m.token();
-        out.push(Action::Write {
-            token: tok,
-            scope: WriteScope::Member,
-            name: NAME_CAP,
-            value: Cap {
-                since_ms: m.cfg.since_ms,
-            }
-            .encode(),
-        });
-        m.reevaluate(now_us, &mut out);
-        (m, out)
+        (m, Vec::new())
     }
 
-    /// Retract this player's capability (clean exit).
+    /// Clean exit: say this player shows nothing any more.
     pub fn stop(&mut self) -> Vec<Action> {
         let token = self.token();
         vec![
-            Action::Write {
-                token,
-                scope: WriteScope::Member,
-                name: NAME_CAP,
-                value: Vec::new(),
-            },
+            Action::Write { token, scope: WriteScope::Member, name: NAME_SEEN, value: Vec::new() },
             Action::Player(PlayerCmd::Stop),
         ]
     }
@@ -532,9 +555,9 @@ impl Cowatch {
 
     pub fn view(&self, now_us: u64) -> View {
         View {
-            authority: self.auth,
-            is_authority: self.is_authority(),
-            rev: self.effective().map(|(_, i)| i.rev),
+            authority: self.auth(),
+            rev: self.usable().map(|i| i.rev),
+            film: self.usable().map(|i| i.film),
             drift_s: self.drift_s,
             clock_ready: self.host_now(now_us).is_some(),
             rtt_ms: self.est.best_rtt_us(now_us).map(|r| r as f64 / 1000.0),
@@ -544,11 +567,26 @@ impl Cowatch {
             reload_attempts: self.reload_attempts,
             failed: self.failed,
             request_pending: self.pending.is_some(),
+            queue_capable: self.queue_capable(),
+            sync: self.sync_view(now_us),
         }
     }
 
+    /// The room's coordinator, while it is live: where requests go.
+    /// The id of the playback request waiting for an answer (tests forge replies to it).
+    #[doc(hidden)]
+    pub fn pending_request_id(&self) -> Option<u32> {
+        self.pending.as_ref().map(|p| p.req_id)
+    }
+
+    pub fn auth(&self) -> Option<Auth> {
+        let c = self.coord?;
+        (c.state == CoordState::Live).then_some(Auth { key: AuthKey { generation: c.generation, term: c.term, holder: c.holder } })
+    }
+
+    /// Whether this member's node holds the claim (its arbiter writes the room's film).
     pub fn is_authority(&self) -> bool {
-        self.auth.is_some_and(|a| a.key.holder == self.cfg.me)
+        self.auth().is_some_and(|a| a.key.holder == self.cfg.me)
     }
 
     // ----- event entry -----------------------------------------------------
@@ -573,93 +611,66 @@ impl Cowatch {
         let mut out = Vec::new();
         self.now_us = now_us;
         match ev {
-            Event::Tick => {
-                if !self.synced && now_us.saturating_sub(self.started_us) >= self.cfg.sync_wait_ms * 1000 {
-                    self.release_held(now_us, &mut out);
+            Event::Tick => {}
+            Event::Synced => {
+                if !self.synced {
+                    self.synced = true;
+                    for c in std::mem::take(&mut self.held) {
+                        self.on_command(now_us, c, &mut out);
+                    }
                 }
             }
-            Event::Synced => self.release_held(now_us, &mut out),
             Event::Coordinator(c) => {
                 self.coord = c;
-                self.reevaluate(now_us, &mut out);
+                self.service_missing = false;
             }
             Event::Member { key, state } => {
                 self.members.insert(key, state);
-                self.reevaluate(now_us, &mut out);
             }
-            Event::Cap { writer, value } => {
-                if let Ok(c) = Cap::decode(&value) {
-                    self.caps.insert(
-                        writer,
-                        Cap1 {
-                            since_ms: c.since_ms,
-                        },
-                    );
-                    self.reevaluate(now_us, &mut out);
-                }
-            }
-            Event::CapRemoved { writer } => {
-                if writer != self.cfg.me {
-                    self.caps.remove(&writer);
-                    self.blocked.remove(&writer);
-                    self.retests.remove(&writer);
-                    self.reevaluate(now_us, &mut out);
-                }
-            }
-            Event::PlaybackReset { room } => {
-                if room {
-                    self.room_rec = None;
-                } else {
-                    self.acting.clear();
-                }
-                self.reevaluate(now_us, &mut out);
-            }
-            Event::CapsReset => {
-                let me = self.cfg.me;
-                self.caps.retain(|k, _| *k == me);
-                self.reevaluate(now_us, &mut out);
-            }
-            Event::Playback {
-                room,
-                writer,
-                value,
-            } => {
+            Event::Playback { writer, version, value } => {
                 if let Ok(i) = Intent::decode(&value) {
-                    let predecessor = self.store_intent(room, writer, i);
-                    self.reevaluate(now_us, &mut out);
-                    if predecessor {
-                        self.restate_own(now_us, &mut out);
-                    }
-                }
-            }
-            Event::PlaybackRemoved { room, writer } => {
-                // The record in force may vanish before the daemon's member event reaches
-                // us (presence-bound records go with their writer): keep it as a ghost so
-                // the successor still has a timeline to continue and players keep going.
-                let was_effective = self.effective().map(|(w, i)| (w, i.clone()));
-                if let Some((w, i)) = was_effective {
-                    let hit = if room {
-                        self.room_rec.as_ref().is_some_and(|r| r.0 == w)
+                    // Another claim's film (a heal, or a takeover that started the next film): hold
+                    // it for `heal_hold_ms` in case the heal vote switches the room back to ours.
+                    let other_film = self
+                        .room_rec
+                        .as_ref()
+                        .is_some_and(|(_, old, oi)| version.epoch() != old.epoch() && oi.film != i.film && oi.kind != SourceKind::None && !i.healed);
+                    if other_film && !self.cfg.faults.no_heal_hold && self.cfg.heal_hold_ms > 0 {
+                        let since = self.heal_hold.as_ref().map_or(now_us, |h| h.3);
+                        self.heal_hold = Some((writer, version, i, since));
                     } else {
-                        writer == Some(w)
-                    };
-                    if hit {
-                        self.ghost = Some((w, i));
+                        self.heal_hold = None;
+                        self.take_record(writer, version, i, &mut out);
                     }
                 }
-                if room {
-                    self.room_rec = None;
-                } else if let Some(w) = writer {
-                    self.acting.remove(&w);
+            }
+            Event::PlaybackRemoved | Event::PlaybackReset => {
+                // A removal is the room's (a new generation, or a fallback with nothing under it);
+                // the player keeps what it shows until a record says otherwise.
+                self.room_rec = None;
+                self.heal_hold = None;
+            }
+            Event::Queue { .. } | Event::QueueRemoved | Event::QueueReset if !self.cfg.shared_queue => {}
+            Event::Queue { writer, version, value } => self.store_queue(writer, version, &value),
+            Event::QueueRemoved | Event::QueueReset => {
+                self.q.room = None;
+                self.q.newer = false;
+            }
+            Event::Seen { writer, value } => {
+                if writer != self.cfg.me {
+                    if let Ok(s) = Seen::decode(&value) {
+                        self.seen.insert(writer, s);
+                    }
                 }
-                self.reevaluate(now_us, &mut out);
             }
+            Event::SeenRemoved { writer } => {
+                self.seen.remove(&writer);
+            }
+            Event::SeenReset => self.seen.clear(),
             Event::Message { from, payload } => self.on_message(now_us, from, &payload, &mut out),
-            Event::Datagram { from, payload } => self.on_datagram(now_us, from, &payload, &mut out),
-            Event::SendResult { token, outcome } => {
-                self.on_send_result(now_us, token, outcome, &mut out)
-            }
-            Event::WriteResult { token, ok } => self.on_write_result(now_us, token, ok, &mut out),
+            Event::Datagram { from, payload } => self.on_datagram(now_us, from, &payload),
+            Event::SendResult { token, outcome } => self.on_send_result(now_us, token, outcome),
+            Event::WriteResult { .. } => {}
             Event::Player(r) => self.on_player(now_us, r, &mut out),
             Event::Command(c) => {
                 if self.synced {
@@ -669,130 +680,45 @@ impl Cowatch {
                 }
             }
         }
+        if self.heal_hold.as_ref().is_some_and(|h| now_us.saturating_sub(h.3) >= self.cfg.heal_hold_ms * 1000) {
+            let (w, v, i, _) = self.heal_hold.take().unwrap();
+            self.take_record(w, v, i, &mut out);
+        }
         self.run(now_us, &mut out);
         out
     }
 
-    // ----- record store ------------------------------------------------------
-
-    /// Returns true when the record is by our own key with a revision this process never
-    /// wrote (an earlier run's, still in the room) and it displaced a record we wrote.
-    fn store_intent(&mut self, room: bool, writer: Key, i: Intent) -> bool {
-        // A revision this high can only be hostile or corrupt; it would freeze the room.
-        if i.rev >= 0x8000_0000 {
-            return false;
-        }
-        self.ghost = None;
-        let me = self.cfg.me;
-        let mut displaced = false;
-        if room {
-            // The daemon only delivers room records valid for their epoch, so a foreign
-            // writer's record replaces ours whatever its revision (we may be an
-            // ex-coordinator whose partition-time record is now void). Only our own
-            // echo is ordered against our latest.
-            if let Some((w, old)) = &self.room_rec {
-                if *w == me && writer == me && old.rev > i.rev {
-                    return false;
-                }
+    /// A room record this player now follows.
+    fn take_record(&mut self, writer: Key, version: Ver, i: Intent, out: &mut Vec<Action>) {
+        if let Some((_, old, oi)) = &self.room_rec {
+            // Another claim's film replaced ours: a heal, or a fallback to an older epoch's record.
+            // Whichever way the versions went, the person is told the film is what the other side
+            // chose (a takeover keeps the film id, so it says nothing). A heal vote's switch (policy
+            // (d)) comes under the winner's epoch, which this side may already follow: the record
+            // says so itself.
+            let other_claim = version.epoch() != old.epoch() || i.healed;
+            if other_claim && oi.film != i.film && oi.kind != SourceKind::None && !self.cfg.faults.sync_blind {
+                out.push(Action::Notice(Notice::Reconciled));
             }
-            displaced = writer == me && self.is_predecessor(&i);
-            self.room_rec = Some((writer, i));
-        } else {
-            if let Some(old) = self.acting.get(&writer) {
-                if writer == me && old.rev > i.rev {
-                    return false;
-                }
-            }
-            displaced = writer == me && self.is_predecessor(&i);
-            self.acting.insert(writer, i);
         }
-        displaced
+        self.room_rec = Some((writer, version, i));
     }
 
-    /// A record by our own key that an earlier run left: a revision this process never
-    /// wrote, stamped (on the host's clock, shared by restarts) before this process began.
-    /// A live twin with the same key writes after we started, so two twins never restate
-    /// each other's records forever.
-    fn is_predecessor(&self, i: &Intent) -> bool {
-        i.rev > self.last_written_rev && self.last_own.is_some() && i.ref_us <= self.started_us
-    }
-
-    /// A predecessor run of this member key left a record above everything this process
-    /// has written, and it replaced ours in our view. What the person did here is newer
-    /// than that record: write it again above it, continuing its timeline.
-    fn restate_own(&mut self, now_us: u64, out: &mut Vec<Action>) {
-        let Some((scope, last)) = self.last_own.clone() else {
-            return;
-        };
-        let Some(a) = self.auth else { return };
-        let _ = scope;
-        if a.key.holder != self.cfg.me {
-            return;
-        }
-        let elapsed = now_us.saturating_sub(last.ref_us) as f64 / 1e6;
-        let mut pos = last.position_ms as f64 / 1000.0;
-        if !last.paused {
-            pos += elapsed * last.rate_milli as f64 / 1000.0;
-        }
-        let paused = last.paused;
-        self.write_intent(now_us, a.mode, last, pos, paused, None, out);
-    }
-
-    fn release_held(&mut self, now_us: u64, out: &mut Vec<Action>) {
-        if self.synced {
-            return;
-        }
-        self.synced = true;
-        for c in std::mem::take(&mut self.held) {
-            self.on_command(now_us, c, out);
-        }
-    }
-
-    /// Highest revision wins; at equal revisions the room record beats an acting one,
-    /// then the lowest writer key.
-    fn effective(&self) -> Option<(Key, &Intent)> {
-        let room = self.room_rec.iter().map(|(w, i)| (*w, i, true));
-        let acting = self.acting.iter().map(|(w, i)| (*w, i, false));
-        room.chain(acting)
-            .max_by_key(|(w, i, r)| (i.rev, *r, std::cmp::Reverse(*w)))
-            .map(|(w, i, _)| (w, i))
-            .or_else(|| self.ghost.as_ref().map(|(w, i)| (*w, i)))
-    }
-
-    fn max_rev(&self) -> u32 {
-        let mut m = self.last_written_rev;
-        if let Some((_, i)) = &self.room_rec {
-            m = m.max(i.rev);
-        }
-        for i in self.acting.values() {
-            m = m.max(i.rev);
-        }
-        m
-    }
-
-    /// The record every player follows: the effective one, whoever wrote it. A record of
-    /// a member that has since gone keeps being projected with the last clock estimate
-    /// until a new authority writes (or the estimate ages out and the player free-runs).
+    /// The record every player follows.
     fn usable(&self) -> Option<&Intent> {
-        self.effective().map(|(_, i)| i)
+        self.room_rec.as_ref().map(|(_, _, i)| i)
     }
 
-    /// Whose clock the effective record is in, as a probe key.
+    /// Whose clock the record is in, as a probe key: its writer under the record's own epoch (a
+    /// new claim does not change the writer's clock, so a takeover keeps the samples).
     fn clock_key(&self) -> Option<AuthKey> {
-        let (w, _) = self.effective()?;
-        if w == self.cfg.me {
-            return None;
+        let (w, v, _) = self.room_rec.as_ref()?;
+        if *w == self.cfg.me {
+            return None; // our own arbiter: the same host clock
         }
-        let (g, t) = self.coord.map_or((0, 0), |c| (c.generation, c.term));
-        Some(AuthKey {
-            generation: g,
-            term: t,
-            holder: w,
-        })
+        Some(AuthKey { generation: v.generation, term: v.term, holder: *w })
     }
 
-    /// Rekey the estimator to the writer of the effective record. A different
-    /// (generation, term, holder) drops every sample and every probe in flight.
     fn sync_clock(&mut self, now_us: u64) {
         let key = self.clock_key();
         if self.est.set_key(key) {
@@ -802,295 +728,112 @@ impl Cowatch {
         }
     }
 
-    // ----- authority ---------------------------------------------------------
+    // ----- what this member sees, and what others see ------------------------------------
 
-    /// A member whose player stopped answering stays blocked until it answers again: the
-    /// timestamp in the entry only says when to try it with the next retest ping.
-    fn is_blocked(&self, k: &Key, _now_us: u64) -> bool {
-        self.blocked.contains_key(k)
-    }
-
-    fn eligible(&self, k: &Key, now_us: u64) -> bool {
-        if *k == self.cfg.me {
-            return true;
-        }
-        self.caps.contains_key(k)
-            && matches!(self.members.get(k), None | Some(MemberState::Online))
-            && !self.is_blocked(k, now_us)
-    }
-
-    fn compute_auth(&self, now_us: u64) -> Option<Auth> {
-        let (g, t) = self.coord.map_or((0, 0), |c| (c.generation, c.term));
-        if let Some(c) = self.coord {
-            if c.state == CoordState::Live
-                && self.eligible(&c.holder, now_us)
-                && self.caps.contains_key(&c.holder)
-            {
-                return Some(Auth {
-                    key: AuthKey {
-                        generation: g,
-                        term: t,
-                        holder: c.holder,
-                    },
-                    mode: Mode::Coordinator,
-                });
-            }
-        }
-        self.caps
-            .iter()
-            .filter(|(k, _)| self.eligible(k, now_us))
-            .min_by_key(|(k, c)| (c.since_ms, **k))
-            .map(|(k, _)| Auth {
-                key: AuthKey {
-                    generation: g,
-                    term: t,
-                    holder: *k,
-                },
-                mode: Mode::Acting,
-            })
-    }
-
-    /// Recompute the authority; on a change rekey the clock and, if this member just
-    /// became the authority, re-anchor the record to the room's current position.
-    fn reevaluate(&mut self, now_us: u64, out: &mut Vec<Action>) {
-        let new = self.compute_auth(now_us);
-        if new == self.auth {
-            return;
-        }
-        let old = self.auth;
-        // Where the room is right now, from the estimate that may be about to be dropped.
-        let carry = self.target(now_us).map(|(p, paused, _)| (p, paused));
-        self.auth = new;
-        self.fails.clear();
-        if carry.is_some() {
-            self.carry = carry;
-        }
-        match new {
-            Some(a) if a.key.holder == self.cfg.me => {
-                let changed_role =
-                    old.is_none_or(|o| o.key.holder != self.cfg.me || o.mode != a.mode);
-                if changed_role {
-                    self.anchor(now_us, a.mode, out);
-                }
-            }
-            _ => self.carry = None,
-        }
-        match (old, new) {
-            (_, None) if !self.notice_no_auth => {
-                self.notice_no_auth = true;
-                out.push(Action::Notice(Notice::NoAuthority));
-            }
-            (_, Some(_)) if self.notice_no_auth => {
-                self.notice_no_auth = false;
-                out.push(Action::Notice(Notice::AuthorityFound));
-            }
-            _ => {}
-        }
-    }
-
-    /// This member holds the authority and its own record may live in the wrong scope
-    /// (it was acting and is now the coordinator, or the reverse): rewrite it.
-    fn anchor(&mut self, now_us: u64, mode: Mode, out: &mut Vec<Action>) {
-        let Some((w, base)) = self.effective().map(|(w, i)| (w, i.clone())) else {
-            return;
-        };
-        if w != self.cfg.me || base.kind == SourceKind::None {
-            return; // a foreign record is adopted in `adopt`
-        }
-        let (pos, paused) = self
-            .carry
-            .or_else(|| self.target(now_us).map(|(p, pa, _)| (p, pa)))
-            .unwrap_or((base.position_ms as f64 / 1000.0, base.paused));
-        self.write_intent(now_us, mode, base, pos, paused, None, out);
-    }
-
-    /// The authority is this member but the record in force is someone else's (the
-    /// previous authority's, or one written before views converged): write a successor that
-    /// continues the same timeline, so everyone re-keys onto this member. Needs a clock
-    /// estimate to the old writer; without one after 3 s, hold the old position paused.
-    fn adopt(&mut self, now_us: u64, out: &mut Vec<Action>) {
-        let Some(a) = self.auth else { return };
-        if a.key.holder != self.cfg.me {
-            self.adopt_since = None;
-            return;
-        }
-        let Some((w, base)) = self.effective().map(|(w, i)| (w, i.clone())) else {
-            return;
-        };
-        if w == self.cfg.me || base.kind == SourceKind::None {
-            self.adopt_since = None;
-            return;
-        }
-        let (pos, paused) = match self.target(now_us) {
-            Some((p, pa, _)) => (p, pa),
-            None => {
-                let since = *self.adopt_since.get_or_insert(now_us);
-                if now_us.saturating_sub(since) < 3_000_000 {
-                    return;
-                }
-                // No timeline to project: hold where our own player is, else at the record.
-                let own = self.player_now(now_us).filter(|_| self.loaded).map(|p| p.position_s);
-                (own.unwrap_or(base.position_ms as f64 / 1000.0), true)
-            }
-        };
-        self.adopt_since = None;
-        self.write_intent(now_us, a.mode, base, pos, paused, None, out);
-    }
-
-    // ----- writing intents (authority) -----------------------------------------
-
-    #[allow(clippy::too_many_arguments)]
-    fn write_intent(
-        &mut self,
-        now_us: u64,
-        mode: Mode,
-        base: Intent,
-        pos_s: f64,
-        paused: bool,
-        body: Option<Body>,
-        out: &mut Vec<Action>,
-    ) -> u32 {
-        let rev = self.max_rev().saturating_add(1);
-        self.last_written_rev = rev;
-        let dur_ms = match (&self.player_src, self.player) {
-            (Some((k, s)), Some(p))
-                if *k == base.kind && *s == base.source && p.duration_s > 0.0 =>
-            {
-                (p.duration_s * 1000.0) as u64
-            }
-            _ => base.duration_ms,
-        };
-        let intent = Intent {
-            rev,
-            paused,
-            live: base.live,
-            rate_milli: base.rate_milli,
-            position_ms: (pos_s.max(0.0) * 1000.0).round() as u64,
-            ref_us: now_us,
-            duration_ms: dur_ms,
-            kind: base.kind,
-            source: base.source,
-        };
-        let me = self.cfg.me;
-        let scope = if mode == Mode::Coordinator {
-            WriteScope::Room
+    fn own_seen(&self) -> Seen {
+        let rec = self.room_rec.as_ref();
+        let pv = rec.map(|r| r.1).unwrap_or_default();
+        let qv = self.q.room.as_ref().map(|q| q.1).unwrap_or_default();
+        let on_film = rec.is_some_and(|(_, _, i)| i.kind != SourceKind::None && self.player_src.is_some() && i.film == self.player_film);
+        let state = if !on_film {
+            if rec.is_some_and(|(_, _, i)| i.kind != SourceKind::None) { SeenState::Loading } else { SeenState::Idle }
+        } else if self.failed {
+            SeenState::Failed
+        } else if self.finished {
+            SeenState::Ended
+        } else if self.loaded {
+            SeenState::Showing
         } else {
-            WriteScope::Member
+            SeenState::Loading
         };
-        let prev = if scope == WriteScope::Room {
-            self.room_rec.clone()
-        } else {
-            self.acting.get(&me).cloned().map(|i| (me, i))
-        };
-        let value = intent.encode();
-        self.last_own = Some((scope, intent.clone()));
-        if scope == WriteScope::Room {
-            self.room_rec = Some((me, intent));
-        } else {
-            self.acting.insert(me, intent);
+        let dur = self.player.filter(|_| on_film && self.loaded).map_or(0, |p| (p.duration_s.max(0.0) * 1000.0) as u64);
+        Seen { film: if on_film { self.player_film } else { 0 }, playback: pv, queue: qv, state, duration_ms: dur }
+    }
+
+    fn write_seen(&mut self, now_us: u64, out: &mut Vec<Action>) {
+        let s = self.own_seen();
+        let same = self.seen_written.is_some_and(|w| w == s);
+        // Ends and failures go out at once; the rest at most every 250 ms (a seek storm is one write).
+        let urgent = matches!(s.state, SeenState::Ended | SeenState::Failed);
+        if same || (!urgent && now_us.saturating_sub(self.seen_at_us) < 250_000) {
+            return;
         }
+        self.seen_written = Some(s);
+        self.seen_at_us = now_us;
+        self.seen_tokens += 1;
         let token = self.token();
-        self.writes.insert(
-            token,
-            WriteMeta {
-                scope,
-                prev,
-                rev,
-                body: body.unwrap_or_default(),
-            },
-        );
-        out.push(Action::Write {
-            token,
-            scope,
-            name: NAME_PLAYBACK,
-            value,
-        });
-        // A new revision re-forces the next correction (the old `correct(new_revision)`).
-        rev
+        out.push(Action::Write { token, scope: WriteScope::Member, name: NAME_SEEN, value: s.encode() });
     }
 
-    /// Apply a body as the authority.
-    fn apply_body(&mut self, now_us: u64, body: Body, out: &mut Vec<Action>) -> Option<u32> {
-        let mode = self.auth?.mode;
-        let cur = self.target(now_us).map(|(p, pa, _)| (p, pa));
-        let base = self.effective().map(|(_, i)| i.clone());
-        let (mut base, pos, paused) = if let Some((kind, src)) = &body.source {
-            let live = *kind == SourceKind::Url && is_live_url(src);
-            let b = Intent {
-                rev: 0,
-                paused: false,
-                live,
-                rate_milli: 1000,
-                position_ms: 0,
-                ref_us: now_us,
-                duration_ms: 0,
-                kind: *kind,
-                source: src.clone(),
-            };
-            (
-                b,
-                body.seek_ms.unwrap_or(0) as f64 / 1000.0,
-                body.paused.unwrap_or(false),
-            )
+    /// Is everyone seeing the same film? Computed from the replicated records only (`cowseen`,
+    /// presence, the claim), so every member reaches the same answer about the same room.
+    fn sync_view(&self, now_us: u64) -> SyncView {
+        let room = match self.coord {
+            None => "no_coordinator",
+            Some(c) if c.state == CoordState::Left => "no_coordinator",
+            Some(c) if c.state == CoordState::Unresponsive => "coordinator_unresponsive",
+            Some(_) if self.service_missing => "no_film_service",
+            // The record's writer is the coordinator, yet its arbiter has not answered a probe for
+            // 6 s: its film service is gone (the record goes on, but nobody orders the room).
+            Some(c) if !self.cfg.faults.sync_blind && self.room_rec.as_ref().is_some_and(|r| r.0 == c.holder && r.0 != self.cfg.me)
+                && now_us.saturating_sub(self.probe_since_us) >= 6_000_000 => "no_film_service",
+            Some(_) if self.behind_since.is_some_and(|t| now_us.saturating_sub(t) >= self.cfg.diverge_after_ms * 1000) => "taking_over",
+            Some(_) => "ok",
+        };
+        let after = self.cfg.diverge_after_ms * 1000;
+        let different = if self.cfg.faults.sync_blind {
+            Vec::new()
         } else {
-            let b = base?;
-            if b.kind == SourceKind::None {
-                return None;
-            }
-            let (p, pa) = cur.unwrap_or((b.position_ms as f64 / 1000.0, b.paused));
-            (
-                b,
-                body.seek_ms.map_or(p, |s| s as f64 / 1000.0),
-                body.paused.unwrap_or(pa),
-            )
+            self.differs_since.iter().filter(|(_, t)| now_us.saturating_sub(**t) >= after).map(|(k, _)| *k).collect()
         };
-        if base.live {
-            base.rate_milli = 1000;
-        }
-        Some(self.write_intent(now_us, mode, base, pos, paused, Some(body), out))
+        let unreachable = if self.cfg.faults.sync_blind {
+            Vec::new()
+        } else {
+            self.members.iter().filter(|(k, s)| **k != self.cfg.me && **s == MemberState::Unresponsive).map(|(k, _)| *k).collect()
+        };
+        let own = match self.own_seen().state {
+            SeenState::Idle => "none",
+            SeenState::Loading => "loading",
+            SeenState::Failed => "failed",
+            _ => "ok",
+        };
+        SyncView { room, different, unreachable, own }
     }
 
-    fn on_write_result(&mut self, now_us: u64, token: u64, ok: bool, out: &mut Vec<Action>) {
-        let Some(meta) = self.writes.remove(&token) else {
-            return;
+    /// Track who has shown another film than ours, and for how long.
+    fn track_divergence(&mut self, now_us: u64) {
+        let mine = self.usable().map_or(0, |i| i.film);
+        let mine_epoch = self.room_rec.as_ref().map(|r| r.1.epoch());
+        let present = |k: &Key| matches!(self.members.get(k), None | Some(MemberState::Online));
+        let differing: Vec<Key> = self
+            .seen
+            .iter()
+            .filter(|(k, s)| present(k) && s.state != SeenState::Idle)
+            .filter(|(_, s)| {
+                let film = if s.film != 0 { s.film } else { 0 };
+                // Loading counts as "on its way to" the room's film when it follows the same record.
+                let same_rec = Some(s.playback.epoch()) == mine_epoch || s.playback == Ver::default();
+                if s.state == SeenState::Loading {
+                    !same_rec
+                } else {
+                    film != mine
+                }
+            })
+            .map(|(k, _)| *k)
+            .collect();
+        self.differs_since.retain(|k, _| differing.contains(k));
+        for k in differing {
+            self.differs_since.entry(k).or_insert(now_us);
+        }
+        let behind = match (self.coord, self.room_rec.as_ref()) {
+            (Some(c), Some((_, v, _))) if c.state == CoordState::Live => (v.generation, v.term) < (c.generation, c.term),
+            _ => false,
         };
-        if ok {
-            return;
+        if behind {
+            self.behind_since.get_or_insert(now_us);
+        } else {
+            self.behind_since = None;
         }
-        // The daemon refused (we were not the coordinator after all). Undo, and send the
-        // same change through the request path once the view settles.
-        let me = self.cfg.me;
-        match meta.scope {
-            WriteScope::Room => {
-                if self
-                    .room_rec
-                    .as_ref()
-                    .is_some_and(|(w, i)| *w == me && i.rev == meta.rev)
-                {
-                    self.room_rec = meta.prev;
-                }
-            }
-            WriteScope::Member => {
-                if self.acting.get(&me).is_some_and(|i| i.rev == meta.rev) {
-                    match meta.prev {
-                        Some((_, i)) => {
-                            self.acting.insert(me, i);
-                        }
-                        None => {
-                            self.acting.remove(&me);
-                        }
-                    }
-                }
-            }
-        }
-        if !meta.body.is_empty() {
-            self.enqueue(now_us, meta.body, Some(now_us + 500_000));
-        }
-        // Treat a refused write as a stale view of who coordinates.
-        if self.coord.is_some_and(|c| c.holder == me) {
-            self.blocked.insert(me, (now_us, 0));
-        }
-        let _ = out;
     }
 
     // ----- user commands --------------------------------------------------------
@@ -1099,14 +842,15 @@ impl Cowatch {
         let view = self.target(now_us).map(|(p, pa, _)| (p, pa));
         let dur = self.duration_s();
         let body = match c {
+            UserCommand::Queue(op) => {
+                self.queue_command(now_us, op, out);
+                return;
+            }
             UserCommand::Load { kind, source } => {
                 if source.is_empty() || source.len() > MAX_SOURCE || kind == SourceKind::None {
                     return;
                 }
-                Body {
-                    source: Some((kind, source)),
-                    ..Default::default()
-                }
+                Body { source: Some((kind, source)), ..Default::default() }
             }
             UserCommand::Play | UserCommand::Pause | UserCommand::Toggle => {
                 let cur = self
@@ -1114,17 +858,14 @@ impl Cowatch {
                     .as_ref()
                     .and_then(|p| p.body.paused)
                     .or_else(|| view.map(|v| v.1))
-                    .or_else(|| self.effective().map(|(_, i)| i.paused));
+                    .or_else(|| self.usable().map(|i| i.paused));
                 let Some(cur) = cur else { return };
                 let paused = match c {
                     UserCommand::Play => false,
                     UserCommand::Pause => true,
                     _ => !cur,
                 };
-                Body {
-                    paused: Some(paused),
-                    ..Default::default()
-                }
+                Body { paused: Some(paused), ..Default::default() }
             }
             UserCommand::SeekTo(_) | UserCommand::SeekBy(_) => {
                 let cur = self
@@ -1133,7 +874,7 @@ impl Cowatch {
                     .and_then(|p| p.body.seek_ms)
                     .map(|ms| ms as f64 / 1000.0)
                     .or_else(|| view.map(|v| v.0))
-                    .or_else(|| self.effective().map(|(_, i)| i.position_ms as f64 / 1000.0));
+                    .or_else(|| self.usable().map(|i| i.position_ms as f64 / 1000.0));
                 let Some(cur) = cur else { return };
                 let mut t = match c {
                     UserCommand::SeekTo(v) => v,
@@ -1147,43 +888,34 @@ impl Cowatch {
                 if dur > 0.0 {
                     t = t.min(dur);
                 }
-                Body {
-                    seek_ms: Some((t * 1000.0).round() as u64),
-                    ..Default::default()
-                }
+                Body { seek_ms: Some((t * 1000.0).round() as u64), ..Default::default() }
             }
         };
-        if self.is_authority() {
-            if self.apply_body(now_us, body.clone(), out).is_none() {
-                // Nothing loaded to act on.
-            }
-        } else {
-            self.enqueue(now_us, body, None);
-        }
+        self.enqueue(now_us, body);
     }
 
-    // ----- requests (follower side) -------------------------------------------------
+    // ----- requests -------------------------------------------------------------------
 
-    fn enqueue(&mut self, now_us: u64, body: Body, not_before_us: Option<u64>) {
+    fn enqueue(&mut self, now_us: u64, body: Body) {
         let req_id = self.next_req;
-        self.next_req = self.next_req.saturating_add(1);
+        self.next_req = (self.next_req + 1).min(ID_LIMIT - 1);
         let deadline = now_us + self.cfg.request_ttl_ms * 1000;
+        let tag_now = self.usable().filter(|_| !self.cfg.faults.queue_stale_request).map(film_tag);
         match &mut self.pending {
             Some(p) => {
+                let was_load = p.body.source.is_some();
                 p.body.merge(body);
+                // A merged seek or pause belongs to the film playing now (finding E: retag on merge).
+                p.tag = if p.body.source.is_some() { None } else if was_load { None } else { tag_now };
                 p.req_id = req_id;
                 p.deadline_us = deadline;
                 p.attempt = 0;
-                p.next_try_us = not_before_us.unwrap_or(now_us);
+                p.next_try_us = now_us;
+                p.sent_to = None;
             }
             None => {
-                self.pending = Some(Pending {
-                    body,
-                    req_id,
-                    deadline_us: deadline,
-                    next_try_us: not_before_us.unwrap_or(now_us),
-                    attempt: 0,
-                });
+                let tag = if body.source.is_some() { None } else { tag_now };
+                self.pending = Some(Pending { body, tag, req_id, deadline_us: deadline, next_try_us: now_us, attempt: 0, sent_to: None });
             }
         }
     }
@@ -1195,76 +927,44 @@ impl Cowatch {
             out.push(Action::Notice(Notice::ControlUnavailable));
             return;
         }
-        if now_us < p.next_try_us {
+        let Some(auth) = self.auth() else { return };
+        // Re-route: a new claim gets the request at once (same id: the new arbiter dedupes).
+        let rerouted = p.sent_to.is_some_and(|k| k != auth.key) && !self.cfg.faults.no_reroute;
+        if now_us < p.next_try_us && !rerouted {
             return;
         }
-        let Some(auth) = self.auth else { return };
-        if auth.key.holder == self.cfg.me {
-            let p = self.pending.take().unwrap();
-            self.apply_body(now_us, p.body, out);
-            return;
+        // A seek or pause made against a film that is no longer the one playing is not for this one.
+        if let Some(tag) = p.tag {
+            if self.usable().is_some_and(|i| film_tag(i) != tag) {
+                self.pending = None;
+                out.push(Action::Notice(Notice::ControlUnavailable));
+                return;
+            }
         }
         let p = self.pending.as_mut().unwrap();
         let backoff = REQ_BACKOFF_MS[p.attempt.min(REQ_BACKOFF_MS.len() - 1)];
         p.attempt += 1;
         p.next_try_us = now_us + backoff * 1000;
+        p.sent_to = Some(auth.key);
         let req_id = p.req_id;
-        let payload = Control::Request {
-            req_id,
-            key: auth.key,
-            body: p.body.clone(),
+        let payload = match p.tag {
+            Some(tag) if p.body.source.is_none() => Control::RequestFor { req_id, key: auth.key, tag, body: p.body.clone() },
+            _ => Control::Request { req_id, key: auth.key, body: p.body.clone() },
         }
         .encode();
-        let to = if auth.mode == Mode::Coordinator {
-            Dest::Coordinator
-        } else {
-            Dest::Member(auth.key.holder)
-        };
         let token = self.token();
         self.in_flight.insert(token, req_id);
-        out.push(Action::Send { token, to, payload });
+        out.push(Action::Send { token, to: Dest::Coordinator, payload });
     }
 
-    fn block(&mut self, k: Key, now_us: u64) {
-        let count = self.blocked.get(&k).map_or(0, |b| b.1);
-        let ms = self.cfg.block_ms << count.min(4);
-        self.blocked.insert(k, (now_us + ms * 1000, count + 1));
-    }
-
-    fn alive(&mut self, k: &Key) {
-        self.blocked.remove(k);
-        self.retests.remove(k);
-        self.fails.remove(k);
-    }
-
-    fn on_send_result(
-        &mut self,
-        now_us: u64,
-        token: u64,
-        outcome: SendOutcome,
-        out: &mut Vec<Action>,
-    ) {
-        let Some(req_id) = self.in_flight.remove(&token) else {
-            return;
-        };
-        if self.pending.as_ref().is_none_or(|p| p.req_id != req_id) {
+    fn on_send_result(&mut self, now_us: u64, token: u64, outcome: SendOutcome) {
+        if self.queue_on_send_result(now_us, token, outcome) {
             return;
         }
-        match outcome {
-            SendOutcome::Delivered => {}
-            SendOutcome::NoChannel => {
-                // The daemon is there but no player is registered on the channel.
-                if let Some(a) = self.auth {
-                    let n = self.fails.entry(a.key.holder).or_insert(0);
-                    *n += 1;
-                    if *n >= 2 {
-                        self.fails.remove(&a.key.holder);
-                        self.block(a.key.holder, now_us);
-                        self.reevaluate(now_us, out);
-                    }
-                }
-            }
-            _ => {}
+        let Some(req_id) = self.in_flight.remove(&token) else { return };
+        self.note_outcome(outcome);
+        if self.pending.as_ref().is_none_or(|p| p.req_id != req_id) {
+            return;
         }
         if outcome != SendOutcome::Delivered {
             if let Some(p) = self.pending.as_mut() {
@@ -1275,143 +975,74 @@ impl Cowatch {
         }
     }
 
-    // ----- messages --------------------------------------------------------------
-
-    fn send_reply(
-        &mut self,
-        to: Key,
-        req_id: u32,
-        status: ReplyStatus,
-        rev: u32,
-        out: &mut Vec<Action>,
-    ) {
-        let token = self.token();
-        out.push(Action::Send {
-            token,
-            to: Dest::Member(to),
-            payload: Control::Reply {
-                req_id,
-                status,
-                rev,
-            }
-            .encode(),
-        });
+    /// `no_channel` from the coordinator's daemon: nothing there takes requests (no arbiter).
+    fn note_outcome(&mut self, outcome: SendOutcome) {
+        match outcome {
+            SendOutcome::NoChannel => self.service_missing = true,
+            SendOutcome::Delivered => {}
+            _ => {}
+        }
     }
 
+    // ----- messages --------------------------------------------------------------
+
     fn on_message(&mut self, now_us: u64, from: Key, payload: &[u8], out: &mut Vec<Action>) {
-        let Ok(c) = Control::decode(payload) else {
-            return;
-        };
+        let Ok(c) = Control::decode(payload) else { return };
+        // Only the coordinator we asked answers (request ids are guessable).
+        let from_auth = self.auth().is_some_and(|a| a.key.holder == from) || self.cfg.faults.reply_from_anyone;
         match c {
-            Control::Request { req_id, key, body } => {
-                let ok = self
-                    .auth
-                    .is_some_and(|a| a.key == key && a.key.holder == self.cfg.me);
-                if !ok {
-                    self.send_reply(from, req_id, ReplyStatus::WrongAuthority, 0, out);
-                    return;
-                }
-                if let Some((last, status, rev)) = self.last_from.get(&from).copied() {
-                    if req_id == last {
-                        self.send_reply(from, req_id, status, rev, out);
-                        return;
-                    }
-                    if req_id < last {
-                        // A stale reply carries the highest request id seen from this sender, so a
-                        // restarted sender (ids back at 1) can jump past it.
-                        let _ = rev;
-                        self.send_reply(from, req_id, ReplyStatus::Stale, last, out);
-                        return;
-                    }
-                }
-                let valid = !body.is_empty()
-                    && body.source.as_ref().is_none_or(|(k, s)| {
-                        *k != SourceKind::None && !s.is_empty() && s.len() <= MAX_SOURCE
-                    });
-                let (status, rev) = if !valid {
-                    (ReplyStatus::BadRequest, 0)
-                } else {
-                    match self.apply_body(now_us, body, out) {
-                        Some(r) => (ReplyStatus::Applied, r),
-                        None => (ReplyStatus::BadRequest, 0),
-                    }
-                };
-                self.last_from.insert(from, (req_id, status, rev));
-                self.send_reply(from, req_id, status, rev, out);
+            Control::Reply { req_id, status, rev } if from_auth => {
+                self.service_missing = false;
+                self.on_reply(now_us, req_id, status, rev)
             }
-            Control::Reply {
-                req_id,
-                status,
-                rev,
-            } => {
-                self.alive(&from);
-                if self.pending.as_ref().is_none_or(|p| p.req_id != req_id) {
-                    return;
+            Control::QueueReply { req_id, status, rev, .. } if from_auth && self.cfg.shared_queue => {
+                self.service_missing = false;
+                self.on_queue_reply(now_us, req_id, status, rev, out)
+            }
+            _ => {}
+        }
+    }
+
+    fn on_reply(&mut self, now_us: u64, req_id: u32, status: ReplyStatus, rev: u32) {
+        if self.pending.as_ref().is_none_or(|p| p.req_id != req_id) {
+            return;
+        }
+        match status {
+            ReplyStatus::Applied | ReplyStatus::BadRequest => self.pending = None,
+            ReplyStatus::Stale => {
+                // Our ids are behind what the coordinator has applied from us (we restarted): this
+                // request is the newest we have, so re-send it above. An absurd value is not ours.
+                if rev >= ID_LIMIT - 1 {
+                    self.pending = None;
+                } else if rev >= req_id {
+                    self.next_req = self.next_req.max(rev + 1);
+                    let id = self.next_req;
+                    self.next_req = (id + 1).min(ID_LIMIT - 1);
+                    let p = self.pending.as_mut().unwrap();
+                    p.req_id = id;
+                    p.next_try_us = now_us;
+                } else {
+                    self.pending = None;
                 }
-                match status {
-                    ReplyStatus::Applied | ReplyStatus::BadRequest => self.pending = None,
-                    ReplyStatus::Stale => {
-                        // Our ids are behind what the authority has seen from us (we
-                        // restarted): this request is the newest we have, so re-send it
-                        // with an id above the authority's.
-                        if rev >= req_id {
-                            self.next_req = self.next_req.max(rev.saturating_add(1));
-                            let id = self.next_req;
-                            self.next_req = self.next_req.saturating_add(1);
-                            let p = self.pending.as_mut().unwrap();
-                            p.req_id = id;
-                            p.next_try_us = now_us;
-                        } else {
-                            self.pending = None;
-                        }
-                    }
-                    ReplyStatus::WrongAuthority => {
-                        self.pending.as_mut().unwrap().next_try_us = now_us + 500_000;
-                    }
-                }
+            }
+            ReplyStatus::WrongAuthority => {
+                self.pending.as_mut().unwrap().next_try_us = now_us + 500_000;
             }
         }
     }
 
-    fn on_datagram(&mut self, now_us: u64, from: Key, payload: &[u8], out: &mut Vec<Action>) {
-        let Ok(p) = Probe::decode(payload) else {
-            return;
-        };
-        match p {
-            Probe::Ping { id, key, t1_us } => {
-                if key.holder == self.cfg.me {
-                    out.push(Action::Datagram {
-                        to: from,
-                        payload: Probe::Pong {
-                            id,
-                            key,
-                            t1_us,
-                            t2_us: now_us,
-                            t3_us: now_us,
-                        }
-                        .encode(),
-                    });
-                }
+    fn on_datagram(&mut self, now_us: u64, from: Key, payload: &[u8]) {
+        let Ok(p) = Probe::decode(payload) else { return };
+        // Pings are the arbiter's to answer (it shares this node's clock).
+        if let Probe::Pong { .. } = p {
+            if Some(from) != self.est.key().map(|k| k.holder) && !self.cfg.faults.probe_ignores_epoch {
+                return;
             }
-            Probe::Pong { id, .. } => {
-                if id & 0x8000_0000 != 0 {
-                    // Answer to a retest of a blocked member: it has a player again.
-                    if self.retests.get(&from) == Some(&id) {
-                        self.alive(&from);
-                    }
-                    return;
-                }
-                if Some(from) != self.est.key().map(|k| k.holder)
-                    && !self.cfg.faults.probe_ignores_epoch
-                {
-                    return;
-                }
-                let first = !self.est.has_samples();
-                if self.est.pong(now_us, &p) {
-                    self.alive(&from);
-                    // The first estimate after a rekey is the moment to jump to the room.
-                    self.force_next |= first;
-                }
+            let first = !self.est.has_samples();
+            if self.est.pong(now_us, &p) {
+                self.probe_since_us = now_us; // heard from the writer's arbiter
+                // The first estimate after a rekey is the moment to jump to the room.
+                self.force_next |= first;
             }
         }
     }
@@ -1424,7 +1055,8 @@ impl Cowatch {
 impl Cowatch {
     /// The authority's clock now, in microseconds, if known.
     fn host_now(&self, now_us: u64) -> Option<u64> {
-        let (w, _) = self.effective()?;
+        let (w, _, _) = self.room_rec.as_ref()?;
+        let w = *w;
         if w == self.cfg.me {
             return Some(now_us);
         }
@@ -1505,8 +1137,9 @@ impl Cowatch {
             }
         }
         match r.state {
-            PlayerState::Loading => {}
+            PlayerState::Loading => self.ended_since_us = None,
             PlayerState::Error => {
+                self.ended_since_us = None;
                 if self.reload_at.is_none() && !self.failed {
                     self.loaded = true;
                     self.schedule_reload(now_us, r.position_s, out);
@@ -1517,11 +1150,20 @@ impl Cowatch {
                     self.loaded = true;
                     self.loaded_at_us = now_us;
                 }
-                if !self.finished && self.reload_at.is_none() && !self.failed {
+                // An end state under a token the player has not yet shown alive may be what the
+                // previous film left in the player's observed properties: believe it only once
+                // it has stood for a moment.
+                let since = *self.ended_since_us.get_or_insert(now_us);
+                let settled = self.armed
+                    || self.cfg.faults.queue_ended_unsettled
+                    || now_us.saturating_sub(since) >= ENDED_SETTLE_US;
+                if settled && !self.finished && self.reload_at.is_none() && !self.failed {
                     self.on_ended(now_us, r, out);
                 }
             }
             _ => {
+                self.ended_since_us = None;
+                self.armed = true;
                 if !self.loaded {
                     self.loaded = true;
                     self.loaded_at_us = now_us;
@@ -1542,6 +1184,7 @@ impl Cowatch {
             && dur > 0.0
             && r.position_s >= dur - self.cfg.early_eof_slack_s;
         if clean {
+            // The end goes to the coordinator's arbiter through `cowseen` (written this pass).
             self.finished = true;
             out.push(Action::Notice(Notice::Finished));
         } else {
@@ -1576,6 +1219,8 @@ impl Cowatch {
         self.awaiting_seek = true;
         self.was_buffering = false;
         self.finished = false;
+        self.armed = false;
+        self.ended_since_us = None;
         self.cmd_speed = None;
         self.cmd_paused = None;
         self.seek_hold_until_us = 0;
@@ -1593,77 +1238,36 @@ impl Cowatch {
         }));
     }
 
+
     // ----- periodic work ----------------------------------------------------------
 
     fn run(&mut self, now_us: u64, out: &mut Vec<Action>) {
-        // Blocks expire silently; re-derive the authority every pass.
-        self.reevaluate(now_us, out);
-        self.adopt(now_us, out);
-        self.sync_clock(now_us);
-        // Retest blocked members now and then; a pong unblocks them.
-        let due: Vec<Key> = self
-            .blocked
-            .iter()
-            .filter(|(k, (until, _))| {
-                now_us >= *until
-                    && self.caps.contains_key(*k)
-                    && matches!(self.members.get(*k), None | Some(MemberState::Online))
-            })
-            .map(|(k, _)| *k)
-            .collect();
-        for k in due {
-            let id = self.next_retest_id;
-            self.next_retest_id = 0x8000_0000 | self.next_retest_id.wrapping_add(1);
-            self.retests.insert(k, id);
-            let (g, t) = self.coord.map_or((0, 0), |c| (c.generation, c.term));
-            out.push(Action::Datagram {
-                to: k,
-                payload: Probe::Ping {
-                    id,
-                    key: AuthKey {
-                        generation: g,
-                        term: t,
-                        holder: k,
-                    },
-                    t1_us: now_us,
-                }
-                .encode(),
-            });
-            if let Some(b) = self.blocked.get_mut(&k) {
-                b.0 = now_us + self.cfg.block_ms * 1000;
+        match (self.auth(), self.notice_no_auth) {
+            (None, false) if self.synced => {
+                self.notice_no_auth = true;
+                out.push(Action::Notice(Notice::NoAuthority));
             }
+            (Some(_), true) => {
+                self.notice_no_auth = false;
+                out.push(Action::Notice(Notice::AuthorityFound));
+            }
+            _ => {}
         }
-        // clock probes
+        self.sync_clock(now_us);
+        // clock probes to the record's writer
         if let Some(k) = self.est.key() {
             if now_us >= self.next_probe_us {
                 if let Some(p) = self.est.ping(now_us) {
-                    out.push(Action::Datagram {
-                        to: k.holder,
-                        payload: p.encode(),
-                    });
+                    out.push(Action::Datagram { to: k.holder, payload: p.encode() });
                 }
-                self.next_probe_us = now_us
-                    + if self.burst_left > 0 {
-                        150_000
-                    } else {
-                        self.cfg.probe_interval_ms * 1000
-                    };
+                self.next_probe_us = now_us + if self.burst_left > 0 { 150_000 } else { self.cfg.probe_interval_ms * 1000 };
                 self.burst_left = self.burst_left.saturating_sub(1);
             }
-            // A writer that never answers probes is as good as absent.
-            let quiet = self
-                .est
-                .last_sample_us()
-                .map_or(now_us.saturating_sub(self.probe_since_us), |t| {
-                    now_us.saturating_sub(t)
-                });
-            if now_us.saturating_sub(self.probe_since_us) > 8_000_000 && quiet > 6_000_000 {
-                self.probe_since_us = now_us;
-                self.block(k.holder, now_us);
-                self.reevaluate(now_us, out);
-            }
         }
-        self.pump_request(now_us, out);
+        if self.synced {
+            self.pump_request(now_us, out);
+            self.queue_pump(now_us, out);
+        }
         if let Some((at, pos)) = self.reload_at {
             if now_us >= at {
                 let start = self.target(now_us).map_or(pos, |t| t.0);
@@ -1671,16 +1275,15 @@ impl Cowatch {
             }
         }
         // Before the first snapshots our view of the room is not the room: loading what the
-        // previous run left would only be replaced (and, in a host, mistaken for a request).
+        // previous run left would only be replaced.
         if self.synced {
             self.drive(now_us, out);
+            self.write_seen(now_us, out);
         }
+        self.track_divergence(now_us);
     }
 
     fn drive(&mut self, now_us: u64, out: &mut Vec<Action>) {
-        if self.auth.is_none() {
-            return;
-        }
         let Some(rec) = self.usable().cloned() else {
             return;
         };
@@ -1693,8 +1296,10 @@ impl Cowatch {
             return;
         }
         let src = (rec.kind, rec.source.clone());
-        if self.player_src.as_ref() != Some(&src) {
+        // Another source, or the same link as a new film (played again, repeat-one): load it.
+        if self.player_src.as_ref() != Some(&src) || (rec.film != 0 && rec.film != self.player_film) {
             self.player_src = Some(src);
+            self.player_film = rec.film;
             self.reload_attempts = 0;
             self.failed = false;
             self.seen_rev = None;

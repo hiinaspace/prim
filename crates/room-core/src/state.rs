@@ -143,7 +143,11 @@ impl Store {
             }
             Scope::Room => match grants.holder_of(rec.version.epoch()) {
                 None => return Insert::Orphan,
-                Some(h) if h != rec.writer => return Insert::Rejected("not the epoch holder"),
+                // Another holder for this epoch in our grant set: a competing claim of the same term
+                // that may yet lose to this writer's (claims and state travel on different lanes, so
+                // after a partition the winner's record can arrive before its claim). Hold it back like
+                // an unknown epoch; it is tried again whenever the grant set changes.
+                Some(h) if h != rec.writer => return Insert::Orphan,
                 Some(_) => {}
             },
         }

@@ -20,6 +20,7 @@ extends Node
 
 signal changed
 
+const PresenceNotice := preload("res://net/presence_notice.gd")
 const POLL_S := 0.15
 const SESSION_POLL_S := 0.5
 const HIDE_ANSWER_S := 5.0 # a session that does not answer a close for this long: close means quit
@@ -39,6 +40,7 @@ var lifecycle := "dead"
 var room_name := ""
 var members := {} # key -> {online, connected}
 var names := {} # key -> display name
+var left_at := {} # key -> ticks ms its clean leave was heard (net/presence_notice.gd)
 var invite := ""
 var daemon_pid := -1 # always -1: Godot does not own the daemon (kept for older tests)
 var max_members_seen := 0
@@ -147,6 +149,14 @@ func join_room(token: String) -> void:
 		_fail("That is not an invite (it should start with prim1).")
 		return
 	_start("join", token, "join")
+
+
+## The person changed the invite field: what was said about the old text no longer applies.
+func clear_error() -> void:
+	if error == "":
+		return
+	error = ""
+	_emit()
 
 
 func make_invite(expiry_ms := 0) -> void:
@@ -476,7 +486,8 @@ func _refresh() -> void:
 	var seen := {}
 	var nm := {}
 	for m in v.get("members", []):
-		seen[m["key"]] = {"online": m.get("presence", "") == "online", "connected": true}
+		var pres: String = str(m.get("presence", ""))
+		seen[m["key"]] = {"online": pres == "online", "presence": PresenceNotice.presence_of(pres), "connected": true}
 		var n: String = m.get("name", "")
 		nm[m["key"]] = "" if n == m["key"].left(8) else n
 	members = seen
@@ -539,7 +550,17 @@ func _refusal_text(why: String) -> String:
 func _on_member_event(key: String, what: String) -> void:
 	if what == "removed":
 		removed_members.append(key)
+	# A signed offline is a clean leave; "unresponsive" (a dropped connection) shows on the roster.
+	if what == "offline":
+		left_at[key] = Time.get_ticks_msec()
+	elif what in ["online", "joined"]:
+		left_at.erase(key)
 	_emit()
+
+
+## Who dropped (connection lost) and who just left, in one line; "" when nobody did.
+func people_notice() -> String:
+	return PresenceNotice.text(members, names, left_at, Time.get_ticks_msec(), me)
 
 
 func _on_removed() -> void:

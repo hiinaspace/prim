@@ -4902,6 +4902,7 @@ dependencies = [
  "prim-client",
  "prim-room",
  "prim-sys",
+ "prim-watch",
  "proptest",
  "room-core",
  "serde_json",

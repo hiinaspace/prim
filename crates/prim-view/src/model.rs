@@ -128,6 +128,20 @@ pub struct Member {
     pub name: String,
     pub me: bool,
     pub online: bool,
+    /// "online", "dropped" (the connection was lost: presence went stale without a goodbye) or
+    /// "offline" (left cleanly). "" falls back to `online`.
+    pub presence: String,
+}
+
+impl Member {
+    /// "online", "dropped" or "offline".
+    pub fn presence(&self) -> &str {
+        match self.presence.as_str() {
+            "online" | "dropped" | "offline" => &self.presence,
+            _ if self.online => "online",
+            _ => "offline",
+        }
+    }
 }
 
 /// What the room session says about the room (`RoomSession` in the Godot client).

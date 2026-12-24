@@ -591,6 +591,12 @@ pub fn run(opts: Options) -> Result<()> {
         let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
         solo_tick(&mut s);
     }
+    // The film's writer (cowatch arbiter) runs wherever the daemon runs, with or without a window or a
+    // player, so a coordinator with no film open still orders the room's film and queue. It follows
+    // the daemon through restarts (it reconnects); `PRIM_COWATCH_ARBITER=0` leaves it out.
+    if std::env::var("PRIM_COWATCH_ARBITER").as_deref() != Ok("0") {
+        let _ = prim_watch::arbiter::spawn(opts.room_socket.clone(), Arc::new(std::sync::atomic::AtomicBool::new(false)));
+    }
     let control = Control { state: state.clone() };
     println!("session {} on {}", std::process::id(), ctl_path.display());
     {

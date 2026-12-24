@@ -411,8 +411,15 @@ fn room_rows(r: &Reports, ui: &UiState, page: usize) -> Vec<Node> {
             let from = (page - 1) * MEMBERS_PER_PAGE;
             for (i, m) in room.members.iter().skip(from).take(MEMBERS_PER_PAGE).enumerate() {
                 let who = if m.name.is_empty() { "unnamed".to_string() } else { m.name.clone() };
-                let text = format!("{who}{}  ({})  {}", if m.me { " (you)" } else { "" }, m.id, if m.online { "online" } else { "offline" });
-                rows.push(row(i, vec![(label_node(&format!("member.{}", m.id), &text, if m.online { Tone::Live } else { Tone::Normal }), 1)]));
+                // A dropped connection is marked apart from a clean leave (S, 2026-12-23: "did they
+                // disconnect? let's pause until they come back"). The wording is a placeholder for S.
+                let (state, tone) = match m.presence() {
+                    "online" => ("online", Tone::Live),
+                    "dropped" => ("connection lost", Tone::Warn),
+                    _ => ("offline", Tone::Normal),
+                };
+                let text = format!("{who}{}  ({})  {state}", if m.me { " (you)" } else { "" }, m.id);
+                rows.push(row(i, vec![(label_node(&format!("member.{}", m.id), &text, tone), 1)]));
             }
         }
         _ => {
@@ -761,7 +768,7 @@ pub fn view(r: &Reports, ui: &UiState) -> UiTree {
         let room = &r.room;
         let (t, tn) = match room.phase.as_str() {
             "choose" => ("No room yet.".to_string(), Tone::Normal),
-            "pending" if room.joining => ("Joining... an invite that is used up, expired or revoked is refused. Cancel stops waiting.".to_string(), Tone::Info),
+            "pending" if room.joining => ("Joining the room... Cancel stops waiting.".to_string(), Tone::Info),
             "pending" => ("Starting the room...".to_string(), Tone::Info),
             "in_room" => (format!("In the room ({}){}", room.lifecycle, if room.attached { "  - attached to a running daemon" } else { "" }), Tone::Live),
             "removed" => ("You are not in a room.".to_string(), Tone::Warn),
@@ -946,7 +953,7 @@ pub fn view(r: &Reports, ui: &UiState) -> UiTree {
                 let mut hint = Node::new("volume.hint", Role::Toggle, "Mute hint");
                 hint.actions = vec![Action::Activate];
                 hint.value = Value::Bool(ui.settings.mute_hint);
-                hint.text = if ui.settings.mute_hint { "Mute hint: on".into() } else { "Mute hint: off".into() };
+                hint.text = if ui.settings.mute_hint { "on".into() } else { "off".into() }; // shown as "label: text"
                 hint.label = "Mute hint".into();
                 rows.push(row(2, vec![(hint, 1)]));
             }

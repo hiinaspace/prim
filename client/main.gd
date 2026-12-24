@@ -1,5 +1,6 @@
 extends Node3D
 const TestHook := preload("res://avatar/test_hook.gd")
+const SpawnSlots := preload("res://room/spawn_slots.gd")
 ## Loop room shell: owns the daemon connection (PrimClient), the shared room model, hot
 ## reload of res://room/*, VR/desktop view setup, and the --verify oracles.
 ##
@@ -23,12 +24,15 @@ class RoomModel:
 	var poses := {} # key -> {pos: Vector3, yaw: float, n: int, recv_ms: int}
 	var pose_log := {} # key -> Array of [recv_ms, Vector3]
 	var connected := false
+	var joining := false # a join is in flight: the room is not dead, it is not here yet
 	var reloads := 0
 
 	func short(key: String) -> String:
 		return key.left(6)
 
 	func roster_text() -> String:
+		if joining and lifecycle != "open":
+			return "PRIM loop  |  daemon %s  |  joining the room..." % ("up" if connected else "DOWN")
 		var lines := ["PRIM loop  |  daemon %s  |  room %s" % [
 			"up" if connected else "DOWN", lifecycle]]
 		lines.append("members: %d" % members.size())
@@ -60,6 +64,7 @@ var menu # RoomMenu (ui/room_menu.gd)
 var xr_move # XrMove (xr_move.gd): sticks walk and snap-turn, headset only
 var world_sync # WorldSync (world/world_sync.gd): the room's current world
 var video # RoomVideo (media/room_video.gd): the screen's video, kept in step by prim-cowatch
+var video_panel # PanelHost (media/video_panel/panel_host.gd): the player panel in the room, when there is a screen
 var avatars # AvatarManager (avatar/avatar_manager.gd): remote members' heads and hands
 var mouth # Mouth (avatar/mouth.gd): the microphone's visemes on my avatar's face
 var local_body # LocalBody (avatar/local_body.gd): my own Alicia, its IK, the solved-body sender, tracking
@@ -143,6 +148,12 @@ func _ready() -> void:
 	add_child(menu)
 	menu.setup(session, video if video.available else null)
 	menu.voice_panel.worlds = self # the Worlds page
+	if video.available:
+		video_panel = preload("res://media/video_panel/panel_host.gd").new()
+		add_child(video_panel) # after the menu: its _input runs first when the mouse is on the panel
+		video_panel.setup(video, null if xr_active else camera, menu.vr if xr_active else null)
+		video_panel.visible = false
+		_place_video_panel() # the first world may have been shown (world_changed) before this panel existed
 	world_sync = preload("res://world/world_sync.gd").new()
 	add_child(world_sync)
 	world_sync.setup(client, func(): return session.phase == "in_room" and session.lifecycle == "open" and session.me != "")
@@ -313,14 +324,41 @@ var desk_dx := 0.0 # this desktop client's sideways offset from the spawn point
 var xr_origin: XROrigin3D
 
 
+## Where in the spawn's frame this member stands: {slot, multi}. Alone: the spawn point (multi=false). With others in the
+## room: the nearest slot none of their heads is near (SpawnSlots), by rank when no head has been seen.
+func _member_slot(sp: Transform3D) -> Dictionary:
+	if session == null or session.members.size() < 2:
+		return {"slot": Vector3.ZERO, "multi": false}
+	var others := []
+	var missing := false
+	for k in session.members.keys():
+		if k == session.me:
+			continue
+		if model.poses.has(k):
+			others.append(model.poses[k]["pos"])
+		else:
+			missing = true
+	return {"slot": SpawnSlots.pick(sp, null if others.is_empty() and missing else others, session.members.keys(), session.me), "multi": true}
+
+
+var _seen_me := "" # the member identity last seen: a different one means I moved into another room (a join)
+var _slot_pending := false
+var _slot_wait := 0.0 # seconds a pending placement has waited for the other members' poses
+
+
 ## Stands the viewer on the world's spawn point (set once the room view has loaded the world): the
 ## XR origin there facing its -Z; on the desktop an eye-height camera beside it, looking at the screen.
 func _place_at_spawn() -> void:
+	_slot_pending = false
 	var sp: Transform3D = view.spawn_transform()
+	var ms := _member_slot(sp)
+	var slot: Vector3 = ms["slot"]
 	if xr_active:
-		xr_origin.transform = sp
+		xr_origin.transform = sp * Transform3D(Basis.IDENTITY, slot)
 	else:
-		camera.global_transform = sp * Transform3D(Basis.IDENTITY, Vector3(desk_dx, local_body.avatar_eye_height() if local_body != null else 1.7, 0.0)) # facing the spawn's -Z, eyes at the avatar's eyes
+		var eye: float = local_body.avatar_eye_height() if local_body != null else 1.7
+		var at := Vector3(slot.x, eye, slot.z) if ms["multi"] else Vector3(desk_dx, eye, 0.0)
+		camera.global_transform = sp * Transform3D(Basis.IDENTITY, at) # facing the spawn's -Z, eyes at the avatar's eyes
 		mover.setup(camera) # re-read the look angles
 
 
@@ -410,8 +448,20 @@ func _on_world_replacing() -> void:
 ## A world is on screen (picked here or by the room): stand at its spawn point, and bind the video to its screen now.
 func _on_world_changed() -> void:
 	_place_at_spawn()
+	_place_video_panel()
 	if video != null:
 		video.world_changed()
+
+
+## The video panel goes where the world's marker says, else behind the audience facing the screen; a world with neither
+## (no screen) has no panel.
+func _place_video_panel() -> void:
+	if video_panel == null:
+		return
+	var pl: Dictionary = video_panel.placement_for(view.placement if view != null else {})
+	video_panel.visible = not pl.is_empty()
+	if not pl.is_empty():
+		video_panel.place(pl.xf, pl.width)
 
 
 ## The menu's Worlds page asks these (ui/voice_panel.gd); the room view may be reloaded under it, so ask it fresh each time.
@@ -459,6 +509,20 @@ func _snapshot_mtimes() -> bool:
 
 
 func _process(dt: float) -> void:
+	if session != null:
+		model.joining = session.phase == "pending" and session.starting_kind == "join"
+	if session != null and session.me != "":
+		if _seen_me != "" and session.me != _seen_me:
+			_slot_pending = true
+		_seen_me = session.me
+		if _slot_pending and view != null and session.members.size() > 1:
+			_slot_wait += dt
+			var seen := 0
+			for k in session.members.keys():
+				seen += 1 if k == session.me or model.poses.has(k) else 0
+			if seen >= session.members.size() or _slot_wait >= 1.0: # the others' heads are known (or we gave up waiting: by rank)
+				_slot_wait = 0.0
+				_place_at_spawn() # I joined somebody's room: stand at my own slot, not inside the host
 	var us := Time.get_ticks_usec()
 	if _fps_prev_us != 0:
 		_fps_max_gap_ms = maxi(_fps_max_gap_ms, int((us - _fps_prev_us) / 1000))

@@ -279,7 +279,7 @@ fn in_room(n: usize) -> Reports {
         lifecycle: "open".into(),
         name: "Ana".into(),
         my_id: "ab12".into(),
-        members: (0..n).map(|i| Member { id: format!("m{i}"), name: format!("Person {i}"), me: i == 0, online: true }).collect(),
+        members: (0..n).map(|i| Member { id: format!("m{i}"), name: format!("Person {i}"), me: i == 0, online: true, ..Default::default() }).collect(),
         ..Default::default()
     };
     r
@@ -1016,4 +1016,22 @@ fn rule_fit_height_waits_for_apply() {
     let (ui5, out) = update(drag(&r, p0(), 150.0), &r, Event::Activate { id: "fit.measure".into() });
     assert_eq!(out, vec![Intent::FitMeasure]);
     assert!(ui5.fit_pending.is_none());
+}
+
+#[test]
+fn a_dropped_member_is_marked_apart_from_one_who_left() {
+    let mut r = in_room(4);
+    r.room.members[1].presence = "dropped".into();
+    r.room.members[1].online = false;
+    r.room.members[2].presence = "offline".into();
+    r.room.members[2].online = false;
+    // An older host that sends no presence: `online` decides.
+    r.room.members[3].online = true;
+    let t = tree(&r, &at_tab(Tab::Room, 1));
+    let row = |id: &str| t.find(id).unwrap_or_else(|| panic!("{id}")).clone();
+    let (m0, m1, m2, m3) = (row("member.m0"), row("member.m1"), row("member.m2"), row("member.m3"));
+    assert!(m1.text.ends_with("connection lost") && m1.tone == Tone::Warn, "{:?} {:?}", m1.text, m1.tone);
+    assert!(m2.text.ends_with("offline") && m2.tone == Tone::Normal, "{:?}", m2.text);
+    assert!(m3.text.ends_with("online") && m3.tone == Tone::Live, "{:?}", m3.text);
+    assert!(m0.text.contains("(you)") && m0.text.ends_with("online"));
 }

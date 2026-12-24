@@ -5,6 +5,7 @@
 //! `prim_cowatch::Cowatch` and its actions back out. Single thread; 10 ms granularity,
 //! a report and tick every 100 ms.
 
+pub mod arbiter;
 pub mod host;
 pub mod mpv;
 pub mod player;
@@ -100,6 +101,14 @@ pub fn run(args: &dyn Flags) -> Result<ExitCode> {
         std::process::exit(0);
     });
 
+    // The room's film is written by the coordinator's arbiter. `prim session` runs one beside its
+    // daemon; a bare `prim room` has none, so a watcher offers one too. The lock beside the socket
+    // keeps it to one per daemon: this thread waits while another holds it, and its lock goes
+    // with the process.
+    if std::env::var("PRIM_COWATCH_ARBITER").as_deref() != Ok("0") {
+        arbiter::spawn(socket.clone(), std::sync::Arc::new(AtomicBool::new(false)));
+    }
+
     let client = Client::start(LocalTransport::new(&socket));
     let t0 = Instant::now();
     loop {
@@ -124,9 +133,11 @@ pub fn run(args: &dyn Flags) -> Result<ExitCode> {
     let mpv = mpv::Mpv::spawn(&mpv_exe, &ipc, &mpv_args)?;
     let player = player::Player::new(mpv);
 
-    let subs = host::attach(&client)?;
+    let shared_queue = host::shared_queue_enabled();
+    let subs = host::attach(&client, shared_queue)?;
 
     let mut cfg = Config::new(me, now_ms());
+    cfg.shared_queue = shared_queue;
     // Test hook: the correction loop off, to show the oracles can see an offset.
     if std::env::var("PRIM_WATCH_FAULT").as_deref() == Ok("no_correction") {
         cfg.faults.no_correction = true;
