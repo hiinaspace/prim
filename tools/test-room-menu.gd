@@ -1,5 +1,6 @@
-# Headless check of the desktop game menu shell (client/ui/room_menu.gd): Esc, centering,
-# opacity, what is on screen when it is closed, and what the menu does to the mouse and the keys.
+# Headless check of the desktop game menu shell (client/ui/room_menu.gd): Esc and Tab open the Quick Menu, a
+# tile opens the Main Menu, centering, opacity, what is on screen when it is closed, the first-run Quick Menu
+# (once per install), F3, and what the menu does to the mouse and the keys.
 #   godot --headless --audio-driver Dummy --path client --script tools/test-room-menu.gd
 extends SceneTree
 
@@ -22,6 +23,7 @@ class _Session extends Node:
 	var invite := ""
 	var starting_kind := ""
 	var socket := ""
+	var solo := false # the implicit room of one (room_session.gd has it; the panel's room report reads it)
 	func voice_age_ms() -> int: return 0
 	func short(k) -> String: return str(k)
 	func display_name() -> String: return ""
@@ -38,6 +40,10 @@ class _Session extends Node:
 				n += 1
 		return n
 	func _apply_session(_d) -> void: pass
+	func make_invite(_expiry := 0) -> void:
+		invite = ""
+		ops.append(["make_invite", ""])
+		(func(): invite = "prim1testinvite").call_deferred()
 
 
 class _Rig extends Node3D:
@@ -64,6 +70,14 @@ func _visible_controls(menu: Node) -> Array:
 			if c is Control and c.is_visible_in_tree():
 				out.append(str(c.name))
 	return out
+
+
+func _key(code: Key) -> InputEventKey:
+	var e := InputEventKey.new()
+	e.physical_keycode = code
+	e.keycode = code
+	e.pressed = true
+	return e
 
 
 func _initialize() -> void:
@@ -97,6 +111,7 @@ func _initialize() -> void:
 	await process_frame
 	await process_frame
 	check(menu.open and menu.menu_visible(), "Esc opens the menu")
+	check(menu.voice_panel.dump()[0].contains("|quick|"), "Esc opens the Quick Menu: " + menu.voice_panel.dump()[0])
 	check(menu.is_in_group("menu_open"), "open: the 'menu_open' group is set (movement reads it)")
 	check(Input.mouse_mode == Input.MOUSE_MODE_VISIBLE, "open: the mouse is visible and free")
 	menu._input(_esc())
@@ -104,13 +119,36 @@ func _initialize() -> void:
 	check(not menu.open and not menu.menu_visible() and not menu.is_in_group("menu_open"), "Esc closes it again")
 	vis = _visible_controls(menu)
 	check(vis == ["HudHolder", "Hint"] or vis == ["Hint", "HudHolder"], "closed again: nothing else visible: %s" % [vis])
+	# Tab does the same, twice.
+	menu._input(_key(KEY_TAB))
+	await process_frame
+	check(menu.open and menu.voice_panel.dump()[0].contains("|quick|"), "Tab opens the Quick Menu too")
+	var qr: Rect2 = menu.window_rect()
+	check(absf((qr.position.x + qr.size.x / 2.0) - 640.0) <= 1.0 and absf((qr.position.y + qr.size.y / 2.0) - 360.0) <= 1.0, "the Quick Menu is centred: %s" % [qr])
+	check(menu.voice_panel.dump() == menu.voice_panel.menu.expected_dump(), "the Quick Menu's Controls equal the tree")
+	for id in ["quick.join", "quick.host", "voice.mic", "quick.settings"]:
+		var c = menu.voice_panel._controls.get(id)
+		check(c != null and c.is_visible_in_tree(), "no room yet: the Quick Menu has %s" % id)
+	menu._input(_key(KEY_TAB))
+	await process_frame
+	check(not menu.open and not menu.menu_visible(), "Tab closes it")
+	# A page tile opens the Main Menu, bigger, still centred, at one scale with the Quick Menu.
 	menu._input(_esc())
+	await process_frame
+	var qscale: float = menu.voice_panel.ui_scale
+	menu.voice_panel.activate("quick.settings")
+	await process_frame
+	await process_frame
+	check(menu.voice_panel.dump()[0].contains("|own|"), "Settings opens the Main Menu on Voice: " + menu.voice_panel.dump()[0])
+	var mr: Rect2 = menu.window_rect()
+	check(mr.size.x > qr.size.x and mr.size.y > qr.size.y and is_equal_approx(menu.voice_panel.ui_scale, qscale), "the Main Menu is bigger, at the same scale (%s vs %s)" % [mr, qr])
+	menu.voice_panel.activate("tab.room")
 	await process_frame
 	await process_frame
 
 	# Open: one window, centered, opaque, on the Room page.
 	var lines: PackedStringArray = menu.voice_panel.dump()
-	check(lines[0].begins_with("panel|") and lines[0].contains("|room|"), "opens on the Room page: " + lines[0])
+	check(lines[0].begins_with("panel|") and lines[0].contains("|room|"), "the Room tab shows the Room page: " + lines[0])
 	check(lines[0].ends_with("|bg=1.00"), "the dump says the background alpha is 1: " + lines[0])
 	var sb: StyleBoxFlat = menu.voice_panel.get_node("Back").get_theme_stylebox("panel")
 	check(sb.bg_color.a == 1.0, "and the stylebox it draws really has alpha 1")
@@ -125,16 +163,16 @@ func _initialize() -> void:
 	for id in menu.voice_panel._controls:
 		if id.begins_with("tab."):
 			tabs.append(id)
-	check(tabs.size() == 3, "pages are tabs of one window: %s" % [tabs])
+	check(tabs.size() == 2 and "tab.room" in tabs and "tab.settings" in tabs, "pages are tabs of one window (Room, Settings with no avatars/worlds/film here): %s" % [tabs])
 	var windows := 0
 	for c in menu.get_children():
 		if c is Control and c.is_visible_in_tree() and c.name not in ["Shade", "HudHolder", "Hint"]:
 			windows += 1
 	check(windows == 1, "exactly one window while open (%d)" % windows)
-	menu.voice_panel.activate("tab.own")
+	menu.voice_panel.activate("tab.settings")
 	await process_frame
 	await process_frame
-	check(menu.voice_panel.dump()[0].contains("|own|"), "the Your voice page is a tab of the same window")
+	check(menu.voice_panel.dump()[0].contains("|own|"), "the Voice section is a tab of the same window")
 	check(menu.voice_panel.menu.monitor(), "open on the voice page: the meter lease is wanted (follows visibility)")
 	menu.voice_panel.activate("tab.room")
 	check(not menu.voice_panel.menu.monitor(), "on the Room page it is not")
@@ -182,12 +220,60 @@ func _initialize() -> void:
 	check(not menu.hud().is_visible_in_tree(), "open: the hint is not drawn over the menu")
 	menu.set_open(false)
 
-	# A client with no room has nothing else to look at: the menu opens once, by itself.
+	# A client with no room has nothing else to look at: the menu opens once, by itself, on the Room page.
 	s.changed.emit()
 	check(menu.open, "no room yet: the menu opens by itself, once")
+	check(menu.voice_panel.dump()[0].contains("|room|"), "on the Room page: " + menu.voice_panel.dump()[0])
 	menu.set_open(false)
 	s.changed.emit()
 	check(not menu.open, "and does not reopen after being closed")
+
+	# First run, alone in the room you start in: the Quick Menu with Join a friend and Invite a friend, once per install.
+	var fdir := "/tmp/menu-first-%d" % OS.get_process_id()
+	DirAccess.make_dir_recursive_absolute(fdir)
+	DirAccess.remove_absolute(fdir.path_join("menu-seen"))
+	for launch in 2:
+		var sf0 := _Session.new()
+		sf0.voice = s.voice.duplicate()
+		sf0.phase = "in_room"
+		sf0.lifecycle = "open"
+		sf0.solo = true
+		sf0.me = "me"
+		sf0.members = {"me": {"online": true}}
+		root.add_child(sf0)
+		var mf = load("res://ui/room_menu.gd").new()
+		mf.settings_path = fdir.path_join("prim-menu.json")
+		root.add_child(mf)
+		mf.setup(sf0, null)
+		mf.view_override = Vector2(1280, 720)
+		sf0.changed.emit()
+		await process_frame
+		if launch == 0:
+			check(mf.open and mf.voice_panel.dump()[0].contains("|quick|"), "first launch, alone: the Quick Menu opens by itself")
+			var j = mf.voice_panel._controls.get("quick.join")
+			var inv = mf.voice_panel._controls.get("quick.invite")
+			check(j != null and inv != null and j.text == "Join a friend" and inv.text == "Invite a friend", "its two big tiles are Join a friend and Invite a friend")
+			check(j != null and inv != null and j.size.y == inv.size.y and j.size.x >= mf.voice_panel._controls["voice.mic"].size.x, "and they are the biggest")
+			mf.voice_panel.activate("quick.invite")
+			for i in 4:
+				await process_frame
+			var note = mf.voice_panel._controls.get("notice.action")
+			check(sf0.count("make_invite") == 1 and note != null and note.text.begins_with("Invite copied"), "Invite a friend: one press makes an invite and copies it (%s)" % (note.text if note != null else "no notice"))
+			mf._input(_esc())
+			check(not mf.open, "Esc closes the first-run Quick Menu")
+		else:
+			check(not mf.open, "second launch of the same install: it stays closed (menu-seen)")
+		mf.queue_free()
+		sf0.queue_free()
+		await process_frame
+	DirAccess.remove_absolute(fdir.path_join("menu-seen"))
+
+	# F3: the debug text, saved with the menu's settings (off by default).
+	check(not menu.voice_panel.debug_text(), "the debug text is off by default")
+	menu._input(_key(KEY_F3))
+	check(menu.voice_panel.debug_text(), "F3 turns it on (menu closed)")
+	menu._input(_key(KEY_F3))
+	check(not menu.voice_panel.debug_text(), "F3 again turns it off")
 
 	# The production input path: F2 (the wave drive) is the avatar's, not the open menu's.
 	var rig := _Rig.new()
@@ -256,8 +342,7 @@ func _initialize() -> void:
 	var m4 = load("res://ui/room_menu.gd").new()
 	root.add_child(m4)
 	m4.setup(s4, null)
-	m4.set_open(true)
-	m4.voice_panel.activate("tab.own")
+	m4.set_open(true, "own")
 	await process_frame
 	m4.voice_panel.activate("voice.test")
 	await process_frame
@@ -274,8 +359,7 @@ func _initialize() -> void:
 	var m5 = load("res://ui/room_menu.gd").new()
 	root.add_child(m5)
 	m5.setup(s5, null)
-	m5.set_open(true)
-	m5.voice_panel.activate("tab.own")
+	m5.set_open(true, "own")
 	await process_frame
 	m5.voice_panel.activate("voice.test")
 	await process_frame
