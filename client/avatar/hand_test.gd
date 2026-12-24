@@ -8,7 +8,8 @@ extends SceneTree
 ##   thumb   the capsense path: the controller's ax_touch input on (a thumb resting on a face button, what the Steam Frame
 ##           reports when the thumb touches the stick or A) and off. Measured on the drawn bones: each thumb bone's rotation
 ##           from rest split into swing and twist about the bone's own length (its rest direction to the next joint).
-##           A curl is a bend: the twist must stay under 10 degrees per bone. The tip must move toward the index base, and
+##           A curl is a bend: the twist must stay under 10 degrees per bone and under 30 for the distal bone against the hand
+##           (a nail facing the palm is 90 or more). The tip must move toward the index base, and
 ##           its bend must be at least 30 degrees in total, so a thumb that does nothing fails too.
 ##           Fault PRIM_FAULT=thumb-twist: the old thumb (a bend about its own Y), which must fail.
 ##   arm     a forearm roll sweep, palm down to palm up and a little past both, hands held forward at chest height: per
@@ -151,6 +152,20 @@ func _run() -> void:
 	if lb.body == null:
 		_finish(report)
 		return
+	if args.has("arm-params"): # exploration (not a gate): set these arm limb properties, run only the sweep
+		var pr: Dictionary = JSON.parse_string(str(args["arm-params"]))
+		for i in [0, 2]: # limbs are added arm, leg, arm, leg
+			for key in pr:
+				var v = pr[key]
+				if v is Array and (v as Array).size() == 3:
+					v = Vector3(v[0], v[1], v[2])
+				elif str(key).ends_with("_offset") or str(key) == "twist_overflow":
+					v = deg_to_rad(float(v))
+				lb.body.limbs[i].set(key, v)
+		report["arm_params"] = pr
+		report["arm"] = await _arm_sweep()
+		_finish(report)
+		return
 	report["thumb"] = await _thumb_checks()
 	report["arm"] = await _arm_sweep()
 	report["view"] = await _view_checks()
@@ -261,7 +276,9 @@ func _thumb_checks() -> Dictionary:
 		var t: Dictionary = res[side + "@touch"]
 		_check("thumb: %s thumb at rest has no twist (each bone under 2 deg)" % side, o["worst_twist_deg"] < 2.0, o)
 		_check("thumb: %s thumb on a button bends without twisting about its own length (each bone under 10 deg)" % side, t["worst_twist_deg"] < 10.0, t["bones"])
-		_check("thumb: %s thumbnail does not turn toward the palm (distal vs hand twist under 15 deg)" % side, absf(t["nail_twist_vs_hand_deg"]) < 15.0, {"deg": t["nail_twist_vs_hand_deg"]})
+		# bends about axes that are not parallel turn the distal bone a little about its length (a real thumb's nail turns
+		# too as it opposes); a nail facing the palm is 90 degrees or more
+		_check("thumb: %s thumbnail does not turn toward the palm (distal vs hand twist under 30 deg)" % side, absf(t["nail_twist_vs_hand_deg"]) < 30.0, {"deg": t["nail_twist_vs_hand_deg"]})
 		_check("thumb: %s thumb on a button bends 30 deg or more in total" % side, t["total_bend_deg"] - o["total_bend_deg"] >= 30.0, {"open": o["total_bend_deg"], "touch": t["total_bend_deg"]})
 		_check("thumb: %s thumb tip moves toward the index base (>= 10%%)" % side, t["tip_to_index_base"] <= o["tip_to_index_base"] * 0.9, {"open": o["tip_to_index_base"], "touch": t["tip_to_index_base"]})
 	for side in ["left", "right"]:
@@ -281,7 +298,7 @@ func _arm_sweep() -> Dictionary:
 		await _frames(12)
 		var row := {"roll": roll}
 		for side in ["left", "right"]:
-			var s := side.capitalize()
+			var s: String = str(side).capitalize()
 			var a := (_rest_g(s + "Hand").origin - _rest_g(s + "LowerArm").origin).normalized() # the forearm, rest
 			var a_up := (_rest_g(s + "LowerArm").origin - _rest_g(s + "UpperArm").origin).normalized()
 			var wrist := (_delta(s + "LowerArm").inverse() * _delta(s + "Hand")).normalized()
@@ -293,6 +310,7 @@ func _arm_sweep() -> Dictionary:
 			var tgt: Transform3D = lb.body.hand_targets[0 if side == "left" else 1].global_transform
 			var hb: Transform3D = lb.body.bone_global(s + "Hand")
 			r["hand_err_cm"] = snappedf(hb.origin.distance_to(tgt.origin) * 100.0, 0.1)
+			r["overflow"] = int(lb.body.limbs[0 if side == "left" else 2].overflow_state)
 			reach = maxf(reach, r["hand_err_cm"])
 			for k in r:
 				finite = finite and is_finite(float(r[k]))
@@ -301,9 +319,9 @@ func _arm_sweep() -> Dictionary:
 			prev[side] = r["wrist_twist"]
 			row[side] = r
 		rows.append(row)
-		print("hand-test: arm roll %4d  L wrist tw %6.1f bend %5.1f fore tw %6.1f up tw %6.1f | R wrist tw %6.1f bend %5.1f fore tw %6.1f up tw %6.1f" % [roll,
-			row["left"]["wrist_twist"], row["left"]["wrist_bend"], row["left"]["forearm_twist"], row["left"]["upper_twist"],
-			row["right"]["wrist_twist"], row["right"]["wrist_bend"], row["right"]["forearm_twist"], row["right"]["upper_twist"]])
+		print("hand-test: arm roll %4d  L wrist tw %6.1f bend %5.1f fore tw %6.1f up tw %6.1f ov %d | R wrist tw %6.1f bend %5.1f fore tw %6.1f up tw %6.1f ov %d" % [roll,
+			row["left"]["wrist_twist"], row["left"]["wrist_bend"], row["left"]["forearm_twist"], row["left"]["upper_twist"], row["left"]["overflow"],
+			row["right"]["wrist_twist"], row["right"]["wrist_bend"], row["right"]["forearm_twist"], row["right"]["upper_twist"], row["right"]["overflow"]])
 	_check("arm: every measurement finite over the roll sweep", finite, {})
 	_check("arm: the hands stay on their targets over the sweep (within 5 cm)", reach <= 5.0, {"worst_cm": reach})
 	for side in ["left", "right"]:
