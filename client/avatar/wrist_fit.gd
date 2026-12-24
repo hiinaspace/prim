@@ -65,15 +65,23 @@ const FAMILIES := {
 	"/interaction_profiles/meta/touch_controller_plus": "touch",
 	"/interaction_profiles/meta/touch_pro_controller": "touch",
 	"/interaction_profiles/facebook/touch_controller_pro": "touch",
+	"/interaction_profiles/valve/frame_controller_valve": "frame",
 }
-const FAMILY_NAMES := {"index": "Valve Index controller", "touch": "Oculus/Meta Touch controller", "generic": "Generic controller"}
+const FAMILY_NAMES := {"index": "Valve Index controller", "touch": "Oculus/Meta Touch controller", "frame": "Steam Frame controller", "generic": "Generic controller"}
 
 ## Starting values (cm of along/across/out and roll degrees) added to the person's offset, per family and source. They are
 ## geometry, not measurements: grip and palm are the spec's frames themselves (zero). The aim pose sits at the controller's
 ## front tip, not at the palm, so it is shifted back along the fingers by about the distance from palm centre to the tip
 ## (Touch about 7 cm, Index about 5 cm, generic 6 cm). "default" reads the node's own pose as a grip: zero, so it is today's
 ## mapping exactly. To be tuned in a headset.
+## "frame" + "grip": measured against VRChat on 2026-12-16 (tools/test-fit-vrc-defaults.py pins these to the
+## fixture). VRChat puts the avatar's wrist 2.0 cm per metre of avatar eye height above the tracked hand point (the back of the hand, palm
+## down) and 2.8 cm per metre behind it; for a 171 cm person (the reference the numbers are in) that is 3.5 cm and 4.75 cm of real hand,
+## against Prim's 6 cm back. So out -3.5 and along +1.25 (the 6 cm back is Body.wrist_of's and stays). The sideways component (about 3.6 cm per
+## metre, both hands to the same side in the recording: not mirror-symmetric, so not trusted) and roll are NOT set. The recording's controller was
+## labelled "Touch" and most likely was a Frame controller (S owns Index and Frame): Index and Touch stay at zero until measured.
 const PROFILE_SOURCE_NUDGE_CM := {
+	"frame": {"grip": {"roll": 0.0, "along": 1.25, "across": 0.0, "out": -3.5}},
 	"index": {"aim": {"roll": 0.0, "along": -5.0, "across": 0.0, "out": 0.0}},
 	"touch": {"aim": {"roll": 0.0, "along": -7.0, "across": 0.0, "out": 0.0}},
 	"generic": {"aim": {"roll": 0.0, "along": -6.0, "across": 0.0, "out": 0.0}},
@@ -205,10 +213,13 @@ func _recompute() -> void:
 	for side in ["left", "right"]:
 		if not on and not is_default(side):
 			on = true
+	for side in ["left", "right"]:
+		if not on and not is_base_zero(side):
+			on = true # a profile whose shipped start values for this source are not zero (the frame's grip)
 	active = on or fault == "fit-idle-recompute"
 	var quiet := source == "default" or source == "grip"
 	for side in ["left", "right"]:
-		if quiet and not is_default(side):
+		if quiet and not (is_default(side) and is_base_zero(side)):
 			quiet = false
 	idle = quiet and fault != "fit-idle-recompute"
 
@@ -347,6 +358,15 @@ func set_link(on: bool, side: String) -> bool:
 
 func _other(side: String) -> String:
 	return "right" if side == "left" else "left"
+
+
+## The shipped start values for this hand's profile and the source in use are all zero.
+func is_base_zero(side: String) -> bool:
+	var b := base_of(side)
+	for k in FIELDS:
+		if absf(b[k]) > 1e-9:
+			return false
+	return true
 
 
 func is_default(side: String) -> bool:
