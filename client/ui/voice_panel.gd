@@ -862,8 +862,9 @@ func _update_slider(c: Control, n: Dictionary, on: bool) -> void:
 	var dec: Button = c.get_node("Dec")
 	var inc: Button = c.get_node("Inc")
 	var bar: ProgressBar = c.get_node("Bar")
-	if str(n["id"]).begins_with("fit.") and w > _k(500):
-		# The Fit offsets have a row each: the label and number on the left, then - bar +, all at the row's height.
+	if w > _k(500):
+		# A slider has a row of its own: the label and number on the left, then - bar +, all at the row's height
+		# (so - and + are as big a target as any other row's button).
 		var lw := _k(250)
 		txt.position = Vector2(0, 0)
 		txt.size = Vector2(lw, h)

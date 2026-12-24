@@ -126,10 +126,10 @@ func _layout() -> void:
 	if vp == Vector2.ZERO:
 		return
 	var pv := _preview_texture() != null
-	var wide := 1.0 + (PREVIEW_SHARE + PREVIEW_GAP if pv else 0.0) # the window and, when it is there, the turntable
-	voice_panel.set_ui_scale(minf(HEIGHT_SHARE * vp.y / ref.y, WIDTH_SHARE_MAX * vp.x / (ref.x * wide)))
-	var pair_w: float = voice_panel.size.x * wide
-	voice_panel.position = Vector2((vp.x - pair_w) / 2.0, (vp.y - voice_panel.size.y) / 2.0).round()
+	# The window stays put and keeps its scale whatever the page: the tab bar never moves under the pointer. The
+	# Avatar page's turntable takes the room to the window's right.
+	voice_panel.set_ui_scale(minf(HEIGHT_SHARE * vp.y / ref.y, WIDTH_SHARE_MAX * vp.x / ref.x))
+	voice_panel.position = ((vp - voice_panel.size) / 2.0).round()
 	_place_preview(pv)
 
 
@@ -162,8 +162,11 @@ func _place_preview(on: bool) -> void:
 		_pv.add_child(_pv_tex)
 		add_child(_pv)
 	var w: float = voice_panel.size.x
-	_pv.size = Vector2(w * PREVIEW_SHARE, voice_panel.size.y)
-	_pv.position = Vector2(voice_panel.position.x + w * (1.0 + PREVIEW_GAP), voice_panel.position.y)
+	var x0: float = voice_panel.position.x + w * (1.0 + PREVIEW_GAP)
+	var room_w: float = view_size().x - x0 - w * PREVIEW_GAP
+	_pv.size = Vector2(clampf(room_w, 0.0, w * PREVIEW_SHARE), voice_panel.size.y)
+	_pv.position = Vector2(x0, voice_panel.position.y)
+	_pv.visible = _pv.size.x >= 80.0 # a window too narrow for it shows the list alone
 	_pv_tex.texture = _preview_texture()
 
 
