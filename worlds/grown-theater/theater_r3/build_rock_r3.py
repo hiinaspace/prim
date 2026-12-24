@@ -40,7 +40,9 @@ sys.path.insert(0, str(HERE.parent / "theater_r2"))
 import rock_bake as rb  # noqa: E402
 import build_theater_r3 as r3  # noqa: E402
 from build_theater_r2 import make_theater_chamber, taubin_smooth  # noqa: E402
-from build_theater_r1 import make_tile_floor, make_micro_normal  # noqa: E402
+from build_theater_r1 import make_tile_floor, make_micro_normal, make_fine_relief  # noqa: E402
+import paris_blocks as pb  # noqa: E402
+FINE_AMP = 0.005
 from glb3_out import Glb3  # noqa: E402
 from build_r2 import lichen_tile  # noqa: E402
 
@@ -112,7 +114,8 @@ class StrataShell:
         self.lam_amp = rng.uniform(0.2, 1.0, nb).astype(np.float32)
         self.w_bed = plane_noise(seed + 1, 8, 0.12, 0.45)     # bed bending (m of s)
         self.w_edge = plane_noise(seed + 2, 10, 2.0, 6.0)     # ragged bed and joint edges
-        self.w_chip = plane_noise(seed + 3, 12, 8.0, 30.0)    # bake-only chips
+        self.w_chip = plane_noise(seed + 3, 12, 8.0, 30.0)    # (unused since r3s: a sum of 12 plane waves reads as a woven hatch)
+        self.fine_map = make_fine_relief(seed=seed + 977)
         self.lam_l = rng.uniform(0.045, 0.095, nb).astype(np.float32)        # lamination spacing per bed
 
     def relief_mask(self, P):
@@ -190,10 +193,11 @@ class StrataShell:
             fine_t = 0.0
             if fine:
                 # laminations: a small step every 4.5-9.5 cm (and a finer one) parallel to the bedding, so the beds read as layered close up
-                l1 = s / self.lam_l[i] + self.lam_ph[i, 0]
-                l2 = s / 0.023 + self.lam_ph[i, 1]
-                lam = (0.0016 * (l1 - np.floor(l1)) + 0.0005 * (l2 - np.floor(l2))) * self.lam_amp[i]
-                fine_t = lam + 0.0007 * self.w_chip(Q)
+                # r3s: laminations as a smooth wave at 4.5-9.5 cm (6+ texels per period; the 2.3 cm sawtooth aliased into a hatch) and
+                # r1's band-limited stone relief (min wavelength about 4 cm), projected on the block's own facet normal so it has no seams
+                lam = 0.0011 * np.sin(2 * np.pi * (s / self.lam_l[i] + self.lam_ph[i, 0])) * self.lam_amp[i]
+                rel = pb.triplanar_relief(Q, np.abs(nf[inv]), np.zeros(3, np.float32), self.fine_map, self.fine_map, 4.0)
+                fine_t = lam + FINE_AMP * (rel - 0.5) * 2.0
             f[band] = f_host[band] + rm[band] * (tot + fine_t)
             J[band] = G / np.maximum(0.06, 1e-3)
             bi_out[band] = i
@@ -233,12 +237,17 @@ def _bake_worker(args):
     coarse = lambda Q: F.eval(Q)
     f0, g0, _ = _grad(coarse, P0, 0.010)
     gl = np.maximum(np.linalg.norm(g0, axis=1, keepdims=True), 1e-4)
-    step = np.clip(f0[:, None] / gl, -0.06, 0.06)
+    step = np.clip(f0[:, None] / gl, -0.02, 0.02)
     P1 = P0 - step * g0 / gl
     f1, g1, lap = _grad(coarse, P1, 0.012)
     fine = lambda Q: F.eval(Q, fine=True)
-    _, gf, _ = _grad(fine, P1, 0.0025)
-    n = gf / np.maximum(np.linalg.norm(gf, axis=1, keepdims=True), 1e-6)
+    _, gf, _ = _grad(fine, P1, 0.004)
+    gm = np.linalg.norm(gf, axis=1, keepdims=True)
+    n = gf / np.maximum(gm, 1e-6)
+    # a gradient far from unit length straddles a facet step or joint (the field jumps there): use the mesh normal instead of a random one
+    ok = smoothstep(3.0, 1.8, gm[:, 0]) * smoothstep(0.25, 0.5, gm[:, 0])
+    n = n * ok[:, None] + N0 * (1 - ok[:, None])
+    n /= np.maximum(np.linalg.norm(n, axis=1, keepdims=True), 1e-6)
     ndot = np.sum(n * N0, axis=1)
     bl = smoothstep(0.05, 0.35, ndot)[:, None]
     n = n * bl + N0 * (1 - bl)
@@ -325,6 +334,7 @@ def main():
     ap.add_argument("--no-lichen", action="store_true")
     ap.add_argument("--energy", type=float, default=14.0)
     ap.add_argument("--preview", action="store_true")
+    ap.add_argument("--mesh-from", default="", help="re-bake on the rock mesh and UVs of an earlier r3 glb (same shell, new textures)")
     ap.add_argument("--chart-cost", type=float, default=6.0, help="xatlas max chart cost (higher: fewer, larger charts, faster packing)")
     ap.add_argument("--workers", type=int, default=int(os.environ.get("CC_JOB_CPU", "6")))
     a = ap.parse_args()
@@ -333,47 +343,58 @@ def main():
     (out / "CACHEDIR.TAG").write_text("Signature: 8a477f597d28d172789f06886806bc55\n")
     t0 = time.time()
     _F = StrataShell(a.variant)
-    h = 0.06 if a.preview else a.h
-    nx, ny, nz = (int(np.ceil((GRID_HI[k] - GRID_LO[k]) / h)) + 1 for k in range(3))
-    xs, ys, zs = (np.linspace(GRID_LO[k], GRID_HI[k], n, dtype=np.float32) for k, n in enumerate((nx, ny, nz)))
-    print(f"grid {nx}x{ny}x{nz} h={h}", flush=True)
-    sl = max(4, nz // (a.workers * 4))
-    with Pool(a.workers) as pool:
-        parts = pool.map(_slab_worker, [(xs, ys, zs[z0:z0 + sl]) for z0 in range(0, nz, sl)])
-    vol = np.concatenate(parts, axis=2)
-    print(f"  field {time.time() - t0:.0f}s", flush=True)
-    sp = (float(xs[1] - xs[0]), float(ys[1] - ys[0]), float(zs[1] - zs[0]))
-    V, F, _, _ = marching_cubes(vol, level=0.0, spacing=sp)
-    V = (V + GRID_LO[None]).astype(np.float32)
-    F = F.astype(np.int32)
-    tri = V[F]
-    fn = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
-    if float(np.mean(np.sum(fn * (np.array([0.0, 1.8, 0.0], np.float32) - tri.mean(1)), 1))) < 0:
-        F = F[:, [0, 2, 1]]
-        fn = -fn
-    fnu = fn / np.maximum(np.linalg.norm(fn, axis=1, keepdims=True), 1e-12)
-    keep = ~((tri.mean(1)[:, 1] < 0.025) & (fnu[:, 1] > 0.88))
-    F = F[keep]
-    V[np.abs(V[:, 1]) < 0.018, 1] = 0.0
-    V, F = rb.weld_and_clean(V, F)
-    raw_tris = len(F)
-    V = taubin_smooth(V, F, iters=1, lam=0.33, mu=-0.35)
-    tris = 60000 if a.preview else a.tris
-    v_s, f_s = V.astype(np.float32), F.astype(np.uint32)
-    for _ in range(8):
-        if len(f_s) <= tris:
-            break
-        v_s, f_s = fs.simplify(v_s, f_s, target_reduction=min(0.85, 1.0 - tris / len(f_s)), agg=7)
-        v_s, f_s = v_s.astype(np.float32), f_s.astype(np.uint32)
-    V_lo, F_lo = rb.weld_and_clean(v_s.astype(np.float32), f_s.astype(np.int32))
-    tri = V_lo[F_lo]
-    fr = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
-    vn = np.zeros_like(V_lo)
-    for c in range(3):
-        np.add.at(vn, F_lo[:, c], fr)
-    vn /= np.maximum(np.linalg.norm(vn, axis=1, keepdims=True), 1e-12)
-    area = float(0.5 * np.linalg.norm(fr, axis=1).sum())
-    print(f"  mesh {raw_tris} -> {len(F_lo)} tris, {area:.0f} m2 ({time.time() - t0:.0f}s)", flush=True)
+    if a.mesh_from:
+        sys.path.insert(0, str(HERE.parent / 'vines_r1'))
+        from glbread import load_rock
+        rk = load_rock(a.mesh_from)
+        mesh_in = (rk['pos'].astype(np.float32), rk['nrm'].astype(np.float32), rk['uv'].astype(np.float32), rk['idx'].reshape(-1).astype(np.int32))
+        tri = mesh_in[0][mesh_in[3].reshape(-1, 3)]
+        area = float(0.5 * np.linalg.norm(np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]), axis=1).sum())
+        raw_tris = 0
+        print(f'  mesh from {a.mesh_from}: {len(tri)} tris, {area:.0f} m2', flush=True)
+    else:
+        mesh_in = None
+        h = 0.06 if a.preview else a.h
+        nx, ny, nz = (int(np.ceil((GRID_HI[k] - GRID_LO[k]) / h)) + 1 for k in range(3))
+        xs, ys, zs = (np.linspace(GRID_LO[k], GRID_HI[k], n, dtype=np.float32) for k, n in enumerate((nx, ny, nz)))
+        print(f"grid {nx}x{ny}x{nz} h={h}", flush=True)
+        sl = max(4, nz // (a.workers * 4))
+        with Pool(a.workers) as pool:
+            parts = pool.map(_slab_worker, [(xs, ys, zs[z0:z0 + sl]) for z0 in range(0, nz, sl)])
+        vol = np.concatenate(parts, axis=2)
+        print(f"  field {time.time() - t0:.0f}s", flush=True)
+        sp = (float(xs[1] - xs[0]), float(ys[1] - ys[0]), float(zs[1] - zs[0]))
+        V, F, _, _ = marching_cubes(vol, level=0.0, spacing=sp)
+        V = (V + GRID_LO[None]).astype(np.float32)
+        F = F.astype(np.int32)
+        tri = V[F]
+        fn = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+        if float(np.mean(np.sum(fn * (np.array([0.0, 1.8, 0.0], np.float32) - tri.mean(1)), 1))) < 0:
+            F = F[:, [0, 2, 1]]
+            fn = -fn
+        fnu = fn / np.maximum(np.linalg.norm(fn, axis=1, keepdims=True), 1e-12)
+        keep = ~((tri.mean(1)[:, 1] < 0.025) & (fnu[:, 1] > 0.88))
+        F = F[keep]
+        V[np.abs(V[:, 1]) < 0.018, 1] = 0.0
+        V, F = rb.weld_and_clean(V, F)
+        raw_tris = len(F)
+        V = taubin_smooth(V, F, iters=1, lam=0.33, mu=-0.35)
+        tris = 60000 if a.preview else a.tris
+        v_s, f_s = V.astype(np.float32), F.astype(np.uint32)
+        for _ in range(8):
+            if len(f_s) <= tris:
+                break
+            v_s, f_s = fs.simplify(v_s, f_s, target_reduction=min(0.85, 1.0 - tris / len(f_s)), agg=7)
+            v_s, f_s = v_s.astype(np.float32), f_s.astype(np.uint32)
+        V_lo, F_lo = rb.weld_and_clean(v_s.astype(np.float32), f_s.astype(np.int32))
+        tri = V_lo[F_lo]
+        fr = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+        vn = np.zeros_like(V_lo)
+        for c in range(3):
+            np.add.at(vn, F_lo[:, c], fr)
+        vn /= np.maximum(np.linalg.norm(vn, axis=1, keepdims=True), 1e-12)
+        area = float(0.5 * np.linalg.norm(fr, axis=1).sum())
+        print(f"  mesh {raw_tris} -> {len(F_lo)} tris, {area:.0f} m2 ({time.time() - t0:.0f}s)", flush=True)
 
     g = Glb3(f"build_rock_r3.py {a.variant}")
     fl_alb, fl_nrm, fl_orm, period = make_tile_floor()
@@ -390,9 +411,12 @@ def main():
         g.markup = {}
         stats["rock_tris"] = int(len(F_lo))
     else:
-        vm, ind, uvs = tiled_unwrap(V_lo, F_lo, a.res, a.workers)
-        print(f"  xatlas ({time.time() - t0:.0f}s)", flush=True)
-        pos, nrm, uv, idx = V_lo[vm].astype(np.float32), vn[vm].astype(np.float32), uvs.astype(np.float32), ind.astype(np.int32)
+        if mesh_in is not None:
+            pos, nrm, uv, idx = mesh_in
+        else:
+            vm, ind, uvs = tiled_unwrap(V_lo, F_lo, a.res, a.workers)
+            print(f"  xatlas ({time.time() - t0:.0f}s)", flush=True)
+            pos, nrm, uv, idx = V_lo[vm].astype(np.float32), vn[vm].astype(np.float32), uvs.astype(np.float32), ind.astype(np.int32)
         tan = np.zeros((len(pos), 4), np.float32)
         tan[:, 0] = 1
         tan[:, 3] = 1
