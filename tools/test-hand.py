@@ -5,21 +5,21 @@
 # ///
 """Hand oracle: the thumb on a button, a forearm roll sweep, and the hand-data view. No headset, no window, no daemon.
 
-  tools/test-hand.py [--fault control|thumb-twist|handview-stale] [--godot BIN] [--bundle DIR] [--out DIR]
+  tools/test-hand.py [--fault control|thumb-twist|handview-stale|arm-renik-defaults] [--godot BIN] [--bundle DIR] [--out DIR]
 
 Runs client/avatar/hand_test.gd under `godot --headless` with `--hand-report FILE` (see that file's header for what it
 checks). With no --fault it runs the control (must pass) and each fault (each must fail, on the checks named below):
   thumb-twist     the old thumb (a bend about its own length): the thumb twist and thumbnail checks must fail
   handview-stale  the view places the runtime joints once and never again: "the joints follow the tracker" must fail
-The arm sweep's numbers are printed (and are in the report's "arm"): they are the wrist-twist diagnosis, not a gate
-beyond finiteness, reach and no jump.
+  arm-renik-defaults  RenIK's own elbow pole and twist split: the arm sweep's wrist bend and twist checks must fail
+The arm sweep's numbers are printed (and are in the report's "arm").
 Every helper process dies with this script; HOME, XDG_* and the runtime directory are scratch, PRIM_AVATAR is removed.
 """
 import argparse, json, os, shutil, subprocess, sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-FAULTS = {"thumb-twist": "thumb: ", "handview-stale": "view: the joints follow the tracker every frame"}
+FAULTS = {"thumb-twist": "thumb: ", "handview-stale": "view: the joints follow the tracker every frame", "arm-renik-defaults": "arm: "}
 ap = argparse.ArgumentParser()
 ap.add_argument("--fault", choices=["control", *FAULTS])
 ap.add_argument("--godot")
