@@ -72,12 +72,29 @@ func setup(m, desktop: bool, in_room := false) -> void:
 	if desktop:
 		var layer := CanvasLayer.new()
 		hud = Label.new()
+		hud.visible = debug_text or board_wanted() # the status lines are debug text: Settings > Advanced (or F3) shows them
 		hud.position = Vector2(16, 12)
 		hud.add_theme_font_size_override("font_size", 22)
 		hud.add_theme_color_override("font_outline_color", Color.BLACK)
 		hud.add_theme_constant_override("outline_size", 6)
 		layer.add_child(hud)
 		add_child(layer)
+
+
+## The developer's text in the room: the desktop's status lines, the metre labels and (with PRIM_DEBUG_BOARD=1 too)
+## the roster board. Off by default; main.gd sets it from the menu's Settings > Advanced > Debug text (or F3).
+var debug_text := false
+
+
+func set_debug(on: bool) -> void:
+	debug_text = on
+	if hud != null:
+		hud.visible = on or board_wanted()
+	if board != null:
+		board.visible = on or board_wanted()
+	var m = world.get_node_or_null("ScaleMarks") if world != null else null
+	if m != null:
+		m.visible = on or board_wanted()
 
 
 ## The roster board over the screen is debug text (daemon state, member keys): shown only with PRIM_DEBUG_BOARD=1.
@@ -89,7 +106,9 @@ static func board_wanted() -> bool:
 func _adopt(p: Dictionary) -> void:
 	world = switcher.world
 	placement = p
-	world.add_child(ScaleMarks.build(placement.scale_marks)) # freed with the world
+	var marks := ScaleMarks.build(placement.scale_marks)
+	marks.visible = debug_text or board_wanted() # a room without metre labels unless the debug text is on
+	world.add_child(marks) # freed with the world
 	# above the screen (falls back to the old fixed spot without one)
 	board.position = (placement.screen.pos + Vector3(0, 1.45, 0.1)) if placement.get("screen") != null else Vector3(0, 2.6, -1.9)
 

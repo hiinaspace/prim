@@ -172,8 +172,14 @@ pub struct UiTree {
     /// The panel wants the microphone held open for its meter (it is showing, on the page
     /// with the meter, and the devices are open). The host renews a lease while this is true.
     pub monitor: bool,
+    /// "main" (the Main Menu: tabs down the left, pages) or "quick" (the Quick Menu: big tiles).
+    pub mode: String,
     pub width: i32,
     pub height: i32,
+    /// The Main Menu's size, in both modes: a renderer works its scale out from this, so both menus
+    /// are drawn at one size per unit (the Quick Menu's tiles do not grow because it is smaller).
+    pub ref_width: i32,
+    pub ref_height: i32,
     /// How opaque the panel's background is (1.0: nothing of the room shows through).
     pub background: f64,
     /// The mute hint, drawn with the menu closed (see `hud.rs`).

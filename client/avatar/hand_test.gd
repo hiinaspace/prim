@@ -326,7 +326,7 @@ func _arm_sweep() -> Dictionary:
 	_check("arm: the hands stay on their targets over the sweep (within 5 cm)", reach <= 5.0, {"worst_cm": reach})
 	for side in ["left", "right"]:
 		_check("arm: %s wrist twist never jumps more than 40 deg between 15 deg roll steps" % side, jump[side] <= 40.0, {"worst": jump[side]})
-	# trial gates (claude/arm-twist-try): the wrist stays nearly straight at every roll, and with the palm down (the T pose's own
+	# the wrist stays nearly straight at every roll, and with the palm down (the T pose's own
 	# forearm roll) the hand is not twisted against the forearm
 	var worst_bend := 0.0
 	for row in rows:

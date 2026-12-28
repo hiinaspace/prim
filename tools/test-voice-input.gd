@@ -26,6 +26,7 @@ class _Session extends Node:
 	var lifecycle := "open"
 	var invite := ""
 	var starting_kind := ""
+	var solo := false
 	var socket := ""
 	var ops: Array = []
 	func voice_age_ms() -> int: return 0
@@ -95,14 +96,23 @@ func _initialize() -> void:
 	check(menu.open and menu.voice_panel.visible, "the Esc key opens the menu")
 
 	var vp = menu.voice_panel
-	# The Your voice tab, by a click on its button.
+	check(vp.dump()[0].contains("|quick|"), "Esc opens the Quick Menu: " + vp.dump()[0])
+	# Its Settings tile, by a click: the Main Menu, on Settings > Voice.
+	var st: Control = vp._controls.get("quick.settings")
+	check(st != null, "the Quick Menu has a Settings tile")
+	if st != null:
+		await _click(st.get_global_rect().get_center())
+	await process_frame
+	await process_frame
+	check(vp.dump()[0].contains("|own|"), "a click on Settings opens the Main Menu on Voice: " + vp.dump()[0])
+	# The Voice section, by a click on its button.
 	var tab: Control = vp._controls.get("tab.own")
 	check(tab != null, "the tab button exists")
 	if tab != null:
 		await _click(tab.get_global_rect().get_center())
 	await process_frame
 	var sel: Control = vp._controls.get("voice.output")
-	check(sel != null and sel.is_visible_in_tree(), "a click on the tab shows the Your voice page")
+	check(sel != null and sel.is_visible_in_tree(), "a click on the tab shows the Voice page")
 	# Next on the speakers select.
 	if sel != null:
 		await _click(sel.get_node("Next").get_global_rect().get_center())

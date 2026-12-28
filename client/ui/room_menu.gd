@@ -1,19 +1,24 @@
 extends CanvasLayer
-## The desktop game menu: one centered, opaque window with pages (Room, Your voice, Volumes,
-## Theater), shown and hidden with Esc. It is the same VoicePanel Controls bound to prim-view's
-## tree as before; this script owns only the shell: the Esc key, the dim backdrop behind the
-## window, centering, and the mouse and movement rules while it is open.
+## The game menu's shell, in the split players know from VRChat and ChilloutVR: Esc (or Tab) opens the
+## Quick Menu, a small centred window of big one-press tiles (Mic, Invite a friend, Join a friend, Leave,
+## and the pages); a page tile opens the Main Menu (tabs down the left: Room, Avatar, Worlds, Film,
+## Settings, the Mic at the foot of the bar). Both are the same VoicePanel Controls bound to prim-view's
+## tree (the tree says which menu it is); this script owns only the shell: the keys (Esc, Tab, V, F3),
+## the dim backdrop behind the window, centering, and the mouse and movement rules while it is open.
 ##
 ## While open: the mouse is visible and free, the backdrop swallows clicks (nothing under the
 ## menu is hit), and DesktopMove stops reading keys (it checks the "menu_open" group), so typing
 ## a name or a link never walks the avatar into a wall. Closed: nothing of the menu is visible
 ## except the small hint line and the non-interactive mute indicator (see hud).
 ##
-## On the desktop the window is about 76% of the screen's height and 63% of its width at 16:9 (the
-## panel's own shape, 830 x 564, drawn at a scale that follows the window's height: the same text
-## and rows grow with it). In the headset (a `rig` with `xr_active`) the same panel is drawn into a
-## SubViewport on a quad in the room (ui/vr_menu.gd), opened with the left B/Y button, and there is
-## no shade, no Esc line and no screen icon: the mute icon rides on the head.
+## On the desktop the Main Menu is about 76% of the screen's height (its own shape, 830 x 580, drawn at a
+## scale that follows the window's height: the same text and rows grow with it); the Quick Menu is drawn
+## at the same scale, so it is smaller. In the headset (a `rig` with `xr_active`) the same panel is drawn
+## into a SubViewport on a quad (ui/vr_menu.gd): B/Y opens the Quick Menu on that hand, and there is no
+## shade, no Esc line and no screen icon: the mute icon rides on the head.
+##
+## First run: alone in the room you start in, the Quick Menu opens once per install (a `menu-seen` marker
+## beside the menu's settings), showing Join a friend and Invite a friend.
 ##
 ## Test hooks (the Controls tests and room_test drive): the Room page's controls by their old names.
 
@@ -115,14 +120,16 @@ func _layout() -> void:
 	var logical: Vector2 = voice_panel.logical_size
 	if logical.x <= 0.0 or logical.y <= 0.0:
 		return
+	# one scale for both menus: the Main Menu's shape decides it
+	var ref: Vector2 = voice_panel.ref_size if voice_panel.ref_size.x > 0.0 else logical
 	var vp := view_size()
 	if vp == Vector2.ZERO:
 		return
 	var pv := _preview_texture() != null
-	var wide := 1.0 + (PREVIEW_SHARE + PREVIEW_GAP if pv else 0.0) # the window and, when it is there, the turntable
-	voice_panel.set_ui_scale(minf(HEIGHT_SHARE * vp.y / logical.y, WIDTH_SHARE_MAX * vp.x / (logical.x * wide)))
-	var pair_w: float = voice_panel.size.x * wide
-	voice_panel.position = Vector2((vp.x - pair_w) / 2.0, (vp.y - voice_panel.size.y) / 2.0).round()
+	# The window stays put and keeps its scale whatever the page: the tab bar never moves under the pointer. The
+	# Avatar page's turntable takes the room to the window's right.
+	voice_panel.set_ui_scale(minf(HEIGHT_SHARE * vp.y / ref.y, WIDTH_SHARE_MAX * vp.x / ref.x))
+	voice_panel.position = ((vp - voice_panel.size) / 2.0).round()
 	_place_preview(pv)
 
 
@@ -155,8 +162,11 @@ func _place_preview(on: bool) -> void:
 		_pv.add_child(_pv_tex)
 		add_child(_pv)
 	var w: float = voice_panel.size.x
-	_pv.size = Vector2(w * PREVIEW_SHARE, voice_panel.size.y)
-	_pv.position = Vector2(voice_panel.position.x + w * (1.0 + PREVIEW_GAP), voice_panel.position.y)
+	var x0: float = voice_panel.position.x + w * (1.0 + PREVIEW_GAP)
+	var room_w: float = view_size().x - x0 - w * PREVIEW_GAP
+	_pv.size = Vector2(clampf(room_w, 0.0, w * PREVIEW_SHARE), voice_panel.size.y)
+	_pv.position = Vector2(x0, voice_panel.position.y)
+	_pv.visible = _pv.size.x >= 80.0 # a window too narrow for it shows the list alone
 	_pv_tex.texture = _preview_texture()
 
 
@@ -176,16 +186,52 @@ func _session_changed() -> void:
 	# A client with no room has nothing to look at but this menu: open it once, on the Room page.
 	if _first and session.phase in ["choose", "removed"]:
 		_first = false
-		set_open(true)
+		set_open(true, "room")
 	elif session.phase == "in_room":
+		# First run, alone in the room you start in: the Quick Menu, whose two big tiles are Join a friend and Invite
+		# a friend. Once per install, not per launch.
+		if _first and bool(session.get("solo")) and session.members.size() <= 1 and not _seen_marker_exists():
+			_write_seen_marker()
+			_first = false
+			set_open(true, "quick")
 		_first = false
+
+
+func _seen_marker() -> String:
+	var base: String = voice_panel.settings_path.get_base_dir()
+	return base.path_join("menu-seen")
+
+
+func _seen_marker_exists() -> bool:
+	return FileAccess.file_exists(_seen_marker())
+
+
+func _write_seen_marker() -> void:
+	var p := _seen_marker()
+	if not p.begins_with("user://"):
+		DirAccess.make_dir_recursive_absolute(p.get_base_dir())
+	var f := FileAccess.open(p, FileAccess.WRITE)
+	if f != null:
+		f.store_string("1\n")
+		f.close()
 
 
 func _input(ev: InputEvent) -> void:
 	if vr != null:
 		return
-	if ev is InputEventKey and ev.pressed and not ev.echo and ev.physical_keycode == KEY_ESCAPE:
-		set_open(not open)
+	if ev is InputEventKey and ev.pressed and not ev.echo and _is_key(ev, KEY_ESCAPE):
+		set_open(not open, "quick")
+		get_viewport().set_input_as_handled()
+	elif ev is InputEventKey and ev.pressed and not ev.echo and _is_key(ev, KEY_TAB) \
+			and not (ev.ctrl_pressed or ev.alt_pressed or ev.meta_pressed or ev.shift_pressed):
+		# Tab is the same as Esc, unless a text field has the keyboard
+		var tf: Control = get_viewport().gui_get_focus_owner() if get_viewport() != null else null
+		if tf is LineEdit or tf is TextEdit:
+			return
+		set_open(not open, "quick")
+		get_viewport().set_input_as_handled()
+	elif ev is InputEventKey and ev.pressed and not ev.echo and _is_key(ev, KEY_F3):
+		voice_panel.toggle_debug_text() # the debug text in the room (also Settings > Advanced)
 		get_viewport().set_input_as_handled()
 	elif ev is InputEventKey and ev.pressed and not ev.echo and ev.physical_keycode == KEY_V \
 			and not (ev.ctrl_pressed or ev.alt_pressed or ev.meta_pressed):
@@ -197,7 +243,20 @@ func _input(ev: InputEvent) -> void:
 		get_viewport().set_input_as_handled()
 
 
-func set_open(on: bool) -> void:
+## Esc, Tab and F3 are the same key on every layout: matched by the key it says (as a virtual keyboard sends it, wtype or
+## a remote desktop) or by where it sits.
+static func _is_key(ev: InputEventKey, k: Key) -> bool:
+	return ev.physical_keycode == k or ev.keycode == k
+
+
+## Open or close. `where`: "quick" (the Quick Menu: Esc, Tab, B/Y), "main" (the Main Menu where it was) or a page
+## ("room", "own", ...). In the headset `side` is the hand whose button opened the Quick Menu ("" puts it ahead of
+## the head).
+func set_open(on: bool, where := "main", side := "") -> void:
+	if on and not open:
+		voice_panel.show_menu(where)
+		if vr != null:
+			vr.quick_side = side
 	if on == open and voice_panel.visible == on:
 		return
 	open = on

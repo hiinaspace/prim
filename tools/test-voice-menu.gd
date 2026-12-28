@@ -7,6 +7,12 @@ extends SceneTree
 class Stub extends Node:
 	var real
 	var phase := "in_room"
+	var starting_kind := ""
+	var solo := false
+	var lifecycle := "open"
+	var attached := true
+	var error := ""
+	var invite := ""
 	var me := "me"
 	var members := {}
 	var names := {}
@@ -15,6 +21,7 @@ class Stub extends Node:
 	var calls := []
 	func voice_age_ms() -> int: return age
 	func short(k) -> String: return str(k)
+	func display_name() -> String: return ""
 	func call_session(op: String, arg: String, extra, cb: Callable) -> void:
 		calls.append(op + ":" + arg)
 	func _apply_session(d) -> void: pass

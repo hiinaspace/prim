@@ -66,6 +66,9 @@ func setup(r, lb, debug_gate: bool) -> void:
 
 func set_on(v: bool) -> void:
 	on = v
+	if fault == "handview-off": # oracle fault (debug builds): the switch says on, nothing is drawn
+		visible = false
+		return
 	if on and not _built:
 		_build()
 	visible = on

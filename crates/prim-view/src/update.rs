@@ -83,9 +83,13 @@ fn send(ui: &mut UiState, r: &Reports, c: Control, want: Want, out: &mut Vec<Int
 }
 
 fn go_tab(ui: &mut UiState, tab: Tab) {
+    ui.quick = false;
     if ui.tab != tab {
         ui.tab = tab;
         ui.page = 0;
+    }
+    if matches!(tab, Tab::Own | Tab::Volumes | Tab::Fit) {
+        ui.section = Some(tab);
     }
 }
 
@@ -98,6 +102,33 @@ fn activate(ui: &mut UiState, r: &Reports, id: &str, out: &mut Vec<Intent>) {
         "tab.avatars" => return go_tab(ui, Tab::Avatars),
         "tab.own" => return go_tab(ui, Tab::Own),
         "tab.volumes" => return go_tab(ui, Tab::Volumes),
+        "tab.settings" => return go_tab(ui, ui.section.unwrap_or(Tab::Own)),
+        // The host opens the menus by these (Esc, B/Y): the Quick Menu, or the Main Menu where it was.
+        "menu.quick" => {
+            ui.quick = true;
+            return;
+        }
+        "menu.main" => {
+            ui.quick = false;
+            return;
+        }
+        // "Join a friend" found no invite on the clipboard: the Room page's join row, and what to do.
+        "menu.join" => {
+            go_tab(ui, Tab::Room);
+            explain(ui, r, "Copy the invite your friend sent you, then press Paste.".into());
+            return;
+        }
+        // The Quick Menu's page tiles open the Main Menu there.
+        "quick.avatars" => return go_tab(ui, Tab::Avatars),
+        "quick.worlds" => return go_tab(ui, Tab::Worlds),
+        "quick.film" => return go_tab(ui, Tab::Theater),
+        "quick.settings" => return go_tab(ui, ui.section.unwrap_or(Tab::Own)),
+        // The debug text (F3 too, from anywhere): a setting of this menu, saved with the others.
+        "settings.debug" => {
+            ui.settings.debug_text = !ui.settings.debug_text;
+            out.push(Intent::SetDebugText { on: ui.settings.debug_text });
+            return;
+        }
         "pager.prev" | "pager.next" => {
             let t = view(r, ui);
             let node = t.find(id);
@@ -147,13 +178,18 @@ fn activate(ui: &mut UiState, r: &Reports, id: &str, out: &mut Vec<Intent>) {
                 "room.host" => Intent::RoomHost { name },
                 "room.join" => Intent::RoomJoin { token: ui.fields.get("room.token").cloned().unwrap_or_default().trim().to_string(), name },
                 "room.cancel" => Intent::RoomCancel,
-                "room.invite" => Intent::RoomInvite,
+                "room.invite" => Intent::RoomInviteCopy,
                 "room.copy" => Intent::RoomCopyInvite { text: r.room.invite.clone() },
                 "room.paste" => Intent::RoomPaste,
                 "room.leave" => Intent::RoomLeave,
                 _ => Intent::RoomQuit,
             });
         }
+        "quick.invite" => out.push(Intent::RoomInviteCopy),
+        "quick.join" => out.push(Intent::RoomPasteJoin),
+        "quick.host" => out.push(Intent::RoomHost { name: ui.fields.get("room.name").cloned().unwrap_or_else(|| r.room.name.clone()).trim().to_string() }),
+        "quick.cancel" => out.push(Intent::RoomCancel),
+        "quick.leave" => out.push(Intent::RoomLeave),
         "theater.load" => out.push(Intent::WatchLoad { source: ui.fields.get("theater.source").cloned().unwrap_or_default() }),
         "theater.back30" => out.push(Intent::WatchSeek { secs: -30.0 }),
         "theater.back10" => out.push(Intent::WatchSeek { secs: -10.0 }),

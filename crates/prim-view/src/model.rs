@@ -414,11 +414,14 @@ pub struct Settings {
     /// Show the mute hint when the microphone hears you while muted. It needs the capture stream
     /// open while muted (nothing is sent), which is why it is a setting and not a given.
     pub mute_hint: bool,
+    /// The developer's text in the room (status lines, the roster board, the metre labels): off unless
+    /// turned on in Settings > Advanced (or F3).
+    pub debug_text: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { media: 100.0, voice: 100.0, people: BTreeMap::new(), mute_hint: true }
+        Settings { media: 100.0, voice: 100.0, people: BTreeMap::new(), mute_hint: true, debug_text: false }
     }
 }
 
@@ -455,7 +458,11 @@ impl Tab {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
 #[serde(default)]
 pub struct UiState {
+    /// The Quick Menu is showing (else the Main Menu, on `tab`).
+    pub quick: bool,
     pub tab: Tab,
+    /// The Settings section last shown (Voice, Volumes or Advanced): the Settings tab goes back to it.
+    pub section: Option<Tab>,
     /// The page within the tab (0-based); clamped to the pages that exist.
     pub page: u32,
     pub seq: u64,
@@ -539,6 +546,7 @@ pub enum Intent {
     SetMediaVolume { percent: f64 },
     /// The on-screen "you are muted" hint, on or off (kept with the other menu settings).
     SetMuteHint { on: bool },
+    SetDebugText { on: bool },
     /// `cdb`: the gain in hundredths of a dB (`curve`), what voice is asked for.
     SetVoiceVolume { percent: f64, cdb: i32 },
     SetPersonVolume { id: String, percent: f64, cdb: i32 },
@@ -547,6 +555,11 @@ pub enum Intent {
     RoomJoin { token: String, name: String },
     RoomCancel,
     RoomInvite,
+    /// Make a new invite and put it on the clipboard as soon as it is there (one press: "Invite a friend").
+    RoomInviteCopy,
+    /// Join the room whose invite is on the clipboard (one press: "Join a friend"). With no invite on the
+    /// clipboard the host opens the Room page's join row instead (`menu.join`).
+    RoomPasteJoin,
     RoomCopyInvite { text: String },
     /// Read the clipboard into the invite field (the host answers with `SetText`).
     RoomPaste,

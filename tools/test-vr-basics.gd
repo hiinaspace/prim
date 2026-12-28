@@ -187,7 +187,7 @@ func _desktop_size() -> void:
 		await frames()
 		var r: Rect2 = menu.window_rect()
 		check(absf(r.size.y / sz.y - 0.76) < 0.012, "%dx%d: the window is about 76%% of the height: %.3f" % [sz.x, sz.y, r.size.y / sz.y])
-		check(absf(r.size.x / sz.x - 0.63) < 0.012, "%dx%d: and about 63%% of the width: %.3f" % [sz.x, sz.y, r.size.x / sz.x])
+		check(absf(r.size.x / sz.x - 0.61) < 0.012, "%dx%d: and about 61%% of the width: %.3f" % [sz.x, sz.y, r.size.x / sz.x])
 		check(absf(r.position.x + r.size.x / 2.0 - sz.x / 2.0) <= 1.0 and absf(r.position.y + r.size.y / 2.0 - sz.y / 2.0) <= 1.0, "%dx%d: centered" % [sz.x, sz.y])
 		var panel = menu.voice_panel
 		check(panel.dump() == panel.menu.expected_dump(), "%dx%d: the Controls equal the tree (logical units, whatever the scale)" % [sz.x, sz.y])
@@ -198,7 +198,7 @@ func _desktop_size() -> void:
 		check(body >= roundi(16.0 * h1080) and body <= roundi(18.0 * h1080) + 1, "%dx%d: body text %d px (Basis-sized: 16-18 at 1080 high, scaled)" % [sz.x, sz.y, body])
 		check(ctl >= roundi(21.0 * h1080) - 1 and ctl <= roundi(24.0 * h1080) + 1, "%dx%d: button and tab text %d px (21-24 at 1080 high, scaled)" % [sz.x, sz.y, ctl])
 		var row: Control = panel._controls["room.name"]
-		check(absf(row.size.y - 48.0 * h1080) <= 3.0 * h1080, "%dx%d: a row is about Basis's 48 px at 1080 (%.1f px)" % [sz.x, sz.y, row.size.y])
+		check(row.size.y >= 52.0 * h1080 and row.size.y <= 62.0 * h1080, "%dx%d: a row is 52-62 px at 1080, closer to VRChat's than Basis's 48 (%.1f px)" % [sz.x, sz.y, row.size.y])
 		check(panel.size.x <= sz.x and panel.size.y <= sz.y, "%dx%d: the whole window is on screen" % [sz.x, sz.y])
 		menu.set_open(false)
 	# a narrow window shrinks it to fit rather than overflowing
@@ -406,64 +406,96 @@ func _vr() -> void:
 	check(not menu.hud().head_icon().visible, "closed and quiet: no mute icon on the head")
 	check(rig.xr_camera.get_parent() == origin and not menu.is_in_group("menu_open"), "the menu being open does not lock the sticks (no 'menu_open' group)")
 
-	# -- B/Y on the left controller toggles it, on release
+	# -- B/Y on either controller opens the Quick Menu on that hand, on release
 	put("left", "by_button", true)
 	await frames()
 	check(not menu.open, "the left B/Y button pressed: not yet (it toggles on release)")
 	put("left", "by_button", false)
 	await frames()
-	check(menu.open and vr.quad.visible, "released: the menu opens")
+	check(menu.open and vr.quad.visible and tab_of(menu) == "quick", "released: the Quick Menu opens (%s)" % tab_of(menu))
+	var head: Vector3 = cam.global_position
+	var lh: Vector3 = rig.hand_nodes["left"].global_position
+	var qpos: Vector3 = vr.quad.global_position
+	var qs: Vector2 = (vr.quad.mesh as QuadMesh).size
+	check(absf(qs.x - 0.36) < 0.001 and absf(qs.y - 0.36 * 328.0 / 600.0) < 0.003, "the Quick Menu is 0.36 x 0.20 m: %s" % qs)
+	check(absf(qpos.x - lh.x) < 0.001 and absf(qpos.z - lh.z) < 0.001 and absf(qpos.y - (lh.y + 0.06 + qs.y / 2.0)) < 0.002,
+		"it sits on the left hand, its lower edge 6 cm above it: quad %s hand %s" % [qpos, lh])
+	check(vr.quad.global_basis.z.dot((head - qpos).normalized()) > 0.99, "facing the head")
+	check(vr.viewport.size == Vector2i(1200, 656), "its texture is the Quick Menu's: %s" % vr.viewport.size)
+	pose("left", Transform3D(Basis.IDENTITY, Vector3(-0.35, 1.3, -0.25)))
+	await frames()
+	lh = rig.hand_nodes["left"].global_position
+	check(absf(vr.quad.global_position.x - lh.x) < 0.001 and absf(vr.quad.global_position.y - (lh.y + 0.06 + qs.y / 2.0)) < 0.002, "it goes where the hand goes")
 	await tap("right", "by_button")
 	await frames()
-	check(menu.open, "the right controller's B button does nothing")
-	# -- where it opens: 0.6 m ahead, facing the head, fixed
-	var head: Vector3 = cam.global_position
-	var qpos: Vector3 = vr.quad.global_position
-	check(absf(qpos.distance_to(head) - 0.6) < 0.01, "opens 0.6 m from the head: %.3f" % qpos.distance_to(head))
+	check(not menu.open and not vr.quad.visible, "B on the other controller closes it")
+	await tap("right", "by_button")
+	await frames()
+	var rhp: Vector3 = rig.hand_nodes["right"].global_position
+	check(menu.open and absf(vr.quad.global_position.x - rhp.x) < 0.001, "B on the right controller opens it on the right hand")
+	check(vr.quick_side == "right", "held by the right hand")
+	# the holding hand's own ray does not press it; the other hand's does
+	point_at(menu, "right", "quick.settings")
+	await frames()
+	check(not vr.hands["right"].hit, "the holding hand's ray is not on its own Quick Menu")
+	check(not vr.hands["right"].laser.visible, "and it draws no beam through the menu it holds")
+	var qpx := point_at(menu, "left", "quick.settings")
+	await frames()
+	check(vr.hands["left"].hit and vr.hands["left"].px.distance_to(qpx) < 1.5, "the other hand's laser is on the Settings tile")
+	pull("left", 1.0)
+	await frames()
+	pull("left", 0.0)
+	await frames(3)
+	check(tab_of(menu) == "own", "pressing Settings opens the Main Menu on Voice: %s" % tab_of(menu))
+	# -- the Main Menu: 0.65 m ahead, facing the head, fixed
+	head = cam.global_position
+	qpos = vr.quad.global_position
+	check(absf(qpos.distance_to(head) - 0.65) < 0.01, "the Main Menu is 0.65 m from the head: %.3f" % qpos.distance_to(head))
 	var fwd: Vector3 = -cam.global_basis.z
 	check(((qpos - head).normalized()).dot(fwd) > 0.99, "straight ahead of a level head")
 	check(vr.quad.global_basis.z.dot((head - qpos).normalized()) > 0.99, "facing the head")
-	var qs: Vector2 = (vr.quad.mesh as QuadMesh).size
-	check(absf(qs.x - 0.75) < 0.001 and absf(qs.y - 0.509) < 0.003, "0.75 x 0.51 m: %s" % qs)
+	qs = (vr.quad.mesh as QuadMesh).size
+	check(absf(qs.x - 0.9) < 0.001 and absf(qs.y - 0.9 * 580.0 / 830.0) < 0.003, "0.9 x 0.63 m: %s" % qs)
 	check(vr.viewport.size.x >= 1500, "the texture is sharp enough: %s" % vr.viewport.size)
+	var rowc: Control = menu.voice_panel._controls["voice.deaf"]
+	var row_deg := rad_to_deg(2.0 * atan(rowc.size.y / vr.viewport.size.y * qs.y / 2.0 / 0.65))
+	check(row_deg >= 3.8, "a row is %.2f degrees tall (at least 3.8)" % row_deg)
 	cam.position = Vector3(0.3, 1.6, 0.2)
 	await frames()
 	check(vr.quad.global_position.is_equal_approx(qpos), "a head movement of half a metre does not move it (it is fixed in the room)")
 	cam.position = Vector3(2.0, 1.6, 0.0)
 	await frames()
-	check(absf(vr.quad.global_position.distance_to(cam.global_position) - 0.6) < 0.01, "a head 2 m away: it comes back to 0.6 m")
+	check(absf(vr.quad.global_position.distance_to(cam.global_position) - 0.65) < 0.01, "a head 2 m away: it comes back to 0.65 m")
 	cam.position = Vector3(0, 1.6, 0)
 	await frames()
 	# -- the pitch cap, looking steeply down and up
 	await tap("left", "by_button")
 	await frames()
-	check(not menu.open and not vr.quad.visible, "B/Y again closes it")
+	check(not menu.open and not vr.quad.visible, "B/Y closes the Main Menu too")
 	cam.rotation = Vector3(deg_to_rad(-70.0), 0, 0)
-	put("left", "by_button", true)
-	await frames()
-	put("left", "by_button", false)
+	menu.set_open(true)
 	await frames()
 	var dirv: Vector3 = (vr.quad.global_position - cam.global_position).normalized()
 	check(absf(rad_to_deg(asin(dirv.y)) + 30.0) < 0.6, "head looking 70 degrees down: it opens only 30 degrees down (%.1f)" % rad_to_deg(asin(dirv.y)))
 	cam.rotation = Vector3(deg_to_rad(-10.0), deg_to_rad(90.0), 0)
-	await tap("left", "by_button")
+	menu.set_open(false)
 	await frames()
-	await tap("left", "by_button")
+	menu.set_open(true)
 	await frames()
 	dirv = (vr.quad.global_position - cam.global_position).normalized()
 	check(absf(rad_to_deg(asin(dirv.y)) + 10.0) < 0.6 and dirv.dot(-cam.global_basis.z) > 0.99, "a head turned 90 degrees and tilted 10 down: it opens where the head looks")
 	cam.rotation = Vector3.ZERO
-	await tap("left", "by_button")
+	menu.set_open(false)
 	await frames()
-	await tap("left", "by_button")
+	menu.set_open(true, "room")
 	await frames()
 
 	# -- the laser: it hits the right Control, and the trigger clicks it
 	check(menu.open and tab_of(menu) == "room", "open on the Room page")
-	var want := point_at(menu, "right", "tab.volumes")
+	var want := point_at(menu, "right", "tab.settings")
 	await frames()
 	var rh = vr.hands["right"]
-	check(rh.hit and rh.px.distance_to(want) < 1.5, "the ray's hit maps to the Volumes tab: %s vs %s" % [rh.px, want])
+	check(rh.hit and rh.px.distance_to(want) < 1.5, "the ray's hit maps to the Settings tab: %s vs %s" % [rh.px, want])
 	check(rh.laser.visible and rh.dot.visible, "the laser and its dot are visible")
 	var dotp: Vector3 = rh.dot.global_position
 	check(dotp.distance_to(panel_point(vr, want)) < 0.01, "the dot sits where the ray meets the menu")
@@ -480,15 +512,15 @@ func _vr() -> void:
 	check(rh.down and tab_of(menu) == "room", "back to 0.45: still held (hysteresis)")
 	pull("right", 0.35)
 	await frames()
-	check(not rh.down and tab_of(menu) == "volumes", "below 0.4: released, and the Volumes tab opened (page: %s)" % tab_of(menu))
-	# either hand: the left hand clicks the Your voice tab
-	point_at(menu, "left", "tab.own")
+	check(not rh.down and tab_of(menu) == "own", "below 0.4: released, and Settings opened on Voice (page: %s)" % tab_of(menu))
+	# either hand: the left hand clicks the Volumes section
+	point_at(menu, "left", "tab.volumes")
 	await frames()
 	pull("left", 1.0)
 	await frames()
 	pull("left", 0.0)
 	await frames()
-	check(tab_of(menu) == "own", "the left hand's laser clicks too: %s" % tab_of(menu))
+	check(tab_of(menu) == "volumes", "the left hand's laser clicks too: %s" % tab_of(menu))
 	# a press that starts off the menu does not click what it is dragged onto
 	aim("right", Vector3(0.5, 1.4, -0.2), Vector3(2, 1.4, -3))
 	await frames()
@@ -498,7 +530,7 @@ func _vr() -> void:
 	await frames()
 	pull("right", 0.0)
 	await frames()
-	check(tab_of(menu) == "own", "a trigger pulled off the menu and released on a tab does not click it")
+	check(tab_of(menu) == "volumes", "a trigger pulled off the menu and released on a tab does not click it")
 
 	# -- a slider drags
 	point_at(menu, "right", "tab.volumes")
@@ -788,7 +820,7 @@ func _vr() -> void:
 	check(origin.global_position.distance_to(p_before) > 0.7, "the menu open does not stop walking")
 	put("left", "primary", Vector2.ZERO)
 	var qd: float = vr.quad.global_position.distance_to(cam.global_position)
-	check(absf(qd - 0.6) < 0.02, "and the menu came along with the play space (still %.2f m away)" % qd)
+	check(absf(qd - 0.65) < 0.02, "and the menu came along with the play space (still %.2f m away)" % qd)
 	menu.set_open(false)
 
 	# -- snap turn about the head
@@ -1111,7 +1143,7 @@ func _vr_keyboard() -> void:
 
 	# -- the page changing under it closes it (the field is gone)
 	await kb_click(vr, "right", "a")
-	menu.voice_panel.activate("tab.volumes")
+	menu.voice_panel.activate("tab.settings")
 	await frames(3)
 	check(not kb.open, "the Room page left behind: the keyboard closes, nothing committed")
 	menu.voice_panel.activate("tab.room")
