@@ -1,7 +1,7 @@
 extends CanvasLayer
 ## The game menu's shell, in the split players know from VRChat and ChilloutVR: Esc (or Tab) opens the
 ## Quick Menu, a small centred window of big one-press tiles (Mic, Invite a friend, Join a friend, Leave,
-## and the pages); a page tile opens the Main Menu (tabs down the left: Room, Avatar, Worlds, Film,
+## and the pages); a page tile opens the Main Menu (tabs down the left: Room, Avatar, Worlds, Video,
 ## Settings, the Mic at the foot of the bar). Both are the same VoicePanel Controls bound to prim-view's
 ## tree (the tree says which menu it is); this script owns only the shell: the keys (Esc, Tab, V, F3),
 ## the dim backdrop behind the window, centering, and the mouse and movement rules while it is open.

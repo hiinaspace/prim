@@ -29,6 +29,21 @@ current launcher, not by the `tools/prim-try` inside that old commit's bundle.
 - Bundle too old or too new: a commit whose client cannot start a session, or that was written for
   a newer launcher protocol than main's, is refused in one sentence.
 
+## Starting in a chosen world
+
+`prim-try REF --world NAME` starts in that world, on the desktop, with `--xr`, with `--profile` and with
+`--pair`. NAME is the name on the menu's Worlds page, the file name, or a part that only one world has
+(`--world r3tc`). A name that fits none, or more than one, starts nothing and lists the worlds this
+build can show, with the date of each file. The list comes from the commit's own catalog
+(`client/world/world_catalog.gd`), so it is what its menu would show.
+
+It does what a pick on the Worlds page does: it writes the room's world (`client/world/world_state.gd`)
+over the room daemon's local socket, so the room moves there for everyone in it, and `--pair` comes back
+to it next time. The default room shows for a moment while the world loads. The client needs no option
+for this, so it works for older commits too, back to 2026-12-08 when a room's world became room state;
+an earlier commit is refused in one sentence. (`-- --world PATH` is something else: the client's
+developer option for a file that is only on this machine, which a room's world replaces.)
+
 ## The engine
 
 A bundle names the engine it needs (a nix store path in `prim-try.json`'s `engine`). The engine
@@ -74,3 +89,4 @@ After that, `prim-try --install` rewrites the stub from the repository's current
 
 Tests: `python3 tools/test-prim-try-fresh.py` (a fake `gh`, no network) and
 `python3 tools/test-prim-try-engine.py` (a fake `nix`, `nix-store` and `local-job`; no engine is built).
+`python3 tools/test-prim-try-world.py` covers `--world` (a fake room daemon and a fake engine).

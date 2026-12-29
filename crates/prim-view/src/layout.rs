@@ -4,7 +4,7 @@
 //!
 //! Two menus, in the split players know from VRChat and ChilloutVR:
 //!
-//! - The **Main Menu** (`UiTree::mode` "main"): a tab bar down the left (Room, Avatar, Worlds, Film,
+//! - The **Main Menu** (`UiTree::mode` "main"): a tab bar down the left (Room, Avatar, Worlds, Video,
 //!   Settings) with the microphone button at its foot, and right of it the page: a header strip (the
 //!   page's title, or the Settings sections Voice / Volumes / Advanced), `ROWS` row slots, two
 //!   notices and the pager. A page never has more than `ROWS` rows: that is the slot budget, and why

@@ -198,7 +198,7 @@ fn the_tab_bar_is_on_the_left_with_the_mic_at_its_foot() {
         let bar = node(&t, "voice.tabs");
         assert_eq!(ids_in(bar), ["tab.room", "tab.avatars", "tab.worlds", "tab.theater", "tab.settings"]);
         let labels: Vec<_> = bar.children.iter().map(|n| n.label.as_str()).collect();
-        assert_eq!(labels, ["Room", "Avatar", "Worlds", "Film", "Settings"], "the words players know");
+        assert_eq!(labels, ["Room", "Avatar", "Worlds", "Video", "Settings"], "the words players know");
         // one lit, and it is the page's (Settings for its three sections)
         let lit: Vec<_> = bar.children.iter().filter(|n| n.value == Value::Bool(true)).map(|n| n.id.as_str()).collect();
         let want = match tab {

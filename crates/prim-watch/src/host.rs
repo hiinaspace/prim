@@ -30,7 +30,7 @@ pub fn notice_text(n: Notice) -> Option<String> {
         Notice::Failed => Some("Could not keep the video going".to_string()),
         Notice::ControlUnavailable => Some("Nobody in the room can take control right now".to_string()),
         Notice::QueueRefused(_) | Notice::QueueUnavailable | Notice::QueueNewer => None,
-        Notice::Reconciled => Some("The room reconnected: the film is what the other side chose".to_string()),
+        Notice::Reconciled => Some("The room reconnected: the video is what the other side chose".to_string()),
     }
 }
 

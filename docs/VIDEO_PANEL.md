@@ -36,7 +36,7 @@ gives them back.
   a local list, only the client that loaded the ended entry advances.) If a film is loaded that is not the playing entry, the
   queue stops claiming it.
 - The room's shared queue is on by default since 2026-12-23 (`PRIM_SHARED_QUEUE=0` turns it off; see VIDEO_QUEUE.md, "The switch"). With it off the panel keeps its own list and only the client that loaded the film advances it.
-- When members see different films, or nobody runs the room's film, the warning ("2 people see a different film", "No one is running the queue") takes the title's place (`room_video.gd` `sync_text`). Plain first version; its look is S's call.
+- When members see different films, or nobody runs the room's film, the warning ("2 people see a different video", "No one is running the queue") takes the title's place (`room_video.gd` `sync_text`). Plain first version; its look is S's call.
 - Limits: 50 entries and 4096 bytes (worst case, see VIDEO_QUEUE.md) in the room's queue (a refusal is shown in the panel); the local list stops at the same 50. Titles come from the
   file name or YouTube id.
 
