@@ -807,7 +807,7 @@ fn quick_view(r: &Reports, ui: &UiState, ph: &Phase) -> (Node, Node) {
         pages.push(tile("quick.worlds", "Worlds"));
     }
     if r.watch.is_some() {
-        pages.push(tile("quick.film", "Film"));
+        pages.push(tile("quick.film", "Video"));
     }
     pages.push(tile("quick.settings", "Settings"));
     let mic = mic_node(r, ui, ph);
@@ -953,7 +953,7 @@ pub fn view(r: &Reports, ui: &UiState) -> UiTree {
         tab_nodes.push(tab_node("tab.worlds", "Worlds", tab == Tab::Worlds));
     }
     if r.watch.is_some() {
-        tab_nodes.push(tab_node("tab.theater", "Film", tab == Tab::Theater));
+        tab_nodes.push(tab_node("tab.theater", "Video", tab == Tab::Theater));
     }
     tab_nodes.push(tab_node("tab.settings", "Settings", settings));
     let tabs = group("voice.tabs", "Tabs", tab_nodes);
@@ -970,7 +970,7 @@ pub fn view(r: &Reports, ui: &UiState) -> UiTree {
             Tab::Room => "Room",
             Tab::Avatars => "Avatar",
             Tab::Worlds => "Worlds",
-            Tab::Theater => "Film",
+            Tab::Theater => "Video player",
             _ => "",
         };
         let mut l = label_node("page.title", title, Tone::Normal);
